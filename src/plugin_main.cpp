@@ -1,0 +1,940 @@
+// ============================================================================
+//  MHW:I 15.23 Standalone MIRA v3.5 Plugin: Deterministic TAS Core (`rng_tas.dll`)
+//  - Zero DirectX / Present / WndProc / WH_KEYBOARD / MtRandom / HitDispatch hooks
+//  - Registers `$rng tas` subcommand + multi-level Tab completion
+//  - Subscribes to `mhw.world.*` for Frame-0 Sync Barrier transitions
+//  - Hot-reload safe: quiescence-drains all 7 hooks & releases Better-IN-Q session
+// ============================================================================
+#include "mhw_rng_api.h"
+#include "mhw_world_api.h"
+#include "tas_engine.h"
+
+#include <cctype>
+#include <cerrno>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+#include <utility>
+
+namespace {
+
+const MhwRngHostApi* g_host       = nullptr;
+MhwRngPluginId       g_selfId     = 0U;
+MhwRngHookHandle     g_worldSub   = kMhwRngInvalidHandle;
+MhwRngHookHandle     g_mainTickSub = kMhwRngInvalidHandle;
+
+const MhwRngPluginDescriptor g_descriptor = {
+    kMhwRngApiVersion,
+    "tas",
+    "MHW:I 15.23 Deterministic TAS Core",
+    "0.1.0",
+    "7-hook deterministic TAS core (Pad + full KBM/Mouse + F1-F4/1-8, Frame-0 sync, verify10, telemetry)"
+};
+
+bool StrIEq(const char* a, const char* b) noexcept {
+    if (!a || !b) return false;
+    while (*a && *b) {
+        if (std::tolower(static_cast<unsigned char>(*a)) !=
+            std::tolower(static_cast<unsigned char>(*b))) {
+            return false;
+        }
+        ++a;
+        ++b;
+    }
+    return *a == '\0' && *b == '\0';
+}
+
+inline void ChatPrintSafe(const MhwRngHostApi* host, const char* msg) noexcept {
+    if (host && host->ChatPrint && msg) {
+        host->ChatPrint(msg);
+    }
+}
+
+template <typename... Args>
+inline void ChatPrintfSafe(const MhwRngHostApi* host, const char* fmt, Args&&... args) noexcept {
+    if (host && host->ChatPrintf && fmt) {
+        host->ChatPrintf(fmt, std::forward<Args>(args)...);
+    }
+}
+
+bool ParseU32(const char* s, std::uint32_t& out) noexcept {
+    if (!s || s[0] == '\0') return false;
+    if (s[0] == '-' || s[0] == '+' || std::isspace(static_cast<unsigned char>(s[0]))) return false;
+    int base = 10;
+    if (s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) {
+        if (s[2] == '\0') return false;
+        base = 16;
+    }
+    errno = 0;
+    char* end = nullptr;
+    const unsigned long v = std::strtoul(s, &end, base);
+    if (errno == ERANGE || !end || end == s || *end != '\0' || v > 0xFFFFFFFFUL) return false;
+    out = static_cast<std::uint32_t>(v);
+    return true;
+}
+
+bool ParseFloat(const char* s, float& out) noexcept {
+    if (!s || s[0] == '\0') return false;
+    if (std::isspace(static_cast<unsigned char>(s[0]))) return false;
+    errno = 0;
+    char* end = nullptr;
+    const float v = std::strtof(s, &end);
+    if (errno == ERANGE || !end || end == s || *end != '\0' || !std::isfinite(v)) return false;
+    out = v;
+    return true;
+}
+
+bool ParsePadButtonTokens(const char* spec, std::uint32_t& outMask) noexcept {
+    outMask = 0U;
+    if (!spec || spec[0] == '\0') return false;
+    if (StrIEq(spec, "none") || StrIEq(spec, "0")) return true;
+
+    struct Tok { const char* name; std::uint32_t bit; };
+    static constexpr Tok kToks[] = {
+        { "Y",     tas::kPadBitY },     { "TRI",   tas::kPadBitY },
+        { "B",     tas::kPadBitB },     { "CIR",   tas::kPadBitB },
+        { "A",     tas::kPadBitA },     { "CRO",   tas::kPadBitA },
+        { "X",     tas::kPadBitX },     { "SQU",   tas::kPadBitX },
+        { "LB",    tas::kPadBitLB },    { "L1",    tas::kPadBitLB },
+        { "RB",    tas::kPadBitRB },    { "R1",    tas::kPadBitRB },
+        { "LT",    tas::kPadBitLT },    { "L2",    tas::kPadBitLT },
+        { "RT",    tas::kPadBitRT },    { "R2",    tas::kPadBitRT },
+        { "L3",    tas::kPadBitL3 },    { "R3",    tas::kPadBitR3 },
+        { "DU",    tas::kPadBitDU },    { "DR",    tas::kPadBitDR },
+        { "DD",    tas::kPadBitDD },    { "DL",    tas::kPadBitDL },
+        { "START", tas::kPadBitStart }, { "BACK",  tas::kPadBitBack }
+    };
+
+    const char* p = spec;
+    while (*p) {
+        while (*p == '+' || *p == ',' || *p == ' ') ++p;
+        if (*p == '\0') break;
+        const char* start = p;
+        while (*p && *p != '+' && *p != ',' && *p != ' ') ++p;
+        const std::size_t len = static_cast<std::size_t>(p - start);
+        if (len == 0U || len >= 16U) return false;
+        char tok[16]{};
+        std::memcpy(tok, start, len);
+        tok[len] = '\0';
+
+        bool found = false;
+        for (const auto& t : kToks) {
+            if (StrIEq(tok, t.name)) {
+                outMask |= t.bit;
+                found = true;
+                break;
+            }
+        }
+        if (!found) {
+            std::uint32_t hex = 0U;
+            if (ParseU32(tok, hex)) {
+                outMask |= hex;
+                found = true;
+            }
+        }
+        if (!found) return false;
+    }
+    return true;
+}
+
+bool ParseHotbarTokens(const char* spec, std::uint16_t& outMask) noexcept {
+    outMask = 0U;
+    if (!spec || spec[0] == '\0') return false;
+    if (StrIEq(spec, "none") || StrIEq(spec, "0")) return true;
+
+    struct Tok { const char* name; std::uint16_t bit; };
+    static constexpr Tok kToks[] = {
+        { "F1", tas::kHotbarBitF1 }, { "F2", tas::kHotbarBitF2 },
+        { "F3", tas::kHotbarBitF3 }, { "F4", tas::kHotbarBitF4 },
+        { "K1", tas::kHotbarBitK1 }, { "1",  tas::kHotbarBitK1 },
+        { "K2", tas::kHotbarBitK2 }, { "2",  tas::kHotbarBitK2 },
+        { "K3", tas::kHotbarBitK3 }, { "3",  tas::kHotbarBitK3 },
+        { "K4", tas::kHotbarBitK4 }, { "4",  tas::kHotbarBitK4 },
+        { "K5", tas::kHotbarBitK5 }, { "5",  tas::kHotbarBitK5 },
+        { "K6", tas::kHotbarBitK6 }, { "6",  tas::kHotbarBitK6 },
+        { "K7", tas::kHotbarBitK7 }, { "7",  tas::kHotbarBitK7 },
+        { "K8", tas::kHotbarBitK8 }, { "8",  tas::kHotbarBitK8 }
+    };
+
+    const char* p = spec;
+    while (*p) {
+        while (*p == '+' || *p == ',' || *p == ' ') ++p;
+        if (*p == '\0') break;
+        const char* start = p;
+        while (*p && *p != '+' && *p != ',' && *p != ' ') ++p;
+        const std::size_t len = static_cast<std::size_t>(p - start);
+        if (len == 0U || len >= 16U) return false;
+        char tok[16]{};
+        std::memcpy(tok, start, len);
+        tok[len] = '\0';
+
+        bool found = false;
+        for (const auto& t : kToks) {
+            if (StrIEq(tok, t.name)) {
+                outMask = static_cast<std::uint16_t>(outMask | t.bit);
+                found = true;
+                break;
+            }
+        }
+        if (!found) return false;
+    }
+    return true;
+}
+
+void PrintHelp(const MhwRngHostApi* host) {
+    if (!host || !host->ChatPrint) return;
+    const bool en = MhwRng_HostIsEnglish(host);
+    if (en) {
+        host->ChatPrint("[tas] Commands ($rng tas <cmd>):");
+        host->ChatPrint("  status | probe | config [auto_skip_cg on|off] | help");
+        host->ChatPrint("  record [-r] [name] | play [-r] [name] | stop");
+        host->ChatPrint("  pause | resume | step [N] | ff [-r <name>] [frame|marker|off] | slow <N>");
+        host->ChatPrint("  restart [questId] [pause|rec|play] | verify [N] [name] [--ff|--ff-all]");
+        host->ChatPrint("  latch status|clear | latch btn <Y+B> [pulse|hold]");
+        host->ChatPrint("  latch hotbar <F1..F4|1..8|K1..K8> [pulse|hold]");
+        host->ChatPrint("  latch stick <lx> <ly> [rx ry] [lt rt] | latch cam <p> <y>|off");
+        host->ChatPrint("  save [name] | load [name]");
+    } else {
+        host->ChatPrint(u8"[tas] 指令列表 ($rng tas <指令>):");
+        host->ChatPrint(u8"  status (状态) | probe (Phase0探测) | config [auto_skip_cg on|off] | help (帮助)");
+        host->ChatPrint(u8"  record [-r] [名] | play [-r] [名] | stop (停止)");
+        host->ChatPrint(u8"  pause | resume | step [N] | ff [-r <录像名>] [目标帧|标记|off] | slow <N>");
+        host->ChatPrint(u8"  restart [任务ID] [pause|rec|play] | verify [次数] [名] [--ff|--ff-all]");
+        host->ChatPrint(u8"  latch status|clear | latch btn <Y+B> [pulse|hold]");
+        host->ChatPrint(u8"  latch hotbar <F1..F4|1..8|K1..K8> [pulse|hold]");
+        host->ChatPrint(u8"  latch stick <lx> <ly> [rx ry] [lt rt] | latch cam <p> <y>|off");
+        host->ChatPrint(u8"  save [名] | load [名]");
+    }
+}
+
+void PrintStatus(const MhwRngHostApi* host) {
+    if (!host || !host->ChatPrintf) return;
+    const tas::TasStatusSnapshot st = tas::TasEngine::Instance().GetStatusSnapshot();
+    const bool en = MhwRng_HostIsEnglish(host);
+
+    host->ChatPrintf(
+        en ? "[tas] Mode=%s%s | Tape='%s' F=%u/%u | FF=%s(tgt=%s%u) | Slow=1/%u | Hooks=0x%02X(H0=%s,ticks=%llu,rech=%u) | thr=%s%u | RNG=%s"
+           : u8"[tas] 模式=%s%s | 录像='%s' 帧=%u/%u | 加速=%s(目标=%s%u) | 慢放=1/%u | Hooks=0x%02X(H0=%s,ticks=%llu,rech=%u) | 线程=%s%u | RNG=%s",
+        tas::TasEngine::ModeName(st.mode),
+        st.paused ? " (PAUSED)" : "",
+        st.tapeName.c_str(),
+        st.curFrame, st.totalFrames,
+        st.turboActive ? "ON" : "OFF",
+        st.hasFfTarget ? "F" : "none/",
+        st.hasFfTarget ? st.ffTargetFrame : 0U,
+        st.slowFactor,
+        st.installedHookMask,
+        tas::TasEngine::Hook0HealthName(st.hook0Health),
+        static_cast<unsigned long long>(st.mainTimingTicks),
+        st.hook0RechainCount,
+        st.hasLiveThreadNum ? "" : "N/A/",
+        st.liveThreadNum,
+        st.hasRngMode ? tas::TasEngine::RngModeName(st.rngMode) : "N/A");
+
+    if (st.hook0Health == tas::Hook0Health::Orphaned) {
+        host->ChatPrintf(
+            "[tas] WARNING: Hook #0 orphaned (live=%02X %02X %02X %02X %02X, ticks=%llu) — watchdog auto-rechain pending.",
+            st.hook0LiveBytes[0], st.hook0LiveBytes[1], st.hook0LiveBytes[2],
+            st.hook0LiveBytes[3], st.hook0LiveBytes[4],
+            static_cast<unsigned long long>(st.mainTimingTicks));
+    }
+
+    host->ChatPrintf(
+        "[tas] BetterINQ=%s (ready=%u en=%u link=%u load=%u rst=%d) | AutoSkipCG=%s%s | FPs rec=%u ref=%u | Latch=%s(btn=0x%X/0x%X kbm=0x%03X/0x%03X)",
+        st.biqConnected ? "OK" : tas::BetterInqClient::ResultName(st.biqLastErr),
+        st.biqStatus.ready, st.biqStatus.enabled, st.biqStatus.characterLinked,
+        st.biqStatus.loading, st.biqStatus.restartStage,
+        st.autoSkipCg ? "ON" : "OFF",
+        st.autoVerifyArmed ? " | AutoVerify=ARMED" : "",
+        st.recFingerprintCount, st.refFingerprintCount,
+        st.latch.armed ? "ARMED" : "OFF",
+        st.latch.holdPadButtons, st.latch.pulsePadButtons,
+        st.latch.holdHotbar, st.latch.pulseHotbar);
+
+    if (st.hasTelemetry && st.telemetry.hasPlayer) {
+        const auto& t = st.telemetry;
+        char frostTierBuf[8]{};
+        if (t.frostcraftTier == 4) {
+            std::snprintf(frostTierBuf, sizeof(frostTierBuf), "T-");
+        } else {
+            std::snprintf(frostTierBuf, sizeof(frostTierBuf), "T%d", t.frostcraftTier);
+        }
+        host->ChatPrintf(
+            "[tas] GS: pos=(%.1f,%.1f,%.1f) act=%d:%d(%.2fs) chgLv=%d(%.2f/%.2f) hs=%.1fF frost=%.1f(%s) shp=%d",
+            static_cast<double>(t.plPos[0]), static_cast<double>(t.plPos[1]), static_cast<double>(t.plPos[2]),
+            t.plActSet, t.plActId, static_cast<double>(t.plActTime),
+            t.gsChargeLevel, static_cast<double>(t.gsChargeTimer), static_cast<double>(t.gsOverchargeTime),
+            static_cast<double>(t.hitstopRemainingFrames),
+            static_cast<double>(t.frostcraftGauge), frostTierBuf, t.plSharpness);
+        if (t.hasFatalis) {
+            host->ChatPrintf(
+                "[tas] Em013: HP=%.0f/%.0f P%d HeadBrk=%d(%.0f/%.0f) Flinch=%.0f Tend=%s Act=%d(%.2fs) HeadDist=%.1f",
+                static_cast<double>(t.emCurHp), static_cast<double>(t.emMaxHp), t.emPhase + 1,
+                t.emHeadBreakCount, static_cast<double>(t.emHeadBreakCurHp), static_cast<double>(t.emHeadBreakMaxHp),
+                static_cast<double>(t.emHeadFlinchCurHp),
+                t.emHeadTenderized ? "YES" : "NO",
+                t.emActId, static_cast<double>(t.emActTime),
+                static_cast<double>(t.distToHead3D));
+        }
+    }
+
+    if (st.hasFirstDivergence) {
+        host->ChatPrintf("[tas] First Desync: F%u [%s] %s",
+                         st.firstDivergence.frame,
+                         tas::DesyncCauseName(st.firstDivergence.cause),
+                         st.firstDivergence.message);
+    }
+}
+
+void HandleLatchCmd(const MhwRngHostApi* host, int argc, const char* const* argv) {
+    auto& eng = tas::TasEngine::Instance();
+    if (argc < 2 || StrIEq(argv[1], "status")) {
+        const tas::TasLatchState l = eng.GetLatchState();
+        ChatPrintfSafe(host, "[tas] Latch=%s | padHold=0x%04X padPulse=0x%04X | kbmHold=0x%03X kbmPulse=0x%03X | stick=%s(%.2f,%.2f) | cam=%s(%.3f,%.3f)",
+                       l.armed ? "ARMED" : "OFF",
+                       l.holdPadButtons, l.pulsePadButtons,
+                       l.holdHotbar, l.pulseHotbar,
+                       l.hasStick ? "ON" : "OFF", static_cast<double>(l.lx), static_cast<double>(l.ly),
+                       l.hasCam ? "ON" : "OFF", static_cast<double>(l.camPitch), static_cast<double>(l.camYaw));
+        return;
+    }
+
+    if (StrIEq(argv[1], "clear")) {
+        eng.ClearLatch();
+        ChatPrintSafe(host, "[tas] Input latch cleared.");
+        return;
+    }
+
+    if (StrIEq(argv[1], "btn") || StrIEq(argv[1], "pad")) {
+        if (argc < 3) {
+            ChatPrintSafe(host, "[tas] Usage: $rng tas latch btn <Y+B|RB|LT|NONE> [pulse|hold]");
+            return;
+        }
+        std::uint32_t mask = 0U;
+        if (!ParsePadButtonTokens(argv[2], mask)) {
+            ChatPrintfSafe(host, "[tas] Invalid pad button token(s): %s", argv[2]);
+            return;
+        }
+        const bool isHold = (argc >= 4 && StrIEq(argv[3], "hold"));
+        eng.SetLatchButtons(mask, !isHold);
+        ChatPrintfSafe(host, "[tas] Latched pad %s = 0x%04X (%s)", isHold ? "HOLD" : "1F-PULSE", mask, argv[2]);
+        return;
+    }
+
+    if (StrIEq(argv[1], "hotbar") || StrIEq(argv[1], "kbm") || StrIEq(argv[1], "key")) {
+        if (argc < 3) {
+            ChatPrintSafe(host, "[tas] Usage: $rng tas latch hotbar <F1..F4|1..8|K1..K8|NONE> [pulse|hold]");
+            return;
+        }
+        std::uint16_t mask = 0U;
+        if (!ParseHotbarTokens(argv[2], mask)) {
+            ChatPrintfSafe(host, "[tas] Invalid hotbar token(s): %s (valid: F1..F4, 1..8, K1..K8, NONE)", argv[2]);
+            return;
+        }
+        const bool isHold = (argc >= 4 && StrIEq(argv[3], "hold"));
+        eng.SetLatchHotbar(mask, !isHold);
+        ChatPrintfSafe(host, "[tas] Latched KBM hotbar %s = 0x%03X (%s)", isHold ? "HOLD" : "1F-PULSE", mask, argv[2]);
+        return;
+    }
+
+    if (StrIEq(argv[1], "stick")) {
+        if (argc < 4) {
+            ChatPrintSafe(host, "[tas] Usage: $rng tas latch stick <lx> <ly> [rx ry] [lt rt]");
+            return;
+        }
+        if (argc != 4 && argc != 6 && argc != 8) {
+            ChatPrintSafe(host, "[tas] Usage: $rng tas latch stick <lx> <ly> [rx ry] [lt rt]");
+            return;
+        }
+        float lx = 0.0f, ly = 0.0f, rx = 0.0f, ry = 0.0f, lt = 0.0f, rt = 0.0f;
+        if (!ParseFloat(argv[2], lx) || !ParseFloat(argv[3], ly)) {
+            ChatPrintSafe(host, "[tas] Invalid stick lx/ly floats.");
+            return;
+        }
+        if (argc >= 6 && (!ParseFloat(argv[4], rx) || !ParseFloat(argv[5], ry))) {
+            ChatPrintSafe(host, "[tas] Invalid stick rx/ry floats.");
+            return;
+        }
+        if (argc >= 8 && (!ParseFloat(argv[6], lt) || !ParseFloat(argv[7], rt))) {
+            ChatPrintSafe(host, "[tas] Invalid trigger lt/rt floats.");
+            return;
+        }
+        eng.SetLatchStick(lx, ly, rx, ry, lt, rt);
+        ChatPrintfSafe(host, "[tas] Latched stick L(%.2f,%.2f) R(%.2f,%.2f) T(%.2f,%.2f)",
+                       static_cast<double>(lx), static_cast<double>(ly),
+                       static_cast<double>(rx), static_cast<double>(ry),
+                       static_cast<double>(lt), static_cast<double>(rt));
+        return;
+    }
+
+    if (StrIEq(argv[1], "cam")) {
+        if (argc >= 3 && (StrIEq(argv[2], "off") || StrIEq(argv[2], "clear"))) {
+            eng.SetLatchCam(0.0f, 0.0f, false);
+            ChatPrintSafe(host, "[tas] Camera latch disabled.");
+            return;
+        }
+        if (argc < 4) {
+            ChatPrintSafe(host, "[tas] Usage: $rng tas latch cam <pitch> <yaw> | off");
+            return;
+        }
+        float p = 0.0f, y = 0.0f;
+        if (!ParseFloat(argv[2], p) || !ParseFloat(argv[3], y)) {
+            ChatPrintSafe(host, "[tas] Invalid camera pitch/yaw floats.");
+            return;
+        }
+        eng.SetLatchCam(p, y, true);
+        ChatPrintfSafe(host, "[tas] Latched camera CAM(%.4f, %.4f)", static_cast<double>(p), static_cast<double>(y));
+        return;
+    }
+
+    ChatPrintSafe(host, "[tas] Unknown latch subcommand. Use: status | clear | btn | hotbar | stick | cam");
+}
+
+void __fastcall OnWorldEvent(const MhwRngCustomEvent* ev, void*) {
+    tas::TasEngine::Instance().OnWorldEvent(ev);
+}
+
+void __fastcall OnHostMainThreadTick(std::uint64_t tickSeq, void*) {
+    tas::TasEngine::Instance().OnHostMainThreadTick(tickSeq);
+}
+
+void WarnIfHook0Stalled(const MhwRngHostApi* host, tas::TasEngine& eng, const char* cmdName) {
+    if (!host) return;
+    std::uint8_t live[8]{};
+    bool hasLive = false;
+    const tas::Hook0Health health = eng.GetHook0Health(live, &hasLive);
+    const std::uint64_t ticks = eng.GetMainTimingTicks();
+    if (ticks == 0ULL || health == tas::Hook0Health::Orphaned || health == tas::Hook0Health::NotInstalled) {
+        if (host->ChatPrintf) {
+            host->ChatPrintf(
+                "[tas] WARNING (%s): Hook #0 ticks=%llu health=%s (live=%02X %02X %02X %02X %02X) — watchdog auto-rechain active; run '$rng tas probe' if stalled.",
+                cmdName ? cmdName : "cmd",
+                static_cast<unsigned long long>(ticks),
+                tas::TasEngine::Hook0HealthName(health),
+                live[0], live[1], live[2], live[3], live[4]);
+        }
+        if (host->Log) {
+            host->Log(g_selfId,
+                      "[tas] WARNING (%s): Hook #0 ticks=%llu health=%s (live=%02X %02X %02X %02X %02X)",
+                      cmdName ? cmdName : "cmd",
+                      static_cast<unsigned long long>(ticks),
+                      tas::TasEngine::Hook0HealthName(health),
+                      live[0], live[1], live[2], live[3], live[4]);
+        }
+    }
+}
+
+void __fastcall Cmd_Tas(int argc, const char* const* argv, const char* /*rawArgStr*/, void*) {
+    const MhwRngHostApi* host = g_host;
+    if (!host) return;
+    auto& eng = tas::TasEngine::Instance();
+
+    if (argc <= 0 || !argv || !argv[0] || StrIEq(argv[0], "status")) {
+        PrintStatus(host);
+        return;
+    }
+
+    const char* sub = argv[0];
+    if (StrIEq(sub, "help") || StrIEq(sub, "?")) {
+        PrintHelp(host);
+        return;
+    }
+
+    if (StrIEq(sub, "record") || StrIEq(sub, "rec")) {
+        bool viaRestart = false;
+        const char* name = nullptr;
+        for (int i = 1; i < argc; ++i) {
+            if (StrIEq(argv[i], "-r") || StrIEq(argv[i], "restart")) {
+                viaRestart = true;
+            } else if (!name) {
+                name = argv[i];
+            }
+        }
+        if (eng.StartRecord(name, viaRestart)) {
+            ChatPrintfSafe(host, "[tas] Recording %s (tape='%s')...",
+                           viaRestart ? "queued after Frame-0 restart" : "started @ F0",
+                           name ? name : "current");
+            if (host->Log) {
+                host->Log(g_selfId, "[tas] CLI record queued (viaRestart=%d, tape='%s', ticks=%llu)",
+                          viaRestart ? 1 : 0, name ? name : "current",
+                          static_cast<unsigned long long>(eng.GetMainTimingTicks()));
+            }
+            WarnIfHook0Stalled(host, eng, "record");
+        }
+        return;
+    }
+
+    if (StrIEq(sub, "stop")) {
+        if (eng.Stop()) {
+            ChatPrintSafe(host, "[tas] Stop requested...");
+            if (host->Log) {
+                host->Log(g_selfId, "[tas] CLI stop queued (ticks=%llu)",
+                          static_cast<unsigned long long>(eng.GetMainTimingTicks()));
+            }
+            WarnIfHook0Stalled(host, eng, "stop");
+        }
+        return;
+    }
+
+    if (StrIEq(sub, "play")) {
+        bool viaRestart = false;
+        const char* name = nullptr;
+        for (int i = 1; i < argc; ++i) {
+            if (StrIEq(argv[i], "-r") || StrIEq(argv[i], "restart")) {
+                viaRestart = true;
+            } else if (!name) {
+                name = argv[i];
+            }
+        }
+        if (eng.StartPlay(name, viaRestart)) {
+            ChatPrintfSafe(host, "[tas] Playback %s (tape='%s')...",
+                           viaRestart ? "queued after Frame-0 restart" : "started",
+                           name ? name : "current");
+            if (host->Log) {
+                host->Log(g_selfId, "[tas] CLI play queued (viaRestart=%d, tape='%s', ticks=%llu)",
+                          viaRestart ? 1 : 0, name ? name : "current",
+                          static_cast<unsigned long long>(eng.GetMainTimingTicks()));
+            }
+            WarnIfHook0Stalled(host, eng, "play");
+        }
+        return;
+    }
+
+    if (StrIEq(sub, "ff") || StrIEq(sub, "turbo")) {
+        if (argc >= 2 && StrIEq(argv[1], "off")) {
+            if (eng.DisableFastForward()) {
+                ChatPrintSafe(host, "[tas] Turbo Tier-1 fast-forward disabled.");
+                WarnIfHook0Stalled(host, eng, "ff");
+            } else {
+                ChatPrintSafe(host, "[tas] FF failed: TAS engine not initialized.");
+            }
+            return;
+        }
+
+        bool viaRestart = false;
+        const char* pos[4]{};
+        int posCnt = 0;
+        for (int i = 1; i < argc; ++i) {
+            if (StrIEq(argv[i], "-r") || StrIEq(argv[i], "restart")) {
+                viaRestart = true;
+            } else if (posCnt < 4) {
+                pos[posCnt++] = argv[i];
+            }
+        }
+
+        if (viaRestart) {
+            const char* tapeArg = (posCnt >= 1) ? pos[0] : nullptr;
+            bool hasTarget = false;
+            std::uint32_t targetFrame = 0U;
+            const char* targetMarker = nullptr;
+            if (posCnt >= 2) {
+                std::uint32_t parsed = 0U;
+                if (ParseU32(pos[1], parsed)) {
+                    if (parsed > 0U) {
+                        hasTarget   = true;
+                        targetFrame = parsed;
+                    }
+                    // parsed == 0 -> full tape (hasTarget stays false)
+                } else {
+                    targetMarker = pos[1];
+                }
+            }
+            if (eng.StartFastForwardRestart(tapeArg, hasTarget, targetFrame, targetMarker)) {
+                if (targetMarker) {
+                    ChatPrintfSafe(host, "[tas] Turbo Tier-1 playback queued after Frame-0 restart (tape='%s', target=%s)...",
+                                   tapeArg ? tapeArg : "current", targetMarker);
+                } else if (hasTarget) {
+                    ChatPrintfSafe(host, "[tas] Turbo Tier-1 playback queued after Frame-0 restart (tape='%s', target=F%u)...",
+                                   tapeArg ? tapeArg : "current", targetFrame);
+                } else {
+                    ChatPrintfSafe(host, "[tas] Turbo Tier-1 playback queued after Frame-0 restart (tape='%s', full tape)...",
+                                   tapeArg ? tapeArg : "current");
+                }
+                if (host->Log) {
+                    host->Log(g_selfId, "[tas] CLI ff -r queued (tape='%s', hasTgt=%d, tgt=%u, marker='%s', ticks=%llu)",
+                              tapeArg ? tapeArg : "current", hasTarget ? 1 : 0,
+                              hasTarget ? targetFrame : 0U, targetMarker ? targetMarker : "",
+                              static_cast<unsigned long long>(eng.GetMainTimingTicks()));
+                }
+                WarnIfHook0Stalled(host, eng, "ff");
+            }
+            return;
+        }
+
+        if (posCnt >= 1) {
+            std::uint32_t target = 0U;
+            if (ParseU32(pos[0], target)) {
+                const bool hasTgt = (target > 0U);
+                if (eng.SetFastForward(true, hasTgt ? target : 0xFFFFFFFFU)) {
+                    if (hasTgt) {
+                        ChatPrintfSafe(host, "[tas] Turbo Tier-1 FF -> auto-pause at exact Frame %u.", target);
+                    } else {
+                        ChatPrintSafe(host, "[tas] Turbo Tier-1 FF enabled (full tape).");
+                    }
+                    WarnIfHook0Stalled(host, eng, "ff");
+                }
+            } else {
+                if (eng.SetFastForwardMarker(pos[0])) {
+                    ChatPrintfSafe(host, "[tas] Turbo Tier-1 FF -> auto-pause at marker '%s'.", pos[0]);
+                    WarnIfHook0Stalled(host, eng, "ff");
+                }
+            }
+        } else {
+            if (eng.SetFastForward(false, 0xFFFFFFFFU)) {
+                ChatPrintSafe(host, "[tas] Toggled Turbo Tier-1 fast-forward.");
+                WarnIfHook0Stalled(host, eng, "ff");
+            }
+        }
+        return;
+    }
+
+    if (StrIEq(sub, "slow")) {
+        if (argc < 2) {
+            ChatPrintSafe(host, "[tas] Usage: $rng tas slow <N> (1=1.0x, 2=0.5x, 4=0.25x, 10=0.1x, max=60)");
+            return;
+        }
+        std::uint32_t n = 1U;
+        if (!ParseU32(argv[1], n) || n == 0U) {
+            ChatPrintfSafe(host, "[tas] Invalid slow-mo divisor: %s (expected 1..60)", argv[1]);
+            return;
+        }
+        if (n > 60U) n = 60U;
+        if (eng.SetSlowMo(n)) {
+            ChatPrintfSafe(host, "[tas] Slow-Mo exact-60Hz cadence set to 1/%u (%.2fx).", n, 1.0 / static_cast<double>(n));
+            WarnIfHook0Stalled(host, eng, "slow");
+        } else {
+            ChatPrintSafe(host, "[tas] Slow-Mo failed: TAS engine not initialized.");
+        }
+        return;
+    }
+
+    if (StrIEq(sub, "pause")) {
+        if (eng.Pause()) {
+            ChatPrintSafe(host, "[tas] Pause requested (sMain freeze)...");
+            WarnIfHook0Stalled(host, eng, "pause");
+        }
+        return;
+    }
+
+    if (StrIEq(sub, "resume")) {
+        if (eng.Resume()) {
+            ChatPrintSafe(host, "[tas] Resume requested...");
+            WarnIfHook0Stalled(host, eng, "resume");
+        }
+        return;
+    }
+
+    if (StrIEq(sub, "step")) {
+        std::uint32_t n = 1U;
+        if (argc >= 2 && !ParseU32(argv[1], n)) {
+            ChatPrintfSafe(host, "[tas] Invalid step count: %s", argv[1]);
+            return;
+        }
+        if (n == 0U) n = 1U;
+        if (eng.StepFrames(n)) {
+            ChatPrintfSafe(host, "[tas] Stepping +%uF...", n);
+            WarnIfHook0Stalled(host, eng, "step");
+        }
+        return;
+    }
+
+    if (StrIEq(sub, "restart")) {
+        std::uint32_t qid = tas::addr::kQuestIdFatalis;
+        tas::PostRestartAction act = tas::PostRestartAction::Pause;
+        for (int i = 1; i < argc; ++i) {
+            std::uint32_t parsed = 0U;
+            if (ParseU32(argv[i], parsed) && parsed > 0U) {
+                qid = parsed;
+            } else if (StrIEq(argv[i], "rec") || StrIEq(argv[i], "record")) {
+                act = tas::PostRestartAction::Record;
+            } else if (StrIEq(argv[i], "play")) {
+                act = tas::PostRestartAction::Play;
+            } else if (StrIEq(argv[i], "pause")) {
+                act = tas::PostRestartAction::Pause;
+            }
+        }
+        if (eng.RequestRestart(qid, act)) {
+            ChatPrintfSafe(host, "[tas] Frame-0 Sync Barrier restart requested (Q%u, post=%s)...",
+                           qid, tas::TasEngine::PostRestartActionName(act));
+            if (host->Log) {
+                host->Log(g_selfId, "[tas] CLI restart queued (Q%u, post=%s, ticks=%llu)",
+                          qid, tas::TasEngine::PostRestartActionName(act),
+                          static_cast<unsigned long long>(eng.GetMainTimingTicks()));
+            }
+            WarnIfHook0Stalled(host, eng, "restart");
+        } else {
+            ChatPrintSafe(host, "[tas] Restart failed: TAS engine not initialized.");
+        }
+        return;
+    }
+
+    if (StrIEq(sub, "verify") || StrIEq(sub, "verify10")) {
+        std::uint32_t     trials = 10U;
+        const char*       name   = nullptr;
+        tas::VerifyFfMode ffMode = tas::VerifyFfMode::Off;
+        const bool isVerify10    = StrIEq(sub, "verify10");
+        bool parsedTrials        = isVerify10;
+        for (int i = 1; i < argc; ++i) {
+            std::uint32_t v = 0U;
+            if (StrIEq(argv[i], "--ff-all") || StrIEq(argv[i], "-ff-all") || StrIEq(argv[i], "--ffall")) {
+                ffMode = tas::VerifyFfMode::All;
+            } else if (StrIEq(argv[i], "--ff") || StrIEq(argv[i], "-ff")) {
+                ffMode = tas::VerifyFfMode::Compare;
+            } else if (!parsedTrials && ParseU32(argv[i], v)) {
+                if (v < 2U || v > 100U) {
+                    ChatPrintfSafe(host, "[tas] verify trial count must be 2..100 (got %u).", v);
+                    return;
+                }
+                trials = v;
+                parsedTrials = true;
+            } else if (!name) {
+                name = argv[i];
+            }
+        }
+        if (eng.StartVerify10(name, tas::addr::kQuestIdFatalis, trials, ffMode)) {
+            ChatPrintfSafe(host, "[tas] verify (%u trials, ff=%s) queued (tape='%s', Q%u)...",
+                           trials, tas::TasEngine::VerifyFfModeName(ffMode),
+                           name ? name : "current", tas::addr::kQuestIdFatalis);
+            if (host->Log) {
+                host->Log(g_selfId, "[tas] CLI verify queued (trials=%u, ff=%s, tape='%s', Q%u, ticks=%llu)",
+                          trials, tas::TasEngine::VerifyFfModeName(ffMode),
+                          name ? name : "current", tas::addr::kQuestIdFatalis,
+                          static_cast<unsigned long long>(eng.GetMainTimingTicks()));
+            }
+            WarnIfHook0Stalled(host, eng, sub);
+        }
+        return;
+    }
+
+    if (StrIEq(sub, "probe")) {
+        std::string report;
+        eng.RunPhase0Probe(report);
+        if (host->Log) host->Log(g_selfId, "[tas] Phase-0 Probe:\n%s", report.c_str());
+        // Emit line-by-line to in-game console
+        std::size_t pos = 0U;
+        while (pos < report.size()) {
+            const std::size_t nl = report.find('\n', pos);
+            const std::string line = (nl == std::string::npos) ? report.substr(pos) : report.substr(pos, nl - pos);
+            if (!line.empty()) ChatPrintSafe(host, line.c_str());
+            if (nl == std::string::npos) break;
+            pos = nl + 1U;
+        }
+        return;
+    }
+
+    if (StrIEq(sub, "config") || StrIEq(sub, "cfg")) {
+        if (argc < 2) {
+            ChatPrintfSafe(host, "[tas] Config: auto_skip_cg=%s (%s\\mhw_tas.ini)",
+                           eng.GetAutoSkipCg() ? "ON" : "OFF",
+                           eng.GetTasDirectory().c_str());
+            return;
+        }
+        if (StrIEq(argv[1], "auto_skip_cg") || StrIEq(argv[1], "autoskipcg") || StrIEq(argv[1], "skipcg")) {
+            if (argc < 3) {
+                ChatPrintfSafe(host, "[tas] Config auto_skip_cg = %s", eng.GetAutoSkipCg() ? "ON" : "OFF");
+                return;
+            }
+            bool val = true;
+            if (StrIEq(argv[2], "on") || StrIEq(argv[2], "1") || StrIEq(argv[2], "true")) {
+                val = true;
+            } else if (StrIEq(argv[2], "off") || StrIEq(argv[2], "0") || StrIEq(argv[2], "false")) {
+                val = false;
+            } else {
+                ChatPrintfSafe(host, "[tas] Invalid value '%s' for auto_skip_cg (expected on|off).", argv[2]);
+                return;
+            }
+            const bool saved = eng.SetAutoSkipCg(val);
+            ChatPrintfSafe(host, "[tas] Config auto_skip_cg = %s (%s).",
+                           val ? "ON" : "OFF", saved ? "saved to mhw_tas.ini" : "in-memory only");
+            return;
+        }
+        ChatPrintfSafe(host, "[tas] Unknown config key '%s'. Supported: auto_skip_cg [on|off]", argv[1]);
+        return;
+    }
+
+    if (StrIEq(sub, "latch")) {
+        HandleLatchCmd(host, argc, argv);
+        return;
+    }
+
+    if (StrIEq(sub, "save")) {
+        const char* name = (argc >= 2) ? argv[1] : nullptr;
+        std::string path, err;
+        if (eng.SaveTape(name, &path, &err)) {
+            ChatPrintfSafe(host, "[tas] Save queued -> %s...", path.c_str());
+            WarnIfHook0Stalled(host, eng, "save");
+        } else {
+            if (host->Log) host->Log(g_selfId, "[tas] Save failed: %s", err.c_str());
+            ChatPrintfSafe(host, "[tas] Save failed: %s", err.c_str());
+        }
+        return;
+    }
+
+    if (StrIEq(sub, "load")) {
+        const char* name = (argc >= 2) ? argv[1] : nullptr;
+        std::string path, err;
+        if (eng.LoadTape(name, &path, &err)) {
+            ChatPrintfSafe(host, "[tas] Load queued -> %s...", path.c_str());
+            WarnIfHook0Stalled(host, eng, "load");
+        } else {
+            if (host->Log) host->Log(g_selfId, "[tas] Load failed: %s", err.c_str());
+            ChatPrintfSafe(host, "[tas] Load failed: %s", err.c_str());
+        }
+        return;
+    }
+
+    ChatPrintfSafe(host, "[tas] Unknown subcommand '%s'. Type `$rng tas help`.", sub);
+}
+
+void __fastcall Complete_Tas(const char* /*subcmd*/,
+                             int argc,
+                             const char* const* argv,
+                             const char* /*prefix*/,
+                             MhwRngCompletionSinkFn addCand,
+                             void* sinkCtx,
+                             void*) {
+    if (!addCand) return;
+    if (argc <= 0) {
+        static constexpr const char* kTop[] = {
+            "status", "record", "stop", "play", "ff", "slow", "pause", "resume",
+            "step", "restart", "verify", "verify10", "config", "probe", "latch", "save", "load", "help"
+        };
+        for (const char* c : kTop) addCand(c, sinkCtx);
+        return;
+    }
+
+    if (argc == 1 && argv && argv[0]) {
+        if (StrIEq(argv[0], "latch")) {
+            static constexpr const char* kLatch[] = { "status", "clear", "btn", "hotbar", "stick", "cam" };
+            for (const char* c : kLatch) addCand(c, sinkCtx);
+        } else if (StrIEq(argv[0], "step")) {
+            static constexpr const char* kSteps[] = { "1", "5", "10", "30", "60" };
+            for (const char* c : kSteps) addCand(c, sinkCtx);
+        } else if (StrIEq(argv[0], "slow")) {
+            static constexpr const char* kSlow[] = { "1", "2", "4", "5", "10" };
+            for (const char* c : kSlow) addCand(c, sinkCtx);
+        } else if (StrIEq(argv[0], "restart")) {
+            static constexpr const char* kRst[] = { "66845", "pause", "rec", "play" };
+            for (const char* c : kRst) addCand(c, sinkCtx);
+        } else if (StrIEq(argv[0], "verify")) {
+            static constexpr const char* kTrials[] = { "2", "3", "5", "10", "--ff", "--ff-all" };
+            for (const char* c : kTrials) addCand(c, sinkCtx);
+        } else if (StrIEq(argv[0], "verify10")) {
+            addCand("--ff", sinkCtx);
+            addCand("--ff-all", sinkCtx);
+        } else if (StrIEq(argv[0], "ff") || StrIEq(argv[0], "turbo")) {
+            addCand("-r", sinkCtx);
+            addCand("off", sinkCtx);
+        } else if (StrIEq(argv[0], "config") || StrIEq(argv[0], "cfg")) {
+            addCand("auto_skip_cg", sinkCtx);
+        } else if (StrIEq(argv[0], "record") || StrIEq(argv[0], "play")) {
+            addCand("-r", sinkCtx);
+        }
+        return;
+    }
+
+    if (argc == 2 && argv && argv[0] && argv[1] &&
+        (StrIEq(argv[0], "config") || StrIEq(argv[0], "cfg")) &&
+        (StrIEq(argv[1], "auto_skip_cg") || StrIEq(argv[1], "autoskipcg") || StrIEq(argv[1], "skipcg"))) {
+        addCand("on", sinkCtx);
+        addCand("off", sinkCtx);
+        return;
+    }
+
+    if (argc >= 2 && argv && argv[0] && (StrIEq(argv[0], "verify") || StrIEq(argv[0], "verify10"))) {
+        addCand("--ff", sinkCtx);
+        addCand("--ff-all", sinkCtx);
+        return;
+    }
+
+    if (argc == 2 && argv && argv[0] && argv[1] && StrIEq(argv[0], "latch")) {
+        if (StrIEq(argv[1], "hotbar") || StrIEq(argv[1], "kbm") || StrIEq(argv[1], "key")) {
+            static constexpr const char* kKeys[] = {
+                "F1", "F2", "F3", "F4", "K1", "K2", "K3", "K4", "K5", "K6", "K7", "K8", "NONE"
+            };
+            for (const char* c : kKeys) addCand(c, sinkCtx);
+        } else if (StrIEq(argv[1], "btn") || StrIEq(argv[1], "pad")) {
+            static constexpr const char* kBtns[] = {
+                "Y", "B", "A", "X", "LB", "RB", "LT", "RT", "NONE"
+            };
+            for (const char* c : kBtns) addCand(c, sinkCtx);
+        } else if (StrIEq(argv[1], "cam")) {
+            addCand("off", sinkCtx);
+        }
+    } else if (argc == 3 && argv && argv[0] && argv[1] && StrIEq(argv[0], "latch") &&
+               (StrIEq(argv[1], "btn") || StrIEq(argv[1], "pad") ||
+                StrIEq(argv[1], "hotbar") || StrIEq(argv[1], "kbm") || StrIEq(argv[1], "key"))) {
+        addCand("pulse", sinkCtx);
+        addCand("hold", sinkCtx);
+    }
+}
+
+} // namespace
+
+MHW_RNG_PLUGIN_EXPORT const MhwRngPluginDescriptor* __cdecl MhwRngPlugin_GetInfo() {
+    return &g_descriptor;
+}
+
+MHW_RNG_PLUGIN_EXPORT bool __cdecl MhwRngPlugin_Init(const MhwRngHostApi* host, MhwRngPluginId selfId) {
+    if (!host || host->apiVersion != kMhwRngApiVersion || !host->exeBase || host->exeEnd <= host->exeBase) {
+        return false;
+    }
+
+    g_host   = host;
+    g_selfId = selfId;
+
+    MhwRng_RegisterPluginInfoBi(
+        host, selfId,
+        u8"MHW:I 15.23 确定性 TAS 内核",
+        "MHW:I 15.23 Deterministic TAS Core",
+        u8"7-Hook 确定性 TAS 运行时（支持手柄 + 完整键鼠/F1-F4/1-8 快捷栏、自动 RNG Takeover、Frame-0 同步与 verify10）",
+        "7-hook deterministic TAS runtime (Pad + full KBM/Mouse/F1-F4/1-8, auto RNG takeover, Frame-0 sync & verify10)");
+
+    if (!tas::TasEngine::Instance().Init(host, selfId)) {
+        g_host   = nullptr;
+        g_selfId = 0U;
+        return false;
+    }
+
+    g_worldSub    = MhwRng_HostSubscribeEvent(host, selfId, "mhw.world.*", &OnWorldEvent, nullptr);
+    g_mainTickSub = MhwRng_HostRegisterMainThreadTick(host, selfId, &OnHostMainThreadTick, nullptr);
+    if (host->Log) {
+        host->Log(selfId, "[tas] Registered Hook #0 liveness watchdog on host main-thread tick (handle=%u).",
+                  static_cast<unsigned>(g_mainTickSub));
+    }
+
+    MhwRng_RegisterSubcommandBi(
+        host, selfId,
+        "tas",
+        "tas <status|record|play|stop|pause|resume|step|ff|slow|restart|verify|verify10|config|probe|latch|save|load|help>",
+        u8"确定性 TAS 控制（录制/回放/帧进/快捷栏锁存/BetterINQ Frame-0 重开/自动跳CG/verify）",
+        "Deterministic TAS control (record/play/step/latch/BetterINQ Frame-0 restart/auto-skip CG/verify)",
+        &Cmd_Tas, nullptr);
+
+    MhwRng_RegisterSubcommandCompleter(host, selfId, "tas", &Complete_Tas, nullptr);
+    return true;
+}
+
+MHW_RNG_PLUGIN_EXPORT void __cdecl MhwRngPlugin_Shutdown() {
+    const MhwRngHostApi* host = g_host;
+    const MhwRngPluginId selfId = g_selfId;
+    const MhwRngHookHandle tickSub = g_mainTickSub;
+    const MhwRngHookHandle sub = g_worldSub;
+    g_mainTickSub = kMhwRngInvalidHandle;
+    g_worldSub    = kMhwRngInvalidHandle;
+
+    // Unregister main-thread watchdog BEFORE TasEngine::Shutdown() tears down hooks!
+    if (host && tickSub != kMhwRngInvalidHandle) {
+        MhwRng_HostUnregisterMainThreadTick(host, selfId, tickSub);
+    }
+    if (host && sub != kMhwRngInvalidHandle) {
+        MhwRng_HostUnsubscribeEvent(host, selfId, sub);
+    }
+
+    tas::TasEngine::Instance().Shutdown();
+
+    g_host   = nullptr;
+    g_selfId = 0U;
+}

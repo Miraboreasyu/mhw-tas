@@ -1,0 +1,515 @@
+#pragma once
+// ============================================================================
+//  MHW:I 15.23 Standalone TAS Plugin (`rng_tas.dll`) — 7-Hook Runtime Core
+//  Owns:
+//    - All 7 quiescence-safe atomic detours (`sMain::updateTiming`,
+//      `sUnit::sortMoveLine`, `sMhPad::move`, `sMhKeyboard::move`,
+//      `cPlayerCommandController::update`, `uMhCamera::move`, `sMhMouse::move`)
+//    - Fixed 60Hz deterministic timing, virtualized wall-clock, single-thread
+//      toggle (`sMhMain+0xD0=1`), auto `mhw_rng` TAKEOVER lock/restore,
+//      Turbo Tier-1, exact-60Hz 1/N Slow-Mo
+//    - Pause / Input Latch (Pad + KBM `F1-F4`/`1-8` + Cam) / `+N` Step /
+//      0-overshoot Frame-K Auto-Pause
+//    - Better-IN-Q Frame-0 Sync Barrier, auto-save on leaving RECORDING,
+//      and automated `verify10` determinism gate + field-level report
+// ============================================================================
+#include "mhw_rng_api.h"
+#include "mhw_world_api.h"
+#include "tas_addresses.h"
+#include "tas_betterinq.h"
+#include "tas_hook.h"
+#include "tas_tape.h"
+#include "tas_telemetry.h"
+#include "tas_types.h"
+
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
+#include <mutex>
+#include <string>
+#include <vector>
+
+namespace tas {
+
+enum class EngineMode : std::uint8_t {
+    Idle       = 0,
+    Recording  = 1,
+    Playing    = 2,
+    Paused     = 3,
+    Restarting = 4,
+    Verify10   = 5
+};
+
+enum class PostRestartAction : std::uint8_t {
+    Pause    = 0,
+    Record   = 1,
+    Play     = 2,
+    Verify10 = 3
+};
+
+enum class VerifyFfMode : std::uint8_t {
+    Off     = 0, // All trials at 1x (60 FPS)
+    Compare = 1, // --ff: Trial 1 baseline @ 1x, Trials 2..N @ Turbo Tier-1
+    All     = 2  // --ff-all: All trials 1..N @ Turbo Tier-1
+};
+
+enum class Hook0Health : std::uint8_t {
+    NotInstalled = 0,
+    Ok           = 1,
+    ChainedOk    = 2,
+    Orphaned     = 3
+};
+
+struct TasLatchState {
+    bool          armed           = false;
+    std::uint32_t holdPadButtons  = 0U;
+    std::uint32_t pulsePadButtons = 0U;
+    std::uint16_t holdHotbar      = 0U; // bit 0..3 = F1..F4, bit 4..11 = 1..8
+    std::uint16_t pulseHotbar     = 0U;
+    bool          hasStick        = false;
+    float         lx              = 0.0f;
+    float         ly              = 0.0f;
+    float         rx              = 0.0f;
+    float         ry              = 0.0f;
+    float         lt              = 0.0f;
+    float         rt              = 0.0f;
+    bool          hasCam          = false;
+    float         camPitch        = 0.0f;
+    float         camYaw          = 0.0f;
+    bool          hasCmdOverride  = false;
+    std::uint64_t cmdButtons      = 0ULL;
+};
+
+struct TasStatusSnapshot {
+    EngineMode           mode                 = EngineMode::Idle;
+    bool                 paused               = false;
+    bool                 turboActive          = false;
+    bool                 hasFfTarget          = false;
+    std::uint32_t        ffTargetFrame        = 0U;
+    std::uint32_t        slowFactor           = 1U;
+    std::uint32_t        curFrame             = 0U;
+    std::uint32_t        totalFrames          = 0U;
+    std::uint32_t        recFingerprintCount  = 0U;
+    std::uint32_t        refFingerprintCount  = 0U;
+    std::uint32_t        installedHookMask    = 0U;
+    std::uint64_t        mainTimingTicks      = 0ULL;
+    std::uint32_t        hook0RechainCount    = 0U;
+    Hook0Health          hook0Health          = Hook0Health::NotInstalled;
+    bool                 hasHook0LiveBytes    = false;
+    std::uint8_t         hook0LiveBytes[8]{};
+    std::uint32_t        rngMode              = 0U;
+    bool                 hasRngMode           = false;
+    std::uint32_t        liveThreadNum        = 0U;
+    bool                 hasLiveThreadNum     = false;
+    bool                 externalPauseWarned  = false;
+    bool                 hasFirstDivergence   = false;
+    TasFingerprintDiff   firstDivergence{};
+    bool                 verify10Active       = false;
+    std::uint32_t        verify10Trial        = 0U;
+    std::uint32_t        verify10TotalTrials  = 10U;
+    std::uint32_t        verify10Passed       = 0U;
+    bool                 biqConnected         = false;
+    std::int32_t         biqLastErr           = 0;
+    BetterINQ_Status     biqStatus{};
+    bool                 autoSkipCg           = true;
+    bool                 autoVerifyArmed      = false;
+    TasLatchState        latch{};
+    std::string          tapeName;
+    TasTelemetrySnapshot telemetry{};
+    bool                 hasTelemetry         = false;
+};
+
+class TasEngine {
+public:
+    static TasEngine& Instance() noexcept;
+
+    bool Init(const MhwRngHostApi* host, MhwRngPluginId selfId) noexcept;
+    void Shutdown() noexcept;
+
+    bool IsInitialized() const noexcept { return initialized_.load(std::memory_order_acquire); }
+    const MhwRngHostApi* Host() const noexcept { return host_; }
+    MhwRngPluginId SelfId() const noexcept { return selfId_; }
+
+    // Event & main-thread tick callbacks forwarded from `mhw_rng` v3.5 host
+    void OnWorldEvent(const MhwRngCustomEvent* ev) noexcept;
+    void OnHostMainThreadTick(std::uint64_t tickSeq) noexcept;
+
+    // ---- Main-Thread Control API (called from `$rng tas` CLI) ----
+    bool StartRecord(const char* tapeNameOrNull, bool viaRestart = false, std::uint32_t questId = addr::kQuestIdFatalis);
+    bool StartPlay(const char* tapeNameOrNull, bool viaRestart = false, std::uint32_t questId = addr::kQuestIdFatalis);
+    bool Stop();
+
+    bool Pause();
+    bool Resume();
+    bool StepFrames(std::uint32_t count);
+
+    // Turbo Tier-1 fast-forward (`ff` toggle, `ff off`, `ff <frame|marker>`, or `ff -r <tape> [frame|marker]`)
+    bool SetFastForward(bool hasTarget, std::uint32_t targetFrame);
+    bool SetFastForwardMarker(const char* markerName);
+    bool StartFastForwardRestart(const char* tapeNameOrNull,
+                                 bool hasTarget,
+                                 std::uint32_t targetFrame,
+                                 const char* targetMarkerOrNull = nullptr,
+                                 std::uint32_t questId = addr::kQuestIdFatalis);
+    bool DisableFastForward();
+    // Exact-60Hz 1/N slow-motion cadence (`1` = normal 1.0x, `2..60` = 1/N speed)
+    bool SetSlowMo(std::uint32_t factor);
+
+    // Frame-0 Sync Barrier via Better-IN-Q
+    bool RequestRestart(std::uint32_t questId = addr::kQuestIdFatalis,
+                        PostRestartAction postAction = PostRestartAction::Pause);
+
+    // Automated N-consecutive-restart determinism gate (`verify [N] [name] [--ff|--ff-all]`, default N=10)
+    bool StartVerify10(const char* tapeNameOrNull,
+                       std::uint32_t questId = addr::kQuestIdFatalis,
+                       std::uint32_t trialCount = 10U,
+                       VerifyFfMode ffMode = VerifyFfMode::Off);
+
+    // Tape & Fingerprint Sidecar persistence
+    bool SaveTape(const char* tapeNameOrNull, std::string* outPath = nullptr, std::string* outErr = nullptr);
+    bool LoadTape(const char* tapeNameOrNull, std::string* outPath = nullptr, std::string* outErr = nullptr);
+
+    // Pause-Time Input Latch API
+    void SetLatchButtons(std::uint32_t padButtons, bool isPulse,
+                         std::uint64_t cmdButtons = 0ULL, bool hasCmdOverride = false);
+    void SetLatchStick(float lx, float ly, float rx, float ry, float lt, float rt);
+    void SetLatchHotbar(std::uint16_t hotbarMask, bool isPulse);
+    void SetLatchCam(float pitch, float yaw, bool enable);
+    void ClearLatch();
+    TasLatchState GetLatchState() const;
+
+    // Diagnostics & Hook #0 Heartbeat
+    std::uint64_t GetMainTimingTicks() const noexcept { return mainTimingTicks_.load(std::memory_order_acquire); }
+    std::uint32_t GetHook0RechainCount() const noexcept { return hook0RechainCount_.load(std::memory_order_acquire); }
+    Hook0Health   GetHook0Health(std::uint8_t outLiveBytes[8] = nullptr, bool* outHasBytes = nullptr) const noexcept;
+    TasStatusSnapshot GetStatusSnapshot();
+    bool RunPhase0Probe(std::string& outReport);
+    std::string GetTasDirectory() const;
+
+    // Persistent config (`mhw_tas.ini`)
+    bool GetAutoSkipCg() const noexcept { return autoSkipCg_.load(std::memory_order_acquire); }
+    bool SetAutoSkipCg(bool enable);
+
+    // Offline unit-test seams (in-memory mock BetterINQ_ApiV1 & injectable process exit callback)
+    using ProcessExitCallback = void(*)(std::uint32_t exitCode, void* userCtx);
+    void AttachCustomBetterInqForTest(const BetterINQ_ApiV1& api, BetterINQ_Session session = 1ULL) noexcept;
+    void SetCustomProcessExitForTest(ProcessExitCallback cb, void* userCtx = nullptr) noexcept;
+
+    static const char* ModeName(EngineMode m) noexcept;
+    static const char* RngModeName(std::uint32_t mode) noexcept;
+    static const char* Hook0HealthName(Hook0Health h) noexcept;
+    static const char* PostRestartActionName(PostRestartAction a) noexcept;
+    static const char* VerifyFfModeName(VerifyFfMode m) noexcept;
+    static std::string SanitizeTapeName(const char* raw);
+
+private:
+    TasEngine() noexcept = default;
+    ~TasEngine() noexcept = default;
+    TasEngine(const TasEngine&) = delete;
+    TasEngine& operator=(const TasEngine&) = delete;
+
+    // 7 Static Hook Trampolines
+    static void __fastcall Hook_MainUpdateTiming(std::uintptr_t mhMain);
+    static void __fastcall Hook_UnitSortMoveLine(std::uintptr_t moveLine,
+                                                 std::uintptr_t outJobArray,
+                                                 std::uint32_t* outJobCount);
+    static void __fastcall Hook_SMhPadMove(std::uintptr_t sMhPad);
+    static void __fastcall Hook_SMhKeyboardMove(std::uintptr_t sMhKb);
+    static void __fastcall Hook_PlCmdCtrlUpdate(std::uintptr_t cmdCtrl);
+    static void __fastcall Hook_CameraMove(std::uintptr_t camUnit);
+    static void __fastcall Hook_SMhMouseMove(std::uintptr_t sMhMouse);
+
+    // Internal main-thread hook bodies
+    void OnMainUpdateTiming(std::uintptr_t mhMain) noexcept;
+    void OnSMhPadMove(std::uintptr_t sMhPad) noexcept;
+    void OnSMhKeyboardMove(std::uintptr_t sMhKb) noexcept;
+    void OnPlCmdCtrlUpdate(std::uintptr_t cmdCtrl) noexcept;
+    void OnCameraMove(std::uintptr_t camUnit) noexcept;
+    void OnSMhMouseMove(std::uintptr_t sMhMouse) noexcept;
+
+    // Engine state helpers (main thread only)
+    void ProcessPendingActionOnMainThread(std::uintptr_t mhMain) noexcept;
+    void FinalizePreviousActiveSimTick() noexcept;
+    void BeginRestartSequence(std::uint32_t questId, PostRestartAction postAction) noexcept;
+    void PollRestartWorldState(bool& outInQuest, std::uint32_t& outQuestId, std::uintptr_t& outCurPl) const noexcept;
+    void StepRestartStateMachine(std::uintptr_t mhMain) noexcept;
+    void AbortRestartOnMainThread(std::uintptr_t mhMain, const char* abortStatusTag, const char* reasonDetail) noexcept;
+    void ExecuteFrame0SyncBarrier(std::uintptr_t mhMain) noexcept;
+    void StartVerify10OnMainThread(std::uintptr_t mhMain,
+                                   std::uint32_t questId,
+                                   std::uint32_t trialCount,
+                                   VerifyFfMode ffMode) noexcept;
+    void AdvanceVerify10Trial(std::uintptr_t mhMain) noexcept;
+    void LoadConfigIni() noexcept;
+    bool SaveConfigIni() const noexcept;
+    void LoadAutoVerifyJobIni() noexcept;
+    void ConsumeAutoVerifyOneshotIni() noexcept;
+    void StepAutoVerifyTriggerOnMainThread(std::uintptr_t mhMain) noexcept;
+    void TriggerAutoVerifyExitIfArmed(std::uintptr_t mhMain, bool passedAll, const char* reasonTag) noexcept;
+
+    void EnsureSingleThreadEnabled(std::uintptr_t mhMain) noexcept;
+    void RestoreSingleThreadIfSaved(std::uintptr_t mhMain) noexcept;
+    void EnsureRngTakeoverEnabled(bool resetEpoch) noexcept;
+    void RestoreRngModeIfSaved() noexcept;
+    void SaveUserShortcutPageIfNeeded() noexcept;
+    void RestoreUserShortcutPageIfSaved() noexcept;
+    void SnapshotInitialUiStateIntoMeta() noexcept;
+    void ApplyTapeInitialUiState() noexcept;
+    void ApplyTurboState(std::uintptr_t mhMain, bool enable) noexcept;
+    void ApplyPauseRegisters(std::uintptr_t mhMain, bool freeze, std::int32_t stepCount) noexcept;
+    void RestoreAllEngineOverrides(std::uintptr_t mhMain) noexcept;
+    void ResetInputPlaybackTrackers() noexcept;
+    void BuildLatchFrame(TasFrame& outFrame) noexcept;
+    void DisarmLatchPulsesAfterTick() noexcept;
+    void AutoSaveRecordedTapeOnMainThread(const char* reasonTag) noexcept;
+    bool SaveTapeOnMainThread(const std::string& cleanNameOrEmpty) noexcept;
+    bool LoadTapeOnMainThread(const std::string& cleanName, std::string* outErr = nullptr) noexcept;
+    void WriteVerify10ReportFile(bool announceToChat = false, const char* statusLabel = nullptr) noexcept;
+    void WriteDesyncLastFile(std::uint32_t frame,
+                             const TasFingerprintDiff& diff,
+                             const TasDesyncFingerprint& curFp,
+                             const TasTelemetrySnapshot& curSnap) noexcept;
+    bool ResolveMarkerFrameLocked(const char* markerName, std::uint32_t& outFrame) const noexcept;
+    bool ShouldUseTurboForVerifyTrial(std::uint32_t trialZeroBased) const noexcept;
+    bool CheckCanEnableFastForward(EngineMode curM, bool asyncChat) const noexcept;
+    bool ShouldBlockLiveInputDuringRestart(EngineMode curMode) const noexcept;
+    std::string BuildTapeBasePath(const char* nameOrNull) const;
+
+    enum class RestartStage : std::uint8_t {
+        None           = 0,
+        IssueRequest   = 1,
+        WaitingLeave   = 2,
+        WaitingControl = 3
+    };
+
+    RestartStage GetRestartStage() const noexcept {
+        return static_cast<RestartStage>(restartStage_.load(std::memory_order_acquire));
+    }
+    void SetRestartStage(RestartStage st) noexcept {
+        restartStage_.store(static_cast<std::uint8_t>(st), std::memory_order_release);
+    }
+    PostRestartAction GetPostRestartAction() const noexcept {
+        return static_cast<PostRestartAction>(postRestartAction_.load(std::memory_order_acquire));
+    }
+    void SetPostRestartAction(PostRestartAction act) noexcept {
+        postRestartAction_.store(static_cast<std::uint8_t>(act), std::memory_order_release);
+    }
+
+    enum class PendingCmdKind : std::uint8_t {
+        None       = 0,
+        Stop       = 1,
+        Pause      = 2,
+        Resume     = 3,
+        Step       = 4,
+        StartRec   = 5,
+        StartPlay  = 6,
+        Restart    = 7,
+        Verify10   = 8,
+        SetTurbo   = 9,
+        SetSlowMo  = 10,
+        SaveTape   = 11,
+        LoadTape   = 12
+    };
+
+    struct PendingCmd {
+        PendingCmdKind    kind       = PendingCmdKind::None;
+        std::uint32_t     argU32     = 0U;
+        std::uint32_t     argU32_2   = 0U;
+        bool              argBool    = false;
+        bool              argBool2   = false;
+        PostRestartAction postAction = PostRestartAction::Pause;
+        VerifyFfMode      verifyFf   = VerifyFfMode::Off;
+        std::string       argStr;
+        std::string       argStr2;
+    };
+
+    struct AutoVerifyJobConfig {
+        bool          enabled       = false;
+        bool          oneshot       = true;
+        std::string   tape;
+        std::uint32_t trials        = 2U;
+        VerifyFfMode  ffMode        = VerifyFfMode::Compare;
+        std::uint32_t questId       = 0U;
+        bool          autoExit      = true;
+        bool          autoSkipCg    = true;
+        std::uint32_t readySettleMs = 1500U;
+    };
+
+    void EnqueuePendingCmd(const PendingCmd& cmd);
+
+    const MhwRngHostApi*   host_      = nullptr;
+    MhwRngPluginId         selfId_    = 0U;
+    std::uintptr_t         exeBase_   = 0U;
+    std::uintptr_t         exeEnd_    = 0U;
+    std::atomic<bool>      initialized_{ false };
+    std::atomic<bool>      shuttingDown_{ false };
+
+    mutable std::mutex         hook0Mx_; // Strictly leaf mutex serializing Watchdog/Shutdown hooks_[0] vs GetHook0Health
+    AtomicDetour               hooks_[addr::kHookCount];
+    std::atomic<std::uint32_t> installedHookMask_{ 0U };
+    BetterInqClient            betterInq_;
+
+    // Hot-path lock-free flags & Hook #0 liveness watchdog counters
+    std::atomic<std::uint8_t>  mode_{ static_cast<std::uint8_t>(EngineMode::Idle) };
+    std::atomic<bool>          determinismActive_{ false };
+    std::atomic<bool>          inActiveSimTick_{ false };
+    std::atomic<bool>          hasActiveInjectFrame_{ false };
+    std::atomic<bool>          hasUnsavedRecording_{ false };
+    std::atomic<bool>          restartInProgress_{ false };
+    std::atomic<bool>          autoSkipCg_{ true };
+    std::atomic<bool>          paused_{ false };
+    std::atomic<bool>          pausedFromRecording_{ false };
+    std::atomic<bool>          pausedFromPlaying_{ false };
+    std::atomic<bool>          turboActive_{ false };
+    std::atomic<bool>          hasFfTarget_{ false };
+    std::atomic<std::uint32_t> ffTargetFrame_{ 0U };
+    std::atomic<std::uint32_t> slowFactor_{ 1U };
+    std::atomic<std::uint32_t> curFrame_{ 0U };
+    std::atomic<std::uint32_t> frameCount_{ 0U };
+    std::atomic<std::uint32_t> recFpCount_{ 0U };
+    std::atomic<std::uint32_t> refFpCount_{ 0U };
+    std::atomic<std::uint8_t>  restartStage_{ static_cast<std::uint8_t>(RestartStage::None) };
+    std::atomic<std::uint8_t>  postRestartAction_{ static_cast<std::uint8_t>(PostRestartAction::Pause) };
+    std::atomic<bool>          latchReleasePending_{ false };
+    std::atomic<bool>          externalPauseWarned_{ false };
+    std::atomic<bool>          hasFirstDivergence_{ false };
+    std::atomic<bool>          verify10Active_{ false };
+    std::atomic<std::uint32_t> verify10Trial_{ 0U };
+    std::atomic<std::uint32_t> verify10TotalTrials_{ 10U };
+    std::atomic<std::uint32_t> verify10Passed_{ 0U };
+    std::atomic<bool>          autoVerifyArmed_{ false };
+    std::atomic<std::uintptr_t> cachedMhMain_{ 0U };
+    std::atomic<std::uintptr_t> cachedMainCmdCtrl_{ 0U };
+    std::atomic<std::uintptr_t> cachedActiveCam_{ 0U };
+    std::atomic<std::uint64_t>  mainTimingTicks_{ 0ULL };
+    std::atomic<std::uint64_t>  simTickCounter_{ 0ULL };
+    std::atomic<std::uint64_t>  lastMainCmdCtrlTick_{ 0ULL };
+    std::atomic<std::uint32_t>  worldLeaveEvents_{ 0U };
+    std::atomic<std::uint32_t>  worldEnterEvents_{ 0U };
+    std::atomic<std::uint32_t>  watchdogInFlight_{ 0U };
+    std::atomic<std::uint32_t>  watchdogStallTicks_{ 0U };
+    std::atomic<std::uint32_t>  hook0RechainCount_{ 0U };
+
+    // Sim-thread owned runtime state (only mutated on main sim thread or under stateMx_ when idle)
+    mutable std::mutex          stateMx_;
+    std::vector<PendingCmd>     pendingCmds_;
+    TasLatchState               latch_{};
+    std::string                 tapeName_ = "default";
+    std::string                 tasDir_;
+    TasTapeMeta                 tapeMeta_{};
+    std::vector<TasTapeMarker>  tapeMarkers_;
+    PagedFrameBuffer            frames_;
+    std::vector<TasDesyncFingerprint> recFingerprints_;
+    std::vector<TasDesyncFingerprint> refFingerprints_;
+    std::vector<TasTelemetrySnapshot> recSnaps_;
+    std::vector<TasTelemetrySnapshot> refSnaps_;
+
+    // 8-byte aligned POD structures grouped cleanly to avoid MSVC C4324 padding warnings
+    TasFrame                    recTickFrame_{};
+    TasFrame                    activeInjectFrame_{};
+    TasFingerprintDiff          firstDivergence_{};
+    TasDesyncFingerprint        prevPlayFp_{};
+    TasTelemetrySnapshot        prevPlaySnap_{};
+    TasDesyncFingerprint        verify10RefAnchorA_{};
+    TasDesyncFingerprint        verify10RefArena_{};
+    TasDesyncFingerprint        verify10CurAnchorA_{};
+    TasDesyncFingerprint        verify10CurArena_{};
+    TasTelemetrySnapshot        verify10RefAnchorASnap_{};
+    TasTelemetrySnapshot        verify10RefArenaSnap_{};
+    TasTelemetrySnapshot        verify10CurAnchorASnap_{};
+    TasTelemetrySnapshot        verify10CurArenaSnap_{};
+    std::vector<TasDesyncFingerprint> verify10RefStream_;
+    std::vector<TasDesyncFingerprint> verify10CurStream_;
+    std::vector<TasTelemetrySnapshot> verify10RefSnaps_;
+    std::vector<TasTelemetrySnapshot> verify10CurSnaps_;
+    std::vector<std::string>          verify10ReportLines_;
+
+    std::uint64_t               slowCadenceTick_       = 0ULL;
+    std::uint64_t               virtualBaseMs_         = 0ULL;
+    std::uint64_t               virtualSimFrames_      = 0ULL;
+    std::uint64_t               watchdogLastMainTicks_ = 0ULL;
+    std::uint64_t               lastPadTick_           = 0ULL;
+    std::uint64_t               lastKbTick_            = 0ULL;
+    std::uint64_t               lastMouseTick_         = 0ULL;
+    std::uint64_t               lastCmdTick_           = 0ULL;
+    std::uint64_t               lastCamTick_           = 0ULL;
+    std::uintptr_t              preRestartPlayerPtr_   = 0U;
+    std::uint64_t               restartStartMs_        = 0ULL;
+    std::uint64_t               restartInactiveMs_     = 0ULL;
+    std::uint64_t               restartReqId_          = 0ULL;
+    std::uint64_t               restartCmdIssuedMs_    = 0ULL;
+    std::uint64_t               restartNextRetryMs_    = 0ULL;
+    std::uint64_t               verify10TrialStartMs_  = 0ULL;
+    std::uint64_t               lastAutoSkipPulseTick_ = 0ULL;
+    std::uint64_t               autoVerifyReadySinceMs_= 0ULL;
+    AutoVerifyJobConfig         autoVerifyJob_{};
+    ProcessExitCallback         customExitCb_          = nullptr;
+    void*                       customExitCtx_         = nullptr;
+
+    float                       padHoldSec_[2][32]{};
+    float                       kbmHoldSec_[addr::kKbActionHoldCount]{};
+
+    std::uint32_t               watchdogRechainAttempts_ = 0U;
+    std::uint32_t               postRestartFfTargetFrame_ = 0xFFFFFFFFU;
+    std::uint32_t               lastActiveFrame_       = 0U;
+    std::uint32_t               savedThreadNum_             = 0U;
+    std::uint32_t               savedReqThreadNum_          = 0U;
+    std::uint32_t               savedRngMode_               = kMhwRngModeSelective;
+    std::uint32_t               savedUserShortcutPage_      = 0U;
+    std::uint32_t               savedUserArenaShortcutPage_ = 0U;
+    float                       savedFpsLimit_              = 60.0f;
+    std::uint32_t               savedSwapInterval_     = 1U;
+    std::uint32_t               virtualBaseWallFrame_  = 0U;
+    std::uint32_t               latchPrevPadOn_        = 0U;
+    std::uint32_t               restartQuestId_        = addr::kQuestIdFatalis;
+    std::uint32_t               preRestartLeaveSeq_    = 0U;
+    std::uint32_t               preRestartEnterSeq_    = 0U;
+    std::int32_t                restartCmdResult_      = BETTERINQ_PENDING;
+    std::uint32_t               restartRetryCount_     = 0U;
+    std::uint32_t               restartAbortRetryCount_= 0U;
+    std::uint32_t               verify10TargetFrames_  = 120U;
+    std::uint32_t               verify10ArenaFrame_    = 0xFFFFFFFFU;
+    std::uint32_t               verify10RefArenaFrame_ = 0xFFFFFFFFU;
+    std::uint32_t               verify10CurArenaFrame_ = 0xFFFFFFFFU;
+    std::uint32_t               lastAutoSkipLogQuest_  = 0U;
+    std::uint16_t               latchPrevHotbarOn_     = 0U;
+    std::uint8_t                savedFixedFrameRate_   = 0U;
+    char                        lastAutoSkipLogPath_   = 0;
+    VerifyFfMode                verify10FfMode_        = VerifyFfMode::Off;
+
+    bool                        postRestartTurbo_      = false;
+    bool                        postRestartHasFfTarget_= false;
+    bool                        verify10TrialUsedTurbo_= false;
+    bool                        pendingAutoPause_      = false;
+    bool                        lastTickWasActiveSim_  = false;
+    bool                        lastTickWasRecording_  = false;
+    bool                        lastTickWasPlaying_    = false;
+    bool                        lastTickWasLatchStep_  = false;
+    bool                        tasOwnsPause_          = false;
+    bool                        hasSavedThreadNum_             = false;
+    bool                        hasSavedActiveThreadNum_       = false;
+    bool                        hasSavedRngMode_               = false;
+    bool                        hasSavedTurboSettings_         = false;
+    bool                        hasSavedUserShortcutPage_      = false;
+    bool                        hasSavedUserArenaShortcutPage_ = false;
+    bool                        virtualClockAnchored_  = false;
+    bool                        hasPrevPlaySnap_       = false;
+    bool                        sawRestartActive_      = false;
+    bool                        sawRestartLeave_       = false;
+    bool                        sawLoadingAfterLeave_  = false;
+    bool                        sawLoadingFallToZero_  = false;
+    bool                        prevCmdAllowed_        = false;
+    bool                        restartCmdDone_        = false;
+    bool                        preRestartInQuest_     = false;
+    bool                        restartWaitLogged_     = false;
+    bool                        restartStage1NudgeSent_= false;
+    bool                        verify10HasRef_        = false;
+    bool                        verify10HasRefArena_   = false;
+    bool                        verify10CurHasAnchorA_ = false;
+    bool                        verify10CurHasArena_   = false;
+    bool                        watchdogStaticWarned_  = false;
+    bool                        autoVerifyExitOnComplete_     = false;
+    bool                        autoVerifyAutoSkipCgOverride_ = false;
+};
+
+} // namespace tas

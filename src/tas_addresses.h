@@ -1,0 +1,454 @@
+#pragma once
+// ============================================================================
+//  MHW:I 15.23 (Steam Build 15539686, ImageBase 0x140000000) Verified RVAs,
+//  7-Hook Prologues & Struct Offsets for `rng_tas.dll`
+//  Every hook prologue verified byte-for-byte against `text_1523.bin`.
+// ============================================================================
+#include "tas_hook.h"
+
+#include <cstddef>
+#include <cstdint>
+
+namespace tas::addr {
+
+// ============================================================================
+//  1. Verified 7-Hook Specifications (ALL 16B-aligned, ZERO RIP-rel bytes)
+// ============================================================================
+enum HookIndex : std::size_t {
+    kHookMainUpdateTiming = 0,
+    kHookUnitSortMoveLine = 1,
+    kHookPadMove          = 2,
+    kHookKeyboardMove     = 3,
+    kHookPlCmdCtrlUpdate  = 4,
+    kHookCameraMove       = 5,
+    kHookMouseMove        = 6,
+    kHookCount            = 7
+};
+
+constexpr std::uint32_t kRvaMainUpdateTiming = 0x0225F9F0U; // sMain::updateTiming(sMain*)
+constexpr std::uint32_t kRvaUnitSortMoveLine = 0x0221BF40U; // sUnit::sortMoveLine(MoveLine*, MtArray<JobItem>*, uint32_t*)
+constexpr std::uint32_t kRvaSMhPadMove       = 0x01B168C0U; // sMhPad::move(sMhPad*)
+constexpr std::uint32_t kRvaSMhKeyboardMove  = 0x00485D90U; // sMhKeyboard::move(sMhKeyboard*)
+constexpr std::uint32_t kRvaPlCmdCtrlUpdate  = 0x01230BB0U; // cPlayerCommandController::update(this*)
+constexpr std::uint32_t kRvaCameraMove       = 0x01FA37E0U; // uMhCamera::move(uMhCamera*)
+constexpr std::uint32_t kRvaSMhMouseMove     = 0x00489800U; // sMhMouse::move(sMhMouse*)
+
+inline constexpr tas::HookSpec kHookSpecs[kHookCount] = {
+    // 0: sMain::updateTiming (patchLen=5: mov [rsp+0x10], rbx)
+    {
+        "sMain::updateTiming",
+        kRvaMainUpdateTiming,
+        5U,
+        { 0x48, 0x89, 0x5C, 0x24, 0x10, 0x48, 0x89, 0x74, 0x24, 0x18, 0x48, 0x89, 0x7C, 0x24, 0x20, 0x41 }
+    },
+    // 1: sUnit::sortMoveLine (patchLen=6: push rbp; push r14; push r15)
+    {
+        "sUnit::sortMoveLine",
+        kRvaUnitSortMoveLine,
+        6U,
+        { 0x40, 0x55, 0x41, 0x56, 0x41, 0x57, 0x48, 0x83, 0xEC, 0x30, 0x48, 0x8D, 0x6C, 0x24, 0x30, 0x4C }
+    },
+    // 2: sMhPad::move (patchLen=5: mov [rsp+0x08], rbx)
+    {
+        "sMhPad::move",
+        kRvaSMhPadMove,
+        5U,
+        { 0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x6C, 0x24, 0x10, 0x48, 0x89, 0x74, 0x24, 0x18, 0x48 }
+    },
+    // 3: sMhKeyboard::move (patchLen=5: mov [rsp+0x08], rbx)
+    {
+        "sMhKeyboard::move",
+        kRvaSMhKeyboardMove,
+        5U,
+        { 0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x74, 0x24, 0x10, 0x57, 0x48, 0x83, 0xEC, 0x20, 0x48 }
+    },
+    // 4: cPlayerCommandController::update (patchLen=6: mov rax,rsp; push rbp; push r15)
+    {
+        "cPlayerCommandController::update",
+        kRvaPlCmdCtrlUpdate,
+        6U,
+        { 0x48, 0x8B, 0xC4, 0x55, 0x41, 0x57, 0x48, 0x8D, 0x68, 0xC8, 0x48, 0x81, 0xEC, 0x28, 0x01, 0x00 }
+    },
+    // 5: uMhCamera::move (patchLen=5: mov r11,rsp; push rbp; push rdi)
+    {
+        "uMhCamera::move",
+        kRvaCameraMove,
+        5U,
+        { 0x4C, 0x8B, 0xDC, 0x55, 0x57, 0x41, 0x56, 0x49, 0x8D, 0x6B, 0x98, 0x48, 0x81, 0xEC, 0x50, 0x01 }
+    },
+    // 6: sMhMouse::move (patchLen=8: push rbx; push r15; sub rsp, 0x28)
+    {
+        "sMhMouse::move",
+        kRvaSMhMouseMove,
+        8U,
+        { 0x40, 0x53, 0x41, 0x57, 0x48, 0x83, 0xEC, 0x28, 0x48, 0x8B, 0xD9, 0xE8, 0x90, 0xF1, 0xE5, 0x01 }
+    }
+};
+
+// ============================================================================
+//  2. Verified Game Function & `.rdata` RVAs
+// ============================================================================
+constexpr std::uint32_t kRvaActionCtrlGetCurrentAction = 0x0026A420U; // cActionBase* (cActionController*)
+constexpr std::uint32_t kRvaPlMotionInputGetKey        = 0x00268290U; // bool (PlMotionInput*, uint32_t bit)
+constexpr std::uint32_t kRvaEm013GetPhaseThreshold     = 0x004A81F0U; // float (uEm013*)
+constexpr std::uint32_t kRvaModelGetJoint              = 0x005A3650U; // cJoint* (uModel*, uint32_t jntId)
+constexpr std::uint32_t kRvaIsCommandAllowedA          = 0x01230000U; // bool (cPlayerCommandController*, int cmdId)
+constexpr std::uint32_t kRvaPlayerHasSkillParam        = 0x019221F0U; // bool (uPlayer*, uint32_t skillId, uint32_t lv)
+constexpr std::uint32_t kRvaGetMainPlayer              = 0x01B42010U; // uPlayer* (sPlayer*)
+constexpr std::uint32_t kRvaAiEmGetParent              = 0x01BAD520U; // uEnemy* (uAiEm*)
+constexpr std::uint32_t kRvaPlayerGetMotionInput2      = 0x01F620B0U; // PlMotionInput* (uPlayer*)
+
+// Verified `.rdata` float constants & shortcut action-ID tables
+constexpr std::uint32_t kRvaConstDegToRad              = 0x02F0FF30U; // float 0.017453292f (PI/180)
+constexpr std::uint32_t kRvaConstInv255                = 0x02F16200U; // float 1.0f / 255.0f
+constexpr std::uint32_t kRvaConstFloat100              = 0x02F16EC4U; // float 100.0f
+constexpr std::uint32_t kRvaKbmShortcutF1F4Table       = 0x02FAB018U; // uint32_t[4] = {46,47,48,49}
+constexpr std::uint32_t kRvaKbmShortcut18TrigTable     = 0x02F78C28U; // uint32_t[8] = {50..57}
+constexpr std::uint32_t kRvaKbmShortcut18RepTable      = 0x02F78C48U; // uint32_t[8] = {50..57}
+
+// ============================================================================
+//  3. Verified Global Singleton Pointer RVAs (`*(uintptr_t*)(exeBase + RVA)`)
+// ============================================================================
+constexpr std::uint32_t kRvaSMhMainPtr                 = 0x051C4148U; // sMhMain*
+constexpr std::uint32_t kRvaSMhRenderPtr               = 0x051C4480U; // sMhRender*
+constexpr std::uint32_t kRvaSMhPadPtr                  = 0x051C4558U; // sMhPad*
+constexpr std::uint32_t kRvaSMhGuiPtr                  = 0x051C4640U; // sMhGUI::Instance
+constexpr std::uint32_t kRvaSMhUnitPtr                 = 0x051238C8U; // sMhUnit*
+constexpr std::uint32_t kRvaSMousePtr                  = 0x051C5370U; // sMouse*
+constexpr std::uint32_t kRvaSMhKeyboardPtr             = 0x051C53B0U; // sMhKeyboard* (sKeyboard*)
+constexpr std::uint32_t kRvaSMhMousePtr                = 0x051C53F0U; // sMhMouse*
+constexpr std::uint32_t kRvaSPlayerPtr                 = 0x0500ECA0U; // sPlayer* (getMainPlayer / +0xAE48)
+constexpr std::uint32_t kRvaSPlayerLegacyPtr           = 0x0500CDA0U; // sPlayer alt (+0x80 -> uPlayer*)
+constexpr std::uint32_t kRvaSEnemyPtr                  = 0x0500CF40U; // sEnemy* (+0x38 -> uAiEm*[128])
+constexpr std::uint32_t kRvaSQuestPtr                  = 0x0500ED30U; // sQuest*
+constexpr std::uint32_t kRvaSMhAreaPtr                 = 0x051C42B8U; // sMhArea*
+constexpr std::uint32_t kRvaSTimePtr                   = 0x05013830U; // sTime*
+constexpr std::uint32_t kRvaSUserDataPtr               = 0x05013950U; // sUserData::Instance
+
+// ============================================================================
+//  4. `sMhMain` & `sMhRender` Timing / Threading / VSync Offsets
+// ============================================================================
+constexpr std::size_t kOffMainWallMs                   = 0x0038U; // uint64_t
+constexpr std::size_t kOffMainGameMs                   = 0x0040U; // uint64_t
+constexpr std::size_t kOffMainWallFrame                = 0x0050U; // uint32_t
+constexpr std::size_t kOffMainTargetFps                = 0x0058U; // float (60.0f)
+constexpr std::size_t kOffMainFpsLimit                 = 0x005CU; // float (Turbo = 1e6f, never 0.0f)
+constexpr std::size_t kOffMainFixedFrameRate           = 0x0060U; // uint8_t (MUST be 0 for Turbo)
+constexpr std::size_t kOffMainAvgFps                   = 0x0064U; // float (live QPC avg FPS -> locked 60.0f)
+constexpr std::size_t kOffMainInstFps                  = 0x0068U; // float (live QPC inst FPS -> locked 60.0f)
+constexpr std::size_t kOffMainStepCount                = 0x0088U; // int32_t
+constexpr std::size_t kOffMainSkip                     = 0x008CU; // uint8_t (mSkip)
+constexpr std::size_t kOffMainPause                    = 0x008DU; // uint8_t (mPause)
+constexpr std::size_t kOffMainPauseNextFrame           = 0x008EU; // uint8_t (mPauseNextFrame)
+constexpr std::size_t kOffMainPausedIdleFrame          = 0x008FU; // uint8_t (0 = active sim tick, 1 = idle)
+constexpr std::size_t kOffMainThreadsCreated           = 0x0090U; // uint8_t (1 once job worker pool created)
+constexpr std::size_t kOffMainDeltaTime                = 0x0094U; // float (1.0f @ 60Hz)
+constexpr std::size_t kOffMainDeltaSec                 = 0x00A0U; // float (1/60.0f @ 60Hz)
+constexpr std::size_t kOffMainGlobalSpeed              = 0x00A4U; // float (1.0f)
+constexpr std::size_t kOffMainDeltaAccum               = 0x00A8U; // float (delta remainder -> locked 0.0f)
+constexpr std::size_t kOffMainThreadNum                = 0x00CCU; // uint32_t (active thread count)
+constexpr std::size_t kOffMainRequestThreadNum         = 0x00D0U; // uint32_t (TAS = 1 -> single-threaded)
+constexpr std::size_t kOffMhMainUnit                   = 0xAF8D0U; // sMhUnit*
+constexpr std::size_t kOffMhMainCamera                 = 0xAF8D8U; // sMhCamera*
+constexpr std::size_t kOffMhMainEventDemo              = 0xAF940U; // sEventDemo* (sizeof = 0x6B0, #137)
+
+// sEventDemo opening quest cutscene / mini-demo skip state (0x141A83D90, #137/#138)
+constexpr std::size_t kOffEventDemoObj                 = 0x0038U; // uintptr_t != 0 (Path A active object)
+constexpr std::size_t kOffEventDemoState               = 0x0058U; // uint32_t == 5 (Path A playing)
+constexpr std::size_t kOffEventDemoSkipReq             = 0x0090U; // uint8_t == 0 (Path A unskipped)
+constexpr std::size_t kOffEventDemoLocked              = 0x04D3U; // uint8_t == 0 (Path A not locked/gallery)
+constexpr std::size_t kOffEventDemoMiniState           = 0x049CU; // uint32_t == 2 (Path B mini-demo playing)
+constexpr std::size_t kOffEventDemoMiniSkipReq         = 0x04A8U; // uint8_t == 0 (Path B unskipped)
+constexpr std::size_t kOffEventDemoMiniObj             = 0x04B0U; // uintptr_t ([+0xC] & 0x0E) != 0 (Path B obj)
+
+constexpr std::size_t kOffRenderSwapInterval           = 0x1F51CU; // uint32_t mSwapInterval (0=VSync OFF)
+
+// ============================================================================
+//  5. Input Offsets (`sMhPad`, `sMhKeyboard`, `sMouse`, `sMhMouse`, `cmdCtrl`)
+// ============================================================================
+// sMhPad & cPad (sizeof(cPad) == 0xB8)
+constexpr std::size_t kOffSMhPadStopVibReq0            = 0x01CAU; // uint8_t Pad[0].mStopVibReq (0x38+0*0x2D8+0x192)
+constexpr std::size_t kOffSMhPadStopVibReq1            = 0x04A2U; // uint8_t Pad[1].mStopVibReq
+constexpr std::size_t kOffSMhPadStopVibReq2            = 0x077AU; // uint8_t Pad[2].mStopVibReq
+constexpr std::size_t kOffSMhPadStopVibReq3            = 0x0A52U; // uint8_t Pad[3].mStopVibReq
+constexpr std::size_t kOffSMhPadPrevWallMs             = 0x0B98U; // uint64_t sPad::mPrevWallMs
+constexpr std::size_t kOffSMhPadMerged                 = 0x0C28U; // master merged cPad
+constexpr std::size_t kOffSMhPadGame                   = 0x0CE0U; // cPad[0] (gameplay)
+constexpr std::size_t kOffSMhPadUi                     = 0x0D98U; // cPad[1] (UI / radial / item bar)
+constexpr std::size_t kSizeOfCPad                      = 0x00B8U;
+constexpr std::size_t kOffSMhPadLockMaskA              = 0x0E58U; // set 0xFFFFFFFF on unfocused wipe!
+constexpr std::size_t kOffSMhPadLockMaskB              = 0x0E68U; // set 0xFFFFFFFF on unfocused wipe!
+constexpr std::size_t kOffSMhPadGameLockA              = 0x0E78U; // legitimate game/cutscene lock A
+constexpr std::size_t kOffSMhPadGameLockB              = 0x0E88U; // legitimate game/cutscene lock B
+constexpr std::size_t kOffSMhPadActionSkipMask         = 0x1054U; // uint32_t remap-proof action 0x15 skip mask (#137)
+
+constexpr std::size_t kOffCPadOn                       = 0x0008U; // uint32_t mOn
+constexpr std::size_t kOffCPadTrig                     = 0x000CU; // uint32_t mTrg
+constexpr std::size_t kOffCPadRel                      = 0x0010U; // uint32_t mRel
+constexpr std::size_t kOffCPadRep                      = 0x0014U; // uint32_t mRep
+constexpr std::size_t kOffCPadLx                       = 0x0018U; // float
+constexpr std::size_t kOffCPadLy                       = 0x001CU; // float
+constexpr std::size_t kOffCPadRx                       = 0x0020U; // float
+constexpr std::size_t kOffCPadRy                       = 0x0024U; // float
+constexpr std::size_t kOffCPadLMag                     = 0x0028U; // float
+constexpr std::size_t kOffCPadRMag                     = 0x002CU; // float
+constexpr std::size_t kOffCPadLt                       = 0x0030U; // float
+constexpr std::size_t kOffCPadRt                       = 0x0034U; // float
+constexpr std::size_t kOffCPadHoldSec                  = 0x0038U; // float[32]
+
+// sMhKeyboard — F1..F4 (IDs 46..49) & 1..8 (IDs 50..57) contiguous in dword[1] bits 14..25
+constexpr std::size_t   kOffKbActionOnBase             = 0x13E0U; // uint32_t[4]
+constexpr std::size_t   kOffKbActionTrigBase           = 0x13F0U; // uint32_t[4]
+constexpr std::size_t   kOffKbActionRelBase            = 0x1400U; // uint32_t[4]
+constexpr std::size_t   kOffKbActionRepBase            = 0x1410U; // uint32_t[4]
+constexpr std::size_t   kKbmHotbarWordOffset           = 0x0004U; // dword[1]
+constexpr std::size_t   kOffKbHotbarOn                 = kOffKbActionOnBase   + kKbmHotbarWordOffset; // 0x13E4
+constexpr std::size_t   kOffKbHotbarTrig               = kOffKbActionTrigBase + kKbmHotbarWordOffset; // 0x13F4
+constexpr std::size_t   kOffKbHotbarRel                = kOffKbActionRelBase  + kKbmHotbarWordOffset; // 0x1404
+constexpr std::size_t   kOffKbHotbarRep                = kOffKbActionRepBase  + kKbmHotbarWordOffset; // 0x1414
+constexpr std::size_t   kOffKbActionHoldBase           = 0x1420U; // float[102]
+constexpr std::uint32_t kKbActionHoldCount             = 102U;
+constexpr std::size_t   kOffKbHotbarHoldSec            = 0x14D8U; // float[12] (IDs 46..57: 0x1420 + 46*4)
+constexpr std::uint32_t kKbmHotbarActionIdFirst        = 46U;
+constexpr std::uint32_t kKbmHotbarCount                = 12U;
+constexpr std::uint32_t kKbmHotbarBitShift             = 14U;
+constexpr std::uint16_t kKbmHotbarMask12               = 0x0FFFU;
+constexpr std::uint32_t kKbmHotbarShiftedMask          = 0x03FFC000U; // 0x0FFF << 14
+
+constexpr std::size_t   kOffKbUiOn                     = 0x26C8U; // uint64_t
+constexpr std::size_t   kOffKbUiTrig                   = 0x26D0U; // uint64_t
+constexpr std::size_t   kOffKbUiRel                    = 0x26D8U; // uint64_t
+constexpr std::size_t   kOffKbUiRep                    = 0x26E0U; // uint64_t
+constexpr std::size_t   kOffKbCamYaw                   = 0x27B0U; // float
+constexpr std::size_t   kOffKbCamPitch                 = 0x27B4U; // float
+constexpr std::size_t   kOffKbActiveDeviceFlag         = 0x2C20U; // uint8_t (0=pad, 1=kbm)
+constexpr std::size_t   kOffKbSuppressMask             = 0x2C24U; // uint32_t (bit 0 suppresses live KBM for 1F)
+
+// sMouse & sMhMouse
+constexpr std::size_t kOffSMouseDiscardDelta           = 0x00E0U; // uint8_t
+constexpr std::size_t kOffSMhMouseRawBtn0              = 0x004CU; // uint32_t raw mouse btn 0 (0x140489892, #144)
+constexpr std::size_t kOffSMhMouseRawBtn1              = 0x0050U; // uint32_t raw mouse btn 1
+constexpr std::size_t kOffSMhMouseRawBtn2              = 0x0054U; // uint32_t raw mouse btn 2
+constexpr std::size_t kOffSMhMouseRawBtn3              = 0x0058U; // uint32_t raw mouse btn 3
+constexpr std::size_t kOffSMhMouseUiPos                = 0x00E8U; // int32_t[2] UI cursor pos
+constexpr std::size_t kOffSMhMouseDeltaX               = 0x00FCU; // int32_t
+constexpr std::size_t kOffSMhMouseDeltaY               = 0x0100U; // int32_t
+constexpr std::size_t kOffSMhMouseUiWheel              = 0x0104U; // int32_t
+constexpr std::size_t kOffSMhMouseUiBtnOn              = 0x0108U; // uint32_t
+constexpr std::size_t kOffSMhMouseUiBtnTrig            = 0x0110U; // uint32_t
+constexpr std::size_t kOffSMhMouseUiBtnRel             = 0x0114U; // uint32_t
+constexpr std::size_t kOffSMhMouseUiBtnRep             = 0x0118U; // uint32_t
+constexpr std::size_t kOffSMhMousePlPos                = 0x0160U; // int32_t[2] PL cursor pos
+constexpr std::size_t kOffSMhMouseDelta2X              = 0x0174U; // int32_t
+constexpr std::size_t kOffSMhMouseDelta2Y              = 0x0178U; // int32_t
+constexpr std::size_t kOffSMhMouseWheel                = 0x017CU; // int32_t (PL wheel)
+constexpr std::size_t kOffSMhMouseBtnOn                = 0x0180U; // uint32_t (PL on)
+constexpr std::size_t kOffSMhMouseBtnTrig              = 0x0188U; // uint32_t (PL trg)
+constexpr std::size_t kOffSMhMouseBtnRel               = 0x018CU; // uint32_t (PL rel)
+constexpr std::size_t kOffSMhMouseBtnRep               = 0x0194U; // uint32_t (PL rep)
+constexpr std::size_t kOffSMhMouseUiPrevPos            = 0x01D8U; // int32_t[2] UI prev cursor pos
+constexpr std::size_t kOffSMhMousePlPrevPos            = 0x01E0U; // int32_t[2] PL prev cursor pos
+constexpr std::size_t kOffSMhMouseAccumX               = 0x1550U; // int32_t
+constexpr std::size_t kOffSMhMouseAccumY               = 0x1554U; // int32_t
+
+// sMhGUI active input device mode (`0x141AE0300` writer, `uGUIHudItemRingShortcut` 13x reader)
+constexpr std::size_t kOffMhGuiOverlayBlock            = 0x146CAU; // uint8_t (0 = overlay/chat not blocking CG skip, #137)
+constexpr std::size_t kOffMhGuiInputMode               = 0x15D74U; // uint32_t (0=Gamepad, 1=Mouse, 2=Keyboard)
+constexpr std::size_t kOffMhGuiButtonMode              = 0x15D78U; // uint32_t button-prompt mirror (0/1/2)
+
+// cPlayerCommandController & cHumanController
+constexpr std::size_t   kOffCmdCtrlButtons             = 0x0018U; // uint64_t (46 bits)
+constexpr std::uint64_t kCmdCtrlButtonsMask            = 0x00003FFFFFFFFFFFULL;
+constexpr std::size_t   kOffCmdCtrlStickLX             = 0x0020U; // float
+constexpr std::size_t   kOffCmdCtrlStickLY             = 0x0024U; // float
+constexpr std::size_t   kOffCmdCtrlStickRX             = 0x0028U; // float
+constexpr std::size_t   kOffCmdCtrlStickRY             = 0x002CU; // float
+constexpr std::size_t   kOffCmdCtrlOwner               = 0x0030U; // uPlayer*
+constexpr std::size_t   kOffCmdCtrlResetRel            = 0x09E8U; // uint8_t
+
+constexpr std::size_t   kOffPlPadCtrl                  = 0x12608U; // wrapper (+0x1410 = cHumanController)
+constexpr std::size_t   kOffHmCtrlSub                  = 0x01410U;
+// cHumanController side-wall camera auto-framing probe & cAverageBuffer rings (ctor 0x141292510, #124)
+constexpr std::size_t   kOffHmCtrlWallRingL            = 0x2764U; // float[200] left probe ring (init 1.0f)
+constexpr std::size_t   kOffHmCtrlWallRingLIdx         = 0x2A84U; // uint32_t left write index (init 0U)
+constexpr std::size_t   kOffHmCtrlWallRingR            = 0x2A88U; // float[200] right probe ring (init 1.0f)
+constexpr std::size_t   kOffHmCtrlWallRingRIdx         = 0x2DA8U; // uint32_t right write index (init 0U)
+constexpr std::uint32_t kHmCtrlWallRingCount           = 200U;
+constexpr std::size_t   kOffHmCtrlAvgLPtr              = 0x2DB0U; // uintptr_t self-ptr == hmCtrl+0x2764 (DO NOT WRITE)
+constexpr std::size_t   kOffHmCtrlAvgLCount            = 0x2DB8U; // uint32_t (init 1U)
+constexpr std::size_t   kOffHmCtrlAvgLWindow           = 0x2DBCU; // float (init 6.0f)
+constexpr std::size_t   kOffHmCtrlAvgLVft              = 0x2DC0U; // uintptr_t vtable 0x142F14D30 (DO NOT WRITE)
+constexpr std::size_t   kOffHmCtrlAvgLCur              = 0x2DC8U; // float (init 1.0f)
+constexpr std::size_t   kOffHmCtrlAvgLTarget           = 0x2DCCU; // float (init 1.0f)
+constexpr std::size_t   kOffHmCtrlAvgLWeight           = 0x2DD0U; // float (init 2.0f)
+constexpr std::size_t   kOffHmCtrlAvgRPtr              = 0x2DD8U; // uintptr_t self-ptr == hmCtrl+0x2A88 (DO NOT WRITE)
+constexpr std::size_t   kOffHmCtrlAvgRCount            = 0x2DE0U; // uint32_t (init 1U)
+constexpr std::size_t   kOffHmCtrlAvgRWindow           = 0x2DE4U; // float (init 6.0f)
+constexpr std::size_t   kOffHmCtrlAvgRVft              = 0x2DE8U; // uintptr_t vtable 0x142F14D30 (DO NOT WRITE)
+constexpr std::size_t   kOffHmCtrlAvgRCur              = 0x2DF0U; // float (init 1.0f)
+constexpr std::size_t   kOffHmCtrlAvgRTarget           = 0x2DF4U; // float (init 1.0f)
+constexpr std::size_t   kOffHmCtrlAvgRWeight           = 0x2DF8U; // float (init 2.0f)
+constexpr std::size_t   kOffHmCtrlWallProbeCounter     = 0x2E00U; // uint32_t probe frame counter (init 0U)
+constexpr std::size_t   kOffHmCtrlWallProbeSideToggle  = 0x2E04U; // uint16_t L/R toggle + pad byte (init 0U)
+constexpr std::size_t   kOffHmCtrlMouseSmoothX         = 0x03198U; // float
+constexpr std::size_t   kOffHmCtrlMouseSmoothY         = 0x0319CU; // float
+constexpr std::size_t   kOffHmCtrlMouseDeltaY          = 0x031A0U; // float
+constexpr std::size_t   kOffHmCtrlMouseDeltaX          = 0x031A4U; // float
+
+// sCamera / uMhCamera
+constexpr std::size_t kCameraViewportStride            = 0x01A0U;
+constexpr std::size_t kOffVpCameraPtr                  = 0x0058U; // uMhCamera*
+constexpr std::size_t kOffCamEyePos                    = 0x0150U; // float[4]
+constexpr std::size_t kOffCamLookAtPos                 = 0x0170U; // float[4]
+constexpr std::size_t kOffCamLookAt                    = kOffCamLookAtPos; // float[4] alias (#117)
+constexpr std::size_t kOffCamForward                   = 0x0330U; // float[3] mForward (IIR smoothed)
+constexpr std::size_t kOffCamSmoothTarget              = 0x03B0U; // float[3] mLookAtTarget (IIR smoothed)
+constexpr std::size_t kOffCamPitch                     = 0x0998U; // float
+constexpr std::size_t kOffCamYaw                       = 0x099CU; // float
+constexpr std::size_t kOffCamQuat                      = 0x09A0U; // float[4]
+constexpr std::size_t kOffCamForcePitch                = 0x0A08U; // float
+constexpr std::size_t kOffCamForceYaw                  = 0x0A0CU; // float
+constexpr std::size_t kOffCamForceReq                  = 0x0A10U; // uint8_t (1 = native force sync)
+constexpr std::size_t kOffCamInputPitch                = 0x0A78U; // float
+constexpr std::size_t kOffCamInputYaw                  = 0x0A7CU; // float
+constexpr std::size_t kOffCamPadPitch                  = 0x0A90U; // float
+constexpr std::size_t kOffCamPadYaw                    = 0x0A94U; // float
+constexpr std::size_t kOffCamAutoTerrainPitch          = 0x15E8U; // uint8_t
+// uMhCamera auto-framing spring damper (ctor 0x141F9CC00..0x141F9CF75, #124)
+constexpr std::size_t kOffCamSpringVft                 = 0x16E0U; // uintptr_t vtable/ptr (DO NOT WRITE)
+constexpr std::size_t kOffCamSpringSnapFlag            = 0x16E8U; // uint8_t (init 1U)
+constexpr std::size_t kOffCamSpringStiffness           = 0x16ECU; // float (init 5.0f)
+constexpr std::size_t kOffCamSpringDamping             = 0x16F0U; // float (init 3.0f)
+constexpr std::size_t kOffCamSpringCur                 = 0x1700U; // float[4] (init 0.0f)
+constexpr std::size_t kOffCamSpringTarget              = 0x1710U; // float[4] (init 0.0f)
+constexpr std::size_t kOffCamSpringPrevTarget          = 0x1720U; // float[4] (init 0.0f)
+constexpr std::size_t kOffCamSpringAccum               = 0x1730U; // float[4] (init 0.0f)
+constexpr std::size_t kOffCamSpringSkipFlag            = 0x1740U; // uint8_t (init 0U)
+
+// sUserData — Persistent Radial / F1..F4 Shortcut Page (verified via 0x141B8DBB0 & 0x14064F340)
+constexpr std::size_t kOffUserDataSlotIdx              = 0x000A0U; // int32_t active save slot (0..2)
+constexpr std::size_t kOffUserDataSaveArray            = 0x000A8U; // uintptr_t save slot array base
+constexpr std::size_t kSaveSlotStride                  = 0x26CC00U; // bytes per save slot
+constexpr std::size_t kOffSaveShortcutPage             = 0xF4938U; // uint32_t active radial/shortcut page (0..3)
+constexpr std::size_t kOffSUserDataArenaShortcutPage   = 0x17CA8U; // uint32_t arena quest shortcut page copy (0..3)
+
+// ============================================================================
+//  6. Player, Greatsword (`uWp00`), and Fatalis (`uEm013`) Telemetry Offsets
+// ============================================================================
+constexpr std::uint32_t kQuestIdFatalis                = 66845U;
+constexpr std::uint32_t kMonsterIdFatalis              = 0x65U;   // 101
+
+// Common cUnit / uModel / cActionController
+constexpr std::size_t kOffUnitAliveFlags               = 0x000CU; // (flags & 0x0E) != 0
+constexpr std::size_t kOffUnitDeltaTime                = 0x0068U; // float
+constexpr std::size_t kOffUnitCompMgrHead              = 0x0078U; // cpComponent*
+constexpr std::size_t kOffCompNext                     = 0x0008U; // cpComponent*
+constexpr std::size_t kOffModelPosition                = 0x0160U; // float[4]
+constexpr std::size_t kOffModelRotation                = 0x0170U; // float[4] quat
+constexpr std::size_t kOffModelForward                 = 0x0230U; // float[4]
+constexpr std::size_t kOffModelJointArray              = 0x04A8U; // cJoint* (stride 0xC0)
+constexpr std::size_t kOffModelJointMap                = 0x04B0U; // uint8_t* [jntId & 0x1FF]
+constexpr std::size_t kJointStride                     = 0x00C0U;
+constexpr std::size_t kOffJointWorldPos                = 0x0050U; // float[3]
+constexpr std::size_t kOffModelPrimaryColl             = 0x06A8U; // cpObjCollision*
+
+constexpr std::size_t kOffActionCtrlBase               = 0x61C8U; // cActionController[0]
+constexpr std::size_t kOffActCtrlTableBase             = 0x0068U; // mActionSetTable[set].mActions (+set*16)
+constexpr std::size_t kOffActCtrlCurSet                = 0x00ACU; // int32_t
+constexpr std::size_t kOffActCtrlCurId                 = 0x00B0U; // int32_t
+constexpr std::size_t kOffActionBaseTime               = 0x0008U; // float mActionTime
+
+// sPlayer / uPlayer
+constexpr std::size_t kOffSPlayerLegacyLocal           = 0x0080U; // sPlayerLegacy -> uPlayer*
+constexpr std::size_t kOffSPlayerGlobalArr             = 0xAE48U; // uPlayer*[4]
+constexpr std::size_t kOffSPlayerGlobalCnt             = 0xAEC8U; // uint32_t
+constexpr std::size_t kOffPlMantleCtrl                 = 0x14F8U; // cHumanControllerPlMaster* (mantle active ID at +0x0E04)
+constexpr std::size_t kOffPlHealthMgr                  = 0x7630U; // cpHealthManager*
+constexpr std::size_t kOffPlWeapon                     = 0x76B0U; // uWp00* (uWeaponMain*)
+constexpr std::size_t kOffPlStatusMgr                  = 0x7D20U; // cHumStatusManager*
+constexpr std::size_t kOffPlCamHorizFwd                = 0x7DC0U; // float[4]
+constexpr std::size_t kOffPlMainFlags                  = 0x8938U; // uint8_t bit 0 = local player
+constexpr std::size_t kOffPlDefFlags                   = 0x8948U; // uint32_t
+constexpr std::size_t kOffPlGuardFlags                 = 0x894CU; // uint32_t
+constexpr std::size_t kOffPlCounterFlags               = 0x8950U; // uint32_t
+constexpr std::size_t kOffPlDefFlagsLatch              = 0x8978U; // uint32_t
+constexpr std::size_t kOffPlHitstopState               = 0xB2E0U; // int32_t (-1=off, 0=pre, 1=ramp, 2=post)
+constexpr std::size_t kOffPlHitstopScale               = 0xB2F8U; // float
+constexpr std::size_t kOffPlHitstopRampCur             = 0xB304U; // float
+constexpr std::size_t kOffPlHitstopRampDur             = 0xB308U; // float
+constexpr std::size_t kOffPlHitstopPreRem              = 0xB310U; // float
+constexpr std::size_t kOffPlHitstopPostRem             = 0xB314U; // float
+constexpr std::size_t kOffPlSuperArmorSec              = 0xE158U; // float
+constexpr std::size_t kOffPlHyperArmorSec              = 0xE15CU; // float
+constexpr std::size_t kOffPlNoHitSec                   = 0xE164U; // float
+constexpr std::size_t kOffPlEvadeIframeFrames          = 0xE168U; // float (60fps frames)
+constexpr std::size_t kOffPlCommandRestrictFlag        = 0xE44CU; // uint8_t (0 = unrestricted)
+constexpr std::size_t kOffPlMotionCommon               = 0xE470U; // PlMotionCommon* (+0x08 bit26 = NoHit)
+constexpr std::size_t kOffPlMotionInput                = 0xE480U; // PlMotionInput[2]* (+0x08 uint32_t[8])
+constexpr std::size_t kPlMotionInputStride             = 0x0060U;
+
+// uPlayer read-only emote / turn / aim diagnostic offsets (#116/#117)
+constexpr std::size_t kOffPlAimPosA                    = 0x7D30U; // float[3] cAimRay target A
+constexpr std::size_t kOffPlAimPosB                    = 0x7D40U; // float[3] cAimRay target B (vft[+0x3B8] default)
+constexpr std::size_t kOffPlTurnAngleDeg               = 0xB220U; // float uHuman::startTurn angle_deg
+constexpr std::size_t kOffPlTurnAppliedDeg             = 0xB224U; // float applied turn deg
+constexpr std::size_t kOffPlTurnActive                 = 0xB228U; // uint8_t turn active flag
+constexpr std::size_t kOffPlSlerpMode                  = 0xDF70U; // uint32_t uHuman::move slerp mode
+constexpr std::size_t kOffPlAimMode                    = 0x128F0U; // uint32_t aim mode
+constexpr std::size_t kOffPlEmoteId                    = 0x13CC0U; // uint32_t emoteId (0x31 = Witcher Igni)
+
+// cHumStatusManager / cMantleController / cpHealthManager / cpStaminaController
+constexpr std::size_t kOffStatusFrostcraftGauge        = 0x0788U; // float (0..100)
+constexpr std::size_t kOffStatusFrostcraftTier         = 0x078CU; // int32_t (0..3)
+constexpr std::size_t kOffMantleActiveId               = 0x0E04U; // int32_t (3 = Rocksteady)
+constexpr std::size_t kOffHealthMax                    = 0x0060U; // float
+constexpr std::size_t kOffHealthCur                    = 0x0064U; // float
+constexpr std::size_t kOffStaminaCur                   = 0x006CU; // float
+constexpr std::size_t kOffStaminaMax                   = 0x0074U; // float
+
+// Greatsword uWp00 (uPlayer + 0x76B0)
+constexpr std::size_t kOffWpSharpness                  = 0x20F8U; // int32_t
+constexpr std::size_t kOffWp00ChargeTimer              = 0x2350U; // float
+constexpr std::size_t kOffWp00OverchargeTime           = 0x2354U; // float
+constexpr std::size_t kOffWp00ChargeLevel              = 0x2358U; // int32_t (0..3)
+constexpr std::size_t kOffWp00ChargeType               = 0x2364U; // int32_t (-1=none,0=CS,1=SCS,2=TCS)
+constexpr std::size_t kOffWp00AuraState                = 0x2368U; // int32_t (0/1/2)
+constexpr std::size_t kOffWp00TcsExFlag                = 0x23F7U; // uint8_t
+
+// sEnemy / Fatalis uEm013
+constexpr std::size_t kOffSEnemyList                   = 0x0038U; // uAiEm*[128]
+constexpr std::size_t kSEnemyListMax                   = 128U;
+constexpr std::size_t kOffEmHealthMgr                  = 0x7670U; // cpHealthManager*
+constexpr std::size_t kOffEmMonsterId                  = 0x12280U; // uint32_t (0x65 = Fatalis)
+constexpr std::size_t kOffEmDamageCheck                = 0x14520U; // cEmDamageCheck
+constexpr std::size_t kOffEmHeadFlinchMaxHp            = 0x14544U; // +0x14520 + 0x18 + 0*0x1F8 + 0x0C
+constexpr std::size_t kOffEmHeadFlinchCurHp            = 0x14548U; // +0x14520 + 0x18 + 0*0x1F8 + 0x10
+constexpr std::size_t kOffEmDmgPartTierBase            = 0x1FA0U; // relative to cEmDamageCheck
+constexpr std::size_t kEmDmgPartTierStride             = 0x0788U;
+constexpr std::size_t kOffEmDmgPartTierCount           = 0x2720U; // +tier*0x788 (uint64_t count)
+constexpr std::size_t kEmDmgPartEntryStride            = 0x0078U;
+constexpr std::size_t kOffEmDmgPartMaxHp               = 0x000CU; // float
+constexpr std::size_t kOffEmDmgPartCurHp               = 0x0010U; // float
+constexpr std::size_t kOffEmDmgPartBreakCnt            = 0x0018U; // int32_t
+constexpr std::size_t kOffEmDmgPartBaseGrp             = 0x006CU; // int32_t (0 = Head)
+constexpr std::size_t kOffEmScarBase                   = 0x1C450U; // cEmScar
+constexpr std::size_t kOffEmPartsBreakCtrl             = 0x1CD70U; // cEmPartsBreakCtrl
+constexpr std::size_t kOffEmHeadBreakCount             = 0x1CEC0U; // int32_t (0->1->2)
+constexpr std::size_t kOffEmPrevLaunchActPair          = 0x1D950U; // int32_t[2]
+constexpr std::size_t kOffEm013FinalMode               = 0x20930U; // uint8_t / int32_t (1 = Blue Flame)
+constexpr std::size_t kOffEm013PhaseState              = 0x20934U; // int32_t (0=P1, 1=P2, 2=P3)
+constexpr std::size_t kOffEm013ExtraBreakCarry         = 0x20C68U; // float
+
+// cpObjCollision -> cNode -> cCollNodeEm -> cCollGeom (for dynamic Head bone resolution)
+constexpr std::size_t kOffObjCollNodeCount             = 0x0158U; // uint32_t
+constexpr std::size_t kOffObjCollNodeArray             = 0x0168U; // cNode**
+constexpr std::size_t kOffCNodeGeomCount               = 0x0058U; // uint32_t
+constexpr std::size_t kOffCNodeGeomArray               = 0x0068U; // cGeom**
+constexpr std::size_t kOffCNodeResCollNode             = 0x00A0U; // cCollNodeEm*
+constexpr std::size_t kOffCNodeAttackParam             = 0x00A8U; // !=0 => attack hitbox
+constexpr std::size_t kOffCNodeDestroyReq              = 0x00B0U; // uint8_t
+constexpr std::size_t kOffCollNodeEmPartIdx            = 0x0060U; // int32_t (0 = Head)
+constexpr std::size_t kOffCGeomResGeom                 = 0x0008U; // cCollGeom*
+constexpr std::size_t kOffCollGeomJnt0                 = 0x0010U; // int32_t mJnt0 inside cCollGeom
+
+} // namespace tas::addr

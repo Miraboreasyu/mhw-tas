@@ -1,0 +1,25 @@
+# Build artifacts
+build/
+out/
+*.dll
+*.exe
+*.obj
+*.pdb
+*.lib
+*.exp
+*.ilk
+*.log
+
+# Recorded tapes, fingerprints, reports, and local runtime configs
+*.mtas
+*.fp.bin
+*.tmp
+*.tmp*
+autoverify.ini
+mhw_tas.ini
+verify10_report.txt
+desync_last.txt
+
+# IDE / editor files
+.vs/
+*.user
