@@ -85,7 +85,8 @@ void FormatQuestTimeMMSScc(double elapsedSec,
 
 // Formats a compact IEEE-754 hex diff/dump line comparing `expected` vs `actual`
 // `TasEmoteCamDiag` (`emote`, `aimMode`, `slerp`, `turn`, `aimA`, `aimB`, `eye`,
-// `look`, `fwd`, `smooth`, `wf`, `wms`, `thr`), flagging any differing sub-fields.
+// `look`, `fwd`, `smooth`, `stEye`, `eyeT`, `prox`, `spr`, `off560`, `shld`,
+// `dtIdx`, `wf`, `wms`, `thr`), flagging any differing sub-fields.
 // Returns the count of differing diagnostic sub-fields (0 if identical modulo aligned clock bases).
 std::uint32_t FormatEmoteCamDiagDiff(const TasEmoteCamDiag& expected,
                                      const TasEmoteCamDiag& actual,

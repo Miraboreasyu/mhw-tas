@@ -65,7 +65,7 @@ std::string LocateText1523Bin() {
 
 // ---- Test 1: Exact 7-Hook Prologue Byte Verification against `text_1523.bin` ----
 bool Test_HookProloguesAgainstTextBin() {
-    static_assert(tas::addr::kHookCount == 7U, "Expected 7 verified hooks (incl. sMhMouse::move)");
+    static_assert(tas::addr::kHookCount == 8U, "Expected 8 verified hooks (incl. sMhMouse::move & cpObjCollision::consumeContacts)");
     static_assert(sizeof(tas::TasFrame) == 280U, "TasFrame expected size 280 bytes");
     const std::string textPath = LocateText1523Bin();
     EXPECT(!textPath.empty(), "Could not locate text_1523.bin (set MHW_TEXT_BIN)");
@@ -1145,7 +1145,8 @@ bool Test_TasEngineAutoSaveAndRngMode() {
         { 1U, { 0xC3 } },                                                 // 3: sMhKeyboard::move (5B mov [rsp+8],rbx -> ret)
         { 4U, { 0x41, 0x5F, 0x5D, 0xC3 } },                               // 4: cPlayerCommandController::update (6B -> pop r15/rbp; ret)
         { 3U, { 0x5F, 0x5D, 0xC3 } },                                     // 5: uMhCamera::move (5B -> pop rdi/rbp; ret)
-        { 8U, { 0x48, 0x83, 0xC4, 0x28, 0x41, 0x5F, 0x5B, 0xC3 } }        // 6: sMhMouse::move (8B push rbx/r15; sub rsp,28h -> undo/ret)
+        { 8U, { 0x48, 0x83, 0xC4, 0x28, 0x41, 0x5F, 0x5B, 0xC3 } },       // 6: sMhMouse::move (8B push rbx/r15; sub rsp,28h -> undo/ret)
+        { 3U, { 0x5B, 0x5D, 0xC3 } }                                      // 7: cpObjCollision::consumeContacts (5B -> pop rbx/rbp; ret)
     };
 
     for (std::size_t i = 0U; i < tas::addr::kHookCount; ++i) {
@@ -1225,10 +1226,10 @@ bool Test_TasEngineAutoSaveAndRngMode() {
     fakeHost.GetMasterSeed    = &Fake_GetMasterSeed;
 
     auto& eng = tas::TasEngine::Instance();
-    EXPECT(eng.Init(&fakeHost, 1U), "TasEngine::Init failed on 7 synthetic hooks");
+    EXPECT(eng.Init(&fakeHost, 1U), "TasEngine::Init failed on 8 synthetic hooks");
 
     const auto stInit = eng.GetStatusSnapshot();
-    EXPECT(stInit.installedHookMask == 0x7FU, "Expected 7 hooks mask 0x7F, got 0x%X", stInit.installedHookMask);
+    EXPECT(stInit.installedHookMask == 0xFFU, "Expected 8 hooks mask 0xFF, got 0x%X", stInit.installedHookMask);
     EXPECT(stInit.hasRngMode && stInit.rngMode == kMhwRngModeSelective, "Initial RNG mode should be SELECTIVE");
 
     using TickFn = void(__fastcall*)(std::uintptr_t);
@@ -1441,7 +1442,8 @@ bool Test_RecordRestartVerify10AndWatchdogRechain() {
         { 1U, { 0xC3 } },
         { 4U, { 0x41, 0x5F, 0x5D, 0xC3 } },
         { 3U, { 0x5F, 0x5D, 0xC3 } },
-        { 8U, { 0x48, 0x83, 0xC4, 0x28, 0x41, 0x5F, 0x5B, 0xC3 } }
+        { 8U, { 0x48, 0x83, 0xC4, 0x28, 0x41, 0x5F, 0x5B, 0xC3 } },
+        { 3U, { 0x5B, 0x5D, 0xC3 } }
     };
 
     for (std::size_t i = 0U; i < tas::addr::kHookCount; ++i) {
@@ -1833,7 +1835,8 @@ bool Test_Phase0Fixes_CritShortcutVerifyAndDesync() {
         { 1U, { 0xC3 } },
         { 4U, { 0x41, 0x5F, 0x5D, 0xC3 } },
         { 3U, { 0x5F, 0x5D, 0xC3 } },
-        { 8U, { 0x48, 0x83, 0xC4, 0x28, 0x41, 0x5F, 0x5B, 0xC3 } }
+        { 8U, { 0x48, 0x83, 0xC4, 0x28, 0x41, 0x5F, 0x5B, 0xC3 } },
+        { 3U, { 0x5B, 0x5D, 0xC3 } }
     };
     for (std::size_t i = 0U; i < tas::addr::kHookCount; ++i) {
         const tas::HookSpec& sp = tas::addr::kHookSpecs[i];
@@ -2219,7 +2222,8 @@ bool Test_TrueSingleThreadLockAndPadRumble() {
         { 1U, { 0xC3 } },
         { 4U, { 0x41, 0x5F, 0x5D, 0xC3 } },
         { 3U, { 0x5F, 0x5D, 0xC3 } },
-        { 8U, { 0x48, 0x83, 0xC4, 0x28, 0x41, 0x5F, 0x5B, 0xC3 } }
+        { 8U, { 0x48, 0x83, 0xC4, 0x28, 0x41, 0x5F, 0x5B, 0xC3 } },
+        { 3U, { 0x5B, 0x5D, 0xC3 } }
     };
     for (std::size_t i = 0U; i < tas::addr::kHookCount; ++i) {
         const tas::HookSpec& sp = tas::addr::kHookSpecs[i];
@@ -2485,7 +2489,8 @@ bool Test_BetterInqSetIdOverrideAndAsyncRetries() {
         { 1U, { 0xC3 } },
         { 4U, { 0x41, 0x5F, 0x5D, 0xC3 } },
         { 3U, { 0x5F, 0x5D, 0xC3 } },
-        { 8U, { 0x48, 0x83, 0xC4, 0x28, 0x41, 0x5F, 0x5B, 0xC3 } }
+        { 8U, { 0x48, 0x83, 0xC4, 0x28, 0x41, 0x5F, 0x5B, 0xC3 } },
+        { 3U, { 0x5B, 0x5D, 0xC3 } }
     };
     for (std::size_t i = 0U; i < tas::addr::kHookCount; ++i) {
         const tas::HookSpec& sp = tas::addr::kHookSpecs[i];
@@ -2766,7 +2771,8 @@ bool Test_EmoteCamDiagAndVerifyGameplaySummary() {
         { 1U, { 0xC3 } },
         { 4U, { 0x41, 0x5F, 0x5D, 0xC3 } },
         { 3U, { 0x5F, 0x5D, 0xC3 } },
-        { 8U, { 0x48, 0x83, 0xC4, 0x28, 0x41, 0x5F, 0x5B, 0xC3 } }
+        { 8U, { 0x48, 0x83, 0xC4, 0x28, 0x41, 0x5F, 0x5B, 0xC3 } },
+        { 3U, { 0x5B, 0x5D, 0xC3 } }
     };
     for (std::size_t i = 0U; i < tas::addr::kHookCount; ++i) {
         const tas::HookSpec& sp = tas::addr::kHookSpecs[i];
@@ -3126,7 +3132,8 @@ bool Test_Frame0CameraSpringAndWallProbeReset() {
         { 1U, { 0xC3 } },
         { 4U, { 0x41, 0x5F, 0x5D, 0xC3 } },
         { 3U, { 0x5F, 0x5D, 0xC3 } },
-        { 8U, { 0x48, 0x83, 0xC4, 0x28, 0x41, 0x5F, 0x5B, 0xC3 } }
+        { 8U, { 0x48, 0x83, 0xC4, 0x28, 0x41, 0x5F, 0x5B, 0xC3 } },
+        { 3U, { 0x5B, 0x5D, 0xC3 } }
     };
     for (std::size_t i = 0U; i < tas::addr::kHookCount; ++i) {
         const tas::HookSpec& sp = tas::addr::kHookSpecs[i];
@@ -3383,7 +3390,12 @@ bool Test_Frame0CameraSpringAndWallProbeReset() {
     return true;
 }
 
+float        g_lastOrigFpsLimit15 = 0.0f;
+std::uint8_t g_lastOrigFixedFr15  = 1U;
+
 void __fastcall FakeMainUpdateTimingBody15(std::uintptr_t mhMain) {
+    g_lastOrigFpsLimit15 = *reinterpret_cast<const float*>(mhMain + tas::addr::kOffMainFpsLimit);
+    g_lastOrigFixedFr15  = *reinterpret_cast<const std::uint8_t*>(mhMain + tas::addr::kOffMainFixedFrameRate);
     const std::uint8_t pNext = *reinterpret_cast<const std::uint8_t*>(mhMain + tas::addr::kOffMainPauseNextFrame);
     auto* pStep = reinterpret_cast<std::int32_t*>(mhMain + tas::addr::kOffMainStepCount);
     auto* pIdle = reinterpret_cast<std::uint8_t*>(mhMain + tas::addr::kOffMainPausedIdleFrame);
@@ -3426,7 +3438,8 @@ bool Test_FastForwardRestartAndVerifyFfModes() {
         { 1U, { 0xC3 } },
         { 4U, { 0x41, 0x5F, 0x5D, 0xC3 } },
         { 3U, { 0x5F, 0x5D, 0xC3 } },
-        { 8U, { 0x48, 0x83, 0xC4, 0x28, 0x41, 0x5F, 0x5B, 0xC3 } }
+        { 8U, { 0x48, 0x83, 0xC4, 0x28, 0x41, 0x5F, 0x5B, 0xC3 } },
+        { 3U, { 0x5B, 0x5D, 0xC3 } }
     };
     for (std::size_t i = 0U; i < tas::addr::kHookCount; ++i) {
         const tas::HookSpec& sp = tas::addr::kHookSpecs[i];
@@ -3575,8 +3588,12 @@ bool Test_FastForwardRestartAndVerifyFfModes() {
     const auto callCmdUpdate = reinterpret_cast<TickFn>(exeBase + tas::addr::kRvaPlCmdCtrlUpdate);
 
     auto isTurboRegsOn = [&]() -> bool {
-        return *reinterpret_cast<const float*>(mhMainPtr + tas::addr::kOffMainFpsLimit) > 1000.0f &&
-               *reinterpret_cast<const std::uint8_t*>(mhMainPtr + tas::addr::kOffMainFixedFrameRate) == 0U &&
+        // Fix #1 (#236/#237): +0x60=0 / +0x5C=1e6f are scoped strictly inside orig(mhMain),
+        // then restored to +0x60=1 / +0x5C=60.0f post-orig while keeping VSync OFF (+0x1F51C=0)!
+        return g_lastOrigFpsLimit15 > 1000.0f &&
+               g_lastOrigFixedFr15 == 0U &&
+               *reinterpret_cast<const float*>(mhMainPtr + tas::addr::kOffMainFpsLimit) == 60.0f &&
+               *reinterpret_cast<const std::uint8_t*>(mhMainPtr + tas::addr::kOffMainFixedFrameRate) == 1U &&
                *reinterpret_cast<const std::uint32_t*>(mhRenderPtr + tas::addr::kOffRenderSwapInterval) == 0U;
     };
     auto isTurboRegsRestored = [&]() -> bool {
@@ -3809,7 +3826,8 @@ bool Test_AutoSkipCgAndUnattendedAutoVerify() {
         { 1U, { 0xC3 } },
         { 4U, { 0x41, 0x5F, 0x5D, 0xC3 } },
         { 3U, { 0x5F, 0x5D, 0xC3 } },
-        { 8U, { 0x48, 0x83, 0xC4, 0x28, 0x41, 0x5F, 0x5B, 0xC3 } }
+        { 8U, { 0x48, 0x83, 0xC4, 0x28, 0x41, 0x5F, 0x5B, 0xC3 } },
+        { 3U, { 0x5B, 0x5D, 0xC3 } }
     };
     for (std::size_t i = 0U; i < tas::addr::kHookCount; ++i) {
         const tas::HookSpec& sp = tas::addr::kHookSpecs[i];
@@ -4341,7 +4359,8 @@ bool Test_InputIsolationAndPreFrame0Blocking() {
         { 1U, { 0xC3 } },
         { 4U, { 0x41, 0x5F, 0x5D, 0xC3 } },
         { 3U, { 0x5F, 0x5D, 0xC3 } },
-        { 8U, { 0x48, 0x83, 0xC4, 0x28, 0x41, 0x5F, 0x5B, 0xC3 } }
+        { 8U, { 0x48, 0x83, 0xC4, 0x28, 0x41, 0x5F, 0x5B, 0xC3 } },
+        { 3U, { 0x5B, 0x5D, 0xC3 } }
     };
     for (std::size_t i = 0U; i < tas::addr::kHookCount; ++i) {
         const tas::HookSpec& sp = tas::addr::kHookSpecs[i];
@@ -4812,7 +4831,8 @@ bool Test_CodeReviewHardening() {
         { 1U, { 0xC3 } },
         { 4U, { 0x41, 0x5F, 0x5D, 0xC3 } },
         { 3U, { 0x5F, 0x5D, 0xC3 } },
-        { 8U, { 0x48, 0x83, 0xC4, 0x28, 0x41, 0x5F, 0x5B, 0xC3 } }
+        { 8U, { 0x48, 0x83, 0xC4, 0x28, 0x41, 0x5F, 0x5B, 0xC3 } },
+        { 3U, { 0x5B, 0x5D, 0xC3 } }
     };
     for (std::size_t i = 0U; i < tas::addr::kHookCount; ++i) {
         const tas::HookSpec& sp = tas::addr::kHookSpecs[i];
@@ -5166,7 +5186,8 @@ bool Test_SyncNativeLoadingAndColdHubParity() {
         { 1U, { 0xC3 } },
         { 4U, { 0x41, 0x5F, 0x5D, 0xC3 } },
         { 3U, { 0x5F, 0x5D, 0xC3 } },
-        { 8U, { 0x48, 0x83, 0xC4, 0x28, 0x41, 0x5F, 0x5B, 0xC3 } }
+        { 8U, { 0x48, 0x83, 0xC4, 0x28, 0x41, 0x5F, 0x5B, 0xC3 } },
+        { 3U, { 0x5B, 0x5D, 0xC3 } }
     };
     for (std::size_t i = 0U; i < tas::addr::kHookCount; ++i) {
         const tas::HookSpec& sp = tas::addr::kHookSpecs[i];
@@ -5494,7 +5515,8 @@ bool Test_OverlayConsoleOpenDuringVerifyAndPause() {
         { 1U, { 0xC3 } },
         { 4U, { 0x41, 0x5F, 0x5D, 0xC3 } },
         { 3U, { 0x5F, 0x5D, 0xC3 } },
-        { 8U, { 0x48, 0x83, 0xC4, 0x28, 0x41, 0x5F, 0x5B, 0xC3 } }
+        { 8U, { 0x48, 0x83, 0xC4, 0x28, 0x41, 0x5F, 0x5B, 0xC3 } },
+        { 3U, { 0x5B, 0x5D, 0xC3 } }
     };
     for (std::size_t i = 0U; i < tas::addr::kHookCount; ++i) {
         const tas::HookSpec& sp = tas::addr::kHookSpecs[i];
@@ -6016,6 +6038,1845 @@ bool Test_QuestTimerTelemetryHashAndDiff() {
     return true;
 }
 
+// ---- Test 22: #214/#215 Camera R-Stick Shoulder-Lead Parity:
+//               (a) Frame-0 FlushCmdCtrlAndCameraSEH resets uMhCamera +0xA78/+0xA7C/+0xA80/+0xA81/
+//                   +0xA90/+0xA94/+0xA98/+0xA9C/+0xAA0/+0xAA4 cleanly to ctor zeros
+//               (b) Per-frame ApplyCameraPreOrigSEH preserves +0xA78/+0xA7C/+0xA90/+0xA94 (so
+//                   uMhCamera::collectInputs -> +0xAA0/+0xAA4 -> shoulder-lead IIR +0xF74 matches
+//                   RECORD bit-exact!) while still applying force-sync (+0xA08/+0xA0C/+0xA10=1)
+//               (c) WriteDesyncLastFile appends diag[F-1]/diag[F] (eye/look/fwd/shld/dtIdx/emote/wms)
+//                   + plQuat_hex[F] on both in-memory refSnaps & disk .fp.bin divergence ----
+bool Test_CameraPreOrigPreservationAndF0VelReset() {
+    static_assert(tas::addr::kOffCamInputPitch == 0x0A78U &&
+                  tas::addr::kOffCamInputYaw == 0x0A7CU &&
+                  tas::addr::kOffCamPadInputFlag0 == 0x0A80U &&
+                  tas::addr::kOffCamPadInputFlag1 == 0x0A81U &&
+                  tas::addr::kOffCamPadPitch == 0x0A90U &&
+                  tas::addr::kOffCamPadYaw == 0x0A94U &&
+                  tas::addr::kOffCamPadSmoothPitch == 0x0A98U &&
+                  tas::addr::kOffCamPadSmoothYaw == 0x0A9CU &&
+                  tas::addr::kOffCamPadVelPitch == 0x0AA0U &&
+                  tas::addr::kOffCamPadVelYaw == 0x0AA4U,
+                  "Test 22: #214 uMhCamera velocity/flag offset mismatch!");
+
+    constexpr std::size_t kFakeImageSize = 0x05200000U;
+    auto* fakeExe = static_cast<std::uint8_t*>(
+        ::VirtualAlloc(nullptr, kFakeImageSize, MEM_RESERVE, PAGE_NOACCESS));
+    EXPECT(fakeExe != nullptr, "Test 22: VirtualAlloc reserve failed");
+
+    const auto exeBase = reinterpret_cast<std::uintptr_t>(fakeExe);
+    const auto exeEnd  = exeBase + kFakeImageSize;
+
+    struct SynthStub {
+        std::size_t  epilogueLen;
+        std::uint8_t epilogue[8];
+    };
+    const SynthStub kStubs[tas::addr::kHookCount] = {
+        { 1U, { 0xC3 } },
+        { 6U, { 0x41, 0x5F, 0x41, 0x5E, 0x5D, 0xC3 } },
+        { 1U, { 0xC3 } },
+        { 1U, { 0xC3 } },
+        { 4U, { 0x41, 0x5F, 0x5D, 0xC3 } },
+        { 3U, { 0x5F, 0x5D, 0xC3 } },
+        { 8U, { 0x48, 0x83, 0xC4, 0x28, 0x41, 0x5F, 0x5B, 0xC3 } },
+        { 3U, { 0x5B, 0x5D, 0xC3 } }
+    };
+    for (std::size_t i = 0U; i < tas::addr::kHookCount; ++i) {
+        const tas::HookSpec& sp = tas::addr::kHookSpecs[i];
+        const std::uintptr_t site = exeBase + sp.rva;
+        const std::uintptr_t page = site & ~0xFFFULL;
+        EXPECT(::VirtualAlloc(reinterpret_cast<void*>(page), 4096U, MEM_COMMIT, PAGE_EXECUTE_READWRITE) != nullptr,
+               "Test 22: commit hook page %zu failed", i);
+        std::memcpy(reinterpret_cast<void*>(site), sp.prologue, sp.patchLen);
+        if (i == 0U) {
+            auto* tail = reinterpret_cast<std::uint8_t*>(site + sp.patchLen);
+            tail[0] = 0xFFU; tail[1] = 0x25U;
+            std::memset(tail + 2U, 0, 4U);
+            const std::uint64_t bodyAddr = reinterpret_cast<std::uintptr_t>(&FakeMainUpdateTimingBody15);
+            std::memcpy(tail + 6U, &bodyAddr, 8U);
+        } else {
+            std::memcpy(reinterpret_cast<void*>(site + sp.patchLen), kStubs[i].epilogue, kStubs[i].epilogueLen);
+        }
+        ::FlushInstructionCache(::GetCurrentProcess(), reinterpret_cast<void*>(site), 32U);
+    }
+
+    const std::uint32_t singletonPages[] = {
+        0x0500C000U, 0x0500E000U, 0x05013000U, 0x05123000U, 0x051C4000U, 0x051C5000U
+    };
+    for (std::uint32_t pg : singletonPages) {
+        EXPECT(::VirtualAlloc(reinterpret_cast<void*>(exeBase + pg), 4096U, MEM_COMMIT, PAGE_READWRITE) != nullptr,
+               "Test 22: commit singleton page 0x%X failed", pg);
+    }
+
+    std::vector<std::uint8_t> fakeMhMain(0xB0000U, 0U);
+    std::vector<std::uint8_t> fakeRender(0x20000U, 0U);
+    std::vector<std::uint8_t> fakeCamSys(0x1000U, 0U);
+    std::vector<std::uint8_t> fakeCamUnit(0x2000U, 0U);
+    std::vector<std::uint8_t> fakeSPlayer(0xB000U, 0U);
+    std::vector<std::uint8_t> fakePlayer(0x14000U, 0U);
+    std::vector<std::uint8_t> fakeSQuest(0x2B000U, 0U);
+    std::vector<std::uint8_t> fakeCmdCtrl(0x1000U, 0U);
+    std::vector<std::uint8_t> fakePad(0x2000U, 0U);
+    std::vector<std::uint8_t> fakeKb(0x4000U, 0U);
+    std::vector<std::uint8_t> fakeMouse(0x2000U, 0U);
+    std::vector<std::uint8_t> fakeSMouse(0x200U, 0U);
+
+    const auto mhMainPtr  = reinterpret_cast<std::uintptr_t>(fakeMhMain.data());
+    const auto renderPtr  = reinterpret_cast<std::uintptr_t>(fakeRender.data());
+    const auto camSysPtr  = reinterpret_cast<std::uintptr_t>(fakeCamSys.data());
+    const auto camUnitPtr = reinterpret_cast<std::uintptr_t>(fakeCamUnit.data());
+    const auto sPlayerPtr = reinterpret_cast<std::uintptr_t>(fakeSPlayer.data());
+    const auto plPtr      = reinterpret_cast<std::uintptr_t>(fakePlayer.data());
+    const auto sQuestPtr  = reinterpret_cast<std::uintptr_t>(fakeSQuest.data());
+    const auto cmdCtrlPtr = reinterpret_cast<std::uintptr_t>(fakeCmdCtrl.data());
+    const auto padPtr     = reinterpret_cast<std::uintptr_t>(fakePad.data());
+    const auto kbPtr      = reinterpret_cast<std::uintptr_t>(fakeKb.data());
+    const auto mousePtr   = reinterpret_cast<std::uintptr_t>(fakeMouse.data());
+    const auto sMousePtr  = reinterpret_cast<std::uintptr_t>(fakeSMouse.data());
+
+    *reinterpret_cast<std::uintptr_t*>(exeBase + tas::addr::kRvaSMhMainPtr)     = mhMainPtr;
+    *reinterpret_cast<std::uintptr_t*>(exeBase + tas::addr::kRvaSMhRenderPtr)   = renderPtr;
+    *reinterpret_cast<std::uintptr_t*>(exeBase + tas::addr::kRvaSMhPadPtr)      = padPtr;
+    *reinterpret_cast<std::uintptr_t*>(exeBase + tas::addr::kRvaSMhKeyboardPtr) = kbPtr;
+    *reinterpret_cast<std::uintptr_t*>(exeBase + tas::addr::kRvaSMhMousePtr)    = mousePtr;
+    *reinterpret_cast<std::uintptr_t*>(exeBase + tas::addr::kRvaSMousePtr)      = sMousePtr;
+    *reinterpret_cast<std::uintptr_t*>(exeBase + tas::addr::kRvaSPlayerPtr)     = sPlayerPtr;
+    *reinterpret_cast<std::uintptr_t*>(exeBase + tas::addr::kRvaSQuestPtr)      = sQuestPtr;
+
+    *reinterpret_cast<std::uintptr_t*>(mhMainPtr + tas::addr::kOffMhMainCamera)        = camSysPtr;
+    *reinterpret_cast<std::uint8_t*>(mhMainPtr + tas::addr::kOffMainThreadsCreated)    = 1U;
+    *reinterpret_cast<std::uint32_t*>(mhMainPtr + tas::addr::kOffMainThreadNum)        = 6U;
+    *reinterpret_cast<std::uint32_t*>(mhMainPtr + tas::addr::kOffMainRequestThreadNum) = 6U;
+    *reinterpret_cast<float*>(mhMainPtr + tas::addr::kOffMainFpsLimit)                 = 60.0f;
+    *reinterpret_cast<std::uint8_t*>(camSysPtr + 0x0070U)                              = 1U;
+    *reinterpret_cast<std::uintptr_t*>(camSysPtr + tas::addr::kOffVpCameraPtr)         = camUnitPtr;
+
+    *reinterpret_cast<std::uint8_t*>(plPtr + tas::addr::kOffUnitAliveFlags)        = 0x0EU;
+    *reinterpret_cast<std::uint8_t*>(plPtr + tas::addr::kOffPlMainFlags)           = 0x01U;
+    *reinterpret_cast<std::uint8_t*>(plPtr + tas::addr::kOffPlCommandRestrictFlag) = 0U;
+    *reinterpret_cast<std::uint32_t*>(sPlayerPtr + tas::addr::kOffSPlayerGlobalCnt)  = 1U;
+    *reinterpret_cast<std::uintptr_t*>(sPlayerPtr + tas::addr::kOffSPlayerGlobalArr) = plPtr;
+    *reinterpret_cast<std::uintptr_t*>(cmdCtrlPtr + tas::addr::kOffCmdCtrlOwner)     = plPtr;
+    *reinterpret_cast<std::uint32_t*>(sQuestPtr + 0x0038U) = 2U;
+    *reinterpret_cast<std::uint32_t*>(sQuestPtr + 0x004CU) = 66845U;
+    *reinterpret_cast<std::uint32_t*>(sQuestPtr + 0x0054U) = 2U;
+
+    ::CreateDirectoryA("build\\test_tas_engine_tmp", nullptr);
+    ::CreateDirectoryA("build\\test_tas_engine_tmp\\tas", nullptr);
+    ::DeleteFileA("build\\test_tas_engine_tmp\\tas\\desync_last.txt");
+
+    g_mockBiq = MockBetterInqState{};
+    g_mockBiq.status.ready           = 1U;
+    g_mockBiq.status.enabled         = 1U;
+    g_mockBiq.status.characterLinked = 1U;
+    g_mockBiq.status.startupReady    = 1U;
+    g_mockBiq.status.loading         = 0U;
+    g_mockBiq.status.restartStage    = 0;
+    g_mockBiq.setStage1OnReq         = true;
+    g_mockBiq.cmdState               = BETTERINQ_CMD_COMPLETED;
+    g_mockBiq.cmdResult              = BETTERINQ_OK;
+
+    BetterINQ_ApiV1 mockBiqApi{};
+    mockBiqApi.structSize       = sizeof(BetterINQ_ApiV1);
+    mockBiqApi.version          = BETTERINQ_API_VERSION_1;
+    mockBiqApi.Release          = &MockBiq_Release;
+    mockBiqApi.GetStatus        = &MockBiq_GetStatus;
+    mockBiqApi.RequestRestart   = &MockBiq_RequestRestart;
+    mockBiqApi.GetCommandStatus = &MockBiq_GetCommandStatus;
+
+    MhwRngHostApi fakeHost{};
+    fakeHost.apiVersion       = kMhwRngApiVersion;
+    fakeHost.structSize       = sizeof(MhwRngHostApi);
+    fakeHost.exeBase          = exeBase;
+    fakeHost.exeEnd           = exeEnd;
+    fakeHost.GetSubPluginDir  = &Fake_GetSubPluginDir;
+    fakeHost.Log              = &Fake_Log;
+    fakeHost.ChatPrint        = &Fake_ChatPrint;
+    fakeHost.ChatPrintf       = &Fake_ChatPrintf;
+    fakeHost.ChatPrintAsync   = &Fake_ChatPrintAsync;
+    fakeHost.ChatPrintfAsync  = &Fake_ChatPrintfAsync;
+    fakeHost.SetEngineMode    = &Fake_SetEngineMode;
+    fakeHost.GetEngineMode    = &Fake_GetEngineMode;
+    fakeHost.ResetEpoch       = &Fake_ResetEpoch;
+    fakeHost.GetMasterSeed    = &Fake_GetMasterSeed;
+    fakeHost.ExecuteCommand   = &Fake_ExecuteCommand;
+
+    auto& eng = tas::TasEngine::Instance();
+    EXPECT(eng.Init(&fakeHost, 1U), "Test 22: Init failed");
+    eng.AttachCustomBetterInqForTest(mockBiqApi, 220ULL);
+
+    using TickFn = void(__fastcall*)(std::uintptr_t);
+    const auto callMainTick   = reinterpret_cast<TickFn>(exeBase + tas::addr::kRvaMainUpdateTiming);
+    const auto callCmdUpdate  = reinterpret_cast<TickFn>(exeBase + tas::addr::kRvaPlCmdCtrlUpdate);
+    const auto callCameraMove = reinterpret_cast<TickFn>(exeBase + tas::addr::kRvaCameraMove);
+
+    // Record 2 frames (`F0` and `F1`) with known camera pitch/yaw & player quat
+    *reinterpret_cast<float*>(camUnitPtr + tas::addr::kOffCamPitch)          = 17.7028046f;
+    *reinterpret_cast<float*>(camUnitPtr + tas::addr::kOffCamYaw)            = 11.8842087f;
+    *reinterpret_cast<float*>(camUnitPtr + tas::addr::kOffCamShoulderOffset) = -3.25f;
+    *reinterpret_cast<std::uint32_t*>(camUnitPtr + tas::addr::kOffCamDtRingIdx) = 19U;
+    *reinterpret_cast<std::uint32_t*>(plPtr + tas::addr::kOffPlEmoteId)      = 0x31U;
+    {
+        const std::uint32_t qyBits = 0xBF22A392U;
+        const std::uint32_t qwBits = 0x3F45B2A0U;
+        std::memcpy(fakePlayer.data() + tas::addr::kOffModelRotation + 4U, &qyBits, 4U);
+        std::memcpy(fakePlayer.data() + tas::addr::kOffModelRotation + 12U, &qwBits, 4U);
+    }
+
+    EXPECT(eng.StartRecord("cam22", false), "Test 22: StartRecord failed");
+    callMainTick(mhMainPtr);
+    callCameraMove(camUnitPtr); // Capture F0 camera
+    callMainTick(mhMainPtr);    // Commit F0 & start F1
+    callCameraMove(camUnitPtr); // Capture F1 camera
+    callMainTick(mhMainPtr);    // Commit F1
+
+    // --- (a) Dirty all 10 uMhCamera velocity/input/flag fields -> Restart(Play) -> verify F0 clears ALL 10! ---
+    *reinterpret_cast<float*>(camUnitPtr + tas::addr::kOffCamInputPitch)           = 1.25f;
+    *reinterpret_cast<float*>(camUnitPtr + tas::addr::kOffCamInputYaw)             = -2.5f;
+    *reinterpret_cast<std::uint8_t*>(camUnitPtr + tas::addr::kOffCamPadInputFlag0) = 1U;
+    *reinterpret_cast<std::uint8_t*>(camUnitPtr + tas::addr::kOffCamPadInputFlag1) = 1U;
+    *reinterpret_cast<float*>(camUnitPtr + tas::addr::kOffCamPadPitch)             = 0.75f;
+    *reinterpret_cast<float*>(camUnitPtr + tas::addr::kOffCamPadYaw)               = -0.5f;
+    *reinterpret_cast<float*>(camUnitPtr + tas::addr::kOffCamPadSmoothPitch)       = 0.33f;
+    *reinterpret_cast<float*>(camUnitPtr + tas::addr::kOffCamPadSmoothYaw)         = -0.44f;
+    *reinterpret_cast<float*>(camUnitPtr + tas::addr::kOffCamPadVelPitch)          = 3.5f;
+    *reinterpret_cast<float*>(camUnitPtr + tas::addr::kOffCamPadVelYaw)            = -4.5f;
+
+    EXPECT(eng.StartPlay("cam22", /*viaRestart=*/true), "Test 22(a): StartPlay -r failed");
+    callMainTick(mhMainPtr); // Auto-saves cam22 (keeps refSnaps_!), IssueRequest -> WaitingLeave
+    g_mockBiq.status.loading = 1U;
+    *reinterpret_cast<std::uint32_t*>(sQuestPtr + 0x0038U) = 0U;
+    callMainTick(mhMainPtr); // WaitingLeave -> WaitingControl
+    g_mockBiq.status.loading      = 0U;
+    g_mockBiq.status.restartStage = 0;
+    *reinterpret_cast<std::uint32_t*>(sQuestPtr + 0x0038U) = 2U;
+    *reinterpret_cast<std::uint32_t*>(sQuestPtr + 0x004CU) = 66845U;
+    callCmdUpdate(cmdCtrlPtr);
+    callMainTick(mhMainPtr); // Frame-0 latches -> FlushCmdCtrlAndCameraSEH resets all 10 fields -> Playing F0!
+
+    EXPECT(eng.GetStatusSnapshot().mode == tas::EngineMode::Playing &&
+           *reinterpret_cast<const float*>(camUnitPtr + tas::addr::kOffCamInputPitch) == 0.0f &&
+           *reinterpret_cast<const float*>(camUnitPtr + tas::addr::kOffCamInputYaw) == 0.0f &&
+           *reinterpret_cast<const std::uint8_t*>(camUnitPtr + tas::addr::kOffCamPadInputFlag0) == 0U &&
+           *reinterpret_cast<const std::uint8_t*>(camUnitPtr + tas::addr::kOffCamPadInputFlag1) == 0U &&
+           *reinterpret_cast<const float*>(camUnitPtr + tas::addr::kOffCamPadPitch) == 0.0f &&
+           *reinterpret_cast<const float*>(camUnitPtr + tas::addr::kOffCamPadYaw) == 0.0f &&
+           *reinterpret_cast<const float*>(camUnitPtr + tas::addr::kOffCamPadSmoothPitch) == 0.0f &&
+           *reinterpret_cast<const float*>(camUnitPtr + tas::addr::kOffCamPadSmoothYaw) == 0.0f &&
+           *reinterpret_cast<const float*>(camUnitPtr + tas::addr::kOffCamPadVelPitch) == 0.0f &&
+           *reinterpret_cast<const float*>(camUnitPtr + tas::addr::kOffCamPadVelYaw) == 0.0f,
+           "Test 22(a): Frame-0 barrier did not reset all 10 uMhCamera input/velocity/flag fields to ctor zeros!");
+
+    // --- (b) Per-frame ApplyCameraPreOrigSEH MUST preserve +0xA78/+0xA7C/+0xA90/+0xA94 while force-syncing +0xA08/+0xA0C/+0xA10=1! ---
+    *reinterpret_cast<float*>(camUnitPtr + tas::addr::kOffCamInputPitch) = 0.125f;
+    *reinterpret_cast<float*>(camUnitPtr + tas::addr::kOffCamInputYaw)   = -0.25f;
+    *reinterpret_cast<float*>(camUnitPtr + tas::addr::kOffCamPadPitch)   = 0.5f;
+    *reinterpret_cast<float*>(camUnitPtr + tas::addr::kOffCamPadYaw)     = -0.75f;
+    *reinterpret_cast<std::uint8_t*>(camUnitPtr + tas::addr::kOffCamForceReq) = 0U;
+    callCameraMove(camUnitPtr);
+
+    EXPECT(*reinterpret_cast<const float*>(camUnitPtr + tas::addr::kOffCamInputPitch) == 0.125f &&
+           *reinterpret_cast<const float*>(camUnitPtr + tas::addr::kOffCamInputYaw) == -0.25f &&
+           *reinterpret_cast<const float*>(camUnitPtr + tas::addr::kOffCamPadPitch) == 0.5f &&
+           *reinterpret_cast<const float*>(camUnitPtr + tas::addr::kOffCamPadYaw) == -0.75f &&
+           *reinterpret_cast<const std::uint8_t*>(camUnitPtr + tas::addr::kOffCamForceReq) == 1U &&
+           std::fabs(*reinterpret_cast<const float*>(camUnitPtr + tas::addr::kOffCamForcePitch) - 17.7028046f) < 1e-6f &&
+           std::fabs(*reinterpret_cast<const float*>(camUnitPtr + tas::addr::kOffCamForceYaw) - 11.8842087f) < 1e-6f,
+           "Test 22(b): ApplyCameraPreOrigSEH clobbered +0xA78/+0xA7C/+0xA90/+0xA94 or missed force-sync!");
+
+    // --- (c) Trigger 1-ULP plQuat.y divergence at F0 (with different shoulder offset) -> verify desync_last.txt diag + plQuat_hex! ---
+    {
+        const std::uint32_t qyMut = 0xBF22A391U; // 1-ULP off from 0xBF22A392
+        std::memcpy(fakePlayer.data() + tas::addr::kOffModelRotation + 4U, &qyMut, 4U);
+        *reinterpret_cast<float*>(camUnitPtr + tas::addr::kOffCamShoulderOffset) = -1.5f;
+    }
+    callMainTick(mhMainPtr); // Finalizes F0 -> detects 1-ULP plQuat.y diff -> writes desync_last.txt!
+
+    std::string desyncTxt;
+    {
+        FILE* f = nullptr;
+        EXPECT(fopen_s(&f, "build\\test_tas_engine_tmp\\tas\\desync_last.txt", "rb") == 0 && f != nullptr,
+               "Test 22(c): desync_last.txt not written!");
+        std::fseek(f, 0, SEEK_END);
+        const long sz = std::ftell(f);
+        std::rewind(f);
+        desyncTxt.resize(static_cast<std::size_t>(sz > 0 ? sz : 0));
+        if (sz > 0) std::fread(&desyncTxt[0], 1U, desyncTxt.size(), f);
+        std::fclose(f);
+    }
+    EXPECT(desyncTxt.find("diag[F  ]:") != std::string::npos &&
+           desyncTxt.find("*shld=") != std::string::npos &&
+           desyncTxt.find("dtIdx=") != std::string::npos &&
+           desyncTxt.find("eye=(") != std::string::npos &&
+           desyncTxt.find("plQuat_hex[F]: ref=(00000000,BF22A392,00000000,3F45B2A0) cur=(00000000,BF22A391,00000000,3F45B2A0)") != std::string::npos,
+           "Test 22(c): desync_last.txt missing diag[F]/shld/dtIdx/plQuat_hex:\n%s", desyncTxt.c_str());
+
+    eng.Shutdown();
+    ::DeleteFileA("build\\test_tas_engine_tmp\\tas\\cam22.mtas");
+    ::DeleteFileA("build\\test_tas_engine_tmp\\tas\\cam22.fp.bin");
+    ::DeleteFileA("build\\test_tas_engine_tmp\\tas\\desync_last.txt");
+    ::RemoveDirectoryA("build\\test_tas_engine_tmp\\tas");
+    ::RemoveDirectoryA("build\\test_tas_engine_tmp");
+    ::VirtualFree(fakeExe, 0U, MEM_RELEASE);
+
+    std::printf("[PASS] #214/#215 F0 uMhCamera 10-field velocity/flag reset, per-frame +0xA78/7C/90/94 preservation & desync_last diag/plQuat_hex verified!\n");
+    return true;
+}
+
+// ---- Test 23: #219 Trial-1 Reference `.fp.bin` Verification + `autoverify.ini` `check_ref_fp = 0|1`:
+//               (a) `check_ref_fp = 1` + EXACT `.fp.bin` match -> `ref_fp_status = EXACT`, `4/4`, `require_ref_fp = 1`, exit 0, no `desync_last.txt`
+//               (b) `check_ref_fp = 1` + Trial-1 1-ULP `.fp.bin` diff (while Trial 1 == Trial 2 `2/2`!) -> `ref_fp_status = DIFF`, `3/4`,
+//                   `desync_last.txt` emitted with `cur_diag[F-1]`/`cur_diag[F]`/`plQuat_hex[F]`, Trial 2 STILL runs & passes `2/2`, exit 1!
+//               (c) `check_ref_fp = 0` + same Trial-1 `.fp.bin` diff -> `ref_fp_status = DIFF`, `require_ref_fp = 0`, `2/2`, exit 0 (backward compat)
+//               (d) Missing `.fp.bin` + `check_ref_fp = 1` -> `ref_fp_status = NONE`, `not_loaded`, exit 1
+//               (e) Size-mismatch `.fp.bin` (2F vs 4F tape) -> `ref_fp_status = NONE`, `size_mismatch(fp=2, tape=4)` ----
+bool Test_VerifyTrial1RefFpCheckAndAutoVerifyGate() {
+    constexpr std::size_t kFakeImageSize = 0x05200000U;
+    auto* fakeExe = static_cast<std::uint8_t*>(
+        ::VirtualAlloc(nullptr, kFakeImageSize, MEM_RESERVE, PAGE_NOACCESS));
+    EXPECT(fakeExe != nullptr, "Test 23: VirtualAlloc reserve failed");
+
+    const auto exeBase = reinterpret_cast<std::uintptr_t>(fakeExe);
+    const auto exeEnd  = exeBase + kFakeImageSize;
+
+    struct SynthStub {
+        std::size_t  epilogueLen;
+        std::uint8_t epilogue[8];
+    };
+    const SynthStub kStubs[tas::addr::kHookCount] = {
+        { 1U, { 0xC3 } },
+        { 6U, { 0x41, 0x5F, 0x41, 0x5E, 0x5D, 0xC3 } },
+        { 1U, { 0xC3 } },
+        { 1U, { 0xC3 } },
+        { 4U, { 0x41, 0x5F, 0x5D, 0xC3 } },
+        { 3U, { 0x5F, 0x5D, 0xC3 } },
+        { 8U, { 0x48, 0x83, 0xC4, 0x28, 0x41, 0x5F, 0x5B, 0xC3 } },
+        { 3U, { 0x5B, 0x5D, 0xC3 } }
+    };
+    for (std::size_t i = 0U; i < tas::addr::kHookCount; ++i) {
+        const tas::HookSpec& sp = tas::addr::kHookSpecs[i];
+        const std::uintptr_t site = exeBase + sp.rva;
+        const std::uintptr_t page = site & ~0xFFFULL;
+        EXPECT(::VirtualAlloc(reinterpret_cast<void*>(page), 4096U, MEM_COMMIT, PAGE_EXECUTE_READWRITE) != nullptr,
+               "Test 23: commit hook page %zu failed", i);
+        std::memcpy(reinterpret_cast<void*>(site), sp.prologue, sp.patchLen);
+        if (i == 0U) {
+            auto* tail = reinterpret_cast<std::uint8_t*>(site + sp.patchLen);
+            tail[0] = 0xFFU; tail[1] = 0x25U;
+            std::memset(tail + 2U, 0, 4U);
+            const std::uint64_t bodyAddr = reinterpret_cast<std::uintptr_t>(&FakeMainUpdateTimingBody15);
+            std::memcpy(tail + 6U, &bodyAddr, 8U);
+        } else {
+            std::memcpy(reinterpret_cast<void*>(site + sp.patchLen), kStubs[i].epilogue, kStubs[i].epilogueLen);
+        }
+        ::FlushInstructionCache(::GetCurrentProcess(), reinterpret_cast<void*>(site), 32U);
+    }
+
+    const std::uint32_t singletonPages[] = {
+        0x0500C000U, 0x0500E000U, 0x05013000U, 0x05123000U, 0x051C4000U, 0x051C5000U
+    };
+    for (std::uint32_t pg : singletonPages) {
+        EXPECT(::VirtualAlloc(reinterpret_cast<void*>(exeBase + pg), 4096U, MEM_COMMIT, PAGE_READWRITE) != nullptr,
+               "Test 23: commit singleton page 0x%X failed", pg);
+    }
+
+    std::vector<std::uint8_t> fakeMhMain(0xB0000U, 0U);
+    std::vector<std::uint8_t> fakeRender(0x20000U, 0U);
+    std::vector<std::uint8_t> fakeCamSys(0x1000U, 0U);
+    std::vector<std::uint8_t> fakeCamUnit(0x2000U, 0U);
+    std::vector<std::uint8_t> fakeSPlayer(0xB000U, 0U);
+    std::vector<std::uint8_t> fakePlayer(0x14000U, 0U);
+    std::vector<std::uint8_t> fakeSQuest(0x2B000U, 0U);
+    std::vector<std::uint8_t> fakeCmdCtrl(0x1000U, 0U);
+    std::vector<std::uint8_t> fakePad(0x2000U, 0U);
+    std::vector<std::uint8_t> fakeKb(0x4000U, 0U);
+    std::vector<std::uint8_t> fakeMouse(0x2000U, 0U);
+    std::vector<std::uint8_t> fakeSMouse(0x200U, 0U);
+
+    const auto mhMainPtr  = reinterpret_cast<std::uintptr_t>(fakeMhMain.data());
+    const auto renderPtr  = reinterpret_cast<std::uintptr_t>(fakeRender.data());
+    const auto camSysPtr  = reinterpret_cast<std::uintptr_t>(fakeCamSys.data());
+    const auto camUnitPtr = reinterpret_cast<std::uintptr_t>(fakeCamUnit.data());
+    const auto sPlayerPtr = reinterpret_cast<std::uintptr_t>(fakeSPlayer.data());
+    const auto plPtr      = reinterpret_cast<std::uintptr_t>(fakePlayer.data());
+    const auto sQuestPtr  = reinterpret_cast<std::uintptr_t>(fakeSQuest.data());
+    const auto cmdCtrlPtr = reinterpret_cast<std::uintptr_t>(fakeCmdCtrl.data());
+    const auto padPtr     = reinterpret_cast<std::uintptr_t>(fakePad.data());
+    const auto kbPtr      = reinterpret_cast<std::uintptr_t>(fakeKb.data());
+    const auto mousePtr   = reinterpret_cast<std::uintptr_t>(fakeMouse.data());
+    const auto sMousePtr  = reinterpret_cast<std::uintptr_t>(fakeSMouse.data());
+
+    *reinterpret_cast<std::uintptr_t*>(exeBase + tas::addr::kRvaSMhMainPtr)     = mhMainPtr;
+    *reinterpret_cast<std::uintptr_t*>(exeBase + tas::addr::kRvaSMhRenderPtr)   = renderPtr;
+    *reinterpret_cast<std::uintptr_t*>(exeBase + tas::addr::kRvaSMhPadPtr)      = padPtr;
+    *reinterpret_cast<std::uintptr_t*>(exeBase + tas::addr::kRvaSMhKeyboardPtr) = kbPtr;
+    *reinterpret_cast<std::uintptr_t*>(exeBase + tas::addr::kRvaSMhMousePtr)    = mousePtr;
+    *reinterpret_cast<std::uintptr_t*>(exeBase + tas::addr::kRvaSMousePtr)      = sMousePtr;
+    *reinterpret_cast<std::uintptr_t*>(exeBase + tas::addr::kRvaSPlayerPtr)     = sPlayerPtr;
+    *reinterpret_cast<std::uintptr_t*>(exeBase + tas::addr::kRvaSQuestPtr)      = sQuestPtr;
+
+    *reinterpret_cast<std::uintptr_t*>(mhMainPtr + tas::addr::kOffMhMainCamera)        = camSysPtr;
+    *reinterpret_cast<std::uint8_t*>(mhMainPtr + tas::addr::kOffMainThreadsCreated)    = 1U;
+    *reinterpret_cast<std::uint32_t*>(mhMainPtr + tas::addr::kOffMainThreadNum)        = 6U;
+    *reinterpret_cast<std::uint32_t*>(mhMainPtr + tas::addr::kOffMainRequestThreadNum) = 6U;
+    *reinterpret_cast<float*>(mhMainPtr + tas::addr::kOffMainFpsLimit)                 = 60.0f;
+    *reinterpret_cast<std::uint8_t*>(mhMainPtr + tas::addr::kOffMainFixedFrameRate)    = 1U;
+    *reinterpret_cast<std::uint32_t*>(renderPtr + tas::addr::kOffRenderSwapInterval)   = 1U;
+    *reinterpret_cast<std::uint8_t*>(camSysPtr + 0x0070U)                              = 1U;
+    *reinterpret_cast<std::uintptr_t*>(camSysPtr + tas::addr::kOffVpCameraPtr)         = camUnitPtr;
+
+    *reinterpret_cast<std::uint8_t*>(plPtr + tas::addr::kOffUnitAliveFlags)        = 0x0EU;
+    *reinterpret_cast<std::uint8_t*>(plPtr + tas::addr::kOffPlMainFlags)           = 0x01U;
+    *reinterpret_cast<std::uint8_t*>(plPtr + tas::addr::kOffPlCommandRestrictFlag) = 0U;
+    *reinterpret_cast<std::uint32_t*>(sPlayerPtr + tas::addr::kOffSPlayerGlobalCnt)  = 1U;
+    *reinterpret_cast<std::uintptr_t*>(sPlayerPtr + tas::addr::kOffSPlayerGlobalArr) = plPtr;
+    *reinterpret_cast<std::uintptr_t*>(cmdCtrlPtr + tas::addr::kOffCmdCtrlOwner)     = plPtr;
+    *reinterpret_cast<std::uint32_t*>(sQuestPtr + 0x0038U) = 2U;
+    *reinterpret_cast<std::uint32_t*>(sQuestPtr + 0x004CU) = 66845U;
+    *reinterpret_cast<std::uint32_t*>(sQuestPtr + 0x0054U) = 2U;
+
+    const std::uint32_t kBaseQy = 0xBF22A392U;
+    const std::uint32_t kMutQy  = 0xBF22A391U;
+    const std::uint32_t kBaseQw = 0x3F45B2A0U;
+    std::memcpy(fakePlayer.data() + tas::addr::kOffModelRotation + 4U, &kBaseQy, 4U);
+    std::memcpy(fakePlayer.data() + tas::addr::kOffModelRotation + 12U, &kBaseQw, 4U);
+
+    ::CreateDirectoryA("build\\test_tas_engine_tmp", nullptr);
+    ::CreateDirectoryA("build\\test_tas_engine_tmp\\tas", nullptr);
+    ::DeleteFileA("build\\test_tas_engine_tmp\\tas\\reffp23.mtas");
+    ::DeleteFileA("build\\test_tas_engine_tmp\\tas\\reffp23.fp.bin");
+    ::DeleteFileA("build\\test_tas_engine_tmp\\tas\\autoverify.ini");
+    ::DeleteFileA("build\\test_tas_engine_tmp\\tas\\verify10_report.txt");
+    ::DeleteFileA("build\\test_tas_engine_tmp\\tas\\desync_last.txt");
+
+    // Seed 4-frame tape `reffp23.mtas` + exact matching `reffp23.fp.bin` captured from live synthetic memory
+    std::vector<tas::TasDesyncFingerprint> refFps(4U);
+    {
+        tas::PagedFrameBuffer buf;
+        for (std::uint32_t f = 0U; f < 4U; ++f) {
+            tas::TasFrame tf{};
+            tf.flags     = static_cast<std::uint8_t>(tas::kTasFrameFlagHasPad0 | tas::kTasFrameFlagHasPad1);
+            tf.pad[0].on = tas::kPadBitY;
+            EXPECT(buf.pushBack(tf), "Test 23: seed pushBack failed");
+            EXPECT(tas::CaptureFingerprintSEH(exeBase, exeEnd, f, 0U, 0U, refFps[f]),
+                   "Test 23: CaptureFingerprintSEH(%u) failed", f);
+        }
+        tas::TasTapeMeta meta{};
+        meta.questId = 66845U;
+        std::vector<tas::TasTapeMarker> markers;
+        std::string err;
+        EXPECT(tas::SaveTapeMtas("build\\test_tas_engine_tmp\\tas\\reffp23.mtas", buf, meta, markers, &err),
+               "Test 23: SaveTapeMtas failed: %s", err.c_str());
+        EXPECT(tas::SaveFingerprintsBin("build\\test_tas_engine_tmp\\tas\\reffp23.fp.bin",
+                                        refFps.data(), refFps.size(), &err),
+               "Test 23: SaveFingerprintsBin failed: %s", err.c_str());
+    }
+
+    auto readFileStr = [](const char* path, std::string& out) -> bool {
+        out.clear();
+        FILE* f = nullptr;
+        if (fopen_s(&f, path, "rb") != 0 || !f) return false;
+        std::fseek(f, 0, SEEK_END);
+        const long sz = std::ftell(f);
+        std::rewind(f);
+        if (sz > 0) {
+            out.resize(static_cast<std::size_t>(sz));
+            std::fread(&out[0], 1U, out.size(), f);
+        }
+        std::fclose(f);
+        return true;
+    };
+
+    auto writeAutoVerifyIni = [](bool checkRefFp) -> bool {
+        FILE* f = nullptr;
+        if (fopen_s(&f, "build\\test_tas_engine_tmp\\tas\\autoverify.ini", "wb") != 0 || !f) return false;
+        std::fprintf(f,
+                     "[autoverify]\n"
+                     "enabled = 1\n"
+                     "oneshot = 1\n"
+                     "tape = reffp23\n"
+                     "trials = 2\n"
+                     "ff = compare\n"
+                     "quest_id = 66845\n"
+                     "auto_exit = 1\n"
+                     "check_ref_fp = %d\n"
+                     "ready_settle_ms = 0\n",
+                     checkRefFp ? 1 : 0);
+        std::fclose(f);
+        return true;
+    };
+
+    BetterINQ_ApiV1 mockBiqApi{};
+    mockBiqApi.structSize       = sizeof(BetterINQ_ApiV1);
+    mockBiqApi.version          = BETTERINQ_API_VERSION_1;
+    mockBiqApi.Release          = &MockBiq_Release;
+    mockBiqApi.GetStatus        = &MockBiq_GetStatus;
+    mockBiqApi.RequestRestart   = &MockBiq_RequestRestart;
+    mockBiqApi.GetCommandStatus = &MockBiq_GetCommandStatus;
+
+    MhwRngHostApi fakeHost{};
+    fakeHost.apiVersion       = kMhwRngApiVersion;
+    fakeHost.structSize       = sizeof(MhwRngHostApi);
+    fakeHost.exeBase          = exeBase;
+    fakeHost.exeEnd           = exeEnd;
+    fakeHost.GetSubPluginDir  = &Fake_GetSubPluginDir;
+    fakeHost.Log              = &Fake_Log;
+    fakeHost.ChatPrint        = &Fake_ChatPrint;
+    fakeHost.ChatPrintf       = &Fake_ChatPrintf;
+    fakeHost.ChatPrintAsync   = &Fake_ChatPrintAsync;
+    fakeHost.ChatPrintfAsync  = &Fake_ChatPrintfAsync;
+    fakeHost.SetEngineMode    = &Fake_SetEngineMode;
+    fakeHost.GetEngineMode    = &Fake_GetEngineMode;
+    fakeHost.ResetEpoch       = &Fake_ResetEpoch;
+    fakeHost.GetMasterSeed    = &Fake_GetMasterSeed;
+    fakeHost.ExecuteCommand   = &Fake_ExecuteCommand;
+
+    using TickFn = void(__fastcall*)(std::uintptr_t);
+    const auto callMainTick  = reinterpret_cast<TickFn>(exeBase + tas::addr::kRvaMainUpdateTiming);
+    const auto callCmdUpdate = reinterpret_cast<TickFn>(exeBase + tas::addr::kRvaPlCmdCtrlUpdate);
+
+    auto runTwoTrialAutoVerify = [&](bool checkRefFp, bool mutateF2InBothTrials, MockExitState16& outExit) -> bool {
+        outExit = MockExitState16{};
+        ::DeleteFileA("build\\test_tas_engine_tmp\\tas\\desync_last.txt");
+        ::DeleteFileA("build\\test_tas_engine_tmp\\tas\\verify10_report.txt");
+        if (!writeAutoVerifyIni(checkRefFp)) return false;
+
+        g_mockBiq = MockBetterInqState{};
+        g_mockBiq.status.ready           = 1U;
+        g_mockBiq.status.enabled         = 1U;
+        g_mockBiq.status.characterLinked = 1U;
+        g_mockBiq.status.startupReady    = 1U;
+        g_mockBiq.status.loading         = 0U;
+        g_mockBiq.status.restartStage    = 0;
+        g_mockBiq.setStage1OnReq         = true;
+        g_mockBiq.cmdState               = BETTERINQ_CMD_COMPLETED;
+        g_mockBiq.cmdResult              = BETTERINQ_OK;
+
+        *reinterpret_cast<std::uint32_t*>(sQuestPtr + 0x0038U) = 2U;
+        *reinterpret_cast<std::uint32_t*>(sQuestPtr + 0x004CU) = 66845U;
+        *reinterpret_cast<std::uint32_t*>(sQuestPtr + 0x0054U) = 2U;
+        std::memcpy(fakePlayer.data() + tas::addr::kOffModelRotation + 4U, &kBaseQy, 4U);
+
+        auto& eng = tas::TasEngine::Instance();
+        if (!eng.Init(&fakeHost, 1U)) return false;
+        eng.AttachCustomBetterInqForTest(mockBiqApi, 230ULL);
+        eng.SetCustomProcessExitForTest(&MockExitCb16, &outExit);
+
+        // Tick 0: settle=0 -> starts 2-trial Verify10 -> IssueRequest -> WaitingLeave
+        callMainTick(mhMainPtr);
+
+        for (int trial = 0; trial < 2; ++trial) {
+            std::memcpy(fakePlayer.data() + tas::addr::kOffModelRotation + 4U, &kBaseQy, 4U);
+            g_mockBiq.status.loading = 1U;
+            *reinterpret_cast<std::uint32_t*>(sQuestPtr + 0x0038U) = 0U;
+            callMainTick(mhMainPtr); // WaitingLeave -> WaitingControl
+
+            g_mockBiq.status.loading      = 0U;
+            g_mockBiq.status.restartStage = 0;
+            *reinterpret_cast<std::uint32_t*>(sQuestPtr + 0x0038U) = 2U;
+            *reinterpret_cast<std::uint32_t*>(sQuestPtr + 0x004CU) = 66845U;
+            callCmdUpdate(cmdCtrlPtr);
+            callMainTick(mhMainPtr); // F0 latches & executes F0!
+
+            // Execute F1, F2, F3 + finalizing tick (mutating plQuat.y on F2 before finalizing F2 if requested)
+            callMainTick(mhMainPtr); // Finalizes F0, starts F1
+            callMainTick(mhMainPtr); // Finalizes F1, starts F2
+            if (mutateF2InBothTrials) {
+                std::memcpy(fakePlayer.data() + tas::addr::kOffModelRotation + 4U, &kMutQy, 4U);
+            }
+            callMainTick(mhMainPtr); // Finalizes F2 (checks RefFp @ F2!), starts F3
+            if (mutateF2InBothTrials) {
+                std::memcpy(fakePlayer.data() + tas::addr::kOffModelRotation + 4U, &kBaseQy, 4U);
+            }
+            callMainTick(mhMainPtr); // Finalizes F3 -> AdvanceVerify10Trial (and next IssueRequest or COMPLETE!)
+        }
+
+        eng.Shutdown();
+        return true;
+    };
+
+    // --- (a) `check_ref_fp = 1` + EXACT `.fp.bin` match -> exit 0, `EXACT`, `4/4`, no `desync_last.txt` ---
+    {
+        MockExitState16 ex{};
+        EXPECT(runTwoTrialAutoVerify(/*checkRefFp=*/true, /*mutateF2=*/false, ex),
+               "Test 23(a): runTwoTrialAutoVerify failed");
+        std::string rep, consumed;
+        EXPECT(readFileStr("build\\test_tas_engine_tmp\\tas\\verify10_report.txt", rep),
+               "Test 23(a): verify10_report.txt missing");
+        EXPECT(ex.count == 1U && ex.code == 0U &&
+               rep.find("trials_passed = 2 / 2") != std::string::npos &&
+               rep.find("ref_fp_status = EXACT") != std::string::npos &&
+               rep.find("ref_fp_matched = 4/4") != std::string::npos &&
+               rep.find("require_ref_fp = 1") != std::string::npos &&
+               ::GetFileAttributesA("build\\test_tas_engine_tmp\\tas\\desync_last.txt") == INVALID_FILE_ATTRIBUTES,
+               "Test 23(a): EXACT RefFp check failed (exit=%u cnt=%u):\n%s", ex.code, ex.count, rep.c_str());
+        EXPECT(readFileStr("build\\test_tas_engine_tmp\\tas\\autoverify.ini", consumed) &&
+               consumed.find("enabled = 0") != std::string::npos &&
+               consumed.find("check_ref_fp = 1") != std::string::npos,
+               "Test 23(a): Consumed autoverify.ini missing check_ref_fp=1!");
+    }
+
+    // --- (b) `check_ref_fp = 1` + Trial-1 1-ULP `.fp.bin` DIFF (while Trial 1 == Trial 2 `2/2`!) -> exit 1 + desync_last.txt! ---
+    {
+        MockExitState16 ex{};
+        EXPECT(runTwoTrialAutoVerify(/*checkRefFp=*/true, /*mutateF2=*/true, ex),
+               "Test 23(b): runTwoTrialAutoVerify failed");
+        std::string rep, desync;
+        EXPECT(readFileStr("build\\test_tas_engine_tmp\\tas\\verify10_report.txt", rep),
+               "Test 23(b): verify10_report.txt missing");
+        EXPECT(readFileStr("build\\test_tas_engine_tmp\\tas\\desync_last.txt", desync),
+               "Test 23(b): desync_last.txt was NOT emitted on Trial-1 RefFp DIFF!");
+        EXPECT(ex.count == 1U && ex.code == 1U &&
+               rep.find("trials_passed = 2 / 2") != std::string::npos &&
+               rep.find("ref_fp_status = DIFF") != std::string::npos &&
+               rep.find("ref_fp_matched = 3/4") != std::string::npos &&
+               rep.find("ref_fp_detail = F2 [HASH_ONLY_SUBTLE]") != std::string::npos &&
+               rep.find("require_ref_fp = 1") != std::string::npos,
+               "Test 23(b): Trial-1 RefFp DIFF gating failed (exit=%u cnt=%u):\n%s", ex.code, ex.count, rep.c_str());
+        EXPECT(desync.find("frame = 2") != std::string::npos &&
+               desync.find("cur_diag[F-1]:") != std::string::npos &&
+               desync.find("cur_diag[F  ]:") != std::string::npos &&
+               desync.find("plQuat_hex[F]: cur=(00000000,BF22A391,00000000,3F45B2A0)") != std::string::npos,
+               "Test 23(b): desync_last.txt missing cur_diag[F-1]/cur_diag[F]/plQuat_hex:\n%s", desync.c_str());
+    }
+
+    // --- (c) `check_ref_fp = 0` + same Trial-1 `.fp.bin` DIFF -> `DIFF` logged, `require_ref_fp = 0`, exit 0 (backward compat)! ---
+    {
+        MockExitState16 ex{};
+        EXPECT(runTwoTrialAutoVerify(/*checkRefFp=*/false, /*mutateF2=*/true, ex),
+               "Test 23(c): runTwoTrialAutoVerify failed");
+        std::string rep;
+        EXPECT(readFileStr("build\\test_tas_engine_tmp\\tas\\verify10_report.txt", rep),
+               "Test 23(c): verify10_report.txt missing");
+        EXPECT(ex.count == 1U && ex.code == 0U &&
+               rep.find("trials_passed = 2 / 2") != std::string::npos &&
+               rep.find("ref_fp_status = DIFF") != std::string::npos &&
+               rep.find("require_ref_fp = 0") != std::string::npos,
+               "Test 23(c): check_ref_fp=0 backward compat failed (exit=%u):\n%s", ex.code, rep.c_str());
+    }
+
+    // --- (d) Missing `.fp.bin` + `check_ref_fp = 1` -> `ref_fp_status = NONE`, `not_loaded`, exit 1! ---
+    ::DeleteFileA("build\\test_tas_engine_tmp\\tas\\reffp23.fp.bin");
+    {
+        MockExitState16 ex{};
+        EXPECT(runTwoTrialAutoVerify(/*checkRefFp=*/true, /*mutateF2=*/false, ex),
+               "Test 23(d): runTwoTrialAutoVerify failed");
+        std::string rep;
+        EXPECT(readFileStr("build\\test_tas_engine_tmp\\tas\\verify10_report.txt", rep),
+               "Test 23(d): verify10_report.txt missing");
+        EXPECT(ex.count == 1U && ex.code == 1U &&
+               rep.find("trials_passed = 2 / 2") != std::string::npos &&
+               rep.find("ref_fp_status = NONE") != std::string::npos &&
+               rep.find("ref_fp_matched = 0/4") != std::string::npos &&
+               rep.find("ref_fp_detail = not_loaded") != std::string::npos &&
+               rep.find("require_ref_fp = 1") != std::string::npos,
+               "Test 23(d): Missing .fp.bin gating failed (exit=%u):\n%s", ex.code, rep.c_str());
+    }
+
+    // --- (e) Size-mismatch `.fp.bin` (2F vs 4F tape) -> `ref_fp_status = NONE`, `size_mismatch(fp=2, tape=4)` ---
+    {
+        std::string err;
+        EXPECT(tas::SaveFingerprintsBin("build\\test_tas_engine_tmp\\tas\\reffp23.fp.bin",
+                                        refFps.data(), 2U, &err),
+               "Test 23(e): SaveFingerprintsBin(2) failed: %s", err.c_str());
+        MockExitState16 ex{};
+        EXPECT(runTwoTrialAutoVerify(/*checkRefFp=*/true, /*mutateF2=*/false, ex),
+               "Test 23(e): runTwoTrialAutoVerify failed");
+        std::string rep;
+        EXPECT(readFileStr("build\\test_tas_engine_tmp\\tas\\verify10_report.txt", rep),
+               "Test 23(e): verify10_report.txt missing");
+        EXPECT(ex.count == 1U && ex.code == 1U &&
+               rep.find("ref_fp_status = NONE") != std::string::npos &&
+               rep.find("ref_fp_detail = size_mismatch(fp=2, tape=4)") != std::string::npos,
+               "Test 23(e): Size-mismatch .fp.bin status mismatch (exit=%u):\n%s", ex.code, rep.c_str());
+    }
+
+    ::DeleteFileA("build\\test_tas_engine_tmp\\tas\\reffp23.mtas");
+    ::DeleteFileA("build\\test_tas_engine_tmp\\tas\\reffp23.fp.bin");
+    ::DeleteFileA("build\\test_tas_engine_tmp\\tas\\autoverify.ini");
+    ::DeleteFileA("build\\test_tas_engine_tmp\\tas\\verify10_report.txt");
+    ::DeleteFileA("build\\test_tas_engine_tmp\\tas\\desync_last.txt");
+    ::RemoveDirectoryA("build\\test_tas_engine_tmp\\tas");
+    ::RemoveDirectoryA("build\\test_tas_engine_tmp");
+    ::VirtualFree(fakeExe, 0U, MEM_RELEASE);
+
+    std::printf("[PASS] #219 Trial-1 RefFp check (EXACT/DIFF/NONE/size_mismatch), check_ref_fp=0|1 exit gating & desync_last emission verified!\n");
+    return true;
+}
+
+// ---- Test 24: #228/#229 Frame-0 Camera Lerp/Proximity/World-Offset Reset (PLAY + RECORD Symmetry),
+//               Easing Fn-Ptr / Vtable Sentinel Preservation, hmCtrl Self-Pointer Guard, and
+//               New Compact `diag` Fields (`stEye`, `eyeT`, `prox`, `spr`, `off560`) ----
+bool Test_Frame0CameraLerpProxResetAndDiagFields() {
+    static_assert(tas::addr::kOffCamStartSmooth == 0x0440U &&
+                  tas::addr::kOffCamStartSmoothPad == 0x044CU &&
+                  tas::addr::kOffCamSmoothLerpVft == 0x0450U &&
+                  tas::addr::kOffCamSmoothLerpFn == 0x0458U &&
+                  tas::addr::kOffCamSmoothLerpCur == 0x0460U &&
+                  tas::addr::kOffCamSmoothLerpStart == 0x0464U &&
+                  tas::addr::kOffCamSmoothLerpTarget == 0x0468U &&
+                  tas::addr::kOffCamSmoothLerpElapsed == 0x046CU &&
+                  tas::addr::kOffCamSmoothLerpDur == 0x0470U &&
+                  tas::addr::kOffCamSmoothLerpDoneEdge == 0x0474U &&
+                  tas::addr::kOffCamStartEye == 0x0480U &&
+                  tas::addr::kOffCamStartEyePad == 0x048CU &&
+                  tas::addr::kOffCamEyeLerpVft == 0x0490U &&
+                  tas::addr::kOffCamEyeLerpFn == 0x0498U &&
+                  tas::addr::kOffCamEyeLerpCur == 0x04A0U &&
+                  tas::addr::kOffCamEyeLerpStart == 0x04A4U &&
+                  tas::addr::kOffCamEyeLerpTarget == 0x04A8U &&
+                  tas::addr::kOffCamEyeLerpElapsed == 0x04ACU &&
+                  tas::addr::kOffCamEyeLerpDur == 0x04B0U &&
+                  tas::addr::kOffCamEyeLerpDoneEdge == 0x04B4U &&
+                  tas::addr::kOffCamWorldOffA == 0x0540U &&
+                  tas::addr::kOffCamWorldOffAPad == 0x054CU &&
+                  tas::addr::kOffCamWorldOffB == 0x0560U &&
+                  tas::addr::kOffCamWorldOffBPad == 0x056CU &&
+                  tas::addr::kOffCamProxViewVft == 0x07A0U &&
+                  tas::addr::kOffCamProxOff == 0x07B0U &&
+                  tas::addr::kOffCamProxOffPad == 0x07BCU &&
+                  tas::addr::kOffCamProxOffDist == 0x07C0U &&
+                  tas::addr::kOffCamResetLerpCountdown == 0x17B0U &&
+                  tas::addr::kOffHmCtrlProxViewVft == 0x2620U &&
+                  tas::addr::kOffHmCtrlProxOffX == 0x2630U &&
+                  tas::addr::kOffHmCtrlProxOffY == 0x2634U &&
+                  tas::addr::kOffHmCtrlProxOffZ == 0x2638U &&
+                  tas::addr::kOffHmCtrlProxOffPad == 0x263CU &&
+                  tas::addr::kOffHmCtrlProxOffDist == 0x2640U &&
+                  tas::addr::kOffHmCtrlProxState == 0x2650U,
+                  "Test 24: #228/#229 camera/hmCtrl offset constant mismatch!");
+
+    constexpr std::size_t kFakeImageSize = 0x05200000U;
+    auto* fakeExe = static_cast<std::uint8_t*>(
+        ::VirtualAlloc(nullptr, kFakeImageSize, MEM_RESERVE, PAGE_NOACCESS));
+    EXPECT(fakeExe != nullptr, "Test 24: VirtualAlloc reserve failed");
+
+    const auto exeBase = reinterpret_cast<std::uintptr_t>(fakeExe);
+    const auto exeEnd  = exeBase + kFakeImageSize;
+
+    struct SynthStub {
+        std::size_t  epilogueLen;
+        std::uint8_t epilogue[8];
+    };
+    const SynthStub kStubs[tas::addr::kHookCount] = {
+        { 1U, { 0xC3 } },
+        { 6U, { 0x41, 0x5F, 0x41, 0x5E, 0x5D, 0xC3 } },
+        { 1U, { 0xC3 } },
+        { 1U, { 0xC3 } },
+        { 4U, { 0x41, 0x5F, 0x5D, 0xC3 } },
+        { 3U, { 0x5F, 0x5D, 0xC3 } },
+        { 8U, { 0x48, 0x83, 0xC4, 0x28, 0x41, 0x5F, 0x5B, 0xC3 } },
+        { 3U, { 0x5B, 0x5D, 0xC3 } }
+    };
+    for (std::size_t i = 0U; i < tas::addr::kHookCount; ++i) {
+        const tas::HookSpec& sp = tas::addr::kHookSpecs[i];
+        const std::uintptr_t site = exeBase + sp.rva;
+        const std::uintptr_t page = site & ~0xFFFULL;
+        EXPECT(::VirtualAlloc(reinterpret_cast<void*>(page), 4096U, MEM_COMMIT, PAGE_EXECUTE_READWRITE) != nullptr,
+               "Test 24: commit hook page %zu failed", i);
+        std::memcpy(reinterpret_cast<void*>(site), sp.prologue, sp.patchLen);
+        if (i == 0U) {
+            auto* tail = reinterpret_cast<std::uint8_t*>(site + sp.patchLen);
+            tail[0] = 0xFFU; tail[1] = 0x25U;
+            std::memset(tail + 2U, 0, 4U);
+            const std::uint64_t bodyAddr = reinterpret_cast<std::uintptr_t>(&FakeMainUpdateTimingBody15);
+            std::memcpy(tail + 6U, &bodyAddr, 8U);
+        } else {
+            std::memcpy(reinterpret_cast<void*>(site + sp.patchLen), kStubs[i].epilogue, kStubs[i].epilogueLen);
+        }
+        ::FlushInstructionCache(::GetCurrentProcess(), reinterpret_cast<void*>(site), 32U);
+    }
+
+    const std::uint32_t singletonPages[] = {
+        0x0500C000U, 0x0500E000U, 0x05013000U, 0x05123000U, 0x051C4000U, 0x051C5000U
+    };
+    for (std::uint32_t pg : singletonPages) {
+        EXPECT(::VirtualAlloc(reinterpret_cast<void*>(exeBase + pg), 4096U, MEM_COMMIT, PAGE_READWRITE) != nullptr,
+               "Test 24: commit singleton page 0x%X failed", pg);
+    }
+
+    std::vector<std::uint8_t> fakeMhMain(0xB0000U, 0U);
+    std::vector<std::uint8_t> fakeRender(0x20000U, 0U);
+    std::vector<std::uint8_t> fakeCamSys(0x1000U, 0U);
+    std::vector<std::uint8_t> fakeCamUnit(0x2000U, 0U);
+    std::vector<std::uint8_t> fakeSPlayer(0xB000U, 0U);
+    std::vector<std::uint8_t> fakePlayer(0x14000U, 0U);
+    std::vector<std::uint8_t> fakePadCtrl(0x5000U, 0U);
+    std::vector<std::uint8_t> fakeSQuest(0x2B000U, 0U);
+    std::vector<std::uint8_t> fakeCmdCtrl(0x1000U, 0U);
+    std::vector<std::uint8_t> fakePad(0x2000U, 0U);
+    std::vector<std::uint8_t> fakeKb(0x4000U, 0U);
+    std::vector<std::uint8_t> fakeMouse(0x2000U, 0U);
+    std::vector<std::uint8_t> fakeSMouse(0x200U, 0U);
+
+    const auto mhMainPtr  = reinterpret_cast<std::uintptr_t>(fakeMhMain.data());
+    const auto renderPtr  = reinterpret_cast<std::uintptr_t>(fakeRender.data());
+    const auto camSysPtr  = reinterpret_cast<std::uintptr_t>(fakeCamSys.data());
+    const auto camUnitPtr = reinterpret_cast<std::uintptr_t>(fakeCamUnit.data());
+    const auto sPlayerPtr = reinterpret_cast<std::uintptr_t>(fakeSPlayer.data());
+    const auto plPtr      = reinterpret_cast<std::uintptr_t>(fakePlayer.data());
+    const auto padCtrlPtr = reinterpret_cast<std::uintptr_t>(fakePadCtrl.data());
+    const auto hmCtrlPtr  = padCtrlPtr + tas::addr::kOffHmCtrlSub;
+    const auto sQuestPtr  = reinterpret_cast<std::uintptr_t>(fakeSQuest.data());
+    const auto cmdCtrlPtr = reinterpret_cast<std::uintptr_t>(fakeCmdCtrl.data());
+    const auto padPtr     = reinterpret_cast<std::uintptr_t>(fakePad.data());
+    const auto kbPtr      = reinterpret_cast<std::uintptr_t>(fakeKb.data());
+    const auto mousePtr   = reinterpret_cast<std::uintptr_t>(fakeMouse.data());
+    const auto sMousePtr  = reinterpret_cast<std::uintptr_t>(fakeSMouse.data());
+
+    *reinterpret_cast<std::uintptr_t*>(exeBase + tas::addr::kRvaSMhMainPtr)     = mhMainPtr;
+    *reinterpret_cast<std::uintptr_t*>(exeBase + tas::addr::kRvaSMhRenderPtr)   = renderPtr;
+    *reinterpret_cast<std::uintptr_t*>(exeBase + tas::addr::kRvaSMhPadPtr)      = padPtr;
+    *reinterpret_cast<std::uintptr_t*>(exeBase + tas::addr::kRvaSMhKeyboardPtr) = kbPtr;
+    *reinterpret_cast<std::uintptr_t*>(exeBase + tas::addr::kRvaSMhMousePtr)    = mousePtr;
+    *reinterpret_cast<std::uintptr_t*>(exeBase + tas::addr::kRvaSMousePtr)      = sMousePtr;
+    *reinterpret_cast<std::uintptr_t*>(exeBase + tas::addr::kRvaSPlayerPtr)     = sPlayerPtr;
+    *reinterpret_cast<std::uintptr_t*>(exeBase + tas::addr::kRvaSQuestPtr)      = sQuestPtr;
+
+    *reinterpret_cast<std::uintptr_t*>(mhMainPtr + tas::addr::kOffMhMainCamera)        = camSysPtr;
+    *reinterpret_cast<std::uint8_t*>(mhMainPtr + tas::addr::kOffMainThreadsCreated)    = 1U;
+    *reinterpret_cast<std::uint32_t*>(mhMainPtr + tas::addr::kOffMainThreadNum)        = 6U;
+    *reinterpret_cast<std::uint32_t*>(mhMainPtr + tas::addr::kOffMainRequestThreadNum) = 6U;
+    *reinterpret_cast<float*>(mhMainPtr + tas::addr::kOffMainFpsLimit)                 = 60.0f;
+    *reinterpret_cast<std::uint8_t*>(camSysPtr + 0x0070U)                              = 1U;
+    *reinterpret_cast<std::uintptr_t*>(camSysPtr + tas::addr::kOffVpCameraPtr)         = camUnitPtr;
+
+    *reinterpret_cast<std::uint8_t*>(plPtr + tas::addr::kOffUnitAliveFlags)        = 0x0EU;
+    *reinterpret_cast<std::uint8_t*>(plPtr + tas::addr::kOffPlMainFlags)           = 0x01U;
+    *reinterpret_cast<std::uint8_t*>(plPtr + tas::addr::kOffPlCommandRestrictFlag) = 0U;
+    *reinterpret_cast<std::uintptr_t*>(plPtr + tas::addr::kOffPlPadCtrl)           = padCtrlPtr;
+    *reinterpret_cast<std::uint32_t*>(sPlayerPtr + tas::addr::kOffSPlayerGlobalCnt)  = 1U;
+    *reinterpret_cast<std::uintptr_t*>(sPlayerPtr + tas::addr::kOffSPlayerGlobalArr) = plPtr;
+    *reinterpret_cast<std::uintptr_t*>(cmdCtrlPtr + tas::addr::kOffCmdCtrlOwner)     = plPtr;
+    *reinterpret_cast<std::uint32_t*>(sQuestPtr + 0x0038U) = 2U;
+    *reinterpret_cast<std::uint32_t*>(sQuestPtr + 0x004CU) = 66845U;
+    *reinterpret_cast<std::uint32_t*>(sQuestPtr + 0x0054U) = 2U;
+
+    ::CreateDirectoryA("build\\test_tas_engine_tmp", nullptr);
+    ::CreateDirectoryA("build\\test_tas_engine_tmp\\tas", nullptr);
+
+    g_mockBiq = MockBetterInqState{};
+    g_mockBiq.status.ready           = 1U;
+    g_mockBiq.status.enabled         = 1U;
+    g_mockBiq.status.characterLinked = 1U;
+    g_mockBiq.status.startupReady    = 1U;
+    g_mockBiq.status.loading         = 0U;
+    g_mockBiq.status.restartStage    = 0;
+    g_mockBiq.setStage1OnReq         = true;
+    g_mockBiq.cmdState               = BETTERINQ_CMD_COMPLETED;
+    g_mockBiq.cmdResult              = BETTERINQ_OK;
+
+    BetterINQ_ApiV1 mockBiqApi{};
+    mockBiqApi.structSize       = sizeof(BetterINQ_ApiV1);
+    mockBiqApi.version          = BETTERINQ_API_VERSION_1;
+    mockBiqApi.Release          = &MockBiq_Release;
+    mockBiqApi.GetStatus        = &MockBiq_GetStatus;
+    mockBiqApi.RequestRestart   = &MockBiq_RequestRestart;
+    mockBiqApi.GetCommandStatus = &MockBiq_GetCommandStatus;
+
+    MhwRngHostApi fakeHost{};
+    fakeHost.apiVersion       = kMhwRngApiVersion;
+    fakeHost.structSize       = sizeof(MhwRngHostApi);
+    fakeHost.exeBase          = exeBase;
+    fakeHost.exeEnd           = exeEnd;
+    fakeHost.GetSubPluginDir  = &Fake_GetSubPluginDir;
+    fakeHost.Log              = &Fake_Log;
+    fakeHost.ChatPrint        = &Fake_ChatPrint;
+    fakeHost.ChatPrintf       = &Fake_ChatPrintf;
+    fakeHost.ChatPrintAsync   = &Fake_ChatPrintAsync;
+    fakeHost.ChatPrintfAsync  = &Fake_ChatPrintfAsync;
+    fakeHost.SetEngineMode    = &Fake_SetEngineMode;
+    fakeHost.GetEngineMode    = &Fake_GetEngineMode;
+    fakeHost.ResetEpoch       = &Fake_ResetEpoch;
+    fakeHost.GetMasterSeed    = &Fake_GetMasterSeed;
+    fakeHost.ExecuteCommand   = &Fake_ExecuteCommand;
+
+    auto& eng = tas::TasEngine::Instance();
+    EXPECT(eng.Init(&fakeHost, 1U), "Test 24: Init failed");
+    eng.AttachCustomBetterInqForTest(mockBiqApi, 240ULL);
+
+    using TickFn = void(__fastcall*)(std::uintptr_t);
+    const auto callMainTick  = reinterpret_cast<TickFn>(exeBase + tas::addr::kRvaMainUpdateTiming);
+    const auto callCmdUpdate = reinterpret_cast<TickFn>(exeBase + tas::addr::kRvaPlCmdCtrlUpdate);
+
+    // Distinct 64-bit sentinels for ALL vtables & easing fn ptrs that MUST NEVER be touched!
+    const std::uintptr_t kSentSmoothVft = 0x0000000142F10440ULL;
+    const std::uintptr_t kSentSmoothFn  = 0x0000000142174B10ULL;
+    const std::uintptr_t kSentEyeVft    = 0x0000000142F10440ULL;
+    const std::uintptr_t kSentEyeFn     = 0x0000000142174BC0ULL;
+    const std::uintptr_t kSentProxVft   = 0x0000000142F13A28ULL;
+    const std::uintptr_t kSentHmProxVft = 0x0000000142F13A28ULL;
+
+    auto polluteAll = [&](float bias, bool validHmSelfPtrs) {
+        *reinterpret_cast<std::uintptr_t*>(camUnitPtr + tas::addr::kOffCamSmoothLerpVft) = kSentSmoothVft;
+        *reinterpret_cast<std::uintptr_t*>(camUnitPtr + tas::addr::kOffCamSmoothLerpFn)  = kSentSmoothFn;
+        *reinterpret_cast<std::uintptr_t*>(camUnitPtr + tas::addr::kOffCamEyeLerpVft)    = kSentEyeVft;
+        *reinterpret_cast<std::uintptr_t*>(camUnitPtr + tas::addr::kOffCamEyeLerpFn)     = kSentEyeFn;
+        *reinterpret_cast<std::uintptr_t*>(camUnitPtr + tas::addr::kOffCamProxViewVft)   = kSentProxVft;
+        *reinterpret_cast<std::uintptr_t*>(hmCtrlPtr  + tas::addr::kOffHmCtrlProxViewVft) = kSentHmProxVft;
+
+        if (validHmSelfPtrs) {
+            *reinterpret_cast<std::uintptr_t*>(hmCtrlPtr + tas::addr::kOffHmCtrlAvgLPtr) =
+                hmCtrlPtr + tas::addr::kOffHmCtrlWallRingL;
+            *reinterpret_cast<std::uintptr_t*>(hmCtrlPtr + tas::addr::kOffHmCtrlAvgRPtr) =
+                hmCtrlPtr + tas::addr::kOffHmCtrlWallRingR;
+        } else {
+            *reinterpret_cast<std::uintptr_t*>(hmCtrlPtr + tas::addr::kOffHmCtrlAvgLPtr) = 0xBAD00001ULL;
+            *reinterpret_cast<std::uintptr_t*>(hmCtrlPtr + tas::addr::kOffHmCtrlAvgRPtr) = 0xBAD00002ULL;
+        }
+
+        // Pollute startSmooth + smooth cEaseValue
+        auto* pSm = reinterpret_cast<float*>(camUnitPtr + tas::addr::kOffCamStartSmooth);
+        pSm[0] = -10384.0f + bias; pSm[1] = 6712.5f + bias; pSm[2] = 20896.25f + bias;
+        *reinterpret_cast<std::uint32_t*>(camUnitPtr + tas::addr::kOffCamStartSmoothPad) = 0xDEADBEEFU;
+        *reinterpret_cast<float*>(camUnitPtr + tas::addr::kOffCamSmoothLerpCur)          = 0.25f;
+        *reinterpret_cast<float*>(camUnitPtr + tas::addr::kOffCamSmoothLerpStart)        = 0.75f;
+        *reinterpret_cast<float*>(camUnitPtr + tas::addr::kOffCamSmoothLerpTarget)       = 0.50f;
+        *reinterpret_cast<float*>(camUnitPtr + tas::addr::kOffCamSmoothLerpElapsed)      = 0.125f;
+        *reinterpret_cast<float*>(camUnitPtr + tas::addr::kOffCamSmoothLerpDur)          = 0.50f;
+        *reinterpret_cast<std::uint8_t*>(camUnitPtr + tas::addr::kOffCamSmoothLerpDoneEdge) = 1U;
+
+        // Pollute startEye + eye cEaseValue
+        auto* pEy = reinterpret_cast<float*>(camUnitPtr + tas::addr::kOffCamStartEye);
+        pEy[0] = -439.97f + bias; pEy[1] = 123.5f + bias; pEy[2] = 567.75f + bias;
+        *reinterpret_cast<std::uint32_t*>(camUnitPtr + tas::addr::kOffCamStartEyePad) = 0xCAFEBABEU;
+        *reinterpret_cast<float*>(camUnitPtr + tas::addr::kOffCamEyeLerpCur)          = 0.35f;
+        *reinterpret_cast<float*>(camUnitPtr + tas::addr::kOffCamEyeLerpStart)        = 0.85f;
+        *reinterpret_cast<float*>(camUnitPtr + tas::addr::kOffCamEyeLerpTarget)       = 0.65f;
+        *reinterpret_cast<float*>(camUnitPtr + tas::addr::kOffCamEyeLerpElapsed)      = 0.25f;
+        *reinterpret_cast<float*>(camUnitPtr + tas::addr::kOffCamEyeLerpDur)          = 0.75f;
+        *reinterpret_cast<std::uint8_t*>(camUnitPtr + tas::addr::kOffCamEyeLerpDoneEdge) = 1U;
+
+        // Pollute countdown (+0x17B0), world offsets (+0x540, +0x560), cam prox (+0x7B0..+0x7C0)
+        *reinterpret_cast<std::int32_t*>(camUnitPtr + tas::addr::kOffCamResetLerpCountdown) = 2;
+        auto* pWA = reinterpret_cast<float*>(camUnitPtr + tas::addr::kOffCamWorldOffA);
+        pWA[0] = 1.5f + bias; pWA[1] = -2.5f; pWA[2] = 3.5f;
+        *reinterpret_cast<std::uint32_t*>(camUnitPtr + tas::addr::kOffCamWorldOffAPad) = 77U;
+        auto* pWB = reinterpret_cast<float*>(camUnitPtr + tas::addr::kOffCamWorldOffB);
+        pWB[0] = -4.5f + bias; pWB[1] = 5.5f; pWB[2] = -6.5f;
+        *reinterpret_cast<std::uint32_t*>(camUnitPtr + tas::addr::kOffCamWorldOffBPad) = 88U;
+        auto* pPx = reinterpret_cast<float*>(camUnitPtr + tas::addr::kOffCamProxOff);
+        pPx[0] = 11.25f + bias; pPx[1] = -22.5f; pPx[2] = 33.75f;
+        *reinterpret_cast<std::uint32_t*>(camUnitPtr + tas::addr::kOffCamProxOffPad) = 99U;
+        *reinterpret_cast<float*>(camUnitPtr + tas::addr::kOffCamProxOffDist)        = 44.5f;
+
+        // Pollute hmCtrl proximity cache (+0x2630..+0x2640) & state (+0x2650)
+        *reinterpret_cast<float*>(hmCtrlPtr + tas::addr::kOffHmCtrlProxOffX)           = 15.0f + bias;
+        *reinterpret_cast<float*>(hmCtrlPtr + tas::addr::kOffHmCtrlProxOffY)           = 190.0f;
+        *reinterpret_cast<float*>(hmCtrlPtr + tas::addr::kOffHmCtrlProxOffZ)           = -500.0f;
+        *reinterpret_cast<std::uint32_t*>(hmCtrlPtr + tas::addr::kOffHmCtrlProxOffPad) = 123U;
+        *reinterpret_cast<float*>(hmCtrlPtr + tas::addr::kOffHmCtrlProxOffDist)        = 50.0f;
+        *reinterpret_cast<std::uint32_t*>(hmCtrlPtr + tas::addr::kOffHmCtrlProxState)  = 2U;
+    };
+
+    auto verifyCamCleanAndSentinelsIntact = [&]() -> bool {
+        const auto* pSm = reinterpret_cast<const float*>(camUnitPtr + tas::addr::kOffCamStartSmooth);
+        const auto* pEy = reinterpret_cast<const float*>(camUnitPtr + tas::addr::kOffCamStartEye);
+        const auto* pWA = reinterpret_cast<const float*>(camUnitPtr + tas::addr::kOffCamWorldOffA);
+        const auto* pWB = reinterpret_cast<const float*>(camUnitPtr + tas::addr::kOffCamWorldOffB);
+        const auto* pPx = reinterpret_cast<const float*>(camUnitPtr + tas::addr::kOffCamProxOff);
+        return pSm[0] == 0.0f && pSm[1] == 0.0f && pSm[2] == 0.0f &&
+               *reinterpret_cast<const std::uint32_t*>(camUnitPtr + tas::addr::kOffCamStartSmoothPad) == 0U &&
+               *reinterpret_cast<const float*>(camUnitPtr + tas::addr::kOffCamSmoothLerpCur) == 1.0f &&
+               *reinterpret_cast<const float*>(camUnitPtr + tas::addr::kOffCamSmoothLerpStart) == 0.0f &&
+               *reinterpret_cast<const float*>(camUnitPtr + tas::addr::kOffCamSmoothLerpTarget) == 1.0f &&
+               *reinterpret_cast<const float*>(camUnitPtr + tas::addr::kOffCamSmoothLerpElapsed) == 0.0f &&
+               *reinterpret_cast<const float*>(camUnitPtr + tas::addr::kOffCamSmoothLerpDur) == 0.0f &&
+               *reinterpret_cast<const std::uint8_t*>(camUnitPtr + tas::addr::kOffCamSmoothLerpDoneEdge) == 0U &&
+               pEy[0] == 0.0f && pEy[1] == 0.0f && pEy[2] == 0.0f &&
+               *reinterpret_cast<const std::uint32_t*>(camUnitPtr + tas::addr::kOffCamStartEyePad) == 0U &&
+               *reinterpret_cast<const float*>(camUnitPtr + tas::addr::kOffCamEyeLerpCur) == 1.0f &&
+               *reinterpret_cast<const float*>(camUnitPtr + tas::addr::kOffCamEyeLerpStart) == 0.0f &&
+               *reinterpret_cast<const float*>(camUnitPtr + tas::addr::kOffCamEyeLerpTarget) == 1.0f &&
+               *reinterpret_cast<const float*>(camUnitPtr + tas::addr::kOffCamEyeLerpElapsed) == 0.0f &&
+               *reinterpret_cast<const float*>(camUnitPtr + tas::addr::kOffCamEyeLerpDur) == 0.0f &&
+               *reinterpret_cast<const std::uint8_t*>(camUnitPtr + tas::addr::kOffCamEyeLerpDoneEdge) == 0U &&
+               *reinterpret_cast<const std::int32_t*>(camUnitPtr + tas::addr::kOffCamResetLerpCountdown) == 0 &&
+               pWA[0] == 0.0f && pWA[1] == 0.0f && pWA[2] == 0.0f &&
+               *reinterpret_cast<const std::uint32_t*>(camUnitPtr + tas::addr::kOffCamWorldOffAPad) == 0U &&
+               pWB[0] == 0.0f && pWB[1] == 0.0f && pWB[2] == 0.0f &&
+               *reinterpret_cast<const std::uint32_t*>(camUnitPtr + tas::addr::kOffCamWorldOffBPad) == 0U &&
+               pPx[0] == 0.0f && pPx[1] == 0.0f && pPx[2] == 0.0f &&
+               *reinterpret_cast<const std::uint32_t*>(camUnitPtr + tas::addr::kOffCamProxOffPad) == 0U &&
+               *reinterpret_cast<const float*>(camUnitPtr + tas::addr::kOffCamProxOffDist) == 0.0f &&
+               // Sentinels MUST remain bit-for-bit untouched!
+               *reinterpret_cast<const std::uintptr_t*>(camUnitPtr + tas::addr::kOffCamSmoothLerpVft) == kSentSmoothVft &&
+               *reinterpret_cast<const std::uintptr_t*>(camUnitPtr + tas::addr::kOffCamSmoothLerpFn) == kSentSmoothFn &&
+               *reinterpret_cast<const std::uintptr_t*>(camUnitPtr + tas::addr::kOffCamEyeLerpVft) == kSentEyeVft &&
+               *reinterpret_cast<const std::uintptr_t*>(camUnitPtr + tas::addr::kOffCamEyeLerpFn) == kSentEyeFn &&
+               *reinterpret_cast<const std::uintptr_t*>(camUnitPtr + tas::addr::kOffCamProxViewVft) == kSentProxVft &&
+               *reinterpret_cast<const std::uintptr_t*>(hmCtrlPtr  + tas::addr::kOffHmCtrlProxViewVft) == kSentHmProxVft;
+    };
+
+    auto verifyHmProxClean = [&]() -> bool {
+        return *reinterpret_cast<const float*>(hmCtrlPtr + tas::addr::kOffHmCtrlProxOffX) == 0.0f &&
+               *reinterpret_cast<const float*>(hmCtrlPtr + tas::addr::kOffHmCtrlProxOffY) == 0.0f &&
+               *reinterpret_cast<const float*>(hmCtrlPtr + tas::addr::kOffHmCtrlProxOffZ) == 0.0f &&
+               *reinterpret_cast<const std::uint32_t*>(hmCtrlPtr + tas::addr::kOffHmCtrlProxOffPad) == 0U &&
+               *reinterpret_cast<const float*>(hmCtrlPtr + tas::addr::kOffHmCtrlProxOffDist) == 0.0f &&
+               *reinterpret_cast<const std::uint32_t*>(hmCtrlPtr + tas::addr::kOffHmCtrlProxState) == 0U;
+    };
+
+    auto stepRestartToF0 = [&]() {
+        callMainTick(mhMainPtr); // IssueRequest -> WaitingLeave
+        g_mockBiq.status.loading = 1U;
+        *reinterpret_cast<std::uint32_t*>(sQuestPtr + 0x0038U) = 0U;
+        callMainTick(mhMainPtr); // WaitingLeave -> WaitingControl
+        g_mockBiq.status.loading      = 0U;
+        g_mockBiq.status.restartStage = 0;
+        *reinterpret_cast<std::uint32_t*>(sQuestPtr + 0x0038U) = 2U;
+        *reinterpret_cast<std::uint32_t*>(sQuestPtr + 0x004CU) = 66845U;
+        callCmdUpdate(cmdCtrlPtr);
+        callMainTick(mhMainPtr); // ExecuteFrame0SyncBarrier -> FlushCmdCtrlAndCameraSEH!
+    };
+
+    // --- (a) RECORD Frame-0 symmetry (`StartRecord(..., viaRestart=true)`) ---
+    polluteAll(1.0f, /*validHmSelfPtrs=*/true);
+    EXPECT(eng.StartRecord("cam24", /*viaRestart=*/true), "Test 24(a): StartRecord -r failed");
+    stepRestartToF0();
+    EXPECT(eng.GetStatusSnapshot().mode == tas::EngineMode::Recording &&
+           verifyCamCleanAndSentinelsIntact() &&
+           verifyHmProxClean(),
+           "Test 24(a): RECORD Frame-0 did not cleanly reset camera lerp/prox/offsets or clobbered sentinels!");
+    callMainTick(mhMainPtr); // Commit 1 frame so cam24 is playable
+
+    // --- (b) PLAY Frame-0 symmetry (`StartPlay(..., viaRestart=true)`) ---
+    polluteAll(2.0f, /*validHmSelfPtrs=*/true);
+    EXPECT(eng.StartPlay("cam24", /*viaRestart=*/true), "Test 24(b): StartPlay -r failed");
+    stepRestartToF0();
+    EXPECT(eng.GetStatusSnapshot().mode == tas::EngineMode::Playing &&
+           verifyCamCleanAndSentinelsIntact() &&
+           verifyHmProxClean(),
+           "Test 24(b): PLAY Frame-0 did not cleanly reset camera lerp/prox/offsets or clobbered sentinels!");
+
+    // --- (c) Negative hmCtrl self-pointer guard: camUnit resets cleanly while hmCtrl stays untouched! ---
+    polluteAll(3.0f, /*validHmSelfPtrs=*/false);
+    EXPECT(eng.RequestRestart(66845U), "Test 24(c): RequestRestart failed");
+    stepRestartToF0();
+    EXPECT(eng.GetStatusSnapshot().mode == tas::EngineMode::Paused &&
+           verifyCamCleanAndSentinelsIntact() &&
+           *reinterpret_cast<const float*>(hmCtrlPtr + tas::addr::kOffHmCtrlProxOffX) == 18.0f &&
+           *reinterpret_cast<const std::uint32_t*>(hmCtrlPtr + tas::addr::kOffHmCtrlProxState) == 2U,
+           "Test 24(c): Self-pointer guard failed — mutated hmCtrl when +0x2DB0/+0x2DD8 were invalid!");
+
+    // --- (d) ReadCameraDiagSEH capture + FormatEmoteCamDiagDiff (`stEye`, `eyeT`, `prox`, `spr`, `off560`) + hash invariance ---
+    const float stEyeRef[3]  = { -439.97f, 12.25f, 88.5f };
+    const float proxRef[3]   = { 1.25f, -2.5f, 3.75f };
+    const float sprRef[3]    = { 0.5f, -0.25f, 0.125f };
+    const float off560Ref[3] = { 10.0f, 20.0f, 30.0f };
+    std::memcpy(fakeCamUnit.data() + tas::addr::kOffCamStartEye,  stEyeRef,  12U);
+    *reinterpret_cast<float*>(camUnitPtr + tas::addr::kOffCamEyeLerpCur) = 1.0f;
+    std::memcpy(fakeCamUnit.data() + tas::addr::kOffCamProxOff,   proxRef,   12U);
+    std::memcpy(fakeCamUnit.data() + tas::addr::kOffCamSpringCur, sprRef,    12U);
+    std::memcpy(fakeCamUnit.data() + tas::addr::kOffCamWorldOffB, off560Ref, 12U);
+
+    tas::TasTelemetrySnapshot snapRef{};
+    EXPECT(tas::CollectTelemetrySEH(exeBase, exeEnd, 4708U, 0U, 0U, snapRef),
+           "Test 24(d): CollectTelemetrySEH failed");
+    EXPECT(snapRef.diag.camStartEye[0] == stEyeRef[0] &&
+           snapRef.diag.camStartEye[2] == stEyeRef[2] &&
+           snapRef.diag.camEyeLerpT == 1.0f &&
+           snapRef.diag.camProxOff[1] == proxRef[1] &&
+           snapRef.diag.camSpringPos[2] == sprRef[2] &&
+           snapRef.diag.camWorldOff[0] == off560Ref[0],
+           "Test 24(d): ReadCameraDiagSEH did not capture all 5 new diag fields!");
+
+    // Confirm new diag fields NEVER affect stateHash32
+    tas::TasDesyncFingerprint fpRef{}, fpMut{};
+    tas::BuildFingerprintFromSnapshot(snapRef, fpRef);
+    tas::TasTelemetrySnapshot snapMut = snapRef;
+    std::uint32_t stEyeXBits = 0U;
+    std::memcpy(&stEyeXBits, &snapMut.diag.camStartEye[0], 4U);
+    stEyeXBits += 1U; // +1 ULP on stEye.x
+    std::memcpy(&snapMut.diag.camStartEye[0], &stEyeXBits, 4U);
+    snapMut.diag.camEyeLerpT      = 0.5f;
+    snapMut.diag.camProxOff[0]   += 0.5f;
+    snapMut.diag.camSpringPos[1] -= 0.5f;
+    snapMut.diag.camWorldOff[2]  += 1.0f;
+    tas::BuildFingerprintFromSnapshot(snapMut, fpMut);
+    EXPECT(fpRef.stateHash32 == fpMut.stateHash32,
+           "Test 24(d): New diag fields MUST NOT affect stateHash32!");
+
+    char dBuf[2048]{};
+    const std::uint32_t cnt0 = tas::FormatEmoteCamDiagDiff(snapRef.diag, snapRef.diag, dBuf, sizeof(dBuf));
+    EXPECT(cnt0 == 0U &&
+           std::strstr(dBuf, "DIFFS=[NONE]") != nullptr &&
+           std::strstr(dBuf, " stEye=(") != nullptr &&
+           std::strstr(dBuf, " eyeT=0x3F800000(1.0000)") != nullptr &&
+           std::strstr(dBuf, " prox=(") != nullptr &&
+           std::strstr(dBuf, " spr=(") != nullptr &&
+           std::strstr(dBuf, " off560=(") != nullptr,
+           "Test 24(d): Identical diag formatting mismatch (cnt=%u buf='%s')", cnt0, dBuf);
+
+    const std::uint32_t cnt5 = tas::FormatEmoteCamDiagDiff(snapRef.diag, snapMut.diag, dBuf, sizeof(dBuf));
+    EXPECT(cnt5 == 5U &&
+           std::strstr(dBuf, "DIFFS=[stEye,eyeT,prox,spr,off560]") != nullptr &&
+           std::strstr(dBuf, " *stEye=(") != nullptr &&
+           std::strstr(dBuf, " *eyeT=0x3F800000(1.0000)->0x3F000000(0.5000)") != nullptr &&
+           std::strstr(dBuf, " *prox=(") != nullptr &&
+           std::strstr(dBuf, " *spr=(") != nullptr &&
+           std::strstr(dBuf, " *off560=(") != nullptr,
+           "Test 24(d): Diff diag formatting mismatch (cnt=%u buf='%s')", cnt5, dBuf);
+
+    eng.Shutdown();
+    ::DeleteFileA("build\\test_tas_engine_tmp\\tas\\cam24.mtas");
+    ::DeleteFileA("build\\test_tas_engine_tmp\\tas\\cam24.fp.bin");
+    ::RemoveDirectoryA("build\\test_tas_engine_tmp\\tas");
+    ::RemoveDirectoryA("build\\test_tas_engine_tmp");
+    ::VirtualFree(fakeExe, 0U, MEM_RELEASE);
+
+    std::printf("[PASS] #228/#229 F0 camera lerp/prox/world-offset reset (RECORD+PLAY symmetry, fn-ptr/vft sentinels, hmCtrl guard) & stEye/eyeT/prox/spr/off560 diag verified!\n");
+    return true;
+}
+
+// ---- Test 25: #236/#237/#241 F7548 GS Sweetspot Determinism Fixes (#1 + #2a + #2b):
+//               (a) Fix #1: TURBO scopes +0x60=0/+0x5C=1e6f strictly inside orig(mhMain), restores
+//                   +0x60=1/+0x5C=60.0f post-orig while keeping sMhRender+0x1F51C=0, and restores
+//                   user's non-60Hz baseline (e.g. fixedFr=0, fpsLimit=144, swap=1) on Stop/Shutdown
+//               (b) Fix #2a: RVA 0x012DF4E9 MIRA Pre-hook returns kMhwRngActionContinue (condId=0)
+//                   when IDLE and during player/weapon/monster/clutch-claw combat consumeContacts
+//                   (preserving RefFp parity at F1688!), while isolating non-combat ambient props
+//                   into condId=0x414D4230 ('AMB0'), and cleanly unregisters on Shutdown
+//               (c) Fix #2b: Hook #7 (cpObjCollision::consumeContacts @ 0x012DEF10) ONLY reorders
+//                   same-(tier, attNode, defNode, targetUnit) multi-capsule hits (GS sweetspot vs
+//                   non-sweetspot) by immutable attGeomIdx, NEVER reorders different-defNode hits
+//                   (F1688 Clutch Claw case), and preserves vftable [0x00..0x07] AND intrusive
+//                   cUnitWeakRef [0x28..0x3F] 100% byte-for-byte untouched in place! ----
+struct MockRngHookCapture25 {
+    std::uint32_t    regCount   = 0U;
+    std::uint32_t    unregCount = 0U;
+    MhwRngHookHandle handle     = 2501U;
+    MhwRngHookHandle unregHandle= 0U;
+    MhwRngHookDesc   desc{};
+};
+MockRngHookCapture25 g_mockRngHook25{};
+MhwRngHookDecision   g_lastConsumeRngDec25{};
+bool                 g_probeRngInConsume25 = false;
+
+MhwRngHookHandle __fastcall MockRng_RegisterSlotHookEx25(MhwRngPluginId /*selfId*/,
+                                                         const MhwRngHookDesc* desc) {
+    if (!desc) return kMhwRngInvalidHandle;
+    ++g_mockRngHook25.regCount;
+    g_mockRngHook25.desc = *desc;
+    return g_mockRngHook25.handle;
+}
+
+void __fastcall MockRng_UnregisterSlotHookHandle25(MhwRngPluginId /*selfId*/, MhwRngHookHandle h) {
+    ++g_mockRngHook25.unregCount;
+    g_mockRngHook25.unregHandle = h;
+}
+
+void __fastcall FakeConsumeContactsBody25(std::uintptr_t /*cpObjCol*/) {
+    if (g_probeRngInConsume25 && g_mockRngHook25.desc.preFn != nullptr) {
+        MhwRngDrawContext ctx{};
+        ctx.callSiteRva = tas::addr::kRvaObjColTieBreakRng;
+        ctx.structSize  = sizeof(ctx);
+        g_lastConsumeRngDec25 = MhwRngHookDecision{ kMhwRngActionUseCondition, 0U, 0U, 0U };
+        g_mockRngHook25.desc.preFn(&ctx, &g_lastConsumeRngDec25, g_mockRngHook25.desc.userData);
+    }
+}
+
+bool Test_F7548SweetspotFixes_TurboScopeRngCondAndContactCanon() {
+    static_assert(tas::addr::kHookCount == 8U &&
+                  tas::addr::kHookObjColConsumeContacts == 7U &&
+                  tas::addr::kRvaObjColConsumeContacts == 0x012DEF10U &&
+                  tas::addr::kRvaObjColTieBreakRng == 0x012DF4E9U &&
+                  tas::addr::kOffObjColOwnerUnit == 0x01A8U &&
+                  tas::addr::kOffObjColContactArray == 0x17F0U &&
+                  tas::addr::kOffObjColContactCount == 0x4FF0U &&
+                  tas::addr::kObjColContactStride == 0x0070U &&
+                  tas::addr::kObjColContactMax == 0x0080U &&
+                  tas::addr::kOffContactRecTargetUnit == 0x0028U &&
+                  tas::addr::kObjColAmbientRngCondId == 0x414D4230U &&
+                  tas::addr::kOffObjColContactArray + tas::addr::kObjColContactMax * tas::addr::kObjColContactStride ==
+                      tas::addr::kOffObjColContactCount,
+                  "Test 25: #236/#237/#241 collision hook/record constant mismatch!");
+
+    constexpr std::size_t kFakeImageSize = 0x05200000U;
+    auto* fakeExe = static_cast<std::uint8_t*>(
+        ::VirtualAlloc(nullptr, kFakeImageSize, MEM_RESERVE, PAGE_NOACCESS));
+    EXPECT(fakeExe != nullptr, "Test 25: VirtualAlloc reserve failed");
+
+    const auto exeBase = reinterpret_cast<std::uintptr_t>(fakeExe);
+    const auto exeEnd  = exeBase + kFakeImageSize;
+
+    struct SynthStub {
+        std::size_t  epilogueLen;
+        std::uint8_t epilogue[8];
+    };
+    const SynthStub kStubs[tas::addr::kHookCount] = {
+        { 1U, { 0xC3 } },
+        { 6U, { 0x41, 0x5F, 0x41, 0x5E, 0x5D, 0xC3 } },
+        { 1U, { 0xC3 } },
+        { 1U, { 0xC3 } },
+        { 4U, { 0x41, 0x5F, 0x5D, 0xC3 } },
+        { 3U, { 0x5F, 0x5D, 0xC3 } },
+        { 8U, { 0x48, 0x83, 0xC4, 0x28, 0x41, 0x5F, 0x5B, 0xC3 } },
+        { 3U, { 0x5B, 0x5D, 0xC3 } }
+    };
+    for (std::size_t i = 0U; i < tas::addr::kHookCount; ++i) {
+        const tas::HookSpec& sp = tas::addr::kHookSpecs[i];
+        const std::uintptr_t site = exeBase + sp.rva;
+        const std::uintptr_t page = site & ~0xFFFULL;
+        EXPECT(::VirtualAlloc(reinterpret_cast<void*>(page), 4096U, MEM_COMMIT, PAGE_EXECUTE_READWRITE) != nullptr,
+               "Test 25: commit hook page %zu failed", i);
+        std::memcpy(reinterpret_cast<void*>(site), sp.prologue, sp.patchLen);
+        if (i == 0U) {
+            auto* tail = reinterpret_cast<std::uint8_t*>(site + sp.patchLen);
+            tail[0] = 0xFFU; tail[1] = 0x25U;
+            std::memset(tail + 2U, 0, 4U);
+            const std::uint64_t bodyAddr = reinterpret_cast<std::uintptr_t>(&FakeMainUpdateTimingBody15);
+            std::memcpy(tail + 6U, &bodyAddr, 8U);
+        } else if (i == tas::addr::kHookObjColConsumeContacts) {
+            // Undo `push rbp; push rbx` (pop rbx; pop rbp) then tail-jmp to FakeConsumeContactsBody25!
+            auto* tail = reinterpret_cast<std::uint8_t*>(site + sp.patchLen);
+            tail[0] = 0x5BU; // pop rbx
+            tail[1] = 0x5DU; // pop rbp
+            tail[2] = 0xFFU; tail[3] = 0x25U;
+            std::memset(tail + 4U, 0, 4U);
+            const std::uint64_t bodyAddr = reinterpret_cast<std::uintptr_t>(&FakeConsumeContactsBody25);
+            std::memcpy(tail + 8U, &bodyAddr, 8U);
+        } else {
+            std::memcpy(reinterpret_cast<void*>(site + sp.patchLen), kStubs[i].epilogue, kStubs[i].epilogueLen);
+        }
+        ::FlushInstructionCache(::GetCurrentProcess(), reinterpret_cast<void*>(site), 32U);
+    }
+
+    const std::uint32_t singletonPages[] = {
+        0x0500C000U, 0x0500E000U, 0x05013000U, 0x05123000U, 0x051C4000U, 0x051C5000U
+    };
+    for (std::uint32_t pg : singletonPages) {
+        EXPECT(::VirtualAlloc(reinterpret_cast<void*>(exeBase + pg), 4096U, MEM_COMMIT, PAGE_READWRITE) != nullptr,
+               "Test 25: commit singleton page 0x%X failed", pg);
+    }
+
+    std::vector<std::uint8_t> fakeMhMain(0xB0000U, 0U);
+    std::vector<std::uint8_t> fakeRender(0x20000U, 0U);
+    std::vector<std::uint8_t> fakePad(0x2000U, 0U);
+    std::vector<std::uint8_t> fakeKb(0x4000U, 0U);
+    std::vector<std::uint8_t> fakeMouse(0x2000U, 0U);
+    std::vector<std::uint8_t> fakeSMouse(0x200U, 0U);
+    std::vector<std::uint8_t> fakeSPlayer(0xB000U, 0U);
+    std::vector<std::uint8_t> fakePlayer(0x14000U, 0U);
+    std::vector<std::uint8_t> fakeWeapon(0x3000U, 0U);
+    std::vector<std::uint8_t> fakeSEnemy(0x1000U, 0U);
+    std::vector<std::uint8_t> fakeAiEm(0x400U, 0U);
+    std::vector<std::uint8_t> fakeFatalis(0x21000U, 0U);
+    std::vector<std::uint8_t> fakeClawUnit(0x400U, 0U);
+    std::vector<std::uint8_t> fakeAmbientUnit(0x400U, 0U);
+    std::vector<std::uint8_t> fakeAmbientTarget(0x400U, 0U);
+
+    const auto mhMainPtr     = reinterpret_cast<std::uintptr_t>(fakeMhMain.data());
+    const auto renderPtr     = reinterpret_cast<std::uintptr_t>(fakeRender.data());
+    const auto padPtr        = reinterpret_cast<std::uintptr_t>(fakePad.data());
+    const auto kbPtr         = reinterpret_cast<std::uintptr_t>(fakeKb.data());
+    const auto mousePtr      = reinterpret_cast<std::uintptr_t>(fakeMouse.data());
+    const auto sMousePtr     = reinterpret_cast<std::uintptr_t>(fakeSMouse.data());
+    const auto sPlayerPtr    = reinterpret_cast<std::uintptr_t>(fakeSPlayer.data());
+    const auto plPtr         = reinterpret_cast<std::uintptr_t>(fakePlayer.data());
+    const auto wpPtr         = reinterpret_cast<std::uintptr_t>(fakeWeapon.data());
+    const auto sEnemyPtr     = reinterpret_cast<std::uintptr_t>(fakeSEnemy.data());
+    const auto aiEmPtr       = reinterpret_cast<std::uintptr_t>(fakeAiEm.data());
+    const auto emPtr         = reinterpret_cast<std::uintptr_t>(fakeFatalis.data());
+    const auto clawPtr       = reinterpret_cast<std::uintptr_t>(fakeClawUnit.data());
+    const auto ambientPtr    = reinterpret_cast<std::uintptr_t>(fakeAmbientUnit.data());
+    const auto ambientTgtPtr = reinterpret_cast<std::uintptr_t>(fakeAmbientTarget.data());
+
+    *reinterpret_cast<std::uintptr_t*>(exeBase + tas::addr::kRvaSMhMainPtr)     = mhMainPtr;
+    *reinterpret_cast<std::uintptr_t*>(exeBase + tas::addr::kRvaSMhRenderPtr)   = renderPtr;
+    *reinterpret_cast<std::uintptr_t*>(exeBase + tas::addr::kRvaSMhPadPtr)      = padPtr;
+    *reinterpret_cast<std::uintptr_t*>(exeBase + tas::addr::kRvaSMhKeyboardPtr) = kbPtr;
+    *reinterpret_cast<std::uintptr_t*>(exeBase + tas::addr::kRvaSMhMousePtr)    = mousePtr;
+    *reinterpret_cast<std::uintptr_t*>(exeBase + tas::addr::kRvaSMousePtr)      = sMousePtr;
+    *reinterpret_cast<std::uintptr_t*>(exeBase + tas::addr::kRvaSPlayerPtr)     = sPlayerPtr;
+    *reinterpret_cast<std::uintptr_t*>(exeBase + tas::addr::kRvaSEnemyPtr)      = sEnemyPtr;
+
+    *reinterpret_cast<std::uint8_t*>(plPtr + tas::addr::kOffUnitAliveFlags)        = 0x0EU;
+    *reinterpret_cast<std::uint8_t*>(plPtr + tas::addr::kOffPlMainFlags)           = 0x01U;
+    *reinterpret_cast<std::uintptr_t*>(plPtr + tas::addr::kOffPlWeapon)            = wpPtr;
+    *reinterpret_cast<std::uint32_t*>(sPlayerPtr + tas::addr::kOffSPlayerGlobalCnt)= 1U;
+    *reinterpret_cast<std::uintptr_t*>(sPlayerPtr + tas::addr::kOffSPlayerGlobalArr) = plPtr;
+
+    *reinterpret_cast<std::uint8_t*>(emPtr + tas::addr::kOffUnitAliveFlags)        = 0x0EU;
+    *reinterpret_cast<std::uint32_t*>(emPtr + tas::addr::kOffEmMonsterId)          = tas::addr::kMonsterIdFatalis;
+    *reinterpret_cast<std::uintptr_t*>(aiEmPtr + tas::addr::kOffAiEmParent)        = emPtr;
+    *reinterpret_cast<std::uintptr_t*>(sEnemyPtr + tas::addr::kOffSEnemyList)      = aiEmPtr;
+
+    // Deliberately non-60Hz user baseline (fixedFr=0, fpsLimit=144.0f, swap=1) to verify clean restore on Stop!
+    *reinterpret_cast<std::uint8_t*>(mhMainPtr + tas::addr::kOffMainThreadsCreated)    = 1U;
+    *reinterpret_cast<std::uint32_t*>(mhMainPtr + tas::addr::kOffMainThreadNum)        = 6U;
+    *reinterpret_cast<std::uint32_t*>(mhMainPtr + tas::addr::kOffMainRequestThreadNum) = 6U;
+    *reinterpret_cast<std::uint8_t*>(mhMainPtr + tas::addr::kOffMainFixedFrameRate)    = 0U;
+    *reinterpret_cast<float*>(mhMainPtr + tas::addr::kOffMainFpsLimit)                 = 144.0f;
+    *reinterpret_cast<std::uint32_t*>(renderPtr + tas::addr::kOffRenderSwapInterval)   = 1U;
+
+    ::CreateDirectoryA("build\\test_tas_engine_tmp", nullptr);
+    ::CreateDirectoryA("build\\test_tas_engine_tmp\\tas", nullptr);
+    ::DeleteFileA("build\\test_tas_engine_tmp\\tas\\fix25.mtas");
+    ::DeleteFileA("build\\test_tas_engine_tmp\\tas\\fix25.fp.bin");
+
+    g_mockRngHook25       = MockRngHookCapture25{};
+    g_probeRngInConsume25 = true;
+
+    MhwRngHostApi fakeHost{};
+    fakeHost.apiVersion               = kMhwRngApiVersion;
+    fakeHost.structSize               = sizeof(MhwRngHostApi);
+    fakeHost.exeBase                  = exeBase;
+    fakeHost.exeEnd                   = exeEnd;
+    fakeHost.GetSubPluginDir          = &Fake_GetSubPluginDir;
+    fakeHost.Log                      = &Fake_Log;
+    fakeHost.ChatPrint                = &Fake_ChatPrint;
+    fakeHost.ChatPrintf               = &Fake_ChatPrintf;
+    fakeHost.ChatPrintAsync           = &Fake_ChatPrintAsync;
+    fakeHost.ChatPrintfAsync          = &Fake_ChatPrintfAsync;
+    fakeHost.SetEngineMode            = &Fake_SetEngineMode;
+    fakeHost.GetEngineMode            = &Fake_GetEngineMode;
+    fakeHost.ResetEpoch               = &Fake_ResetEpoch;
+    fakeHost.GetMasterSeed            = &Fake_GetMasterSeed;
+    fakeHost.ExecuteCommand           = &Fake_ExecuteCommand;
+    fakeHost.RegisterSlotHookEx       = &MockRng_RegisterSlotHookEx25;
+    fakeHost.UnregisterSlotHookHandle = &MockRng_UnregisterSlotHookHandle25;
+
+    auto& eng = tas::TasEngine::Instance();
+    EXPECT(eng.Init(&fakeHost, 1U), "Test 25: Init failed");
+
+    // Verify Fix #2a registered RVA 0x012DF4E9 Pre-hook cleanly
+    EXPECT(g_mockRngHook25.regCount == 1U &&
+           g_mockRngHook25.desc.rva == tas::addr::kRvaObjColTieBreakRng &&
+           g_mockRngHook25.desc.flags == kMhwRngHookPre &&
+           g_mockRngHook25.desc.preFn != nullptr,
+           "Test 25(b): RVA 0x012DF4E9 Pre-hook was not registered properly (cnt=%u rva=0x%X)",
+           g_mockRngHook25.regCount, g_mockRngHook25.desc.rva);
+
+    using TickFn = void(__fastcall*)(std::uintptr_t);
+    const auto callMainTick        = reinterpret_cast<TickFn>(exeBase + tas::addr::kRvaMainUpdateTiming);
+    const auto callConsumeContacts = reinterpret_cast<TickFn>(exeBase + tas::addr::kRvaObjColConsumeContacts);
+
+    // Every slot gets unique sentinels across the entire 0x70 record to prove Hook #7 NEVER mutates records!
+    auto writeContactRec = [&](std::uint8_t* colBuf,
+                               std::uint32_t slotIdx,
+                               std::uint64_t payloadTag,
+                               std::uint32_t tier,
+                               std::uintptr_t targetUnit) {
+        std::uint8_t* rec = colBuf + tas::addr::kOffObjColContactArray +
+                            static_cast<std::size_t>(slotIdx) * tas::addr::kObjColContactStride;
+        std::memset(rec, 0, tas::addr::kObjColContactStride);
+        *reinterpret_cast<std::uint64_t*>(rec + 0x00U) = 0x142F00000000ULL + slotIdx;
+        *reinterpret_cast<std::uintptr_t*>(rec + tas::addr::kOffContactRecTargetUnit) = targetUnit;
+        *reinterpret_cast<std::uint64_t*>(rec + 0x30U) = 0xAA0000000000ULL + (slotIdx * 0x10U);
+        *reinterpret_cast<std::uint64_t*>(rec + 0x38U) = 0xBB0000000000ULL + (slotIdx * 0x10U);
+        *reinterpret_cast<std::uint64_t*>(rec + 0x40U) = payloadTag;
+        *reinterpret_cast<std::uint32_t*>(rec + tas::addr::kOffContactRecTier) = tier;
+    };
+    auto readPayloadTag = [&](const std::uint8_t* colBuf, std::uint32_t slotIdx) -> std::uint64_t {
+        const std::uint8_t* rec = colBuf + tas::addr::kOffObjColContactArray +
+                                  static_cast<std::size_t>(slotIdx) * tas::addr::kObjColContactStride;
+        return *reinterpret_cast<const std::uint64_t*>(rec + 0x40U);
+    };
+    auto checkSlotInPlaceSentinels = [&](const std::uint8_t* colBuf,
+                                         std::uint32_t slotIdx,
+                                         std::uintptr_t expectedTarget) -> bool {
+        const std::uint8_t* rec = colBuf + tas::addr::kOffObjColContactArray +
+                                  static_cast<std::size_t>(slotIdx) * tas::addr::kObjColContactStride;
+        return *reinterpret_cast<const std::uint64_t*>(rec + 0x00U) == (0x142F00000000ULL + slotIdx) &&
+               *reinterpret_cast<const std::uintptr_t*>(rec + tas::addr::kOffContactRecTargetUnit) == expectedTarget &&
+               *reinterpret_cast<const std::uint64_t*>(rec + 0x30U) == (0xAA0000000000ULL + (slotIdx * 0x10U)) &&
+               *reinterpret_cast<const std::uint64_t*>(rec + 0x38U) == (0xBB0000000000ULL + (slotIdx * 0x10U));
+    };
+
+    std::vector<std::uint8_t> fakeCol(0x5000U, 0U);
+    const auto colPtr = reinterpret_cast<std::uintptr_t>(fakeCol.data());
+
+    // IDLE check: Fix #2a returns Continue even for ambient, Hook #7 NEVER mutates records!
+    {
+        callMainTick(mhMainPtr);
+        *reinterpret_cast<std::uintptr_t*>(colPtr + tas::addr::kOffObjColOwnerUnit)  = ambientPtr;
+        *reinterpret_cast<std::int32_t*>(colPtr + tas::addr::kOffObjColContactCount) = 2;
+        writeContactRec(fakeCol.data(), 0U, 200ULL, 1U, ambientTgtPtr);
+        writeContactRec(fakeCol.data(), 1U, 100ULL, 1U, ambientTgtPtr);
+        callConsumeContacts(colPtr);
+        EXPECT(g_lastConsumeRngDec25.action == kMhwRngActionContinue &&
+               readPayloadTag(fakeCol.data(), 0U) == 200ULL &&
+               readPayloadTag(fakeCol.data(), 1U) == 100ULL &&
+               checkSlotInPlaceSentinels(fakeCol.data(), 0U, ambientTgtPtr) &&
+               checkSlotInPlaceSentinels(fakeCol.data(), 1U, ambientTgtPtr),
+               "Test 25(idle): Hooks MUST be pure passthrough when IDLE!");
+    }
+
+    // --- RECORD F0..F2: verify Fix #2a combat (condId=0) vs ambient ('AMB0') routing & 0 record writes ---
+    EXPECT(eng.StartRecord("fix25", false), "Test 25: StartRecord failed");
+    callMainTick(mhMainPtr); // Active RECORD F0
+    {
+        // (1) GS weapon (owner=wpPtr, target=emPtr) -> Continue (condId=0), 0 record writes
+        *reinterpret_cast<std::uintptr_t*>(colPtr + tas::addr::kOffObjColOwnerUnit)  = wpPtr;
+        *reinterpret_cast<std::int32_t*>(colPtr + tas::addr::kOffObjColContactCount) = 2;
+        writeContactRec(fakeCol.data(), 0U, 20ULL, 1U, emPtr);
+        writeContactRec(fakeCol.data(), 1U, 10ULL, 1U, emPtr);
+        callConsumeContacts(colPtr);
+        EXPECT(g_lastConsumeRngDec25.action == kMhwRngActionContinue &&
+               readPayloadTag(fakeCol.data(), 0U) == 20ULL &&
+               readPayloadTag(fakeCol.data(), 1U) == 10ULL &&
+               checkSlotInPlaceSentinels(fakeCol.data(), 0U, emPtr) &&
+               checkSlotInPlaceSentinels(fakeCol.data(), 1U, emPtr),
+               "Test 25(b): Weapon combat must stay condId=0 (Continue) with 0 record writes!");
+
+        // (2) Clutch Claw projectile unit (owner=clawPtr, target=emPtr) -> Continue (condId=0), 0 record writes
+        *reinterpret_cast<std::uintptr_t*>(colPtr + tas::addr::kOffObjColOwnerUnit)  = clawPtr;
+        *reinterpret_cast<std::int32_t*>(colPtr + tas::addr::kOffObjColContactCount) = 2;
+        writeContactRec(fakeCol.data(), 0U, 78ULL, 1U, emPtr);
+        writeContactRec(fakeCol.data(), 1U, 79ULL, 1U, emPtr);
+        callConsumeContacts(colPtr);
+        EXPECT(g_lastConsumeRngDec25.action == kMhwRngActionContinue &&
+               readPayloadTag(fakeCol.data(), 0U) == 78ULL &&
+               readPayloadTag(fakeCol.data(), 1U) == 79ULL &&
+               checkSlotInPlaceSentinels(fakeCol.data(), 0U, emPtr) &&
+               checkSlotInPlaceSentinels(fakeCol.data(), 1U, emPtr),
+               "Test 25(b): Clutch Claw targeting Fatalis must preserve condId=0 & 0 record writes!");
+
+        // (3) Non-combat ambient prop (owner=ambientPtr, target=ambientTgtPtr) -> ClaimCondition('AMB0'), 0 record writes
+        *reinterpret_cast<std::uintptr_t*>(colPtr + tas::addr::kOffObjColOwnerUnit)  = ambientPtr;
+        *reinterpret_cast<std::int32_t*>(colPtr + tas::addr::kOffObjColContactCount) = 2;
+        writeContactRec(fakeCol.data(), 0U, 300ULL, 1U, ambientTgtPtr);
+        writeContactRec(fakeCol.data(), 1U, 301ULL, 1U, ambientTgtPtr);
+        callConsumeContacts(colPtr);
+        EXPECT(g_lastConsumeRngDec25.action == kMhwRngActionClaimCondition &&
+               g_lastConsumeRngDec25.condId == tas::addr::kObjColAmbientRngCondId &&
+               readPayloadTag(fakeCol.data(), 0U) == 300ULL &&
+               readPayloadTag(fakeCol.data(), 1U) == 301ULL &&
+               checkSlotInPlaceSentinels(fakeCol.data(), 0U, ambientTgtPtr) &&
+               checkSlotInPlaceSentinels(fakeCol.data(), 1U, ambientTgtPtr),
+               "Test 25(b): Ambient prop expected ClaimCondition(0x414D4230) with 0 writes, got act=%u cond=0x%X",
+               g_lastConsumeRngDec25.action, g_lastConsumeRngDec25.condId);
+    }
+
+    callMainTick(mhMainPtr); // Commit F0, start F1
+    callMainTick(mhMainPtr); // Commit F1, start F2
+    callMainTick(mhMainPtr); // Commit F2, start F3 (3 frames recorded: F0, F1, F2)
+    EXPECT(eng.Stop(), "Test 25: Stop after record failed");
+    callMainTick(mhMainPtr); // Drain Stop -> verify user's 144 FPS baseline restored!
+    EXPECT(*reinterpret_cast<const float*>(mhMainPtr + tas::addr::kOffMainFpsLimit) == 144.0f &&
+           *reinterpret_cast<const std::uint8_t*>(mhMainPtr + tas::addr::kOffMainFixedFrameRate) == 0U &&
+           *reinterpret_cast<const std::uint32_t*>(renderPtr + tas::addr::kOffRenderSwapInterval) == 1U,
+           "Test 25(a): Stop after 1x RECORD did not restore user's 144 FPS baseline!");
+
+    // --- PLAY F0 (1x) + F1/F2 (TURBO): verify Fix #1 scoped +0x5C/+0x60 & Fix #2a enemy->player combat ---
+    EXPECT(eng.StartPlay("fix25", false), "Test 25: StartPlay failed");
+    callMainTick(mhMainPtr); // Active PLAY 1x F0
+    {
+        *reinterpret_cast<std::uintptr_t*>(colPtr + tas::addr::kOffObjColOwnerUnit)  = emPtr;
+        *reinterpret_cast<std::int32_t*>(colPtr + tas::addr::kOffObjColContactCount) = 2;
+        writeContactRec(fakeCol.data(), 0U, 20ULL, 1U, plPtr);
+        writeContactRec(fakeCol.data(), 1U, 10ULL, 1U, plPtr);
+        callConsumeContacts(colPtr);
+        EXPECT(g_lastConsumeRngDec25.action == kMhwRngActionContinue &&
+               readPayloadTag(fakeCol.data(), 0U) == 20ULL &&
+               readPayloadTag(fakeCol.data(), 1U) == 10ULL &&
+               checkSlotInPlaceSentinels(fakeCol.data(), 0U, plPtr) &&
+               checkSlotInPlaceSentinels(fakeCol.data(), 1U, plPtr),
+               "Test 25(b): PLAY monster combat must preserve condId=0 & 0 record writes!");
+    }
+
+    EXPECT(eng.SetFastForward(false, 0xFFFFFFFFU), "Test 25: SetFastForward failed");
+    callMainTick(mhMainPtr); // Active PLAY TURBO F1
+    {
+        EXPECT(g_lastOrigFixedFr15 == 0U && g_lastOrigFpsLimit15 > 1000.0f &&
+               *reinterpret_cast<const std::uint8_t*>(mhMainPtr + tas::addr::kOffMainFixedFrameRate) == 1U &&
+               *reinterpret_cast<const float*>(mhMainPtr + tas::addr::kOffMainFpsLimit) == 60.0f &&
+               *reinterpret_cast<const std::uint32_t*>(renderPtr + tas::addr::kOffRenderSwapInterval) == 0U,
+               "Test 25(a): Fix #1 TURBO scoping failed on F1 (origFr=%u origLim=%.1f postFr=%u postLim=%.1f swap=%u)",
+               static_cast<unsigned>(g_lastOrigFixedFr15), static_cast<double>(g_lastOrigFpsLimit15),
+               static_cast<unsigned>(*reinterpret_cast<const std::uint8_t*>(mhMainPtr + tas::addr::kOffMainFixedFrameRate)),
+               static_cast<double>(*reinterpret_cast<const float*>(mhMainPtr + tas::addr::kOffMainFpsLimit)),
+               *reinterpret_cast<const std::uint32_t*>(renderPtr + tas::addr::kOffRenderSwapInterval));
+    }
+
+    callMainTick(mhMainPtr); // Active PLAY TURBO F2 (2nd consecutive TURBO tick!)
+    {
+        EXPECT(g_lastOrigFixedFr15 == 0U && g_lastOrigFpsLimit15 > 1000.0f &&
+               *reinterpret_cast<const std::uint8_t*>(mhMainPtr + tas::addr::kOffMainFixedFrameRate) == 1U &&
+               *reinterpret_cast<const float*>(mhMainPtr + tas::addr::kOffMainFpsLimit) == 60.0f &&
+               *reinterpret_cast<const std::uint32_t*>(renderPtr + tas::addr::kOffRenderSwapInterval) == 0U,
+               "Test 25(a): Fix #1 TURBO scoping failed on 2nd consecutive TURBO tick!");
+    }
+
+    g_probeRngInConsume25 = false;
+    eng.Shutdown();
+    EXPECT(g_mockRngHook25.unregCount == 1U && g_mockRngHook25.unregHandle == g_mockRngHook25.handle,
+           "Test 25(b): RVA 0x012DF4E9 Pre-hook was NOT cleanly unregistered on Shutdown!");
+    EXPECT(*reinterpret_cast<const float*>(mhMainPtr + tas::addr::kOffMainFpsLimit) == 144.0f &&
+           *reinterpret_cast<const std::uint8_t*>(mhMainPtr + tas::addr::kOffMainFixedFrameRate) == 0U &&
+           *reinterpret_cast<const std::uint32_t*>(renderPtr + tas::addr::kOffRenderSwapInterval) == 1U,
+           "Test 25(a): Shutdown did not restore user's 144 FPS baseline!");
+
+    ::DeleteFileA("build\\test_tas_engine_tmp\\tas\\fix25.mtas");
+    ::DeleteFileA("build\\test_tas_engine_tmp\\tas\\fix25.fp.bin");
+    ::RemoveDirectoryA("build\\test_tas_engine_tmp\\tas");
+    ::RemoveDirectoryA("build\\test_tas_engine_tmp");
+    ::VirtualFree(fakeExe, 0U, MEM_RELEASE);
+
+    std::printf("[PASS] #236/#241/#269 F7548 companion fixes (Fix #1 TURBO +0x5C/+0x60 scope, Fix #2a combat condId=0 vs ambient AMB0, Hook #7 zero-write) verified!\n");
+    return true;
+}
+
+// ---- Test 26: #268/#269 Frame-0 `PurgeLazyWeaponAndPlayerCollNodesSEH` (Engine-Native `mDestroyReq = 1` GC
+//               + `cpObjCol + 0x5400` Hit-History Clear on `uPlayer` / `wpMain` / `wpSub` / `wpAux`,
+//               Preserving `mLinkId == -1` & `isActive == 1` Nodes and Rejecting Mismatched/Dead Units) ----
+std::string g_capturedLog26;
+void CaptureLog26(MhwRngPluginId /*id*/, const char* fmt, ...) {
+    char buf[1024]{};
+    va_list ap;
+    va_start(ap, fmt);
+    std::vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+    g_capturedLog26 += buf;
+    g_capturedLog26 += '\n';
+}
+
+bool Test_Frame0PurgeLazyWeaponAndPlayerCollNodes() {
+    static_assert(tas::addr::kOffPlWeapon            == 0x76B0U &&
+                  tas::addr::kOffPlWeaponAux         == 0x76C8U &&
+                  tas::addr::kOffWpSubModel          == 0x1BA0U &&
+                  tas::addr::kOffModelPrimaryColl    == 0x06A8U &&
+                  tas::addr::kOffObjCollNodeCount    == 0x0158U &&
+                  tas::addr::kOffObjCollNodeArray    == 0x0168U &&
+                  tas::addr::kOffObjColOwnerUnit     == 0x01A8U &&
+                  tas::addr::kOffObjColHitHistory    == 0x5400U &&
+                  tas::addr::kObjColHitHistoryStride == 0x0020U &&
+                  tas::addr::kObjColHitHistoryCount  == 16U     &&
+                  tas::addr::kOffCNodeParentColl     == 0x0078U &&
+                  tas::addr::kOffCNodeCollIndex      == 0x0098U &&
+                  tas::addr::kOffCNodeDestroyReq     == 0x00B0U &&
+                  tas::addr::kOffCNodeIsActive       == 0x00B1U &&
+                  tas::addr::kOffCollIndexLinkId     == 0x0020U,
+                  "Test 26: #268/#269 lazy collision node GC offset constant mismatch!");
+
+    constexpr std::size_t kFakeImageSize = 0x05200000U;
+    auto* fakeExe = static_cast<std::uint8_t*>(
+        ::VirtualAlloc(nullptr, kFakeImageSize, MEM_RESERVE, PAGE_NOACCESS));
+    EXPECT(fakeExe != nullptr, "Test 26: VirtualAlloc reserve failed");
+    const auto exeBase = reinterpret_cast<std::uintptr_t>(fakeExe);
+    const auto exeEnd  = exeBase + kFakeImageSize;
+
+    struct SynthStub {
+        std::size_t  epilogueLen;
+        std::uint8_t epilogue[8];
+    };
+    const SynthStub kStubs[tas::addr::kHookCount] = {
+        { 1U, { 0xC3 } },
+        { 6U, { 0x41, 0x5F, 0x41, 0x5E, 0x5D, 0xC3 } },
+        { 1U, { 0xC3 } },
+        { 1U, { 0xC3 } },
+        { 4U, { 0x41, 0x5F, 0x5D, 0xC3 } },
+        { 3U, { 0x5F, 0x5D, 0xC3 } },
+        { 8U, { 0x48, 0x83, 0xC4, 0x28, 0x41, 0x5F, 0x5B, 0xC3 } },
+        { 3U, { 0x5B, 0x5D, 0xC3 } }
+    };
+    for (std::size_t i = 0U; i < tas::addr::kHookCount; ++i) {
+        const tas::HookSpec& sp = tas::addr::kHookSpecs[i];
+        const std::uintptr_t site = exeBase + sp.rva;
+        const std::uintptr_t page = site & ~0xFFFULL;
+        EXPECT(::VirtualAlloc(reinterpret_cast<void*>(page), 4096U, MEM_COMMIT, PAGE_EXECUTE_READWRITE) != nullptr,
+               "Test 26: commit hook page %zu failed", i);
+        std::memcpy(reinterpret_cast<void*>(site), sp.prologue, sp.patchLen);
+        std::memcpy(reinterpret_cast<void*>(site + sp.patchLen), kStubs[i].epilogue, kStubs[i].epilogueLen);
+        ::FlushInstructionCache(::GetCurrentProcess(), reinterpret_cast<void*>(site), 32U);
+    }
+
+    const std::uint32_t singletonPages[] = {
+        0x0500E000U, 0x051C4000U, 0x051C5000U
+    };
+    for (std::uint32_t pg : singletonPages) {
+        EXPECT(::VirtualAlloc(reinterpret_cast<void*>(exeBase + pg), 4096U, MEM_COMMIT, PAGE_READWRITE) != nullptr,
+               "Test 26: commit singleton page 0x%X failed", pg);
+    }
+
+    std::vector<std::uint8_t> fakeMhMain(0xB0000U, 0U);
+    std::vector<std::uint8_t> fakeRender(0x20000U, 0U);
+    std::vector<std::uint8_t> fakePad(0x2000U, 0U);
+    std::vector<std::uint8_t> fakeKb(0x4000U, 0U);
+    std::vector<std::uint8_t> fakeMouse(0x2000U, 0U);
+    std::vector<std::uint8_t> fakeSMouse(0x200U, 0U);
+    std::vector<std::uint8_t> fakeSPlayer(0xB000U, 0U);
+    std::vector<std::uint8_t> fakeSQuest(0x2B000U, 0U);
+    std::vector<std::uint8_t> fakeCmdCtrl(0x1000U, 0U);
+    std::vector<std::uint8_t> fakePlayer(0x14000U, 0U);
+    std::vector<std::uint8_t> fakeWpMain(0x3000U, 0U);
+    std::vector<std::uint8_t> fakeWpSub(0x1000U, 0U);
+    std::vector<std::uint8_t> fakeWpAux(0x1000U, 0U);
+    std::vector<std::uint8_t> fakeCamSys(0x1000U, 0U);
+    std::vector<std::uint8_t> fakeCamUnit(0x2000U, 0U);
+
+    // 4 synthetic cpObjCollision instances (0x5600B each so hit-history 0x5400..0x55FF is fully mapped!)
+    std::vector<std::uint8_t> colPl(0x5600U, 0U);
+    std::vector<std::uint8_t> colWpMain(0x5600U, 0U);
+    std::vector<std::uint8_t> colWpSub(0x5600U, 0U);
+    std::vector<std::uint8_t> colWpAux(0x5600U, 0U);
+
+    const auto mhMainPtr  = reinterpret_cast<std::uintptr_t>(fakeMhMain.data());
+    const auto renderPtr  = reinterpret_cast<std::uintptr_t>(fakeRender.data());
+    const auto padPtr     = reinterpret_cast<std::uintptr_t>(fakePad.data());
+    const auto kbPtr      = reinterpret_cast<std::uintptr_t>(fakeKb.data());
+    const auto mousePtr   = reinterpret_cast<std::uintptr_t>(fakeMouse.data());
+    const auto sMousePtr  = reinterpret_cast<std::uintptr_t>(fakeSMouse.data());
+    const auto sPlayerPtr = reinterpret_cast<std::uintptr_t>(fakeSPlayer.data());
+    const auto sQuestPtr  = reinterpret_cast<std::uintptr_t>(fakeSQuest.data());
+    const auto cmdCtrlPtr = reinterpret_cast<std::uintptr_t>(fakeCmdCtrl.data());
+    const auto plPtr      = reinterpret_cast<std::uintptr_t>(fakePlayer.data());
+    const auto wpMainPtr  = reinterpret_cast<std::uintptr_t>(fakeWpMain.data());
+    const auto wpSubPtr   = reinterpret_cast<std::uintptr_t>(fakeWpSub.data());
+    const auto wpAuxPtr   = reinterpret_cast<std::uintptr_t>(fakeWpAux.data());
+    const auto colPlPtr   = reinterpret_cast<std::uintptr_t>(colPl.data());
+    const auto colMainPtr = reinterpret_cast<std::uintptr_t>(colWpMain.data());
+    const auto colSubPtr  = reinterpret_cast<std::uintptr_t>(colWpSub.data());
+    const auto colAuxPtr  = reinterpret_cast<std::uintptr_t>(colWpAux.data());
+    const auto camSysPtr  = reinterpret_cast<std::uintptr_t>(fakeCamSys.data());
+    const auto camUnitPtr = reinterpret_cast<std::uintptr_t>(fakeCamUnit.data());
+
+    *reinterpret_cast<std::uintptr_t*>(exeBase + tas::addr::kRvaSMhMainPtr)     = mhMainPtr;
+    *reinterpret_cast<std::uintptr_t*>(exeBase + tas::addr::kRvaSMhRenderPtr)   = renderPtr;
+    *reinterpret_cast<std::uintptr_t*>(exeBase + tas::addr::kRvaSMhPadPtr)      = padPtr;
+    *reinterpret_cast<std::uintptr_t*>(exeBase + tas::addr::kRvaSMhKeyboardPtr) = kbPtr;
+    *reinterpret_cast<std::uintptr_t*>(exeBase + tas::addr::kRvaSMhMousePtr)    = mousePtr;
+    *reinterpret_cast<std::uintptr_t*>(exeBase + tas::addr::kRvaSMousePtr)      = sMousePtr;
+    *reinterpret_cast<std::uintptr_t*>(exeBase + tas::addr::kRvaSPlayerPtr)     = sPlayerPtr;
+    *reinterpret_cast<std::uintptr_t*>(exeBase + tas::addr::kRvaSQuestPtr)      = sQuestPtr;
+
+    *reinterpret_cast<std::uintptr_t*>(mhMainPtr + tas::addr::kOffMhMainCamera)        = camSysPtr;
+    *reinterpret_cast<std::uint8_t*>(mhMainPtr + tas::addr::kOffMainThreadsCreated)    = 1U;
+    *reinterpret_cast<std::uint32_t*>(mhMainPtr + tas::addr::kOffMainThreadNum)        = 1U;
+    *reinterpret_cast<std::uint32_t*>(mhMainPtr + tas::addr::kOffMainRequestThreadNum) = 1U;
+    *reinterpret_cast<float*>(mhMainPtr + tas::addr::kOffMainFpsLimit)                 = 60.0f;
+    *reinterpret_cast<std::uint8_t*>(camSysPtr + 0x0070U)                              = 1U;
+    *reinterpret_cast<std::uintptr_t*>(camSysPtr + tas::addr::kOffVpCameraPtr)         = camUnitPtr;
+
+    *reinterpret_cast<std::uint32_t*>(sPlayerPtr + tas::addr::kOffSPlayerGlobalCnt)    = 1U;
+    *reinterpret_cast<std::uintptr_t*>(sPlayerPtr + tas::addr::kOffSPlayerGlobalArr)   = plPtr;
+    *reinterpret_cast<std::uintptr_t*>(cmdCtrlPtr + tas::addr::kOffCmdCtrlOwner)       = plPtr;
+    *reinterpret_cast<std::uint32_t*>(sQuestPtr + 0x0038U)                             = 2U;
+    *reinterpret_cast<std::uint32_t*>(sQuestPtr + 0x004CU)                             = 66845U;
+    *reinterpret_cast<std::uint32_t*>(sQuestPtr + 0x0054U)                             = 2U;
+
+    // Wire unit hierarchy: uPlayer -> wpMain (+0x76B0) -> wpSub (+0x1BA0), uPlayer -> wpAux (+0x76C8)
+    *reinterpret_cast<std::uint32_t*>(plPtr + tas::addr::kOffUnitAliveFlags)           = 0x0EU;
+    *reinterpret_cast<std::uint8_t*>(plPtr + tas::addr::kOffPlMainFlags)               = 0x01U;
+    *reinterpret_cast<std::uint8_t*>(plPtr + tas::addr::kOffPlCommandRestrictFlag)     = 0U;
+    *reinterpret_cast<std::uintptr_t*>(plPtr + tas::addr::kOffModelPrimaryColl)        = colPlPtr;
+    *reinterpret_cast<std::uintptr_t*>(plPtr + tas::addr::kOffPlWeapon)                = wpMainPtr;
+    *reinterpret_cast<std::uintptr_t*>(plPtr + tas::addr::kOffPlWeaponAux)             = wpAuxPtr;
+
+    *reinterpret_cast<std::uint32_t*>(wpMainPtr + tas::addr::kOffUnitAliveFlags)       = 0x0EU;
+    *reinterpret_cast<std::uintptr_t*>(wpMainPtr + tas::addr::kOffModelPrimaryColl)    = colMainPtr;
+    *reinterpret_cast<std::uintptr_t*>(wpMainPtr + tas::addr::kOffWpSubModel)          = wpSubPtr;
+
+    *reinterpret_cast<std::uint32_t*>(wpSubPtr + tas::addr::kOffUnitAliveFlags)        = 0x0EU;
+    *reinterpret_cast<std::uintptr_t*>(wpSubPtr + tas::addr::kOffModelPrimaryColl)     = colSubPtr;
+
+    *reinterpret_cast<std::uint32_t*>(wpAuxPtr + tas::addr::kOffUnitAliveFlags)        = 0x0EU;
+    *reinterpret_cast<std::uintptr_t*>(wpAuxPtr + tas::addr::kOffModelPrimaryColl)     = colAuxPtr;
+
+    struct MockCollIndex { std::uint8_t pad[0x28]; };
+    struct MockCNode     { std::uint8_t pad[0xC0]; };
+
+    MockCollIndex idxAmbient{}, idxLazy0{}, idxLazy7{};
+    *reinterpret_cast<std::int32_t*>(idxAmbient.pad + tas::addr::kOffCollIndexLinkId) = -1;
+    *reinterpret_cast<std::int32_t*>(idxLazy0.pad   + tas::addr::kOffCollIndexLinkId) = 0;
+    *reinterpret_cast<std::int32_t*>(idxLazy7.pad   + tas::addr::kOffCollIndexLinkId) = 7;
+
+    auto initNode = [](MockCNode& n, std::uintptr_t parentColl, const MockCollIndex* ci, std::uint8_t isActive) {
+        std::memset(n.pad, 0, sizeof(n.pad));
+        *reinterpret_cast<std::uintptr_t*>(n.pad + tas::addr::kOffCNodeParentColl) = parentColl;
+        *reinterpret_cast<std::uintptr_t*>(n.pad + tas::addr::kOffCNodeCollIndex)  = ci ? reinterpret_cast<std::uintptr_t>(ci->pad) : 0U;
+        *reinterpret_cast<std::uint8_t*>(n.pad + tas::addr::kOffCNodeDestroyReq)   = 0U;
+        *reinterpret_cast<std::uint8_t*>(n.pad + tas::addr::kOffCNodeIsActive)     = isActive;
+    };
+    auto writeHitHist = [](std::uint8_t* colBuf, std::uint32_t k, std::uintptr_t nodePtr, std::uint64_t val8, std::uint32_t val10) {
+        std::uint8_t* slot = colBuf + tas::addr::kOffObjColHitHistory +
+                             static_cast<std::size_t>(k) * tas::addr::kObjColHitHistoryStride;
+        *reinterpret_cast<std::uintptr_t*>(slot + 0x00U) = nodePtr;
+        *reinterpret_cast<std::uint64_t*>(slot + 0x08U)  = val8;
+        *reinterpret_cast<std::uint32_t*>(slot + 0x10U)  = val10;
+    };
+    auto isHitHistZero = [](const std::uint8_t* colBuf, std::uint32_t k) -> bool {
+        const std::uint8_t* slot = colBuf + tas::addr::kOffObjColHitHistory +
+                                   static_cast<std::size_t>(k) * tas::addr::kObjColHitHistoryStride;
+        return *reinterpret_cast<const std::uint64_t*>(slot + 0x00U) == 0ULL &&
+               *reinterpret_cast<const std::uint64_t*>(slot + 0x08U) == 0ULL &&
+               *reinterpret_cast<const std::uint32_t*>(slot + 0x10U) == 0U;
+    };
+
+    // Nodes:
+    //  uPlayer: nPlAmbient (linkId=-1, inactive -> KEEP), nPlLazy (linkId=7, inactive -> PURGE #1)
+    //  wpMain : nWpAmbient (linkId=-1, inactive -> KEEP), nWpActive (linkId=0, isActive=1 -> KEEP),
+    //           nWpLazyA (linkId=0, inactive -> PURGE #2), nWpLazyB (linkId=7, inactive -> PURGE #3),
+    //           nWpBadParent (parentColl mismatch -> SKIP), nWpNullIdx (collIdx=null -> SKIP)
+    //  wpSub  : nSubLazy (linkId=0, inactive -> PURGE #4)
+    //  wpAux  : nAuxLazy (linkId=7, inactive -> PURGE #5)
+    MockCNode nPlAmbient{}, nPlLazy{};
+    MockCNode nWpAmbient{}, nWpActive{}, nWpLazyA{}, nWpLazyB{}, nWpBadParent{}, nWpNullIdx{};
+    MockCNode nSubLazy{}, nAuxLazy{};
+    initNode(nPlAmbient,   colPlPtr,   &idxAmbient, 0U);
+    initNode(nPlLazy,      colPlPtr,   &idxLazy7,   0U);
+    initNode(nWpAmbient,   colMainPtr, &idxAmbient, 0U);
+    initNode(nWpActive,    colMainPtr, &idxLazy0,   1U);
+    initNode(nWpLazyA,     colMainPtr, &idxLazy0,   0U);
+    initNode(nWpLazyB,     colMainPtr, &idxLazy7,   0U);
+    initNode(nWpBadParent, colPlPtr,   &idxLazy0,   0U); // parent mismatch against colMainPtr!
+    initNode(nWpNullIdx,   colMainPtr, nullptr,     0U); // null collIdx!
+    initNode(nSubLazy,     colSubPtr,  &idxLazy0,   0U);
+    initNode(nAuxLazy,     colAuxPtr,  &idxLazy7,   0U);
+
+    std::uintptr_t arrPl[2]   = { reinterpret_cast<std::uintptr_t>(nPlAmbient.pad), reinterpret_cast<std::uintptr_t>(nPlLazy.pad) };
+    std::uintptr_t arrMain[6] = {
+        reinterpret_cast<std::uintptr_t>(nWpAmbient.pad), reinterpret_cast<std::uintptr_t>(nWpActive.pad),
+        reinterpret_cast<std::uintptr_t>(nWpLazyA.pad),   reinterpret_cast<std::uintptr_t>(nWpLazyB.pad),
+        reinterpret_cast<std::uintptr_t>(nWpBadParent.pad), reinterpret_cast<std::uintptr_t>(nWpNullIdx.pad)
+    };
+    std::uintptr_t arrSub[1]  = { reinterpret_cast<std::uintptr_t>(nSubLazy.pad) };
+    std::uintptr_t arrAux[1]  = { reinterpret_cast<std::uintptr_t>(nAuxLazy.pad) };
+
+    auto wireCol = [](std::uintptr_t colP, std::uintptr_t ownerUnit, std::uintptr_t* arr, std::uint32_t cnt) {
+        *reinterpret_cast<std::uintptr_t*>(colP + tas::addr::kOffObjColOwnerUnit)   = ownerUnit;
+        *reinterpret_cast<std::uint32_t*>(colP + tas::addr::kOffObjCollNodeCount)   = cnt;
+        *reinterpret_cast<std::uintptr_t*>(colP + tas::addr::kOffObjCollNodeArray)  = reinterpret_cast<std::uintptr_t>(arr);
+    };
+    wireCol(colPlPtr,   plPtr,     arrPl,   2U);
+    wireCol(colMainPtr, wpMainPtr, arrMain, 6U);
+    wireCol(colSubPtr,  wpSubPtr,  arrSub,  1U);
+    wireCol(colAuxPtr,  wpAuxPtr,  arrAux,  1U);
+
+    // Populate hit-history slots on colWpMain: slot 0 -> nWpLazyA (CLEAR), slot 5 -> nWpActive (KEEP),
+    // slot 15 (+0x55E0, boundary!) -> nWpLazyB (CLEAR), slot 8 -> nWpAmbient (KEEP)
+    writeHitHist(colWpMain.data(),  0U, reinterpret_cast<std::uintptr_t>(nWpLazyA.pad),   0x11223344ULL, 99U);
+    writeHitHist(colWpMain.data(),  5U, reinterpret_cast<std::uintptr_t>(nWpActive.pad),  0x55667788ULL, 55U);
+    writeHitHist(colWpMain.data(),  8U, reinterpret_cast<std::uintptr_t>(nWpAmbient.pad), 0x99AABBCCULL, 88U);
+    writeHitHist(colWpMain.data(), 15U, reinterpret_cast<std::uintptr_t>(nWpLazyB.pad),   0xDDEEFF00ULL, 15U);
+
+    ::CreateDirectoryA("build\\test_tas_engine_tmp", nullptr);
+    ::CreateDirectoryA("build\\test_tas_engine_tmp\\tas", nullptr);
+    ::DeleteFileA("build\\test_tas_engine_tmp\\tas\\purge26.mtas");
+    ::DeleteFileA("build\\test_tas_engine_tmp\\tas\\purge26.fp.bin");
+
+    g_capturedLog26.clear();
+    g_fakeRngMode     = kMhwRngModeSelective;
+    g_fakeEpochResets = 0ULL;
+    g_mockBiq         = MockBetterInqState{};
+    g_mockBiq.status.ready           = 1U;
+    g_mockBiq.status.enabled         = 1U;
+    g_mockBiq.status.characterLinked = 1U;
+    g_mockBiq.status.startupReady    = 1U;
+
+    BetterINQ_ApiV1 mockBiqApi{};
+    mockBiqApi.structSize       = sizeof(BetterINQ_ApiV1);
+    mockBiqApi.version          = BETTERINQ_API_VERSION_1;
+    mockBiqApi.Release          = &MockBiq_Release;
+    mockBiqApi.GetStatus        = &MockBiq_GetStatus;
+    mockBiqApi.RequestRestart   = &MockBiq_RequestRestart;
+    mockBiqApi.GetCommandStatus = &MockBiq_GetCommandStatus;
+
+    MhwRngHostApi fakeHost{};
+    fakeHost.apiVersion       = kMhwRngApiVersion;
+    fakeHost.structSize       = sizeof(MhwRngHostApi);
+    fakeHost.exeBase          = exeBase;
+    fakeHost.exeEnd           = exeEnd;
+    fakeHost.GetSubPluginDir  = &Fake_GetSubPluginDir;
+    fakeHost.Log              = &CaptureLog26;
+    fakeHost.ChatPrint        = &Fake_ChatPrint;
+    fakeHost.ChatPrintf       = &Fake_ChatPrintf;
+    fakeHost.ChatPrintAsync   = &Fake_ChatPrintAsync;
+    fakeHost.ChatPrintfAsync  = &Fake_ChatPrintfAsync;
+    fakeHost.SetEngineMode    = &Fake_SetEngineMode;
+    fakeHost.GetEngineMode    = &Fake_GetEngineMode;
+    fakeHost.ResetEpoch       = &Fake_ResetEpoch;
+    fakeHost.GetMasterSeed    = &Fake_GetMasterSeed;
+    fakeHost.ExecuteCommand   = &Fake_ExecuteCommand;
+
+    auto& eng = tas::TasEngine::Instance();
+    EXPECT(eng.Init(&fakeHost, 1U), "Test 26: Init failed");
+    eng.AttachCustomBetterInqForTest(mockBiqApi, 126ULL);
+
+    using TickFn = void(__fastcall*)(std::uintptr_t);
+    const auto callMainTick  = reinterpret_cast<TickFn>(exeBase + tas::addr::kRvaMainUpdateTiming);
+    const auto callCmdUpdate = reinterpret_cast<TickFn>(exeBase + tas::addr::kRvaPlCmdCtrlUpdate);
+
+    // Trigger Frame-0 Sync Barrier via mock `record -r`
+    EXPECT(eng.StartRecord("purge26", true, 66845U), "Test 26: StartRecord -r failed");
+    callMainTick(mhMainPtr);
+    g_mockBiq.status.loading = 1U;
+    *reinterpret_cast<std::uint32_t*>(sQuestPtr + 0x0038U) = 0U;
+    callMainTick(mhMainPtr);
+    g_mockBiq.status.loading      = 0U;
+    g_mockBiq.status.restartStage = 0;
+    *reinterpret_cast<std::uint32_t*>(sQuestPtr + 0x0038U) = 2U;
+    *reinterpret_cast<std::uint32_t*>(sQuestPtr + 0x004CU) = 66845U;
+    callCmdUpdate(cmdCtrlPtr);
+    callMainTick(mhMainPtr); // Executes ExecuteFrame0SyncBarrier -> FlushCmdCtrlAndCameraSEH -> PurgeLazyWeaponAndPlayerCollNodesSEH!
+
+    // 1. Verify exact purged vs untouched nodes across ALL 4 units
+    EXPECT(nPlAmbient.pad[tas::addr::kOffCNodeDestroyReq]   == 0U &&
+           nWpAmbient.pad[tas::addr::kOffCNodeDestroyReq]   == 0U &&
+           nWpActive.pad[tas::addr::kOffCNodeDestroyReq]    == 0U &&
+           nWpBadParent.pad[tas::addr::kOffCNodeDestroyReq] == 0U &&
+           nWpNullIdx.pad[tas::addr::kOffCNodeDestroyReq]   == 0U,
+           "Test 26: Ambient/active/mismatched/null-idx nodes MUST NOT get mDestroyReq=1!");
+    EXPECT(nPlLazy.pad[tas::addr::kOffCNodeDestroyReq]      == 1U &&
+           nWpLazyA.pad[tas::addr::kOffCNodeDestroyReq]     == 1U &&
+           nWpLazyB.pad[tas::addr::kOffCNodeDestroyReq]     == 1U &&
+           nSubLazy.pad[tas::addr::kOffCNodeDestroyReq]     == 1U &&
+           nAuxLazy.pad[tas::addr::kOffCNodeDestroyReq]     == 1U,
+           "Test 26: All 5 inactive lazy attack nodes across uPlayer/wpMain/wpSub/wpAux MUST get mDestroyReq=1! (got %u,%u,%u,%u,%u log=%s)",
+           static_cast<unsigned>(nPlLazy.pad[tas::addr::kOffCNodeDestroyReq]),
+           static_cast<unsigned>(nWpLazyA.pad[tas::addr::kOffCNodeDestroyReq]),
+           static_cast<unsigned>(nWpLazyB.pad[tas::addr::kOffCNodeDestroyReq]),
+           static_cast<unsigned>(nSubLazy.pad[tas::addr::kOffCNodeDestroyReq]),
+           static_cast<unsigned>(nAuxLazy.pad[tas::addr::kOffCNodeDestroyReq]),
+           g_capturedLog26.c_str());
+
+    // 2. Verify hit-history slots 0 & 15 (+0x55E0) cleared, while slots 5 & 8 untouched!
+    EXPECT(isHitHistZero(colWpMain.data(), 0U) && isHitHistZero(colWpMain.data(), 15U) &&
+           !isHitHistZero(colWpMain.data(), 5U) && !isHitHistZero(colWpMain.data(), 8U),
+           "Test 26: Hit-history clear mismatch (slots 0 & 15 must clear, slots 5 & 8 must stay intact)!");
+
+    // 3. Verify Frame-0 log line contains `purgedCollNodes=5`
+    EXPECT(g_capturedLog26.find("purgedCollNodes=5") != std::string::npos,
+           "Test 26: Expected `purgedCollNodes=5` in Frame-0 log:\n%s", g_capturedLog26.c_str());
+
+    // 4. Negative safety pass: mismatched `cpObjCol + 0x1A8 != unit` and dead `unit` (`aliveFlags == 0`) skipped cleanly!
+    EXPECT(eng.Stop(), "Test 26: Stop failed");
+    callMainTick(mhMainPtr);
+    nSubLazy.pad[tas::addr::kOffCNodeDestroyReq] = 0U;
+    nAuxLazy.pad[tas::addr::kOffCNodeDestroyReq] = 0U;
+    *reinterpret_cast<std::uintptr_t*>(colSubPtr + tas::addr::kOffObjColOwnerUnit) = plPtr; // bogus owner mismatch!
+    *reinterpret_cast<std::uint32_t*>(wpAuxPtr + tas::addr::kOffUnitAliveFlags)    = 0U;    // dead unit!
+    g_capturedLog26.clear();
+
+    EXPECT(eng.StartRecord("purge26", true, 66845U), "Test 26(neg): StartRecord -r failed");
+    callMainTick(mhMainPtr);
+    g_mockBiq.status.loading = 1U;
+    *reinterpret_cast<std::uint32_t*>(sQuestPtr + 0x0038U) = 0U;
+    callMainTick(mhMainPtr);
+    g_mockBiq.status.loading      = 0U;
+    g_mockBiq.status.restartStage = 0;
+    *reinterpret_cast<std::uint32_t*>(sQuestPtr + 0x0038U) = 2U;
+    *reinterpret_cast<std::uint32_t*>(sQuestPtr + 0x004CU) = 66845U;
+    callCmdUpdate(cmdCtrlPtr);
+    callMainTick(mhMainPtr);
+
+    EXPECT(nSubLazy.pad[tas::addr::kOffCNodeDestroyReq] == 0U &&
+           nAuxLazy.pad[tas::addr::kOffCNodeDestroyReq] == 0U &&
+           g_capturedLog26.find("purgedCollNodes=0") != std::string::npos,
+           "Test 26(neg): Mismatched cpObjCol owner or dead unit MUST be skipped (log=%s)!", g_capturedLog26.c_str());
+
+    eng.Shutdown();
+    ::DeleteFileA("build\\test_tas_engine_tmp\\tas\\purge26.mtas");
+    ::DeleteFileA("build\\test_tas_engine_tmp\\tas\\purge26.fp.bin");
+    ::RemoveDirectoryA("build\\test_tas_engine_tmp\\tas");
+    ::RemoveDirectoryA("build\\test_tas_engine_tmp");
+    ::VirtualFree(fakeExe, 0U, MEM_RELEASE);
+
+    std::printf("[PASS] #268/#269 Frame-0 PurgeLazyWeaponAndPlayerCollNodesSEH (mDestroyReq=1 GC, hit-history +0x5400..+0x55E0 clear, guards) verified!\n");
+    return true;
+}
+
 } // namespace
 
 int main() {
@@ -6042,11 +7903,16 @@ int main() {
     ok &= Test_SyncNativeLoadingAndColdHubParity();
     ok &= Test_OverlayConsoleOpenDuringVerifyAndPause();
     ok &= Test_QuestTimerTelemetryHashAndDiff();
+    ok &= Test_CameraPreOrigPreservationAndF0VelReset();
+    ok &= Test_VerifyTrial1RefFpCheckAndAutoVerifyGate();
+    ok &= Test_Frame0CameraLerpProxResetAndDiagFields();
+    ok &= Test_F7548SweetspotFixes_TurboScopeRngCondAndContactCanon();
+    ok &= Test_Frame0PurgeLazyWeaponAndPlayerCollNodes();
 
     if (!ok || g_failed > 0) {
         std::printf("=== FAILED (%d failures) ===\n", g_failed);
         return 1;
     }
-    std::printf("=== ALL 21 OFFLINE TEST SUITES PASSED ===\n");
+    std::printf("=== ALL 26 OFFLINE TEST SUITES PASSED ===\n");
     return 0;
 }

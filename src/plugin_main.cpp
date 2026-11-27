@@ -30,7 +30,7 @@ const MhwRngPluginDescriptor g_descriptor = {
     "tas",
     "MHW:I 15.23 Deterministic TAS Core",
     "0.1.0",
-    "7-hook deterministic TAS core (Pad + full KBM/Mouse + F1-F4/1-8, Frame-0 sync, verify10, telemetry)"
+    "8-hook deterministic TAS core (Pad + full KBM/Mouse + F1-F4/1-8, Frame-0 sync, verify10, telemetry)"
 };
 
 bool StrIEq(const char* a, const char* b) noexcept {
@@ -910,8 +910,8 @@ MHW_RNG_PLUGIN_EXPORT bool __cdecl MhwRngPlugin_Init(const MhwRngHostApi* host, 
         host, selfId,
         u8"MHW:I 15.23 确定性 TAS 内核",
         "MHW:I 15.23 Deterministic TAS Core",
-        u8"7-Hook 确定性 TAS 运行时（支持手柄 + 完整键鼠/F1-F4/1-8 快捷栏、自动 RNG Takeover、Frame-0 同步与 verify10）",
-        "7-hook deterministic TAS runtime (Pad + full KBM/Mouse/F1-F4/1-8, auto RNG takeover, Frame-0 sync & verify10)");
+        u8"8-Hook 确定性 TAS 运行时（支持手柄 + 完整键鼠/F1-F4/1-8 快捷栏、自动 RNG Takeover、Frame-0 同步与 verify10）",
+        "8-hook deterministic TAS runtime (Pad + full KBM/Mouse/F1-F4/1-8, auto RNG takeover, Frame-0 sync & verify10)");
 
     if (!tas::TasEngine::Instance().Init(host, selfId)) {
         g_host   = nullptr;

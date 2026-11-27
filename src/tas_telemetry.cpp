@@ -354,6 +354,19 @@ void ReadCameraDiagSEH(std::uintptr_t cam, TasEmoteCamDiag& out) noexcept {
         out.hasDiag |= 0x02U;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
     }
+    __try {
+        out.camShoulderOffset = *reinterpret_cast<const float*>(cam + addr::kOffCamShoulderOffset);
+        out.camDtRingIdx      = *reinterpret_cast<const std::uint32_t*>(cam + addr::kOffCamDtRingIdx);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+    __try {
+        std::memcpy(out.camStartEye,  reinterpret_cast<const void*>(cam + addr::kOffCamStartEye),  12U);
+        out.camEyeLerpT = *reinterpret_cast<const float*>(cam + addr::kOffCamEyeLerpCur);
+        std::memcpy(out.camProxOff,   reinterpret_cast<const void*>(cam + addr::kOffCamProxOff),   12U);
+        std::memcpy(out.camSpringPos, reinterpret_cast<const void*>(cam + addr::kOffCamSpringCur), 12U);
+        std::memcpy(out.camWorldOff,  reinterpret_cast<const void*>(cam + addr::kOffCamWorldOffB), 12U);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
 }
 
 void ReadMainClockDiagSEH(std::uintptr_t exeBase, std::uintptr_t exeEnd, TasEmoteCamDiag& out) noexcept {
@@ -1363,12 +1376,19 @@ std::uint32_t FormatEmoteCamDiagDiff(const TasEmoteCamDiag& expected,
     const bool dLook     = vec3Diff(expected.camLookAt, actual.camLookAt);
     const bool dFwd      = vec3Diff(expected.camFwd, actual.camFwd);
     const bool dSmooth   = vec3Diff(expected.camSmoothTarget, actual.camSmoothTarget);
+    const bool dStEye    = vec3Diff(expected.camStartEye, actual.camStartEye);
+    const bool dEyeT     = (fbits(expected.camEyeLerpT) != fbits(actual.camEyeLerpT));
+    const bool dProx     = vec3Diff(expected.camProxOff, actual.camProxOff);
+    const bool dSpr      = vec3Diff(expected.camSpringPos, actual.camSpringPos);
+    const bool dOff560   = vec3Diff(expected.camWorldOff, actual.camWorldOff);
+    const bool dShld     = (fbits(expected.camShoulderOffset) != fbits(actual.camShoulderOffset));
+    const bool dDtIdx    = (expected.camDtRingIdx != actual.camDtRingIdx);
     const bool dWfPhase  = ((expected.wallFrame % 420000U) != (actual.wallFrame % 420000U));
     const bool dWmsPhase = ((expected.wallMs % 60000ULL) != (actual.wallMs % 60000ULL));
     const bool dThr      = (expected.threadNum != actual.threadNum);
 
     std::uint32_t diffCount = 0U;
-    char diffList[192]{};
+    char diffList[256]{};
     std::size_t dlOff = 0U;
     auto pushDiffTag = [&](bool cond, const char* tag) noexcept {
         if (!cond) return;
@@ -1398,6 +1418,13 @@ std::uint32_t FormatEmoteCamDiagDiff(const TasEmoteCamDiag& expected,
     pushDiffTag(dLook,     "look");
     pushDiffTag(dFwd,      "fwd");
     pushDiffTag(dSmooth,   "smooth");
+    pushDiffTag(dStEye,    "stEye");
+    pushDiffTag(dEyeT,     "eyeT");
+    pushDiffTag(dProx,     "prox");
+    pushDiffTag(dSpr,      "spr");
+    pushDiffTag(dOff560,   "off560");
+    pushDiffTag(dShld,     "shld");
+    pushDiffTag(dDtIdx,    "dtIdx");
     pushDiffTag(dWfPhase,  "wfPhase");
     pushDiffTag(dWmsPhase, "wmsPhase");
     pushDiffTag(dThr,      "thr");
@@ -1483,6 +1510,38 @@ std::uint32_t FormatEmoteCamDiagDiff(const TasEmoteCamDiag& expected,
     emitVec3("look",   dLook,   expected.camLookAt,       actual.camLookAt);
     emitVec3("fwd",    dFwd,    expected.camFwd,          actual.camFwd);
     emitVec3("smooth", dSmooth, expected.camSmoothTarget, actual.camSmoothTarget);
+    emitVec3("stEye",  dStEye,  expected.camStartEye,     actual.camStartEye);
+
+    if (dEyeT) {
+        std::snprintf(tmp, sizeof(tmp), " *eyeT=0x%08X(%.4f)->0x%08X(%.4f)",
+                      fbits(expected.camEyeLerpT), static_cast<double>(expected.camEyeLerpT),
+                      fbits(actual.camEyeLerpT), static_cast<double>(actual.camEyeLerpT));
+    } else {
+        std::snprintf(tmp, sizeof(tmp), " eyeT=0x%08X(%.4f)",
+                      fbits(expected.camEyeLerpT), static_cast<double>(expected.camEyeLerpT));
+    }
+    emit(tmp);
+
+    emitVec3("prox",   dProx,   expected.camProxOff,      actual.camProxOff);
+    emitVec3("spr",    dSpr,    expected.camSpringPos,    actual.camSpringPos);
+    emitVec3("off560", dOff560, expected.camWorldOff,     actual.camWorldOff);
+
+    if (dShld) {
+        std::snprintf(tmp, sizeof(tmp), " *shld=0x%08X(%.4f)->0x%08X(%.4f)",
+                      fbits(expected.camShoulderOffset), static_cast<double>(expected.camShoulderOffset),
+                      fbits(actual.camShoulderOffset), static_cast<double>(actual.camShoulderOffset));
+    } else {
+        std::snprintf(tmp, sizeof(tmp), " shld=0x%08X(%.4f)",
+                      fbits(expected.camShoulderOffset), static_cast<double>(expected.camShoulderOffset));
+    }
+    emit(tmp);
+
+    if (dDtIdx) {
+        std::snprintf(tmp, sizeof(tmp), " *dtIdx=%u->%u", expected.camDtRingIdx, actual.camDtRingIdx);
+    } else {
+        std::snprintf(tmp, sizeof(tmp), " dtIdx=%u", expected.camDtRingIdx);
+    }
+    emit(tmp);
 
     if (expected.wallFrame != actual.wallFrame) {
         std::snprintf(tmp, sizeof(tmp), " %swf=%u(m3=%u)->%u(m3=%u)",

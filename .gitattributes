@@ -1,0 +1,4 @@
+# Windows batch scripts MUST use CRLF line endings; cmd.exe goto/label seeking
+# breaks across 512B/4KB block boundaries on LF-only .bat/.cmd files.
+*.bat text eol=crlf
+*.cmd text eol=crlf

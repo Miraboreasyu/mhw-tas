@@ -209,7 +209,7 @@ private:
     TasEngine(const TasEngine&) = delete;
     TasEngine& operator=(const TasEngine&) = delete;
 
-    // 7 Static Hook Trampolines
+    // 8 Static Hook Trampolines + MIRA RNG Condition Hook
     static void __fastcall Hook_MainUpdateTiming(std::uintptr_t mhMain);
     static void __fastcall Hook_UnitSortMoveLine(std::uintptr_t moveLine,
                                                  std::uintptr_t outJobArray,
@@ -219,6 +219,10 @@ private:
     static void __fastcall Hook_PlCmdCtrlUpdate(std::uintptr_t cmdCtrl);
     static void __fastcall Hook_CameraMove(std::uintptr_t camUnit);
     static void __fastcall Hook_SMhMouseMove(std::uintptr_t sMhMouse);
+    static void __fastcall Hook_ObjColConsumeContacts(std::uintptr_t cpObjCol);
+    static void __fastcall OnObjColTieBreakRngPre(const MhwRngDrawContext* ctx,
+                                                  MhwRngHookDecision*      ioDecision,
+                                                  void*                    userData);
 
     // Internal main-thread hook bodies
     void OnMainUpdateTiming(std::uintptr_t mhMain) noexcept;
@@ -227,6 +231,7 @@ private:
     void OnPlCmdCtrlUpdate(std::uintptr_t cmdCtrl) noexcept;
     void OnCameraMove(std::uintptr_t camUnit) noexcept;
     void OnSMhMouseMove(std::uintptr_t sMhMouse) noexcept;
+    bool IsActiveTasSimTickForHooks() const noexcept;
 
     // Engine state helpers (main thread only)
     void ProcessPendingActionOnMainThread(std::uintptr_t mhMain) noexcept;
@@ -256,6 +261,7 @@ private:
     void RestoreUserShortcutPageIfSaved() noexcept;
     void SnapshotInitialUiStateIntoMeta() noexcept;
     void ApplyTapeInitialUiState() noexcept;
+    void SaveUserTurboSettingsIfNeeded(std::uintptr_t mhMain) noexcept;
     void ApplyTurboState(std::uintptr_t mhMain, bool enable) noexcept;
     void ApplyPauseRegisters(std::uintptr_t mhMain, bool freeze, std::int32_t stepCount) noexcept;
     void RestoreAllEngineOverrides(std::uintptr_t mhMain) noexcept;
@@ -334,8 +340,16 @@ private:
         std::uint32_t questId       = 0U;
         bool          autoExit      = true;
         bool          autoSkipCg    = true;
+        bool          checkRefFp    = false;
         std::uint32_t readySettleMs = 1500U;
     };
+
+    enum class RefFpStatus : std::uint8_t {
+        None  = 0,
+        Exact = 1,
+        Diff  = 2
+    };
+    static const char* RefFpStatusName(RefFpStatus s) noexcept;
 
     void EnqueuePendingCmd(const PendingCmd& cmd);
 
@@ -370,6 +384,7 @@ private:
     std::atomic<std::uint32_t> frameCount_{ 0U };
     std::atomic<std::uint32_t> recFpCount_{ 0U };
     std::atomic<std::uint32_t> refFpCount_{ 0U };
+    MhwRngHookHandle           objColRngHookHandle_ = kMhwRngInvalidHandle;
     std::atomic<std::uint8_t>  restartStage_{ static_cast<std::uint8_t>(RestartStage::None) };
     std::atomic<std::uint8_t>  postRestartAction_{ static_cast<std::uint8_t>(PostRestartAction::Pause) };
     std::atomic<bool>          latchReleasePending_{ false };
@@ -425,6 +440,7 @@ private:
     std::vector<TasTelemetrySnapshot> verify10RefSnaps_;
     std::vector<TasTelemetrySnapshot> verify10CurSnaps_;
     std::vector<std::string>          verify10ReportLines_;
+    std::string                       verify10RefFpDetail_;
 
     std::uint64_t               slowCadenceTick_       = 0ULL;
     std::uint64_t               virtualBaseMs_         = 0ULL;
@@ -473,6 +489,9 @@ private:
     std::uint32_t               verify10ArenaFrame_    = 0xFFFFFFFFU;
     std::uint32_t               verify10RefArenaFrame_ = 0xFFFFFFFFU;
     std::uint32_t               verify10CurArenaFrame_ = 0xFFFFFFFFU;
+    std::uint32_t               verify10RefFpMatchedFrames_  = 0U;
+    std::uint32_t               verify10RefFpTotalFrames_    = 0U;
+    std::uint32_t               verify10RefFpFirstDiffFrame_ = 0U;
     std::uint32_t               lastAutoSkipLogQuest_  = 0U;
     std::uint32_t               autoVerifyWarmupQuestId_ = addr::kQuestIdFatalis;
     std::uint32_t               autoVerifyWarmupTrials_  = 2U;
@@ -481,6 +500,7 @@ private:
     char                        lastAutoSkipLogPath_   = 0;
     VerifyFfMode                verify10FfMode_        = VerifyFfMode::Off;
     VerifyFfMode                autoVerifyWarmupFfMode_= VerifyFfMode::Compare;
+    RefFpStatus                 verify10RefFpStatus_   = RefFpStatus::None;
 
     bool                        postRestartTurbo_      = false;
     bool                        postRestartHasFfTarget_= false;
@@ -515,6 +535,9 @@ private:
     bool                        watchdogStaticWarned_  = false;
     bool                        autoVerifyExitOnComplete_     = false;
     bool                        autoVerifyAutoSkipCgOverride_ = false;
+    bool                        verify10RefFpCheckActive_     = false;
+    bool                        verify10RefFpDiffFound_       = false;
+    bool                        verify10RequireRefFp_         = false;
     bool                        warnedNativeChatOpen_         = false;
 };
 

@@ -377,6 +377,14 @@ struct TasEmoteCamDiag {
     float         camLookAt[3];        // uMhCamera + 0x170
     float         camFwd[3];           // uMhCamera + 0x330
     float         camSmoothTarget[3];  // uMhCamera + 0x3B0
+    float         camShoulderOffset;   // uMhCamera + 0xF74 (#214/#215)
+    std::uint32_t camDtRingIdx;        // uMhCamera + 0x1370 (#214/#215)
+    float         camStartEye[3];      // uMhCamera + 0x480..+0x488 (#228/#229)
+    float         camEyeLerpT;         // uMhCamera + 0x4A0 (#228/#229)
+    float         camProxOff[3];       // uMhCamera + 0x7B0..+0x7B8 (#228/#229)
+    float         camSpringPos[3];     // uMhCamera + 0x1700..+0x1708 (#228/#229)
+    float         camWorldOff[3];      // uMhCamera + 0x560..+0x568 (#228/#229)
+    std::uint32_t pad1;                // explicit 8-byte tail alignment
 };
 static_assert(std::is_trivially_copyable_v<TasEmoteCamDiag>, "TasEmoteCamDiag must be POD");
 
