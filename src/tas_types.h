@@ -503,6 +503,18 @@ struct TasTelemetrySnapshot {
     float          headDeltaY;
     float          headYawOffsetRad;
 
+    // ---- Quest Timer (`sQuest` @ kRvaSQuestPtr, #203/#205) ----
+    std::uint8_t   hasQuestTimer;
+    std::uint8_t   questTimerStopped;   // sQuest + 0x131B0
+    std::uint8_t   questIsUnlimited;    // sQuest + 0xAE3B
+    std::uint8_t   padQuest0;
+    std::int32_t   questElapsedTicks;   // 60Hz elapsed ticks (timed: total - remain; unlimited: mUnlimitedTicks)
+    std::int32_t   questRemainTicks;    // sQuest + 0x13180
+    std::int32_t   questTotalTicks;     // sQuest + 0x13190 (fallback: mTimeLimitMin * 3600)
+    float          questTickAccum;      // sQuest + 0x13188 [0.0f, 1.0f)
+    std::uint32_t  padQuest1;
+    double         questElapsedSec;     // (double(questElapsedTicks) + double(questTickAccum)) / 60.0
+
     // Read-only Emote / Turn / Camera IIR / Clock Diagnostics (#116/#117; NOT hashed into stateHash32)
     TasEmoteCamDiag diag;
 };

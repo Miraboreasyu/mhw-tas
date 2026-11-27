@@ -1695,7 +1695,7 @@ void TasEngine::CheckAndWarnNativeChatOpenOnMainThread() noexcept {
     if (ReadGuiOverlayBlockSEH(exeBase_, exeEnd_, blocked) && blocked != 0U) {
         warnedNativeChatOpen_ = true;
         static constexpr const char* kWarnMsg =
-            u8"[tas] Warning: MHW native chat is open (sMhGUI+0x146CA=1) — close chat to avoid CG-skip/input desync.";
+            "[tas] Warning: MHW native chat is open (sMhGUI+0x146CA=1) - close chat to avoid CG-skip/input desync.";
         if (host_ && host_->Log) {
             host_->Log(selfId_, "%s", kWarnMsg);
         }
@@ -5313,7 +5313,8 @@ void TasEngine::OnSMhPadMove(std::uintptr_t sMhPad) noexcept {
     if (curMode == EngineMode::Playing ||
         curMode == EngineMode::Verify10 ||
         curMode == EngineMode::Paused ||
-        ShouldBlockLiveInputDuringRestart(curMode)) {
+        ShouldBlockLiveInputDuringRestart(curMode) ||
+        (curMode == EngineMode::Restarting && GetPostRestartAction() == PostRestartAction::Pause)) {
         ClearUnfocusedPadLockoutSEH(sMhPad);
     }
 

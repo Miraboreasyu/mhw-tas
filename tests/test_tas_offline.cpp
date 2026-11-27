@@ -5820,7 +5820,7 @@ bool Test_OverlayConsoleOpenDuringVerifyAndPause() {
            "Test 20(d2): Expected fresh 1-shot native chat warning on new StartPlay (chat=%u log=%u)!",
            g_warn20ChatCount, g_warn20LogCount);
 
-    // --- (c2) Recording with MIRA `~` console OPEN: `0xFFFFFFFF` MUST NOT be cleared! ---
+    // --- (c2) Recording & Restarting(Record) MUST NOT clear `0xFFFFFFFF`, while Restarting(Pause) MUST clear it (#207) ---
     *reinterpret_cast<std::uint8_t*>(guiPtr + tas::addr::kOffMhGuiOverlayBlock) = 0U;
     EXPECT(eng.Stop(), "Test 20(c2): Stop failed");
     callMainTick(mhMainPtr);
@@ -5831,17 +5831,188 @@ bool Test_OverlayConsoleOpenDuringVerifyAndPause() {
            "Test 20(c2): Recording unexpectedly cleared overlay 0xFFFFFFFF lock (A=0x%X B=0x%X)!",
            readLockA(), readLockB());
 
+    // Restarting(Record) leaves overlay lockout intact so typing in `~` console stays muted
+    EXPECT(eng.StartRecord("rec20r", /*viaRestart=*/true), "Test 20(c2): StartRecord -r failed");
+    callMainTick(mhMainPtr);
+    callPadMove(padPtr);
+    EXPECT(readLockA() == 0xFFFFFFFFU && readLockB() == 0xFFFFFFFFU,
+           "Test 20(c2): Restarting(Record) unexpectedly cleared overlay 0xFFFFFFFF lock (A=0x%X B=0x%X)!",
+           readLockA(), readLockB());
+
+    // Restarting(Pause) (`$rng tas restart`) MUST clear `0xFFFFFFFF` so Frame-0 auto-pause never stalls (#207)!
+    EXPECT(eng.Stop(), "Test 20(c2): Stop before Restart(Pause) failed");
+    callMainTick(mhMainPtr);
+    EXPECT(eng.RequestRestart(66845U, tas::PostRestartAction::Pause),
+           "Test 20(c2): RequestRestart(Pause) failed");
+    callMainTick(mhMainPtr);
+    callPadMove(padPtr);
+    EXPECT(readLockA() == 0U && readLockB() == 0U,
+           "Test 20(c2): Restarting(Pause) did not clear overlay 0xFFFFFFFF lock (A=0x%X B=0x%X)!",
+           readLockA(), readLockB());
+
     eng.Shutdown();
     ::DeleteFileA("build\\test_tas_engine_tmp\\tas\\ovl20.mtas");
     ::DeleteFileA("build\\test_tas_engine_tmp\\tas\\ovl20.fp.bin");
     ::DeleteFileA("build\\test_tas_engine_tmp\\tas\\rec20.mtas");
     ::DeleteFileA("build\\test_tas_engine_tmp\\tas\\rec20.fp.bin");
+    ::DeleteFileA("build\\test_tas_engine_tmp\\tas\\rec20r.mtas");
+    ::DeleteFileA("build\\test_tas_engine_tmp\\tas\\rec20r.fp.bin");
     ::DeleteFileA("build\\test_tas_engine_tmp\\tas\\verify10_report.txt");
     ::RemoveDirectoryA("build\\test_tas_engine_tmp\\tas");
     ::RemoveDirectoryA("build\\test_tas_engine_tmp");
     ::VirtualFree(fakeExe, 0U, MEM_RELEASE);
 
-    std::printf("[PASS] #199/#200 overlay `0xFFFFFFFF` lockout cleared in WaitingControl/Playing/Verify10/Paused/SlowMo (single-bit locks & Idle/Recording preserved) + 1-shot native chat warning verified!\n");
+    std::printf("[PASS] #199/#200/#207 overlay `0xFFFFFFFF` lockout cleared in WaitingControl/Playing/Verify10/Paused/SlowMo/Restart(Pause) (single-bit & Idle/Record preserved) + 1-shot native chat warning verified!\n");
+    return true;
+}
+
+// ---- Test 21: #203/#205 Quest Timer SEH Capture (Timed 30m=108000F & Unlimited),
+//               `stateHash32` 1-Tick & `mTickAccum` Sensitivity, Field Diff & Summary Formatting ----
+bool Test_QuestTimerTelemetryHashAndDiff() {
+    static_assert(tas::addr::kRvaSQuestPtr == 0x0500ED30U &&
+                  tas::addr::kOffQuestTimeLimitMin == 0x0078U &&
+                  tas::addr::kOffQuestIsUnlimited == 0xAE3BU &&
+                  tas::addr::kOffQuestRemainTicks == 0x13180U &&
+                  tas::addr::kOffQuestUnlimitedTicks == 0x13184U &&
+                  tas::addr::kOffQuestTickAccum == 0x13188U &&
+                  tas::addr::kOffQuestTotalLimitTicks == 0x13190U &&
+                  tas::addr::kOffQuestTimerStopFlag == 0x131B0U,
+                  "Test 21: #203 sQuest offset constant mismatch!");
+
+    constexpr std::size_t kFakeImageSize = 0x05200000U;
+    auto* fakeExe = static_cast<std::uint8_t*>(
+        ::VirtualAlloc(nullptr, kFakeImageSize, MEM_RESERVE, PAGE_NOACCESS));
+    EXPECT(fakeExe != nullptr, "Test 21: VirtualAlloc reserve failed");
+
+    const auto exeBase = reinterpret_cast<std::uintptr_t>(fakeExe);
+    const auto exeEnd  = exeBase + kFakeImageSize;
+
+    const std::uint32_t singletonPages[] = {
+        0x0500C000U, 0x0500E000U, 0x051C4000U
+    };
+    for (std::uint32_t pg : singletonPages) {
+        EXPECT(::VirtualAlloc(reinterpret_cast<void*>(exeBase + pg), 4096U, MEM_COMMIT, PAGE_READWRITE) != nullptr,
+               "Test 21: commit singleton page 0x%X failed", pg);
+    }
+
+    std::vector<std::uint8_t> fakeSQuest(0x20000U, 0U);
+    const auto sQuestPtr = reinterpret_cast<std::uintptr_t>(fakeSQuest.data());
+    *reinterpret_cast<std::uintptr_t*>(exeBase + tas::addr::kRvaSQuestPtr) = sQuestPtr;
+
+    // --- (a) Hub / non-quest state (`qState=0` or `qCat=0`) leaves `hasQuestTimer == 0` ---
+    tas::TasTelemetrySnapshot snapHub{};
+    (void)tas::CollectTelemetrySEH(exeBase, exeEnd, 0U, 0U, 0U, snapHub);
+    EXPECT(snapHub.hasQuestTimer == 0U, "Test 21(a): Hub state unexpectedly reported hasQuestTimer=1");
+    char sumBuf[512]{};
+    tas::FormatSnapshotSummaryLine(snapHub, sumBuf, sizeof(sumBuf));
+    EXPECT(std::strstr(sumBuf, "qTime=") == nullptr,
+           "Test 21(a): Hub summary unexpectedly printed qTime=: %s", sumBuf);
+
+    // --- (b) Timed Fatalis Q66845 (30 min = 108,000 ticks @ 60Hz, elapsed = 6025 ticks = 01:40.41) ---
+    *reinterpret_cast<std::uint32_t*>(sQuestPtr + tas::addr::kOffQuestState)           = 2U;
+    *reinterpret_cast<std::uint32_t*>(sQuestPtr + tas::addr::kOffQuestId)              = 66845U;
+    *reinterpret_cast<std::uint32_t*>(sQuestPtr + tas::addr::kOffQuestCategory)        = 2U;
+    *reinterpret_cast<std::uint32_t*>(sQuestPtr + tas::addr::kOffQuestTimeLimitMin)    = 30U;
+    *reinterpret_cast<std::uint8_t*>(sQuestPtr + tas::addr::kOffQuestIsUnlimited)      = 0U;
+    *reinterpret_cast<std::int32_t*>(sQuestPtr + tas::addr::kOffQuestTotalLimitTicks)  = 108000;
+    *reinterpret_cast<std::int32_t*>(sQuestPtr + tas::addr::kOffQuestRemainTicks)      = 108000 - 6025;
+    *reinterpret_cast<float*>(sQuestPtr + tas::addr::kOffQuestTickAccum)               = 0.0f;
+    *reinterpret_cast<std::uint8_t*>(sQuestPtr + tas::addr::kOffQuestTimerStopFlag)    = 0U;
+
+    tas::TasTelemetrySnapshot snapTimed{};
+    EXPECT(tas::CollectTelemetrySEH(exeBase, exeEnd, 6025U, 0U, 0U, snapTimed),
+           "Test 21(b): CollectTelemetrySEH returned false with active timed quest");
+    EXPECT(snapTimed.hasQuestTimer == 1U &&
+           snapTimed.questIsUnlimited == 0U &&
+           snapTimed.questTimerStopped == 0U &&
+           snapTimed.questTotalTicks == 108000 &&
+           snapTimed.questRemainTicks == 101975 &&
+           snapTimed.questElapsedTicks == 6025 &&
+           snapTimed.questTickAccum == 0.0f &&
+           std::fabs(snapTimed.questElapsedSec - (6025.0 / 60.0)) < 1e-6,
+           "Test 21(b): Timed quest capture mismatch (has=%u elap=%d rem=%d tot=%d sec=%.6f)",
+           static_cast<unsigned>(snapTimed.hasQuestTimer), snapTimed.questElapsedTicks,
+           snapTimed.questRemainTicks, snapTimed.questTotalTicks, snapTimed.questElapsedSec);
+
+    // Fallback when mTotalLimitTicks == 0 -> uses mTimeLimitMin * 3600 (30 * 3600 = 108,000)
+    *reinterpret_cast<std::int32_t*>(sQuestPtr + tas::addr::kOffQuestTotalLimitTicks) = 0;
+    *reinterpret_cast<std::uint8_t*>(sQuestPtr + tas::addr::kOffQuestTimerStopFlag)   = 1U;
+    tas::TasTelemetrySnapshot snapFallback{};
+    EXPECT(tas::CollectTelemetrySEH(exeBase, exeEnd, 6025U, 0U, 0U, snapFallback) &&
+           snapFallback.hasQuestTimer == 1U &&
+           snapFallback.questTotalTicks == 108000 &&
+           snapFallback.questElapsedTicks == 6025 &&
+           snapFallback.questTimerStopped == 1U,
+           "Test 21(b): mTimeLimitMin*3600 fallback or stopFlag mismatch!");
+
+    // --- (c) Unlimited / Expedition mode (`+0xAE3B != 0`, `mUnlimitedTicks = 3660`, `accum = 0.5f`) ---
+    *reinterpret_cast<std::uint8_t*>(sQuestPtr + tas::addr::kOffQuestIsUnlimited)     = 1U;
+    *reinterpret_cast<std::int32_t*>(sQuestPtr + tas::addr::kOffQuestUnlimitedTicks)  = 3660;
+    *reinterpret_cast<float*>(sQuestPtr + tas::addr::kOffQuestTickAccum)              = 0.5f;
+    *reinterpret_cast<std::uint8_t*>(sQuestPtr + tas::addr::kOffQuestTimerStopFlag)   = 0U;
+
+    tas::TasTelemetrySnapshot snapUnlim{};
+    EXPECT(tas::CollectTelemetrySEH(exeBase, exeEnd, 3660U, 0U, 0U, snapUnlim) &&
+           snapUnlim.hasQuestTimer == 1U &&
+           snapUnlim.questIsUnlimited == 1U &&
+           snapUnlim.questElapsedTicks == 3660 &&
+           snapUnlim.questTotalTicks == 0 &&
+           std::fabs(snapUnlim.questTickAccum - 0.5f) < 1e-6f &&
+           std::fabs(snapUnlim.questElapsedSec - (3660.5 / 60.0)) < 1e-6,
+           "Test 21(c): Unlimited quest timer capture mismatch (elap=%d acc=%.4f sec=%.6f)",
+           snapUnlim.questElapsedTicks, static_cast<double>(snapUnlim.questTickAccum), snapUnlim.questElapsedSec);
+
+    // --- (d) `stateHash32` sensitivity to 1-tick & fractional `mTickAccum` drift + `-0.0f` canonicalization ---
+    tas::TasDesyncFingerprint fpBase{}, fpNegZero{}, fpTickDrift{}, fpAccumDrift{};
+    tas::BuildFingerprintFromSnapshot(snapTimed, fpBase);
+
+    tas::TasTelemetrySnapshot snapNegZero = snapTimed;
+    snapNegZero.questTickAccum = -0.0f;
+    tas::BuildFingerprintFromSnapshot(snapNegZero, fpNegZero);
+    tas::TasFingerprintDiff fd{};
+    EXPECT(tas::CompareFingerprints(fpBase, fpNegZero, fd),
+           "Test 21(d): -0.0f vs +0.0f questTickAccum caused spurious hash mismatch!");
+
+    tas::TasTelemetrySnapshot snapTickDrift = snapTimed;
+    snapTickDrift.questElapsedTicks = 6026;
+    snapTickDrift.questRemainTicks  = 108000 - 6026;
+    snapTickDrift.questElapsedSec   = 6026.0 / 60.0;
+    tas::BuildFingerprintFromSnapshot(snapTickDrift, fpTickDrift);
+    EXPECT(!tas::CompareFingerprints(fpBase, fpTickDrift, fd) &&
+           fd.cause == tas::TasDesyncCause::HashOnlySubtle,
+           "Test 21(d): 1-tick quest timer drift was NOT caught by stateHash32!");
+
+    tas::TasTelemetrySnapshot snapAccumDrift = snapTimed;
+    snapAccumDrift.questTickAccum  = 0.25f;
+    snapAccumDrift.questElapsedSec = 6025.25 / 60.0;
+    tas::BuildFingerprintFromSnapshot(snapAccumDrift, fpAccumDrift);
+    EXPECT(!tas::CompareFingerprints(fpBase, fpAccumDrift, fd) &&
+           fd.cause == tas::TasDesyncCause::HashOnlySubtle,
+           "Test 21(d): Fractional mTickAccum drift (0.0 -> 0.25) was NOT caught by stateHash32!");
+
+    // --- (e) `FormatSnapshotFieldDiff` & `FormatSnapshotSummaryLine` (`qTime=...`) ---
+    char diffBuf[512]{};
+    const std::uint32_t d1 = tas::FormatSnapshotFieldDiff(snapTimed, snapTickDrift, diffBuf, sizeof(diffBuf));
+    EXPECT(d1 >= 1U &&
+           std::strstr(diffBuf, "qTime=01:40.41(6025F+0.0000)->01:40.43(6026F+0.0000)") != nullptr,
+           "Test 21(e): Field diff 1-tick qTime format mismatch (d=%u, buf='%s')", d1, diffBuf);
+
+    const std::uint32_t d2 = tas::FormatSnapshotFieldDiff(snapTimed, snapAccumDrift, diffBuf, sizeof(diffBuf));
+    EXPECT(d2 >= 1U &&
+           std::strstr(diffBuf, "qTime=") != nullptr &&
+           std::strstr(diffBuf, "+0.2500") != nullptr,
+           "Test 21(e): Field diff fractional accum qTime format mismatch (d=%u, buf='%s')", d2, diffBuf);
+
+    tas::FormatSnapshotSummaryLine(snapTimed, sumBuf, sizeof(sumBuf));
+    EXPECT(std::strstr(sumBuf, "qTime=01:40.41(6025F)") != nullptr,
+           "Test 21(e): Summary line missing timed qTime=01:40.41(6025F): '%s'", sumBuf);
+
+    tas::FormatSnapshotSummaryLine(snapUnlim, sumBuf, sizeof(sumBuf));
+    EXPECT(std::strstr(sumBuf, "qTime=01:01.00(3660F,UNLIM)") != nullptr,
+           "Test 21(e): Summary line missing unlimited qTime: '%s'", sumBuf);
+
+    ::VirtualFree(fakeExe, 0U, MEM_RELEASE);
+    std::printf("[PASS] #203/#205 Quest Timer SEH capture (timed 108000F & unlimited), stateHash32 1-tick/accum sensitivity & qTime diff/summary verified!\n");
     return true;
 }
 
@@ -5870,11 +6041,12 @@ int main() {
     ok &= Test_CodeReviewHardening();
     ok &= Test_SyncNativeLoadingAndColdHubParity();
     ok &= Test_OverlayConsoleOpenDuringVerifyAndPause();
+    ok &= Test_QuestTimerTelemetryHashAndDiff();
 
     if (!ok || g_failed > 0) {
         std::printf("=== FAILED (%d failures) ===\n", g_failed);
         return 1;
     }
-    std::printf("=== ALL 20 OFFLINE TEST SUITES PASSED ===\n");
+    std::printf("=== ALL 21 OFFLINE TEST SUITES PASSED ===\n");
     return 0;
 }

@@ -78,6 +78,11 @@ void FormatSnapshotSummaryLine(const TasTelemetrySnapshot& snap,
                                char* outBuf,
                                std::size_t outCap) noexcept;
 
+// Formats elapsed quest seconds into `MM:SS.cc` (e.g. `01:40.41`).
+void FormatQuestTimeMMSScc(double elapsedSec,
+                           char* outBuf,
+                           std::size_t outCap) noexcept;
+
 // Formats a compact IEEE-754 hex diff/dump line comparing `expected` vs `actual`
 // `TasEmoteCamDiag` (`emote`, `aimMode`, `slerp`, `turn`, `aimA`, `aimB`, `eye`,
 // `look`, `fwd`, `smooth`, `wf`, `wms`, `thr`), flagging any differing sub-fields.

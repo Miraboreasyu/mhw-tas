@@ -253,6 +253,27 @@ void PrintStatus(const MhwRngHostApi* host) {
         st.latch.holdPadButtons, st.latch.pulsePadButtons,
         st.latch.holdHotbar, st.latch.pulseHotbar);
 
+    if (st.hasTelemetry && st.telemetry.hasQuestTimer) {
+        const auto& t = st.telemetry;
+        char mmss[24]{};
+        tas::FormatQuestTimeMMSScc(t.questElapsedSec, mmss, sizeof(mmss));
+        if (t.questIsUnlimited) {
+            host->ChatPrintf(
+                "[tas] QuestTimer: qTime=%s(%dF, accum=%.3f, unlimited%s)",
+                mmss, t.questElapsedTicks, static_cast<double>(t.questTickAccum),
+                t.questTimerStopped ? ", STOPPED" : "");
+        } else {
+            char remMmss[24]{};
+            const double remSec = static_cast<double>(t.questRemainTicks > 0 ? t.questRemainTicks : 0) / 60.0;
+            tas::FormatQuestTimeMMSScc(remSec, remMmss, sizeof(remMmss));
+            host->ChatPrintf(
+                "[tas] QuestTimer: qTime=%s(%dF/%dF, rem=%s, accum=%.3f%s)",
+                mmss, t.questElapsedTicks, t.questTotalTicks, remMmss,
+                static_cast<double>(t.questTickAccum),
+                t.questTimerStopped ? ", STOPPED" : "");
+        }
+    }
+
     if (st.hasTelemetry && st.telemetry.hasPlayer) {
         const auto& t = st.telemetry;
         char frostTierBuf[8]{};

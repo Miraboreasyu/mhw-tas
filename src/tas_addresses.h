@@ -352,6 +352,18 @@ constexpr std::size_t kOffSUserDataArenaShortcutPage   = 0x17CA8U; // uint32_t a
 constexpr std::uint32_t kQuestIdFatalis                = 66845U;
 constexpr std::uint32_t kMonsterIdFatalis              = 0x65U;   // 101
 
+// sQuest (`*(uintptr_t*)(exeBase + kRvaSQuestPtr)` @ 0x14500ED30) — Quest state & 60Hz timer (#203)
+constexpr std::size_t kOffQuestState                   = 0x0038U; // uint32_t (2 = active quest)
+constexpr std::size_t kOffQuestId                      = 0x004CU; // uint32_t (e.g. 66845 = Fatalis)
+constexpr std::size_t kOffQuestCategory                = 0x0054U; // uint32_t (>= 2 = quest/expedition)
+constexpr std::size_t kOffQuestTimeLimitMin            = 0x0078U; // uint32_t (e.g. 30 min -> 108,000 ticks @ 60Hz)
+constexpr std::size_t kOffQuestIsUnlimited             = 0xAE3BU; // uint8_t  (0 = timed, != 0 = expedition/unlimited)
+constexpr std::size_t kOffQuestRemainTicks             = 0x13180U; // int32_t  mRemainTicks (60Hz countdown, HUD & clear time)
+constexpr std::size_t kOffQuestUnlimitedTicks          = 0x13184U; // int32_t  mUnlimitedTicks (60Hz count-up when unlimited)
+constexpr std::size_t kOffQuestTickAccum               = 0x13188U; // float    mTickAccum [0.0f, 1.0f)
+constexpr std::size_t kOffQuestTotalLimitTicks         = 0x13190U; // int32_t  mTotalLimitTicks (initial limit in 60Hz ticks)
+constexpr std::size_t kOffQuestTimerStopFlag           = 0x131B0U; // uint8_t  mTimerStopFlag (1 = frozen after clear/fail)
+
 // Common cUnit / uModel / cActionController
 constexpr std::size_t kOffUnitAliveFlags               = 0x000CU; // (flags & 0x0E) != 0
 constexpr std::size_t kOffUnitDeltaTime                = 0x0068U; // float

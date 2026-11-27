@@ -570,6 +570,60 @@ void ReadFatalisBlockSEH(std::uintptr_t exeBase,
     }
 }
 
+void ReadQuestTimerBlockSEH(std::uintptr_t exeBase,
+                            std::uintptr_t exeEnd,
+                            TasTelemetrySnapshot& out) noexcept {
+    if (!exeBase || (exeBase + addr::kRvaSQuestPtr + 8U) > exeEnd) return;
+    __try {
+        const std::uintptr_t sQuest = *reinterpret_cast<const std::uintptr_t*>(exeBase + addr::kRvaSQuestPtr);
+        if (!IsAlignedPtr(sQuest)) return;
+
+        const std::uint32_t qState = *reinterpret_cast<const std::uint32_t*>(sQuest + addr::kOffQuestState);
+        const std::uint32_t qCat   = *reinterpret_cast<const std::uint32_t*>(sQuest + addr::kOffQuestCategory);
+        if (qState < 2U || qCat < 2U) return;
+
+        const std::uint32_t limitMin      = *reinterpret_cast<const std::uint32_t*>(sQuest + addr::kOffQuestTimeLimitMin);
+        const std::uint8_t  isUnlimited   = *reinterpret_cast<const std::uint8_t*>(sQuest + addr::kOffQuestIsUnlimited);
+        const std::int32_t  remainTicks   = *reinterpret_cast<const std::int32_t*>(sQuest + addr::kOffQuestRemainTicks);
+        const std::int32_t  unlimTicks    = *reinterpret_cast<const std::int32_t*>(sQuest + addr::kOffQuestUnlimitedTicks);
+        const float         tickAccumRaw  = *reinterpret_cast<const float*>(sQuest + addr::kOffQuestTickAccum);
+        const std::int32_t  totalLimTicks = *reinterpret_cast<const std::int32_t*>(sQuest + addr::kOffQuestTotalLimitTicks);
+        const std::uint8_t  stopFlag      = *reinterpret_cast<const std::uint8_t*>(sQuest + addr::kOffQuestTimerStopFlag);
+
+        // Guard against uninitialized zeroed quest buffers (neither timed limit nor unlimited expedition)
+        if (isUnlimited == 0U && totalLimTicks <= 0 && limitMin == 0U) return;
+
+        std::int32_t totalTicks   = 0;
+        std::int32_t elapsedTicks = 0;
+        if (isUnlimited == 0U) {
+            if (totalLimTicks > 0) {
+                totalTicks = totalLimTicks;
+            } else {
+                const std::uint32_t clampedMin = (limitMin > 10000U) ? 10000U : limitMin;
+                totalTicks = static_cast<std::int32_t>(clampedMin * 3600U);
+            }
+            const std::int64_t diff = static_cast<std::int64_t>(totalTicks) - static_cast<std::int64_t>(remainTicks);
+            elapsedTicks = (diff > 0) ? static_cast<std::int32_t>(diff) : 0;
+        } else {
+            totalTicks   = 0;
+            elapsedTicks = (unlimTicks > 0) ? unlimTicks : 0;
+        }
+
+        const float tickAccum = std::isfinite(tickAccumRaw) ? tickAccumRaw : 0.0f;
+        const double sec = (static_cast<double>(elapsedTicks) + static_cast<double>(tickAccum)) / 60.0;
+
+        out.hasQuestTimer     = 1U;
+        out.questTimerStopped = (stopFlag != 0U) ? 1U : 0U;
+        out.questIsUnlimited  = (isUnlimited != 0U) ? 1U : 0U;
+        out.questElapsedTicks = elapsedTicks;
+        out.questRemainTicks  = remainTicks;
+        out.questTotalTicks   = totalTicks;
+        out.questTickAccum    = (tickAccum == 0.0f) ? 0.0f : tickAccum;
+        out.questElapsedSec   = (sec > 0.0) ? sec : 0.0;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+}
+
 struct Phase0ProbePod {
     bool         hasDegToRad     = false;
     float        degToRad        = 0.0f;
@@ -798,7 +852,9 @@ bool CollectTelemetrySEH(std::uintptr_t exeBase,
         ReadFatalisBlockSEH(exeBase, exeEnd, em, out);
     }
 
-    return out.hasPlayer != 0U || out.hasFatalis != 0U;
+    ReadQuestTimerBlockSEH(exeBase, exeEnd, out);
+
+    return out.hasPlayer != 0U || out.hasFatalis != 0U || out.hasQuestTimer != 0U;
 }
 
 std::uint32_t ComputeFingerprintHash32(const TasDesyncFingerprint& fp,
@@ -839,6 +895,11 @@ std::uint32_t ComputeFingerprintHash32(const TasDesyncFingerprint& fp,
     h = Fnv1aUpdate(h, &staminaC, sizeof(staminaC));
     h = Fnv1aUpdate(h, &frostC, sizeof(frostC));
     h = Fnv1aUpdate(h, &snap.emHeadBreakCount, sizeof(snap.emHeadBreakCount));
+    if (snap.hasQuestTimer != 0U) {
+        const float qAccumC = canonF(snap.questTickAccum);
+        h = Fnv1aUpdate(h, &snap.questElapsedTicks, sizeof(snap.questElapsedTicks));
+        h = Fnv1aUpdate(h, &qAccumC, sizeof(qAccumC));
+    }
     return h;
 }
 
@@ -1009,7 +1070,7 @@ bool CompareFingerprints(const TasDesyncFingerprint& expected,
     } else {
         outDiff.cause = TasDesyncCause::HashOnlySubtle;
         std::snprintf(outDiff.message, sizeof(outDiff.message),
-                      "F%u stateHash32(0x%08X->0x%08X) [sub-field quat/flinch/stamina/frostcraft drift]",
+                      "F%u stateHash32(0x%08X->0x%08X) [sub-field quat/flinch/stamina/frostcraft/qTime drift]",
                       expected.frame, expected.stateHash32, actual.stateHash32);
     }
     return false;
@@ -1118,6 +1179,29 @@ std::uint32_t FormatSnapshotFieldDiff(const TasTelemetrySnapshot& expected,
                       expected.emHeadBreakCount, actual.emHeadBreakCount);
         appendPart(tmp);
     }
+    if (expected.hasQuestTimer != actual.hasQuestTimer ||
+        (expected.hasQuestTimer != 0U &&
+         (expected.questElapsedTicks != actual.questElapsedTicks ||
+          !FloatBitsEqual(expected.questTickAccum, actual.questTickAccum) ||
+          expected.questTimerStopped != actual.questTimerStopped ||
+          expected.questIsUnlimited != actual.questIsUnlimited))) {
+        char tExp[24]{};
+        char tAct[24]{};
+        FormatQuestTimeMMSScc(expected.questElapsedSec, tExp, sizeof(tExp));
+        FormatQuestTimeMMSScc(actual.questElapsedSec, tAct, sizeof(tAct));
+        std::snprintf(tmp, sizeof(tmp),
+                      "qTime=%s(%dF+%.4f%s)->%s(%dF+%.4f%s)",
+                      expected.hasQuestTimer ? tExp : "N/A",
+                      expected.questElapsedTicks, static_cast<double>(expected.questTickAccum),
+                      expected.questTimerStopped ? ",STOP" : "",
+                      actual.hasQuestTimer ? tAct : "N/A",
+                      actual.questElapsedTicks, static_cast<double>(actual.questTickAccum),
+                      actual.questTimerStopped ? ",STOP" : "");
+        if (expected.hasQuestTimer != 0U && actual.hasQuestTimer != 0U) {
+            appendTinyHexScalar(tmp, sizeof(tmp), expected.questTickAccum, actual.questTickAccum);
+        }
+        appendPart(tmp);
+    }
 
     // 2. Primary player / camera / Fatalis state fields
     if (!FloatBitsEqual(expected.plPos[0], actual.plPos[0]) ||
@@ -1205,16 +1289,39 @@ std::uint32_t FormatSnapshotFieldDiff(const TasTelemetrySnapshot& expected,
     return diffs;
 }
 
+void FormatQuestTimeMMSScc(double elapsedSec,
+                           char* outBuf,
+                           std::size_t outCap) noexcept {
+    if (!outBuf || outCap == 0U) return;
+    if (!std::isfinite(elapsedSec) || elapsedSec < 0.0) elapsedSec = 0.0;
+    const std::uint64_t totalCs = static_cast<std::uint64_t>(elapsedSec * 100.0 + 1e-6);
+    const std::uint64_t mins    = totalCs / 6000ULL;
+    const std::uint64_t secs    = (totalCs / 100ULL) % 60ULL;
+    const std::uint64_t cs      = totalCs % 100ULL;
+    std::snprintf(outBuf, outCap, "%02llu:%02llu.%02llu",
+                  static_cast<unsigned long long>(mins),
+                  static_cast<unsigned long long>(secs),
+                  static_cast<unsigned long long>(cs));
+}
+
 void FormatSnapshotSummaryLine(const TasTelemetrySnapshot& snap,
                                char* outBuf,
                                std::size_t outCap) noexcept {
     if (!outBuf || outCap == 0U) return;
+    char qTimeBuf[48]{};
+    if (snap.hasQuestTimer != 0U) {
+        char mmss[24]{};
+        FormatQuestTimeMMSScc(snap.questElapsedSec, mmss, sizeof(mmss));
+        std::snprintf(qTimeBuf, sizeof(qTimeBuf), " qTime=%s(%dF%s)",
+                      mmss, snap.questElapsedTicks,
+                      snap.questTimerStopped ? ",STOP" : (snap.questIsUnlimited ? ",UNLIM" : ""));
+    }
     std::snprintf(
         outBuf, outCap,
-        "F%u plPos=(%.2f,%.2f,%.2f) plQuat=(%.4f,%.4f,%.4f,%.4f) plAct=%d:%d(%.3f) stam=%.1f frost=%.1f(T%d) "
+        "F%u%s plPos=(%.2f,%.2f,%.2f) plQuat=(%.4f,%.4f,%.4f,%.4f) plAct=%d:%d(%.3f) stam=%.1f frost=%.1f(T%d) "
         "cam=(%.4f,%.4f) | emPos=(%.2f,%.2f,%.2f) emQuat=(%.4f,%.4f,%.4f,%.4f) emAct=%d:%d(%.3f) "
         "emHp=%.1f hdBrk=%d(%.1f) flinch=%.1f hdPos=(%.1f,%.1f,%.1f) dist=%.1f",
-        snap.frame,
+        snap.frame, qTimeBuf,
         snap.plPos[0], snap.plPos[1], snap.plPos[2],
         snap.plQuat[0], snap.plQuat[1], snap.plQuat[2], snap.plQuat[3],
         snap.plActSet, snap.plActId, snap.plActTime,
