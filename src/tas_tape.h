@@ -33,12 +33,15 @@ struct TasTapeMeta {
     bool          biqPalicoDeploy = false;
 
     // [rng]
-    std::uint64_t rngMasterSeed   = 0ULL;
-    std::string   rngThkPreset;
-    std::string   rngThkPresetSha256;
-    std::string   rngThkDisabledTags;
-    std::string   rngCritMode;
-    std::string   rngCritRate     = "auto";
+    std::uint64_t            rngMasterSeed   = 0ULL;
+    std::string              rngThkPreset;
+    std::string              rngThkPresetSha256;
+    std::string              rngThkDisabledTags;
+    std::vector<std::string> rngThkCustomCmds;
+    std::string              rngThkPresetBody; // Verbatim UTF-8 text emitted in `[thk_preset_body]` (`| ` prefixed)
+    std::string              rngCritMode;
+    std::string              rngCritRate     = "auto";
+    std::string              rngSweetspotMode = "vanilla";
 };
 
 struct TasTapeMarker {

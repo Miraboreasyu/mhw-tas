@@ -195,6 +195,7 @@ void PrintHelp(const MhwRngHostApi* host) {
         host->ChatPrint("  latch status|clear | latch btn <Y+B> [pulse|hold]");
         host->ChatPrint("  latch hotbar <F1..F4|1..8|K1..K8> [pulse|hold]");
         host->ChatPrint("  latch stick <lx> <ly> [rx ry] [lt rt] | latch cam <p> <y>|off");
+        host->ChatPrint("  sweetspot [status|vanilla|always|never|seq <pat> [loop|hold|vanilla]|rate <0..100>|reset]");
         host->ChatPrint("  save [name] | load [name]");
     } else {
         host->ChatPrint(u8"[tas] 指令列表 ($rng tas <指令>):");
@@ -205,6 +206,7 @@ void PrintHelp(const MhwRngHostApi* host) {
         host->ChatPrint(u8"  latch status|clear | latch btn <Y+B> [pulse|hold]");
         host->ChatPrint(u8"  latch hotbar <F1..F4|1..8|K1..K8> [pulse|hold]");
         host->ChatPrint(u8"  latch stick <lx> <ly> [rx ry] [lt rt] | latch cam <p> <y>|off");
+        host->ChatPrint(u8"  sweetspot (刃中运) [status|vanilla|always|never|seq <序列> [loop|hold|vanilla]|rate <0..100>|reset]");
         host->ChatPrint(u8"  save [名] | load [名]");
     }
 }
@@ -252,6 +254,14 @@ void PrintStatus(const MhwRngHostApi* host) {
         st.latch.armed ? "ARMED" : "OFF",
         st.latch.holdPadButtons, st.latch.pulsePadButtons,
         st.latch.holdHotbar, st.latch.pulseHotbar);
+
+    host->ChatPrintf(
+        en ? "[tas] Sweetspot=%s (mixed=%llu sweet=%llu normal=%llu)"
+           : u8"[tas] 刃中运=%s (混合=%llu 刃中=%llu 普通=%llu)",
+        st.sweetspotModeStr.empty() ? "vanilla" : st.sweetspotModeStr.c_str(),
+        static_cast<unsigned long long>(st.sweetspotStats.mixedTieBreaks),
+        static_cast<unsigned long long>(st.sweetspotStats.sweetWins),
+        static_cast<unsigned long long>(st.sweetspotStats.normalWins));
 
     if (st.hasTelemetry && st.telemetry.hasQuestTimer) {
         const auto& t = st.telemetry;
@@ -411,6 +421,52 @@ void HandleLatchCmd(const MhwRngHostApi* host, int argc, const char* const* argv
     }
 
     ChatPrintSafe(host, "[tas] Unknown latch subcommand. Use: status | clear | btn | hotbar | stick | cam");
+}
+
+void HandleSweetspotCmd(const MhwRngHostApi* host, int argc, const char* const* argv) {
+    auto& eng = tas::TasEngine::Instance();
+    const bool en = MhwRng_HostIsEnglish(host);
+    if (argc < 2 || StrIEq(argv[1], "status")) {
+        std::string modeStr;
+        tas::SweetspotStats st{};
+        eng.GetSweetspotSnapshot(modeStr, st);
+        ChatPrintfSafe(host,
+                       en ? "[tas] Sweetspot=%s | mixed=%llu sweet=%llu normal=%llu cursor=%llu"
+                          : u8"[tas] 刃中运=%s | 混合判定=%llu 刃中=%llu 普通=%llu 序列游标=%llu",
+                       modeStr.empty() ? "vanilla" : modeStr.c_str(),
+                       static_cast<unsigned long long>(st.mixedTieBreaks),
+                       static_cast<unsigned long long>(st.sweetWins),
+                       static_cast<unsigned long long>(st.normalWins),
+                       static_cast<unsigned long long>(st.seqCursor));
+        return;
+    }
+
+    if (StrIEq(argv[1], "reset")) {
+        eng.ResetSweetspotStats();
+        ChatPrintSafe(host, en ? "[tas] Sweetspot cursor & stats reset."
+                               : u8"[tas] 刃中运序列游标与统计已重置。");
+        return;
+    }
+
+    std::string spec;
+    for (int i = 1; i < argc; ++i) {
+        if (!argv[i]) continue;
+        if (!spec.empty()) spec.push_back(' ');
+        spec += argv[i];
+    }
+
+    std::string applied, err;
+    if (eng.SetSweetspotMode(spec.c_str(), &applied, &err)) {
+        ChatPrintfSafe(host,
+                       en ? "[tas] Sweetspot mode -> %s"
+                          : u8"[tas] 刃中运模式已设为 -> %s",
+                       applied.c_str());
+    } else {
+        ChatPrintfSafe(host,
+                       en ? "[tas] Sweetspot error: %s | Usage: $rng tas sweetspot [status|vanilla|always|never|seq <pat> [loop|hold|vanilla]|rate <0..100>|reset]"
+                          : u8"[tas] 刃中运参数错误: %s | 用法: $rng tas sweetspot [status|vanilla|always|never|seq <序列> [loop|hold|vanilla]|rate <0..100>|reset]",
+                       err.empty() ? "invalid arguments" : err.c_str());
+    }
 }
 
 void __fastcall OnWorldEvent(const MhwRngCustomEvent* ev, void*) {
@@ -780,6 +836,11 @@ void __fastcall Cmd_Tas(int argc, const char* const* argv, const char* /*rawArgS
         return;
     }
 
+    if (StrIEq(sub, "sweetspot") || StrIEq(sub, "swsp")) {
+        HandleSweetspotCmd(host, argc, argv);
+        return;
+    }
+
     if (StrIEq(sub, "save")) {
         const char* name = (argc >= 2) ? argv[1] : nullptr;
         std::string path, err;
@@ -820,7 +881,7 @@ void __fastcall Complete_Tas(const char* /*subcmd*/,
     if (argc <= 0) {
         static constexpr const char* kTop[] = {
             "status", "record", "stop", "play", "ff", "slow", "pause", "resume",
-            "step", "restart", "verify", "verify10", "config", "probe", "latch", "save", "load", "help"
+            "step", "restart", "verify", "verify10", "sweetspot", "config", "probe", "latch", "save", "load", "help"
         };
         for (const char* c : kTop) addCand(c, sinkCtx);
         return;
@@ -830,6 +891,9 @@ void __fastcall Complete_Tas(const char* /*subcmd*/,
         if (StrIEq(argv[0], "latch")) {
             static constexpr const char* kLatch[] = { "status", "clear", "btn", "hotbar", "stick", "cam" };
             for (const char* c : kLatch) addCand(c, sinkCtx);
+        } else if (StrIEq(argv[0], "sweetspot") || StrIEq(argv[0], "swsp")) {
+            static constexpr const char* kSwsp[] = { "status", "vanilla", "always", "never", "seq", "rate", "reset" };
+            for (const char* c : kSwsp) addCand(c, sinkCtx);
         } else if (StrIEq(argv[0], "step")) {
             static constexpr const char* kSteps[] = { "1", "5", "10", "30", "60" };
             for (const char* c : kSteps) addCand(c, sinkCtx);
@@ -867,6 +931,27 @@ void __fastcall Complete_Tas(const char* /*subcmd*/,
     if (argc >= 2 && argv && argv[0] && (StrIEq(argv[0], "verify") || StrIEq(argv[0], "verify10"))) {
         addCand("--ff", sinkCtx);
         addCand("--ff-all", sinkCtx);
+        return;
+    }
+
+    if (argc == 2 && argv && argv[0] && argv[1] &&
+        (StrIEq(argv[0], "sweetspot") || StrIEq(argv[0], "swsp"))) {
+        if (StrIEq(argv[1], "seq")) {
+            static constexpr const char* kSeqEx[] = { "10", "110", "1010" };
+            for (const char* c : kSeqEx) addCand(c, sinkCtx);
+        } else if (StrIEq(argv[1], "rate")) {
+            static constexpr const char* kRateEx[] = { "0", "25", "50", "75", "100" };
+            for (const char* c : kRateEx) addCand(c, sinkCtx);
+        }
+        return;
+    }
+
+    if (argc == 3 && argv && argv[0] && argv[1] &&
+        (StrIEq(argv[0], "sweetspot") || StrIEq(argv[0], "swsp")) &&
+        StrIEq(argv[1], "seq")) {
+        addCand("loop", sinkCtx);
+        addCand("hold", sinkCtx);
+        addCand("vanilla", sinkCtx);
         return;
     }
 
@@ -929,9 +1014,9 @@ MHW_RNG_PLUGIN_EXPORT bool __cdecl MhwRngPlugin_Init(const MhwRngHostApi* host, 
     MhwRng_RegisterSubcommandBi(
         host, selfId,
         "tas",
-        "tas <status|record|play|stop|pause|resume|step|ff|slow|restart|verify|verify10|config|probe|latch|save|load|help>",
-        u8"确定性 TAS 控制（录制/回放/帧进/快捷栏锁存/BetterINQ Frame-0 重开/自动跳CG/verify）",
-        "Deterministic TAS control (record/play/step/latch/BetterINQ Frame-0 restart/auto-skip CG/verify)",
+        "tas <status|record|play|stop|pause|resume|step|ff|slow|restart|verify|verify10|sweetspot|config|probe|latch|save|load|help>",
+        u8"确定性 TAS 控制（录制/回放/帧进/刃中运/快捷栏锁存/BetterINQ Frame-0 重开/自动跳CG/verify）",
+        "Deterministic TAS control (record/play/step/sweetspot/latch/BetterINQ Frame-0 restart/auto-skip CG/verify)",
         &Cmd_Tas, nullptr);
 
     MhwRng_RegisterSubcommandCompleter(host, selfId, "tas", &Complete_Tas, nullptr);

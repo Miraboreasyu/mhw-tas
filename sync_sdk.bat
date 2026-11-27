@@ -51,7 +51,7 @@ if "%BIQ_INC%"=="" (
 
 if not exist "%ROOT%include" mkdir "%ROOT%include"
 
-for %%F in (mhw_rng_api.h mhw_world_api.h mhw_1523_world.h mhw_rng_math.h) do (
+for %%F in (mhw_rng_api.h mhw_world_api.h mhw_1523_world.h mhw_rng_math.h mhw_thk_api.h mhw_crit_api.h) do (
     if not exist "%MHW_INC%\%%F" (
         echo ERROR: Missing "%MHW_INC%\%%F"
         exit /b 1

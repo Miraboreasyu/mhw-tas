@@ -7877,6 +7877,979 @@ bool Test_Frame0PurgeLazyWeaponAndPlayerCollNodes() {
     return true;
 }
 
+// ---- Test 27: #282 `.mtas` `[rng]` + `| `-prefixed `[thk_preset_body]` + `thk_custom_cmd` + `sweetspot_mode` ----
+bool Test_MtasRngThkPresetBodyAndSweetspotRoundTrip() {
+    tas::PagedFrameBuffer srcFrames;
+    for (int i = 0; i < 4; ++i) {
+        tas::TasFrame f{};
+        f.flags      = static_cast<std::uint8_t>(tas::kTasFrameFlagHasPad0 | tas::kTasFrameFlagHasPad1);
+        f.pad[0].on  = (i == 1) ? tas::kPadBitY : 0U;
+        f.pad[0].trg = (i == 1) ? tas::kPadBitY : 0U;
+        f.pad[1]     = f.pad[0];
+        EXPECT(srcFrames.pushBack(f), "Test 27: pushBack failed");
+    }
+
+    const std::string bodyWithTrailingLf =
+        "# Fatalis P1 Nasty preset\n"
+        "[meta]\n"
+        "name = \"fatalis_p1_nasty\"\n"
+        "\n"
+        "[context]\n"
+        "  monster = 0x65\n"
+        "  # nested comment with | pipe and = sign\n"
+        "\n"
+        "[rule]\n"
+        "tag = p1_cone\n"
+        "force = 0x123\n";
+
+    tas::TasTapeMeta srcMeta{};
+    srcMeta.questId            = 66845U;
+    srcMeta.rngMasterSeed      = 0x123456789ABCDEF0ULL;
+    srcMeta.rngThkPreset       = "fatalis_p1_nasty";
+    srcMeta.rngThkPresetSha256 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    srcMeta.rngThkDisabledTags = "p1_cone,p2_fly";
+    srcMeta.rngThkCustomCmds   = { "rule add 0x65 any 123 1", "seq 0x65 10,20,30" };
+    srcMeta.rngThkPresetBody   = bodyWithTrailingLf;
+    srcMeta.rngCritMode        = "mv_tier 40 90 delta=+10,+20,+30";
+    srcMeta.rngCritRate        = "85";
+    srcMeta.rngSweetspotMode   = "seq 101 hold";
+
+    const std::vector<tas::TasTapeMarker> srcMarkers = {
+        { 0U, "camp_start" },
+        { 2U, "cone_bait" }
+    };
+
+    std::string mtasText, err;
+    EXPECT(tas::SerializeTapeMtas(srcFrames, srcMeta, srcMarkers, mtasText, &err),
+           "Test 27: SerializeTapeMtas failed: %s", err.c_str());
+
+    // Confirm `[thk_preset_body]` exists, lines are `| ` prefixed, and nested `[meta]` is NOT bare
+    EXPECT(mtasText.find("\n[thk_preset_body]\n") != std::string::npos,
+           "Test 27: Missing [thk_preset_body] section!");
+    EXPECT(mtasText.find("\n| [meta]\n") != std::string::npos &&
+           mtasText.find("\n| [context]\n") != std::string::npos &&
+           mtasText.find("\n| [rule]\n") != std::string::npos &&
+           mtasText.find("\n|\n") != std::string::npos,
+           "Test 27: Expected `| `-prefixed nested headers and `|` blank line in [thk_preset_body]!");
+    EXPECT(mtasText.find("thk_custom_cmd = \"rule add 0x65 any 123 1\"") != std::string::npos &&
+           mtasText.find("thk_custom_cmd = \"seq 0x65 10,20,30\"") != std::string::npos &&
+           mtasText.find("sweetspot_mode = \"seq 101 hold\"") != std::string::npos,
+           "Test 27: Missing thk_custom_cmd or sweetspot_mode in [rng]!");
+
+    tas::PagedFrameBuffer parsedFrames;
+    tas::TasTapeMeta parsedMeta{};
+    std::vector<tas::TasTapeMarker> parsedMarkers;
+    EXPECT(tas::ParseTapeMtas(mtasText, parsedFrames, parsedMeta, parsedMarkers, &err),
+           "Test 27: ParseTapeMtas failed: %s", err.c_str());
+
+    EXPECT(parsedMeta.rngMasterSeed == srcMeta.rngMasterSeed &&
+           parsedMeta.rngThkPreset == srcMeta.rngThkPreset &&
+           parsedMeta.rngThkPresetSha256 == srcMeta.rngThkPresetSha256 &&
+           parsedMeta.rngThkDisabledTags == srcMeta.rngThkDisabledTags &&
+           parsedMeta.rngThkCustomCmds == srcMeta.rngThkCustomCmds &&
+           parsedMeta.rngThkPresetBody == bodyWithTrailingLf &&
+           parsedMeta.rngCritMode == srcMeta.rngCritMode &&
+           parsedMeta.rngCritRate == srcMeta.rngCritRate &&
+           parsedMeta.rngSweetspotMode == srcMeta.rngSweetspotMode,
+           "Test 27: Round-trip [rng] / [thk_preset_body] mismatch! (bodyLen=%zu vs %zu)",
+           parsedMeta.rngThkPresetBody.size(), bodyWithTrailingLf.size());
+    EXPECT(parsedFrames.size() == 4U && parsedMarkers.size() == 2U &&
+           parsedMarkers[1].frame == 2U && parsedMarkers[1].name == "cone_bait",
+           "Test 27: [markers]/[inputs] corrupted after [thk_preset_body]!");
+
+    // Also test preset body WITHOUT trailing newline (bit-exact preservation!)
+    srcMeta.rngThkPresetBody = "[meta]\nname = no_trailing_nl";
+    mtasText.clear();
+    EXPECT(tas::SerializeTapeMtas(srcFrames, srcMeta, srcMarkers, mtasText, &err) &&
+           tas::ParseTapeMtas(mtasText, parsedFrames, parsedMeta, parsedMarkers, &err) &&
+           parsedMeta.rngThkPresetBody == srcMeta.rngThkPresetBody,
+           "Test 27: Non-trailing-LF [thk_preset_body] round-trip mismatch!");
+
+    // Legacy `.mtas` backward-compatibility (no thk_custom_cmd, no sweetspot_mode, no [thk_preset_body])
+    const std::string legacyMtas =
+        "[meta]\n"
+        "format_version = 1\n"
+        "quest_id = 66845\n"
+        "fps = 60.0000\n"
+        "\n"
+        "[rng]\n"
+        "master_seed = 0x0000000000000042\n"
+        "thk_preset = \"\"\n"
+        "crit_mode = \"\"\n"
+        "crit_rate = \"auto\"\n"
+        "\n"
+        "[inputs]\n"
+        "    2 | NONE             | L(0,0)             | =          | =\n";
+    EXPECT(tas::ParseTapeMtas(legacyMtas, parsedFrames, parsedMeta, parsedMarkers, &err),
+           "Test 27: Legacy .mtas parse failed: %s", err.c_str());
+    EXPECT(parsedFrames.size() == 2U &&
+           parsedMeta.rngThkPreset.empty() &&
+           parsedMeta.rngThkPresetBody.empty() &&
+           parsedMeta.rngThkCustomCmds.empty() &&
+           parsedMeta.rngSweetspotMode == "vanilla",
+           "Test 27: Legacy .mtas defaults mismatch!");
+
+    // Re-serializing legacy/vanilla meta omits `[thk_preset_body]` and `sweetspot_mode`
+    std::string legacyReserialized;
+    EXPECT(tas::SerializeTapeMtas(parsedFrames, parsedMeta, parsedMarkers, legacyReserialized, &err),
+           "Test 27: Re-serialize legacy meta failed");
+    EXPECT(legacyReserialized.find("[thk_preset_body]") == std::string::npos &&
+           legacyReserialized.find("sweetspot_mode") == std::string::npos &&
+           legacyReserialized.find("thk_custom_cmd") == std::string::npos,
+           "Test 27: Vanilla/empty meta must omit [thk_preset_body], sweetspot_mode, thk_custom_cmd!");
+
+    std::printf("[PASS] #282 `.mtas` [rng] + `| `-prefixed [thk_preset_body] + thk_custom_cmd + sweetspot_mode round-trip & legacy compat verified!\n");
+    return true;
+}
+
+// ---- Test 28: #282 Sweetspot Config Parser/Formatter & Deterministic Tie-Break Selector ----
+bool Test_SweetspotParserAndSelector() {
+    tas::SweetspotConfig cfg{};
+    std::string err;
+
+    // Canonical parse & format round-trips
+    EXPECT(tas::ParseSweetspotModeSpec("", cfg, &err) && cfg.mode == tas::SweetspotMode::Vanilla &&
+           tas::FormatSweetspotModeSpec(cfg) == "vanilla", "Test 28: empty -> vanilla failed");
+    EXPECT(tas::ParseSweetspotModeSpec("off", cfg, &err) && cfg.mode == tas::SweetspotMode::Vanilla,
+           "Test 28: off -> vanilla failed");
+    EXPECT(tas::ParseSweetspotModeSpec("default", cfg, &err) && cfg.mode == tas::SweetspotMode::Vanilla,
+           "Test 28: default -> vanilla failed");
+    EXPECT(tas::ParseSweetspotModeSpec("always", cfg, &err) && cfg.mode == tas::SweetspotMode::Always &&
+           tas::FormatSweetspotModeSpec(cfg) == "always", "Test 28: always failed");
+    EXPECT(tas::ParseSweetspotModeSpec("sweet", cfg, &err) && cfg.mode == tas::SweetspotMode::Always,
+           "Test 28: sweet alias failed");
+    EXPECT(tas::ParseSweetspotModeSpec("never", cfg, &err) && cfg.mode == tas::SweetspotMode::Never &&
+           tas::FormatSweetspotModeSpec(cfg) == "never", "Test 28: never failed");
+    EXPECT(tas::ParseSweetspotModeSpec("normal", cfg, &err) && cfg.mode == tas::SweetspotMode::Never,
+           "Test 28: normal alias failed");
+    EXPECT(tas::ParseSweetspotModeSpec("seq 101", cfg, &err) &&
+           tas::FormatSweetspotModeSpec(cfg) == "seq 101 loop", "Test 28: seq default loop failed");
+    EXPECT(tas::ParseSweetspotModeSpec("seq sNn hold", cfg, &err) &&
+           tas::FormatSweetspotModeSpec(cfg) == "seq 100 hold", "Test 28: seq hold failed");
+    EXPECT(tas::ParseSweetspotModeSpec("seq 10 vanilla", cfg, &err) &&
+           tas::FormatSweetspotModeSpec(cfg) == "seq 10 vanilla", "Test 28: seq vanilla failed");
+    EXPECT(tas::ParseSweetspotModeSpec("rate 75%", cfg, &err) && cfg.ratePct == 75U &&
+           tas::FormatSweetspotModeSpec(cfg) == "rate 75", "Test 28: rate 75%% failed");
+    EXPECT(tas::ParseSweetspotModeSpec("rate 0", cfg, &err) && cfg.ratePct == 0U, "Test 28: rate 0 failed");
+    EXPECT(tas::ParseSweetspotModeSpec("rate 100", cfg, &err) && cfg.ratePct == 100U, "Test 28: rate 100 failed");
+
+    // Invalid specs rejected
+    EXPECT(!tas::ParseSweetspotModeSpec("seq", cfg, &err) &&
+           !tas::ParseSweetspotModeSpec("seq 102", cfg, &err) &&
+           !tas::ParseSweetspotModeSpec("seq 10 bogus", cfg, &err) &&
+           !tas::ParseSweetspotModeSpec("rate 101", cfg, &err) &&
+           !tas::ParseSweetspotModeSpec("rate -1", cfg, &err) &&
+           !tas::ParseSweetspotModeSpec("always extra", cfg, &err) &&
+           !tas::ParseSweetspotModeSpec("unknown_mode", cfg, &err),
+           "Test 28: Invalid sweetspot specs must be rejected!");
+
+    const std::uint32_t sweetSlots[2]  = { 1U, 3U };
+    const std::uint32_t normalSlots[2] = { 0U, 2U };
+    tas::SweetspotStats st{};
+    std::uint32_t chosen = 99U;
+
+    // Strict fairness: pure-sweet or pure-normal tie-groups MUST passthrough without touching stats!
+    EXPECT(tas::ParseSweetspotModeSpec("always", cfg, &err), "Test 28: parse always");
+    EXPECT(!tas::SelectSweetspotSlot(cfg, sweetSlots, 2U, normalSlots, 0U, st, nullptr, nullptr, chosen) &&
+           !tas::SelectSweetspotSlot(cfg, sweetSlots, 0U, normalSlots, 2U, st, nullptr, nullptr, chosen) &&
+           st.mixedTieBreaks == 0ULL && st.sweetWins == 0ULL && st.normalWins == 0ULL,
+           "Test 28: Pure-sweet or pure-normal tie-break MUST passthrough!");
+
+    // Vanilla on mixed group MUST passthrough without touching stats
+    EXPECT(tas::ParseSweetspotModeSpec("vanilla", cfg, &err), "Test 28: parse vanilla");
+    EXPECT(!tas::SelectSweetspotSlot(cfg, sweetSlots, 1U, normalSlots, 1U, st, nullptr, nullptr, chosen) &&
+           st.mixedTieBreaks == 0ULL, "Test 28: Vanilla must passthrough!");
+
+    // Always & Never with deterministic draw sequence
+    struct MockSeqDraw {
+        const std::uint32_t* vals;
+        std::size_t          cnt;
+        std::size_t          idx;
+        static std::uint32_t Draw(void* p) noexcept {
+            auto* m = static_cast<MockSeqDraw*>(p);
+            return (m && m->cnt > 0U) ? m->vals[(m->idx++) % m->cnt] : 0U;
+        }
+    };
+    const std::uint32_t subDraws[] = { 0U, 1U };
+    MockSeqDraw md{ subDraws, 2U, 0U };
+
+    EXPECT(tas::ParseSweetspotModeSpec("always", cfg, &err), "Test 28: parse always");
+    EXPECT(tas::SelectSweetspotSlot(cfg, sweetSlots, 2U, normalSlots, 2U, st, &MockSeqDraw::Draw, &md, chosen) &&
+           chosen == 1U, "Test 28: always draw 0 -> slot 1");
+    EXPECT(tas::SelectSweetspotSlot(cfg, sweetSlots, 2U, normalSlots, 2U, st, &MockSeqDraw::Draw, &md, chosen) &&
+           chosen == 3U && st.mixedTieBreaks == 2ULL && st.sweetWins == 2ULL && st.normalWins == 0ULL,
+           "Test 28: always draw 1 -> slot 3");
+
+    EXPECT(tas::ParseSweetspotModeSpec("never", cfg, &err), "Test 28: parse never");
+    md.idx = 0U;
+    EXPECT(tas::SelectSweetspotSlot(cfg, sweetSlots, 1U, normalSlots, 2U, st, &MockSeqDraw::Draw, &md, chosen) &&
+           chosen == 0U, "Test 28: never draw 0 -> slot 0");
+    EXPECT(tas::SelectSweetspotSlot(cfg, sweetSlots, 1U, normalSlots, 2U, st, &MockSeqDraw::Draw, &md, chosen) &&
+           chosen == 2U && st.mixedTieBreaks == 4ULL && st.normalWins == 2ULL,
+           "Test 28: never draw 1 -> slot 2");
+
+    // Seq loop / hold / vanilla
+    auto runSeq = [&](const char* spec, int expect[4]) -> bool {
+        tas::SweetspotConfig c{};
+        tas::SweetspotStats s{};
+        if (!tas::ParseSweetspotModeSpec(spec, c, nullptr)) return false;
+        for (int i = 0; i < 4; ++i) {
+            std::uint32_t out = 99U;
+            const bool steered = tas::SelectSweetspotSlot(c, sweetSlots, 1U, normalSlots, 1U, s, nullptr, nullptr, out);
+            const int got = !steered ? -1 : (out == sweetSlots[0] ? 1 : 0);
+            if (got != expect[i]) return false;
+        }
+        return true;
+    };
+    int expLoop[4]    = { 1, 0, 1, 0 };
+    int expHold[4]    = { 1, 0, 0, 0 };
+    int expVanilla[4] = { 1, 0, -1, -1 };
+    EXPECT(runSeq("seq 10 loop", expLoop) &&
+           runSeq("seq 10 hold", expHold) &&
+           runSeq("seq 10 vanilla", expVanilla),
+           "Test 28: seq loop/hold/vanilla behavior mismatch!");
+
+    // Rate mode: 30% with draws {0, 29, 30, 99} -> S, S, N, N
+    const std::uint32_t rateDraws[] = { 0U, 29U, 30U, 99U };
+    MockSeqDraw rmd{ rateDraws, 4U, 0U };
+    tas::SweetspotStats rst{};
+    EXPECT(tas::ParseSweetspotModeSpec("rate 30", cfg, &err), "Test 28: parse rate 30");
+    const bool expectSweet[4] = { true, true, false, false };
+    for (int i = 0; i < 4; ++i) {
+        EXPECT(tas::SelectSweetspotSlot(cfg, sweetSlots, 1U, normalSlots, 1U, rst, &MockSeqDraw::Draw, &rmd, chosen) &&
+               chosen == (expectSweet[i] ? sweetSlots[0] : normalSlots[0]),
+               "Test 28: rate 30 step %d mismatch (chosen=%u)", i, chosen);
+    }
+    EXPECT(rst.mixedTieBreaks == 4ULL && rst.sweetWins == 2ULL && rst.normalWins == 2ULL,
+           "Test 28: rate 30 stats mismatch!");
+
+    std::printf("[PASS] #282 Sweetspot parser/formatter & deterministic tie-break selector (all modes + fairness guards) verified!\n");
+    return true;
+}
+
+// ---- Test 29: #282 Synthetic `consumeContacts` Stack Frame + Inline `cCollNodePl + 0x20` Reader & Practice Mode ----
+struct MockSweetspotRngHook29 {
+    MhwRngHookHandle handle = 0U;
+    MhwRngSlotHookFn preFn  = nullptr;
+    void*            user   = nullptr;
+};
+MockSweetspotRngHook29 g_mockSwspHook29{};
+
+MhwRngHookHandle __fastcall Fake_RegisterSlotHookEx29(MhwRngPluginId /*id*/, const MhwRngHookDesc* desc) {
+    if (!desc) return kMhwRngInvalidHandle;
+    g_mockSwspHook29.handle = 29U;
+    g_mockSwspHook29.preFn  = desc->preFn;
+    g_mockSwspHook29.user   = desc->userData;
+    return 29U;
+}
+void __fastcall Fake_UnregisterSlotHookHandle29(MhwRngPluginId /*id*/, MhwRngHookHandle /*h*/) {
+    g_mockSwspHook29 = MockSweetspotRngHook29{};
+}
+
+std::uintptr_t g_swspFakeRbp29 = 0U;
+std::uint32_t  g_swspTieCnt29  = 0U;
+std::uintptr_t g_swspColPtr29  = 0U;
+MhwRngHookDecision g_swspLastDec29{};
+
+void __fastcall MockOrigConsumeContacts29(std::uintptr_t cpObjCol) {
+    if (!g_mockSwspHook29.preFn) return;
+    MhwRngCallerRegs regs{};
+    regs.rbx = static_cast<std::uint64_t>(cpObjCol);
+    regs.rbp = static_cast<std::uint64_t>(g_swspFakeRbp29);
+    regs.rsi = static_cast<std::uint64_t>(g_swspTieCnt29);
+
+    MhwRngDrawContext ctx{};
+    ctx.structSize  = sizeof(MhwRngDrawContext);
+    ctx.callSiteRva = tas::addr::kRvaObjColTieBreakRng;
+    ctx.callFlags   = kMhwRngDrawFlagHasRegs;
+    ctx.callerRegs  = &regs;
+
+    MhwRngHookDecision dec{};
+    dec.action = kMhwRngActionUseCondition;
+    g_mockSwspHook29.preFn(&ctx, &dec, g_mockSwspHook29.user);
+    g_swspLastDec29 = dec;
+}
+
+bool Test_SweetspotConsumeContactsStackAndCollNodePlReader() {
+    static_assert(tas::addr::kOffPlWeaponParam             == 0x7810U &&
+                  tas::addr::kOffWpParamSweetspotMult      == 0x035CU &&
+                  tas::addr::kOffContactRecAttNode         == 0x0008U &&
+                  tas::addr::kOffContactRecAttGeom         == 0x0018U &&
+                  tas::addr::kOffCNodeResPlHolder          == 0x00C8U &&
+                  tas::addr::kOffCollIndexPlNodeIdx        == 0x0030U &&
+                  tas::addr::kOffResPlHolderCount          == 0x00B8U &&
+                  tas::addr::kOffResPlHolderArray          == 0x00C8U &&
+                  tas::addr::kOffCollNodePlSweetspotIdx    == 0x0020U &&
+                  tas::addr::kOffCollGeomIndex             == 0x000EU &&
+                  tas::addr::kConsumeContactsOffValidRecs  == -0x40   &&
+                  tas::addr::kConsumeContactsOffTieIndices == 0x03C0,
+                  "Test 29: Sweetspot binary-verified offset constant mismatch!");
+
+    constexpr std::size_t kFakeImageSize = 0x05200000U;
+    auto* fakeExe = static_cast<std::uint8_t*>(
+        ::VirtualAlloc(nullptr, kFakeImageSize, MEM_RESERVE, PAGE_NOACCESS));
+    EXPECT(fakeExe != nullptr, "Test 29: VirtualAlloc reserve failed");
+    const auto exeBase = reinterpret_cast<std::uintptr_t>(fakeExe);
+    const auto exeEnd  = exeBase + kFakeImageSize;
+
+    // Commit hook pages + singleton pages
+    struct SynthStub { std::size_t epilogueLen; std::uint8_t epilogue[8]; };
+    const SynthStub kStubs[tas::addr::kHookCount] = {
+        { 1U, { 0xC3 } },
+        { 6U, { 0x41, 0x5F, 0x41, 0x5E, 0x5D, 0xC3 } },
+        { 1U, { 0xC3 } },
+        { 1U, { 0xC3 } },
+        { 4U, { 0x41, 0x5F, 0x5D, 0xC3 } },
+        { 3U, { 0x5F, 0x5D, 0xC3 } },
+        { 8U, { 0x48, 0x83, 0xC4, 0x28, 0x41, 0x5F, 0x5B, 0xC3 } },
+        { 3U, { 0x5B, 0x5D, 0xC3 } }
+    };
+    for (std::size_t i = 0U; i < tas::addr::kHookCount; ++i) {
+        const tas::HookSpec& sp = tas::addr::kHookSpecs[i];
+        const std::uintptr_t site = exeBase + sp.rva;
+        const std::uintptr_t page = site & ~0xFFFULL;
+        EXPECT(::VirtualAlloc(reinterpret_cast<void*>(page), 4096U, MEM_COMMIT, PAGE_EXECUTE_READWRITE) != nullptr,
+               "Test 29: commit hook page %zu failed", i);
+        std::memcpy(reinterpret_cast<void*>(site), sp.prologue, sp.patchLen);
+        if (i == tas::addr::kHookObjColConsumeContacts) {
+            auto* tail = reinterpret_cast<std::uint8_t*>(site + sp.patchLen);
+            tail[0] = 0x5BU; // pop rbx
+            tail[1] = 0x5DU; // pop rbp
+            tail[2] = 0xFFU; tail[3] = 0x25U; // jmp qword ptr [rip+0]
+            std::memset(tail + 4U, 0, 4U);
+            const std::uint64_t target = reinterpret_cast<std::uintptr_t>(&MockOrigConsumeContacts29);
+            std::memcpy(tail + 8U, &target, 8U);
+        } else {
+            std::memcpy(reinterpret_cast<void*>(site + sp.patchLen), kStubs[i].epilogue, kStubs[i].epilogueLen);
+        }
+        ::FlushInstructionCache(::GetCurrentProcess(), reinterpret_cast<void*>(site), 32U);
+    }
+    for (std::uint32_t pg : { 0x0500C000U, 0x0500E000U, 0x05013000U, 0x05123000U, 0x051C4000U, 0x051C5000U }) {
+        EXPECT(::VirtualAlloc(reinterpret_cast<void*>(exeBase + pg), 4096U, MEM_COMMIT, PAGE_READWRITE) != nullptr,
+               "Test 29: commit singleton page 0x%X failed", pg);
+    }
+
+    std::vector<std::uint8_t> fakeSPlayer(0xB000U, 0U);
+    std::vector<std::uint8_t> fakeSEnemy(0x1000U, 0U);
+    std::vector<std::uint8_t> fakeAiEm(0x400U, 0U);
+    std::vector<std::uint8_t> fakePlayer(0x9000U, 0U);
+    std::vector<std::uint8_t> fakeWpMain(0x2000U, 0U);
+    std::vector<std::uint8_t> fakeWpParam(0x400U, 0U);
+    std::vector<std::uint8_t> fakeEnemy(0x1000U, 0U);
+    std::vector<std::uint8_t> fakeCoopUnit(0x1000U, 0U);
+    std::vector<std::uint8_t> fakeDefCol(0x5200U, 0U); // Defender (Fatalis) cpObjCollision!
+    std::vector<std::uint8_t> fakeWpCol(0x400U, 0U);   // Attacker (uWp00) cpObjCollision!
+    std::vector<std::uint8_t> fakeEnemyCol(0x400U, 0U);
+
+    const auto sPlayerPtr  = reinterpret_cast<std::uintptr_t>(fakeSPlayer.data());
+    const auto sEnemyPtr   = reinterpret_cast<std::uintptr_t>(fakeSEnemy.data());
+    const auto aiEmPtr     = reinterpret_cast<std::uintptr_t>(fakeAiEm.data());
+    const auto plPtr       = reinterpret_cast<std::uintptr_t>(fakePlayer.data());
+    const auto wpMainPtr   = reinterpret_cast<std::uintptr_t>(fakeWpMain.data());
+    const auto wpParamPtr  = reinterpret_cast<std::uintptr_t>(fakeWpParam.data());
+    const auto emPtr       = reinterpret_cast<std::uintptr_t>(fakeEnemy.data());
+    const auto coopPtr     = reinterpret_cast<std::uintptr_t>(fakeCoopUnit.data());
+    const auto colPtr      = reinterpret_cast<std::uintptr_t>(fakeDefCol.data());
+    const auto wpColPtr    = reinterpret_cast<std::uintptr_t>(fakeWpCol.data());
+    const auto enemyColPtr = reinterpret_cast<std::uintptr_t>(fakeEnemyCol.data());
+
+    *reinterpret_cast<std::uintptr_t*>(exeBase + tas::addr::kRvaSPlayerPtr) = sPlayerPtr;
+    *reinterpret_cast<std::uintptr_t*>(exeBase + tas::addr::kRvaSEnemyPtr)  = sEnemyPtr;
+    *reinterpret_cast<std::uint32_t*>(sPlayerPtr + tas::addr::kOffSPlayerGlobalCnt) = 1U;
+    *reinterpret_cast<std::uintptr_t*>(sPlayerPtr + tas::addr::kOffSPlayerGlobalArr) = plPtr;
+    *reinterpret_cast<std::uintptr_t*>(aiEmPtr + tas::addr::kOffAiEmParent) = emPtr;
+    *reinterpret_cast<std::uintptr_t*>(sEnemyPtr + tas::addr::kOffSEnemyList) = aiEmPtr;
+
+    *reinterpret_cast<std::uint32_t*>(plPtr + tas::addr::kOffUnitAliveFlags) = 0x0EU;
+    *reinterpret_cast<std::uint8_t*>(plPtr + tas::addr::kOffPlMainFlags)     = 0x01U;
+    *reinterpret_cast<std::uintptr_t*>(plPtr + tas::addr::kOffPlWeapon)      = wpMainPtr;
+    *reinterpret_cast<std::uintptr_t*>(plPtr + tas::addr::kOffPlWeaponParam) = wpParamPtr;
+    *reinterpret_cast<float*>(wpParamPtr + tas::addr::kOffWpParamSweetspotMult) = 1.03f; // GS/LS sweetspot!
+
+    // Real MHW layout (#289): `cpObjCol` passed to `consumeContacts` is DEFENDER's (`uEm013` Fatalis),
+    // while `attNode->+0x78` points to ATTACKER's (`uWp00`) `cpObjCollision` (`+0x1A8 == wpMain`)!
+    *reinterpret_cast<std::uintptr_t*>(colPtr      + tas::addr::kOffObjColOwnerUnit) = emPtr;
+    *reinterpret_cast<std::uintptr_t*>(wpColPtr    + tas::addr::kOffObjColOwnerUnit) = wpMainPtr;
+    *reinterpret_cast<std::uintptr_t*>(enemyColPtr + tas::addr::kOffObjColOwnerUnit) = coopPtr;
+
+    // Synthetic cCollNodePl holder (FUN_140462700 mirror)
+    std::uint8_t resHolder[0xE0]{};
+    std::uint8_t nodePl0[0x40]{};
+    std::uint8_t nodePl1[0x40]{};
+    *reinterpret_cast<std::int16_t*>(nodePl1 + tas::addr::kOffCollNodePlSweetspotIdx)      = 2;
+    *reinterpret_cast<std::int16_t*>(nodePl1 + tas::addr::kOffCollNodePlSweetspotIdx + 2U) = 5;
+    std::uintptr_t nodePlArr[2] = {
+        reinterpret_cast<std::uintptr_t>(nodePl0),
+        reinterpret_cast<std::uintptr_t>(nodePl1)
+    };
+    *reinterpret_cast<std::uint32_t*>(resHolder + tas::addr::kOffResPlHolderCount) = 2U;
+    *reinterpret_cast<std::uintptr_t*>(resHolder + tas::addr::kOffResPlHolderArray) =
+        reinterpret_cast<std::uintptr_t>(nodePlArr);
+
+    std::uint8_t collIdxValid[0x40]{};
+    std::uint8_t collIdxOob[0x40]{};
+    std::uint8_t collIdxNeg[0x40]{};
+    *reinterpret_cast<std::uint32_t*>(collIdxValid + tas::addr::kOffCollIndexPlNodeIdx) = 1U;
+    *reinterpret_cast<std::uint32_t*>(collIdxOob   + tas::addr::kOffCollIndexPlNodeIdx) = 2U;
+    *reinterpret_cast<std::uint32_t*>(collIdxNeg   + tas::addr::kOffCollIndexPlNodeIdx) = 0xFFFFFFFFU;
+
+    std::uint8_t attNode[0xE0]{};
+    std::uint8_t dummyAttackParam[0x20]{};
+    *reinterpret_cast<std::uintptr_t*>(attNode + tas::addr::kOffCNodeParentColl)  = wpColPtr;
+    *reinterpret_cast<std::uintptr_t*>(attNode + tas::addr::kOffCNodeCollIndex)   = reinterpret_cast<std::uintptr_t>(collIdxValid);
+    *reinterpret_cast<std::uintptr_t*>(attNode + tas::addr::kOffCNodeAttackParam) = reinterpret_cast<std::uintptr_t>(dummyAttackParam);
+    *reinterpret_cast<std::uintptr_t*>(attNode + tas::addr::kOffCNodeResPlHolder) = reinterpret_cast<std::uintptr_t>(resHolder);
+
+    // 1. Direct `TryResolveCollNodePlSEH` checks (valid, OOB, negative)
+    std::uintptr_t resolvedPl = 0U;
+    EXPECT(tas::TryResolveCollNodePlSEH(reinterpret_cast<std::uintptr_t>(attNode), resolvedPl) &&
+           resolvedPl == reinterpret_cast<std::uintptr_t>(nodePl1),
+           "Test 29: TryResolveCollNodePlSEH valid lookup failed!");
+    *reinterpret_cast<std::uintptr_t*>(attNode + tas::addr::kOffCNodeCollIndex) = reinterpret_cast<std::uintptr_t>(collIdxOob);
+    EXPECT(!tas::TryResolveCollNodePlSEH(reinterpret_cast<std::uintptr_t>(attNode), resolvedPl),
+           "Test 29: TryResolveCollNodePlSEH must reject idx >= count!");
+    *reinterpret_cast<std::uintptr_t*>(attNode + tas::addr::kOffCNodeCollIndex) = reinterpret_cast<std::uintptr_t>(collIdxNeg);
+    EXPECT(!tas::TryResolveCollNodePlSEH(reinterpret_cast<std::uintptr_t>(attNode), resolvedPl),
+           "Test 29: TryResolveCollNodePlSEH must reject negative idx!");
+    *reinterpret_cast<std::uintptr_t*>(attNode + tas::addr::kOffCNodeCollIndex) = reinterpret_cast<std::uintptr_t>(collIdxValid);
+
+    // 3 attack geometries: geomNorm (idx=1), geomSweetA (idx=2), geomSweetB (idx=5)
+    std::uint8_t srcGeomNorm[0x20]{}, srcGeomSweetA[0x20]{}, srcGeomSweetB[0x20]{};
+    *reinterpret_cast<std::uint16_t*>(srcGeomNorm   + tas::addr::kOffCollGeomIndex) = 1U;
+    *reinterpret_cast<std::uint16_t*>(srcGeomSweetA + tas::addr::kOffCollGeomIndex) = 2U;
+    *reinterpret_cast<std::uint16_t*>(srcGeomSweetB + tas::addr::kOffCollGeomIndex) = 5U;
+
+    std::uint8_t attGeomNorm[0x20]{}, attGeomSweetA[0x20]{}, attGeomSweetB[0x20]{};
+    *reinterpret_cast<std::uintptr_t*>(attGeomNorm   + tas::addr::kOffCGeomResGeom) = reinterpret_cast<std::uintptr_t>(srcGeomNorm);
+    *reinterpret_cast<std::uintptr_t*>(attGeomSweetA + tas::addr::kOffCGeomResGeom) = reinterpret_cast<std::uintptr_t>(srcGeomSweetA);
+    *reinterpret_cast<std::uintptr_t*>(attGeomSweetB + tas::addr::kOffCGeomResGeom) = reinterpret_cast<std::uintptr_t>(srcGeomSweetB);
+
+    auto writeRec = [&](std::uint32_t recIdx, std::uint8_t* geomPtr) -> std::uintptr_t {
+        std::uintptr_t rec = colPtr + tas::addr::kOffObjColContactArray +
+                             static_cast<std::size_t>(recIdx) * tas::addr::kObjColContactStride;
+        *reinterpret_cast<std::uintptr_t*>(rec + tas::addr::kOffContactRecAttNode) = reinterpret_cast<std::uintptr_t>(attNode);
+        *reinterpret_cast<std::uintptr_t*>(rec + tas::addr::kOffContactRecAttGeom) = reinterpret_cast<std::uintptr_t>(geomPtr);
+        *reinterpret_cast<std::uint32_t*>(rec + tas::addr::kOffContactRecTier)     = 1U;
+        return rec;
+    };
+    const std::uintptr_t recNorm   = writeRec(0U, attGeomNorm);
+    const std::uintptr_t recSweetA = writeRec(1U, attGeomSweetA);
+    const std::uintptr_t recSweetB = writeRec(2U, attGeomSweetB);
+
+    // Synthetic `consumeContacts` stack buffer: rbp sits at +0x100 so [rbp-0x40..+0x3BF] = validRecs[128]
+    // and [rbp+0x3C0..+0x5BF] = tieIndices[128]!
+    std::vector<std::uint8_t> stackBuf(0x800U, 0U);
+    const std::uintptr_t fakeRbp = reinterpret_cast<std::uintptr_t>(stackBuf.data() + 0x100U);
+    auto* validRecs  = reinterpret_cast<std::uintptr_t*>(fakeRbp + tas::addr::kConsumeContactsOffValidRecs);
+    auto* tieIndices = reinterpret_cast<std::uint32_t*>(fakeRbp + tas::addr::kConsumeContactsOffTieIndices);
+
+    validRecs[0] = recNorm;
+    validRecs[1] = recSweetA;
+    validRecs[2] = recSweetB;
+    tieIndices[0] = 0U; // slot 0 -> normal
+    tieIndices[1] = 1U; // slot 1 -> sweet (geomIdx=2)
+    tieIndices[2] = 2U; // slot 2 -> sweet (geomIdx=5)
+
+    // 2. Mixed 3-way tie -> classified cleanly as sweet={1,2}, normal={0}
+    tas::SweetspotTieGroup grp{};
+    EXPECT(tas::ClassifySweetspotTieGroupSEH(exeBase, exeEnd, colPtr, fakeRbp, 3U, colPtr, grp) &&
+           grp.tieCount == 3U && grp.sweetCount == 2U && grp.normalCount == 1U && grp.unknownCount == 0U &&
+           grp.normalSlots[0] == 0U && grp.sweetSlots[0] == 1U && grp.sweetSlots[1] == 2U,
+           "Test 29: Mixed 3-way tie classification failed (s=%u n=%u u=%u)!",
+           grp.sweetCount, grp.normalCount, grp.unknownCount);
+
+    // 3. Pure-sweet 2-way tie -> rejected (false)
+    tieIndices[0] = 1U; tieIndices[1] = 2U;
+    EXPECT(!tas::ClassifySweetspotTieGroupSEH(exeBase, exeEnd, colPtr, fakeRbp, 2U, colPtr, grp),
+           "Test 29: Pure-sweet tie must return false!");
+
+    // 4. Pure-normal 2-way tie -> rejected (false)
+    tieIndices[0] = 0U; tieIndices[1] = 0U;
+    EXPECT(!tas::ClassifySweetspotTieGroupSEH(exeBase, exeEnd, colPtr, fakeRbp, 2U, colPtr, grp),
+           "Test 29: Pure-normal tie must return false!");
+
+    // Restore mixed tie
+    tieIndices[0] = 0U; tieIndices[1] = 1U; tieIndices[2] = 2U;
+
+    // 5. Non-sweetspot weapon (mult == 1.00f) -> rejected
+    *reinterpret_cast<float*>(wpParamPtr + tas::addr::kOffWpParamSweetspotMult) = 1.00f;
+    EXPECT(!tas::ClassifySweetspotTieGroupSEH(exeBase, exeEnd, colPtr, fakeRbp, 3U, colPtr, grp),
+           "Test 29: Weapon with mult=1.00f must be rejected!");
+    *reinterpret_cast<float*>(wpParamPtr + tas::addr::kOffWpParamSweetspotMult) = 1.03f;
+
+    // 6. Enemy/coop-owned attacker `attObjCol` (`attNode->+0x78` -> `+0x1A8 != localPlayer/wp`) -> rejected!
+    //    AND non-attack node (`attNode + 0xA8 == 0`) -> rejected!
+    *reinterpret_cast<std::uintptr_t*>(attNode + tas::addr::kOffCNodeParentColl) = enemyColPtr;
+    EXPECT(!tas::ClassifySweetspotTieGroupSEH(exeBase, exeEnd, colPtr, fakeRbp, 3U, colPtr, grp),
+           "Test 29: Non-local attacker attObjCol must be rejected!");
+    *reinterpret_cast<std::uintptr_t*>(attNode + tas::addr::kOffCNodeParentColl) = wpColPtr;
+    *reinterpret_cast<std::uintptr_t*>(attNode + tas::addr::kOffCNodeAttackParam) = 0U;
+    EXPECT(!tas::ClassifySweetspotTieGroupSEH(exeBase, exeEnd, colPtr, fakeRbp, 3U, colPtr, grp),
+           "Test 29: Non-attack cNode (mAttackParam == 0) must be rejected!");
+    *reinterpret_cast<std::uintptr_t*>(attNode + tas::addr::kOffCNodeAttackParam) =
+        reinterpret_cast<std::uintptr_t>(dummyAttackParam);
+
+    // 7. Mismatched rbx / OOB validRecs / OOB tieIndices -> rejected
+    EXPECT(!tas::ClassifySweetspotTieGroupSEH(exeBase, exeEnd, colPtr, fakeRbp, 3U, colPtr + 0x10U, grp),
+           "Test 29: Mismatched callerRbx must be rejected!");
+    validRecs[1] = recSweetA + 8U; // Unaligned stride inside contact array!
+    EXPECT(!tas::ClassifySweetspotTieGroupSEH(exeBase, exeEnd, colPtr, fakeRbp, 3U, colPtr, grp),
+           "Test 29: Unaligned ContactRecord pointer must be rejected!");
+    validRecs[1] = recSweetA;
+    tieIndices[2] = 128U; // OOB!
+    EXPECT(!tas::ClassifySweetspotTieGroupSEH(exeBase, exeEnd, colPtr, fakeRbp, 3U, colPtr, grp),
+           "Test 29: tieIndices >= 128 must be rejected!");
+    tieIndices[2] = 2U;
+
+    // 8. End-to-end Idle pre-record practice via `TasEngine::SetSweetspotMode` + Hook #7 + `OnObjColTieBreakRngPre`
+    g_mockSwspHook29 = MockSweetspotRngHook29{};
+    g_fakeRngMode    = kMhwRngModeOff;
+    MhwRngHostApi fakeHost{};
+    fakeHost.apiVersion               = kMhwRngApiVersion;
+    fakeHost.structSize               = sizeof(MhwRngHostApi);
+    fakeHost.exeBase                  = exeBase;
+    fakeHost.exeEnd                   = exeEnd;
+    fakeHost.GetSubPluginDir          = &Fake_GetSubPluginDir;
+    fakeHost.Log                      = &Fake_Log;
+    fakeHost.ChatPrint                = &Fake_ChatPrint;
+    fakeHost.ChatPrintf               = &Fake_ChatPrintf;
+    fakeHost.ChatPrintAsync           = &Fake_ChatPrintAsync;
+    fakeHost.ChatPrintfAsync          = &Fake_ChatPrintfAsync;
+    fakeHost.SetEngineMode            = &Fake_SetEngineMode;
+    fakeHost.GetEngineMode            = &Fake_GetEngineMode;
+    fakeHost.RegisterSlotHookEx       = &Fake_RegisterSlotHookEx29;
+    fakeHost.UnregisterSlotHookHandle = &Fake_UnregisterSlotHookHandle29;
+
+    auto& eng = tas::TasEngine::Instance();
+    EXPECT(eng.Init(&fakeHost, 1U), "Test 29: TasEngine::Init failed");
+    EXPECT(g_mockSwspHook29.preFn != nullptr, "Test 29: RVA 0x012DF4E9 pre-hook not registered");
+
+    // Non-vanilla raises MIRA OFF -> SELECTIVE, and NEVER downgrades TAKEOVER!
+    std::string applied, errStr;
+    EXPECT(eng.SetSweetspotMode("always", &applied, &errStr) && applied == "always" &&
+           g_fakeRngMode == kMhwRngModeSelective,
+           "Test 29: SetSweetspotMode('always') must raise MIRA OFF -> SELECTIVE (got %u)!", g_fakeRngMode);
+    g_fakeRngMode = kMhwRngModeTakeover;
+    EXPECT(eng.SetSweetspotMode("never", &applied, &errStr) && g_fakeRngMode == kMhwRngModeTakeover,
+           "Test 29: SetSweetspotMode must NEVER downgrade TAKEOVER!");
+    EXPECT(eng.SetSweetspotMode("always", &applied, &errStr), "Test 29: re-set always");
+
+    g_swspFakeRbp29 = fakeRbp;
+    g_swspTieCnt29  = 3U;
+    g_swspColPtr29  = colPtr;
+    g_swspLastDec29 = MhwRngHookDecision{};
+    using ConsumeFn = void(__fastcall*)(std::uintptr_t);
+    const auto callConsume = reinterpret_cast<ConsumeFn>(exeBase + tas::addr::kRvaObjColConsumeContacts);
+    callConsume(colPtr);
+    EXPECT(g_swspLastDec29.action == kMhwRngActionReturnValue &&
+           (g_swspLastDec29.value0 == 1U || g_swspLastDec29.value0 == 2U),
+           "Test 29: Idle practice sweetspot='always' must return sweet slot 1 or 2 (act=%u val=%u)!",
+           g_swspLastDec29.action, g_swspLastDec29.value0);
+
+    std::string modeOut;
+    tas::SweetspotStats statsOut{};
+    eng.GetSweetspotSnapshot(modeOut, statsOut);
+    EXPECT(modeOut == "always" && statsOut.mixedTieBreaks == 1ULL &&
+           statsOut.sweetWins == 1ULL && statsOut.normalWins == 0ULL,
+           "Test 29: Sweetspot stats mismatch after idle practice steer!");
+
+    // Switch back to vanilla -> passthrough (kMhwRngActionContinue)
+    EXPECT(eng.SetSweetspotMode("vanilla", &applied, &errStr), "Test 29: reset to vanilla");
+    g_swspLastDec29 = MhwRngHookDecision{};
+    callConsume(colPtr);
+    EXPECT(g_swspLastDec29.action == kMhwRngActionContinue,
+           "Test 29: vanilla sweetspot must passthrough (act=%u)!", g_swspLastDec29.action);
+
+    eng.Shutdown();
+    ::VirtualFree(fakeExe, 0U, MEM_RELEASE);
+    std::printf("[PASS] #282 Synthetic consumeContacts stack frame + inline cCollNodePl+0x20 reader & Idle practice steering verified!\n");
+    return true;
+}
+
+// ---- Test 30: #282 Mock `mhw.thk` / `mhw.crit` Services: Record Capture -> Play Apply -> Legacy Reset -> Stop Restore ----
+struct MockThkCritState30 {
+    std::uint64_t thkDecisions = 0ULL;
+    std::string   thkPreset;
+    std::string   thkSha;
+    std::string   thkDisabledTags;
+    std::string   thkBody;
+    std::string   thkCustomCmds;
+    std::uint32_t thkApplyCalls = 0U;
+    std::string   diskLoadPresetName;
+    std::string   diskLoadReturnSha;
+
+    std::uint64_t critHits = 0ULL;
+    std::string   critMode = "vanilla";
+    std::string   critRate = "auto";
+    std::uint32_t critApplyCalls = 0U;
+
+    std::vector<std::string> asyncChats;
+};
+MockThkCritState30 g_mockSvc30{};
+
+std::uint64_t __fastcall MockThk_GetTotalDecisions30() { return g_mockSvc30.thkDecisions; }
+bool __fastcall MockThk_GetConfigSnapshot30(
+    char* outName, std::size_t nameCap,
+    char* outSha, std::size_t shaCap,
+    char* outTags, std::size_t tagsCap,
+    char* outBody, std::size_t bodyCap, std::size_t* outBodyNeed,
+    char* outCmds, std::size_t cmdsCap, std::size_t* outCmdsNeed) {
+    auto copyStr = [](const std::string& src, char* dst, std::size_t cap, std::size_t* need) -> bool {
+        if (need) *need = src.empty() ? 0U : (src.size() + 1U);
+        if (!dst) return true;
+        if (cap == 0U) return false;
+        const std::size_t n = (src.size() < cap - 1U) ? src.size() : (cap - 1U);
+        if (n > 0U) std::memcpy(dst, src.data(), n);
+        dst[n] = '\0';
+        return (src.size() + 1U) <= cap;
+    };
+    bool ok = true;
+    ok &= copyStr(g_mockSvc30.thkPreset,       outName, nameCap, nullptr);
+    ok &= copyStr(g_mockSvc30.thkSha,          outSha,  shaCap,  nullptr);
+    ok &= copyStr(g_mockSvc30.thkDisabledTags, outTags, tagsCap, nullptr);
+    ok &= copyStr(g_mockSvc30.thkBody,         outBody, bodyCap, outBodyNeed);
+    ok &= copyStr(g_mockSvc30.thkCustomCmds,   outCmds, cmdsCap, outCmdsNeed);
+    return ok;
+}
+bool __fastcall MockThk_ApplyConfig30(
+    const char* presetName,
+    const char* presetBodyOrNull,
+    const char* disabledTagsCsvOrNull,
+    const char* customCmdsOrNull,
+    char* outErr, std::size_t errCap) {
+    if (outErr && errCap > 0U) outErr[0] = '\0';
+    ++g_mockSvc30.thkApplyCalls;
+    g_mockSvc30.thkDecisions    = 0ULL;
+    g_mockSvc30.thkPreset       = presetName ? presetName : "";
+    g_mockSvc30.thkBody         = presetBodyOrNull ? presetBodyOrNull : "";
+    g_mockSvc30.thkDisabledTags = disabledTagsCsvOrNull ? disabledTagsCsvOrNull : "";
+    g_mockSvc30.thkCustomCmds   = customCmdsOrNull ? customCmdsOrNull : "";
+    if (!g_mockSvc30.thkBody.empty()) {
+        g_mockSvc30.thkSha = "1111111111111111111111111111111111111111111111111111111111111111";
+    } else if (!g_mockSvc30.thkPreset.empty() && g_mockSvc30.thkPreset == g_mockSvc30.diskLoadPresetName) {
+        g_mockSvc30.thkSha = g_mockSvc30.diskLoadReturnSha;
+    } else {
+        g_mockSvc30.thkSha.clear();
+    }
+    return true;
+}
+
+std::uint64_t __fastcall MockCrit_GetTotalHits30() { return g_mockSvc30.critHits; }
+bool __fastcall MockCrit_GetConfigSnapshot30(char* outMode, std::size_t modeCap, char* outRate, std::size_t rateCap) {
+    if (outMode && modeCap > 0U) {
+        std::snprintf(outMode, modeCap, "%s", g_mockSvc30.critMode.c_str());
+    }
+    if (outRate && rateCap > 0U) {
+        std::snprintf(outRate, rateCap, "%s", g_mockSvc30.critRate.c_str());
+    }
+    return true;
+}
+bool __fastcall MockCrit_ApplyConfig30(const char* modeCmd, const char* rateStr, char* outErr, std::size_t errCap) {
+    if (outErr && errCap > 0U) outErr[0] = '\0';
+    ++g_mockSvc30.critApplyCalls;
+    g_mockSvc30.critHits = 0ULL;
+    g_mockSvc30.critMode = (modeCmd && modeCmd[0] != '\0') ? modeCmd : "vanilla";
+    g_mockSvc30.critRate = (rateStr && rateStr[0] != '\0') ? rateStr : "auto";
+    return true;
+}
+
+MhwThkServiceApi  g_mockThkApi30{ sizeof(MhwThkServiceApi),  kMhwThkApiVersion,  &MockThk_GetTotalDecisions30, &MockThk_GetConfigSnapshot30, &MockThk_ApplyConfig30 };
+MhwCritServiceApi g_mockCritApi30{ sizeof(MhwCritServiceApi), kMhwCritApiVersion, &MockCrit_GetTotalHits30,    &MockCrit_GetConfigSnapshot30, &MockCrit_ApplyConfig30 };
+
+MhwRngServiceLease __fastcall Fake_AcquireService30(const char* name, std::uint32_t minVer, MhwRngServiceInfo* outInfo) {
+    if (!name || !outInfo) return kMhwRngInvalidLease;
+    if (std::strcmp(name, kMhwThkServiceName) == 0 && minVer <= kMhwThkApiVersion) {
+        outInfo->structSize = sizeof(MhwRngServiceInfo);
+        outInfo->version    = kMhwThkApiVersion;
+        outInfo->ownerId    = 2U;
+        outInfo->name       = kMhwThkServiceName;
+        outInfo->apiTable   = &g_mockThkApi30;
+        return 301ULL;
+    }
+    if (std::strcmp(name, kMhwCritServiceName) == 0 && minVer <= kMhwCritApiVersion) {
+        outInfo->structSize = sizeof(MhwRngServiceInfo);
+        outInfo->version    = kMhwCritApiVersion;
+        outInfo->ownerId    = 3U;
+        outInfo->name       = kMhwCritServiceName;
+        outInfo->apiTable   = &g_mockCritApi30;
+        return 302ULL;
+    }
+    return kMhwRngInvalidLease;
+}
+void __fastcall Fake_ReleaseService30(MhwRngServiceLease /*lease*/) {}
+
+void __cdecl CaptureChatPrintfAsync30(const char* fmt, ...) {
+    char buf[1024]{};
+    va_list ap;
+    va_start(ap, fmt);
+    std::vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+    g_mockSvc30.asyncChats.emplace_back(buf);
+}
+
+bool Test_ThkCritSweetspotCapturePlayRestoreLifecycle() {
+    constexpr std::size_t kFakeImageSize = 0x05200000U;
+    auto* fakeExe = static_cast<std::uint8_t*>(
+        ::VirtualAlloc(nullptr, kFakeImageSize, MEM_RESERVE, PAGE_NOACCESS));
+    EXPECT(fakeExe != nullptr, "Test 30: VirtualAlloc reserve failed");
+    const auto exeBase = reinterpret_cast<std::uintptr_t>(fakeExe);
+    const auto exeEnd  = exeBase + kFakeImageSize;
+
+    struct SynthStub { std::size_t epilogueLen; std::uint8_t epilogue[8]; };
+    const SynthStub kStubs[tas::addr::kHookCount] = {
+        { 1U, { 0xC3 } },
+        { 6U, { 0x41, 0x5F, 0x41, 0x5E, 0x5D, 0xC3 } },
+        { 1U, { 0xC3 } },
+        { 1U, { 0xC3 } },
+        { 4U, { 0x41, 0x5F, 0x5D, 0xC3 } },
+        { 3U, { 0x5F, 0x5D, 0xC3 } },
+        { 8U, { 0x48, 0x83, 0xC4, 0x28, 0x41, 0x5F, 0x5B, 0xC3 } },
+        { 3U, { 0x5B, 0x5D, 0xC3 } }
+    };
+    for (std::size_t i = 0U; i < tas::addr::kHookCount; ++i) {
+        const tas::HookSpec& sp = tas::addr::kHookSpecs[i];
+        const std::uintptr_t site = exeBase + sp.rva;
+        const std::uintptr_t page = site & ~0xFFFULL;
+        EXPECT(::VirtualAlloc(reinterpret_cast<void*>(page), 4096U, MEM_COMMIT, PAGE_EXECUTE_READWRITE) != nullptr,
+               "Test 30: commit hook page %zu failed", i);
+        std::memcpy(reinterpret_cast<void*>(site), sp.prologue, sp.patchLen);
+        std::memcpy(reinterpret_cast<void*>(site + sp.patchLen), kStubs[i].epilogue, kStubs[i].epilogueLen);
+        ::FlushInstructionCache(::GetCurrentProcess(), reinterpret_cast<void*>(site), 32U);
+    }
+    for (std::uint32_t pg : { 0x0500C000U, 0x0500E000U, 0x05013000U, 0x05123000U, 0x051C4000U, 0x051C5000U }) {
+        EXPECT(::VirtualAlloc(reinterpret_cast<void*>(exeBase + pg), 4096U, MEM_COMMIT, PAGE_READWRITE) != nullptr,
+               "Test 30: commit singleton page 0x%X failed", pg);
+    }
+
+    std::vector<std::uint8_t> fakeMhMain(0xB0000U, 0U);
+    std::vector<std::uint8_t> fakeRender(0x20000U, 0U);
+    std::vector<std::uint8_t> fakeSPlayer(0xB000U, 0U);
+    std::vector<std::uint8_t> fakePlayer(0x14000U, 0U);
+    const auto mhMainPtr  = reinterpret_cast<std::uintptr_t>(fakeMhMain.data());
+    const auto renderPtr  = reinterpret_cast<std::uintptr_t>(fakeRender.data());
+    const auto sPlayerPtr = reinterpret_cast<std::uintptr_t>(fakeSPlayer.data());
+    const auto plPtr      = reinterpret_cast<std::uintptr_t>(fakePlayer.data());
+
+    *reinterpret_cast<std::uintptr_t*>(exeBase + tas::addr::kRvaSMhMainPtr)   = mhMainPtr;
+    *reinterpret_cast<std::uintptr_t*>(exeBase + tas::addr::kRvaSMhRenderPtr) = renderPtr;
+    *reinterpret_cast<std::uintptr_t*>(exeBase + tas::addr::kRvaSPlayerPtr)   = sPlayerPtr;
+    *reinterpret_cast<std::uint8_t*>(mhMainPtr + tas::addr::kOffMainThreadsCreated)    = 1U;
+    *reinterpret_cast<std::uint32_t*>(mhMainPtr + tas::addr::kOffMainThreadNum)        = 1U;
+    *reinterpret_cast<std::uint32_t*>(mhMainPtr + tas::addr::kOffMainRequestThreadNum) = 1U;
+    *reinterpret_cast<float*>(mhMainPtr + tas::addr::kOffMainFpsLimit)                 = 60.0f;
+    *reinterpret_cast<std::uint32_t*>(sPlayerPtr + tas::addr::kOffSPlayerGlobalCnt)    = 1U;
+    *reinterpret_cast<std::uintptr_t*>(sPlayerPtr + tas::addr::kOffSPlayerGlobalArr)   = plPtr;
+    *reinterpret_cast<std::uint32_t*>(plPtr + tas::addr::kOffUnitAliveFlags)           = 0x0EU;
+    *reinterpret_cast<std::uint8_t*>(plPtr + tas::addr::kOffPlMainFlags)               = 0x01U;
+
+    ::CreateDirectoryA("build\\test_tas_engine_tmp", nullptr);
+    ::CreateDirectoryA("build\\test_tas_engine_tmp\\tas", nullptr);
+    ::DeleteFileA("build\\test_tas_engine_tmp\\tas\\rng30.mtas");
+    ::DeleteFileA("build\\test_tas_engine_tmp\\tas\\rng30.fp.bin");
+    ::DeleteFileA("build\\test_tas_engine_tmp\\tas\\legacy30.mtas");
+    ::DeleteFileA("build\\test_tas_engine_tmp\\tas\\sha30.mtas");
+
+    g_mockSvc30 = MockThkCritState30{};
+    g_fakeRngMode = kMhwRngModeSelective;
+
+    MhwRngHostApi fakeHost{};
+    fakeHost.apiVersion      = kMhwRngApiVersion;
+    fakeHost.structSize      = sizeof(MhwRngHostApi);
+    fakeHost.exeBase         = exeBase;
+    fakeHost.exeEnd          = exeEnd;
+    fakeHost.GetSubPluginDir = &Fake_GetSubPluginDir;
+    fakeHost.Log             = &Fake_Log;
+    fakeHost.ChatPrint       = &Fake_ChatPrint;
+    fakeHost.ChatPrintf      = &Fake_ChatPrintf;
+    fakeHost.ChatPrintAsync  = &Fake_ChatPrintAsync;
+    fakeHost.ChatPrintfAsync = &CaptureChatPrintfAsync30;
+    fakeHost.SetEngineMode   = &Fake_SetEngineMode;
+    fakeHost.GetEngineMode   = &Fake_GetEngineMode;
+    fakeHost.ResetEpoch      = &Fake_ResetEpoch;
+    fakeHost.GetMasterSeed   = &Fake_GetMasterSeed;
+    fakeHost.ExecuteCommand  = &Fake_ExecuteCommand;
+    fakeHost.AcquireService  = &Fake_AcquireService30;
+    fakeHost.ReleaseService  = &Fake_ReleaseService30;
+
+    auto& eng = tas::TasEngine::Instance();
+    EXPECT(eng.Init(&fakeHost, 1U), "Test 30: TasEngine::Init failed");
+
+    using TickFn = void(__fastcall*)(std::uintptr_t);
+    const auto callMainTick = reinterpret_cast<TickFn>(exeBase + tas::addr::kRvaMainUpdateTiming);
+
+    // --- Scenario A: Live config -> RECORD -> Auto-save -> User changes config -> PLAY -> STOP restores user config ---
+    const std::string recBody = "# fatalis p1\n[meta]\nname = \"p1_nasty\"\n\n[rule]\ntag = cone\n";
+    g_mockSvc30.thkPreset       = "p1_nasty";
+    g_mockSvc30.thkSha          = "1111111111111111111111111111111111111111111111111111111111111111";
+    g_mockSvc30.thkDisabledTags = "cone,fly";
+    g_mockSvc30.thkBody         = recBody;
+    g_mockSvc30.thkCustomCmds   = "rule add 0x65 any 123 1\nseq 0x65 10,20";
+    g_mockSvc30.thkDecisions    = 77ULL;
+    g_mockSvc30.critMode        = "mv_tier 40 90 delta=+10,+20,+30";
+    g_mockSvc30.critRate        = "85";
+    g_mockSvc30.critHits        = 33ULL;
+    EXPECT(eng.SetSweetspotMode("seq 10 hold"), "Test 30: set sweetspot seq 10 hold");
+
+    // Verify live thkSeq/critSeq telemetry query
+    std::uint16_t liveThk = 0U, liveCrit = 0U;
+    eng.QueryLiveThkCritSeq(liveThk, liveCrit);
+    EXPECT(liveThk == 77U && liveCrit == 33U, "Test 30: QueryLiveThkCritSeq mismatch (%u, %u)", liveThk, liveCrit);
+
+    EXPECT(eng.StartRecord("rng30", false), "Test 30: StartRecord failed");
+    callMainTick(mhMainPtr); // StartRec + F0
+    callMainTick(mhMainPtr); // Commit F0, start F1
+    callMainTick(mhMainPtr); // Commit F1, start F2
+    EXPECT(eng.Stop(), "Test 30: Stop after rec failed");
+    callMainTick(mhMainPtr); // Auto-save rng30.mtas + rng30.fp.bin
+
+    // Verify saved `.mtas` & `.fp.bin` captured full THK body/cmds, Crit, Sweetspot, and live thkSeq/critSeq!
+    tas::PagedFrameBuffer loadedFrames;
+    tas::TasTapeMeta loadedMeta{};
+    std::vector<tas::TasTapeMarker> loadedMarkers;
+    std::string err;
+    EXPECT(tas::LoadTapeMtas("build\\test_tas_engine_tmp\\tas\\rng30.mtas",
+                             loadedFrames, loadedMeta, loadedMarkers, &err),
+           "Test 30: LoadTapeMtas(rng30) failed: %s", err.c_str());
+    EXPECT(loadedMeta.rngThkPreset == "p1_nasty" &&
+           loadedMeta.rngThkPresetSha256 == "1111111111111111111111111111111111111111111111111111111111111111" &&
+           loadedMeta.rngThkDisabledTags == "cone,fly" &&
+           loadedMeta.rngThkPresetBody == recBody &&
+           loadedMeta.rngThkCustomCmds.size() == 2U &&
+           loadedMeta.rngThkCustomCmds[0] == "rule add 0x65 any 123 1" &&
+           loadedMeta.rngThkCustomCmds[1] == "seq 0x65 10,20" &&
+           loadedMeta.rngCritMode == "mv_tier 40 90 delta=+10,+20,+30" &&
+           loadedMeta.rngCritRate == "85" &&
+           loadedMeta.rngSweetspotMode == "seq 10 hold",
+           "Test 30: Saved rng30.mtas [rng] metadata mismatch!");
+
+    std::vector<tas::TasDesyncFingerprint> loadedFps;
+    EXPECT(tas::LoadFingerprintsBin("build\\test_tas_engine_tmp\\tas\\rng30.fp.bin", loadedFps, &err) &&
+           !loadedFps.empty() && loadedFps[0].thkSeq == 77U && loadedFps[0].critSeq == 33U,
+           "Test 30: Saved rng30.fp.bin live thkSeq/critSeq mismatch!");
+
+    // Mutate user's live config to a distinct pre-playback baseline
+    const std::string userBody = "# user preset\n[meta]\nname = user_base\n";
+    g_mockSvc30.thkPreset       = "user_base";
+    g_mockSvc30.thkSha          = "2222222222222222222222222222222222222222222222222222222222222222";
+    g_mockSvc30.thkDisabledTags = "user_tag";
+    g_mockSvc30.thkBody         = userBody;
+    g_mockSvc30.thkCustomCmds   = "rule add 0x65 any 777 1";
+    g_mockSvc30.critMode        = "bag 10";
+    g_mockSvc30.critRate        = "50";
+    EXPECT(eng.SetSweetspotMode("always"), "Test 30: set user sweetspot always");
+
+    // PLAY rng30 -> must apply tape's exact THK body/tags/cmds, Crit, and Sweetspot
+    EXPECT(eng.StartPlay("rng30", false), "Test 30: StartPlay(rng30) failed");
+    callMainTick(mhMainPtr);
+    {
+        std::string swspNow;
+        tas::SweetspotStats swspSt{};
+        eng.GetSweetspotSnapshot(swspNow, swspSt);
+        EXPECT(g_mockSvc30.thkPreset == "p1_nasty" &&
+               g_mockSvc30.thkBody == recBody &&
+               g_mockSvc30.thkDisabledTags == "cone,fly" &&
+               g_mockSvc30.thkCustomCmds == "rule add 0x65 any 123 1\nseq 0x65 10,20" &&
+               g_mockSvc30.critMode == "mv_tier 40 90 delta=+10,+20,+30" &&
+               g_mockSvc30.critRate == "85" &&
+               swspNow == "seq 10 hold",
+               "Test 30: StartPlay(rng30) did not apply tape's THK/Crit/Sweetspot config!");
+    }
+
+    // STOP -> must restore user's original config verbatim!
+    EXPECT(eng.Stop(), "Test 30: Stop(rng30) failed");
+    callMainTick(mhMainPtr);
+    {
+        std::string swspNow;
+        tas::SweetspotStats swspSt{};
+        eng.GetSweetspotSnapshot(swspNow, swspSt);
+        EXPECT(g_mockSvc30.thkPreset == "user_base" &&
+               g_mockSvc30.thkBody == userBody &&
+               g_mockSvc30.thkDisabledTags == "user_tag" &&
+               g_mockSvc30.thkCustomCmds == "rule add 0x65 any 777 1" &&
+               g_mockSvc30.critMode == "bag 10" &&
+               g_mockSvc30.critRate == "50" &&
+               swspNow == "always",
+               "Test 30: Stop(rng30) did not restore user's original THK/Crit/Sweetspot config!");
+    }
+
+    // --- Scenario B: Legacy empty-[rng] tape resets to vanilla during PLAY and restores user preset on STOP ---
+    {
+        FILE* lf = nullptr;
+        EXPECT(fopen_s(&lf, "build\\test_tas_engine_tmp\\tas\\legacy30.mtas", "wb") == 0 && lf != nullptr,
+               "Test 30: failed to create legacy30.mtas");
+        const char* kLegacy =
+            "[meta]\nformat_version = 1\nquest_id = 66845\nfps = 60.0000\n\n"
+            "[rng]\nmaster_seed = 0x1\nthk_preset = \"\"\ncrit_mode = \"\"\ncrit_rate = \"auto\"\n\n"
+            "[inputs]\n    3 | NONE             | L(0,0)             | =          | =\n";
+        std::fwrite(kLegacy, 1U, std::strlen(kLegacy), lf);
+        std::fclose(lf);
+    }
+    EXPECT(eng.StartPlay("legacy30", false), "Test 30: StartPlay(legacy30) failed");
+    callMainTick(mhMainPtr);
+    {
+        std::string swspNow;
+        tas::SweetspotStats swspSt{};
+        eng.GetSweetspotSnapshot(swspNow, swspSt);
+        EXPECT(g_mockSvc30.thkPreset.empty() && g_mockSvc30.thkBody.empty() && g_mockSvc30.thkCustomCmds.empty() &&
+               g_mockSvc30.critMode == "vanilla" && g_mockSvc30.critRate == "auto" &&
+               swspNow == "vanilla",
+               "Test 30: Legacy empty-[rng] tape MUST reset THK/Crit/Sweetspot to vanilla during playback!");
+    }
+    EXPECT(eng.Stop(), "Test 30: Stop(legacy30) failed");
+    callMainTick(mhMainPtr);
+    {
+        std::string swspNow;
+        tas::SweetspotStats swspSt{};
+        eng.GetSweetspotSnapshot(swspNow, swspSt);
+        EXPECT(g_mockSvc30.thkPreset == "user_base" && g_mockSvc30.critMode == "bag 10" && swspNow == "always",
+               "Test 30: Stop(legacy30) did not restore user's original config!");
+    }
+
+    // --- Scenario C: Disk-only THK preset SHA-256 mismatch warning ---
+    {
+        FILE* sf = nullptr;
+        EXPECT(fopen_s(&sf, "build\\test_tas_engine_tmp\\tas\\sha30.mtas", "wb") == 0 && sf != nullptr,
+               "Test 30: failed to create sha30.mtas");
+        const char* kShaTape =
+            "[meta]\nformat_version = 1\nquest_id = 66845\nfps = 60.0000\n\n"
+            "[rng]\nmaster_seed = 0x1\nthk_preset = \"disk_only\"\n"
+            "thk_preset_sha256 = \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"\n"
+            "crit_mode = \"vanilla\"\ncrit_rate = \"auto\"\n\n"
+            "[inputs]\n    2 | NONE             | L(0,0)             | =          | =\n";
+        std::fwrite(kShaTape, 1U, std::strlen(kShaTape), sf);
+        std::fclose(sf);
+    }
+    g_mockSvc30.diskLoadPresetName = "disk_only";
+    g_mockSvc30.diskLoadReturnSha  = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    g_mockSvc30.asyncChats.clear();
+    EXPECT(eng.StartPlay("sha30", false), "Test 30: StartPlay(sha30) failed");
+    callMainTick(mhMainPtr);
+    bool sawShaWarn = false;
+    for (const auto& line : g_mockSvc30.asyncChats) {
+        if (line.find("SHA-256 mismatch") != std::string::npos) {
+            sawShaWarn = true;
+            break;
+        }
+    }
+    EXPECT(sawShaWarn, "Test 30: Expected chat warning on disk THK preset SHA-256 mismatch!");
+    EXPECT(eng.Stop(), "Test 30: Stop(sha30) failed");
+    callMainTick(mhMainPtr);
+    EXPECT(g_mockSvc30.thkPreset == "user_base" && g_mockSvc30.critMode == "bag 10",
+           "Test 30: Stop(sha30) did not restore user config!");
+
+    eng.Shutdown();
+    ::DeleteFileA("build\\test_tas_engine_tmp\\tas\\rng30.mtas");
+    ::DeleteFileA("build\\test_tas_engine_tmp\\tas\\rng30.fp.bin");
+    ::DeleteFileA("build\\test_tas_engine_tmp\\tas\\legacy30.mtas");
+    ::DeleteFileA("build\\test_tas_engine_tmp\\tas\\sha30.mtas");
+    ::RemoveDirectoryA("build\\test_tas_engine_tmp\\tas");
+    ::RemoveDirectoryA("build\\test_tas_engine_tmp");
+    ::VirtualFree(fakeExe, 0U, MEM_RELEASE);
+
+    std::printf("[PASS] #282 Mock mhw.thk/mhw.crit/sweetspot capture -> play apply -> legacy reset -> SHA warn -> stop restore verified!\n");
+    return true;
+}
+
 } // namespace
 
 int main() {
@@ -7908,11 +8881,15 @@ int main() {
     ok &= Test_Frame0CameraLerpProxResetAndDiagFields();
     ok &= Test_F7548SweetspotFixes_TurboScopeRngCondAndContactCanon();
     ok &= Test_Frame0PurgeLazyWeaponAndPlayerCollNodes();
+    ok &= Test_MtasRngThkPresetBodyAndSweetspotRoundTrip();
+    ok &= Test_SweetspotParserAndSelector();
+    ok &= Test_SweetspotConsumeContactsStackAndCollNodePlReader();
+    ok &= Test_ThkCritSweetspotCapturePlayRestoreLifecycle();
 
     if (!ok || g_failed > 0) {
         std::printf("=== FAILED (%d failures) ===\n", g_failed);
         return 1;
     }
-    std::printf("=== ALL 26 OFFLINE TEST SUITES PASSED ===\n");
+    std::printf("=== ALL 30 OFFLINE TEST SUITES PASSED ===\n");
     return 0;
 }

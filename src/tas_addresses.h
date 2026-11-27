@@ -535,6 +535,10 @@ constexpr std::uint32_t kObjColContactMax              = 0x0080U; // 128 max rec
 constexpr std::size_t   kOffObjColHitHistory           = 0x5400U; // 16 hit-history entries (stride 0x20, 0x1412DDCA0)
 constexpr std::size_t   kObjColHitHistoryStride        = 0x0020U; // 32 bytes per hit-history entry
 constexpr std::uint32_t kObjColHitHistoryCount         = 16U;     // 0x5400..0x55E0 (verified @ 0x1412DDE72)
+constexpr std::size_t   kOffPlWeaponParam              = 0x7810U; // rWeaponParam* (0x141F67DB4; +0x35C = sweetspot mult)
+constexpr std::size_t   kOffWpParamSweetspotMult       = 0x035CU; // float (1.03f GS/LS, 1.00f non-sweetspot)
+constexpr std::size_t   kOffContactRecAttNode          = 0x0008U; // cNode* attack node in ContactRecord (0x1412DA969)
+constexpr std::size_t   kOffContactRecAttGeom          = 0x0018U; // cGeom* attack geom in ContactRecord (0x1412DA97E)
 constexpr std::size_t   kOffContactRecTargetUnit       = 0x0028U; // cUnit* inside intrusive 24B cUnitWeakRef (+0x28..+0x3F)
 constexpr std::size_t   kOffContactRecTier             = 0x0050U; // uint32_t contact tier / valid (sortKey high)
 constexpr std::size_t   kOffCNodeGeomCount             = 0x0058U; // uint32_t
@@ -545,10 +549,19 @@ constexpr std::size_t   kOffCNodeResCollNode           = 0x00A0U; // cCollNodeEm
 constexpr std::size_t   kOffCNodeAttackParam           = 0x00A8U; // !=0 => attack hitbox
 constexpr std::size_t   kOffCNodeDestroyReq            = 0x00B0U; // uint8_t native GC flag (consumed @ 0x1412E1393)
 constexpr std::size_t   kOffCNodeIsActive              = 0x00B1U; // uint8_t active flag (0 = inactive cached node)
+constexpr std::size_t   kOffCNodeResPlHolder           = 0x00C8U; // rCollNodePl holder ptr (0x1412DA977 -> FUN_140462700)
 constexpr std::size_t   kOffCollIndexLinkId            = 0x0020U; // int32_t (-1 = init/ambient, != -1 = lazy attack, 0x1412DEB9A)
+constexpr std::size_t   kOffCollIndexPlNodeIdx         = 0x0030U; // uint32_t index into rCollNodePl array (0x1412DA973)
+constexpr std::size_t   kOffResPlHolderCount           = 0x00B8U; // uint32_t rCollNodePl array count (FUN_140462700 @ 0x140462703)
+constexpr std::size_t   kOffResPlHolderArray           = 0x00C8U; // cCollNodePl** array ptr (FUN_140462700 @ 0x14046270E)
+constexpr std::size_t   kOffCollNodePlSweetspotIdx     = 0x0020U; // int16_t mSweetspotGeomIdx[2] (+0x20, +0x22; 0x141F67D6C)
 constexpr std::size_t   kOffCollNodeEmPartIdx          = 0x0060U; // int32_t (0 = Head)
 constexpr std::size_t   kOffCGeomResGeom               = 0x0008U; // cCollGeom*
+constexpr std::size_t   kOffCollGeomIndex              = 0x000EU; // uint16_t mGeomIdx inside cCollGeom (0x1412DBE18)
 constexpr std::size_t   kOffCollGeomJnt0               = 0x0010U; // int16_t mJnt0 inside cCollGeom
+constexpr std::intptr_t kConsumeContactsOffValidRecs   = -0x40;   // ContactRecord* validRecs[128] @ [rbp-0x40] (0x1412DF42D/F4)
+constexpr std::intptr_t kConsumeContactsOffTieIndices  = 0x03C0;  // uint32_t tieIndices[128] @ [rbp+0x3C0] (0x1412DF4C1/ED)
 constexpr std::uint32_t kObjColAmbientRngCondId        = 0x414D4230U; // 'AMB0' isolated RNG condId for ambient prop tie-breaks
+constexpr std::uint32_t kObjColSweetspotRngCondId      = 0x53575350U; // 'SWSP' deterministic condId for sweetspot rate/sub-tie draws
 
 } // namespace tas::addr

@@ -270,9 +270,10 @@ bool EnforceFixed60HzAndVirtualClockSEH(std::uintptr_t mhMain,
     }
 }
 
-// Per-thread combat-context scope for `Hook_ObjColConsumeContacts` -> `OnObjColTieBreakRngPre` (#241)
-thread_local int  g_consumeContactsDepth    = 0;
-thread_local bool g_consumeContactsIsCombat = true;
+// Per-thread combat-context scope for `Hook_ObjColConsumeContacts` -> `OnObjColTieBreakRngPre` (#241/#282)
+thread_local int            g_consumeContactsDepth    = 0;
+thread_local bool           g_consumeContactsIsCombat = true;
+thread_local std::uintptr_t g_consumeContactsObjCol   = 0U;
 
 bool IsUnitInEnemyList(std::uintptr_t unit, std::uintptr_t sEnemy) noexcept {
     if (!IsUserPtr(unit) || !IsUserPtr(sEnemy)) return false;
@@ -289,10 +290,14 @@ bool IsUnitInEnemyList(std::uintptr_t unit, std::uintptr_t sEnemy) noexcept {
 bool IsCombatUnit(std::uintptr_t u,
                   std::uintptr_t mainPlayer,
                   std::uintptr_t mainWeapon,
+                  std::uintptr_t subWeapon,
+                  std::uintptr_t auxWeapon,
                   std::uintptr_t sEnemy) noexcept {
     if (!IsUserPtr(u)) return false;
     if (mainPlayer != 0U && u == mainPlayer) return true;
     if (mainWeapon != 0U && u == mainWeapon) return true;
+    if (subWeapon  != 0U && u == subWeapon)  return true;
+    if (auxWeapon  != 0U && u == auxWeapon)  return true;
     return IsUnitInEnemyList(u, sEnemy);
 }
 
@@ -303,9 +308,17 @@ bool IsCombatCollisionSEH(std::uintptr_t exeBase,
     __try {
         const std::uintptr_t mainPlayer = FindMainPlayerSEH(exeBase, exeEnd);
         std::uintptr_t mainWeapon = 0U;
+        std::uintptr_t subWeapon  = 0U;
+        std::uintptr_t auxWeapon  = 0U;
         if (IsUserPtr(mainPlayer)) {
             const std::uintptr_t wp = *reinterpret_cast<const std::uintptr_t*>(mainPlayer + addr::kOffPlWeapon);
-            if (IsUserPtr(wp)) mainWeapon = wp;
+            if (IsUserPtr(wp)) {
+                mainWeapon = wp;
+                const std::uintptr_t wsub = *reinterpret_cast<const std::uintptr_t*>(wp + addr::kOffWpSubModel);
+                if (IsUserPtr(wsub)) subWeapon = wsub;
+            }
+            const std::uintptr_t waux = *reinterpret_cast<const std::uintptr_t*>(mainPlayer + addr::kOffPlWeaponAux);
+            if (IsUserPtr(waux)) auxWeapon = waux;
         }
         std::uintptr_t sEnemy = 0U;
         if ((exeBase + addr::kRvaSEnemyPtr + 8U) <= exeEnd) {
@@ -316,7 +329,7 @@ bool IsCombatCollisionSEH(std::uintptr_t exeBase,
 
         const std::uintptr_t ownerUnit = *reinterpret_cast<const std::uintptr_t*>(
             cpObjCol + addr::kOffObjColOwnerUnit);
-        if (IsCombatUnit(ownerUnit, mainPlayer, mainWeapon, sEnemy)) return true;
+        if (IsCombatUnit(ownerUnit, mainPlayer, mainWeapon, subWeapon, auxWeapon, sEnemy)) return true;
 
         // Also check active contact targets (+0x28) so hunter projectiles/Clutch Claw/slinger
         // units colliding with a monster (or any attack hitting the hunter) stay on condId=0!
@@ -332,7 +345,7 @@ bool IsCombatCollisionSEH(std::uintptr_t exeBase,
                 if (*reinterpret_cast<const std::uint32_t*>(rec + addr::kOffContactRecTier) == 0U) continue;
                 const std::uintptr_t tgt = *reinterpret_cast<const std::uintptr_t*>(
                     rec + addr::kOffContactRecTargetUnit);
-                if (IsCombatUnit(tgt, mainPlayer, mainWeapon, sEnemy)) return true;
+                if (IsCombatUnit(tgt, mainPlayer, mainWeapon, subWeapon, auxWeapon, sEnemy)) return true;
             }
         }
         return false; // Non-combat ambient endemic life / stage prop collision
@@ -2598,6 +2611,15 @@ bool TasEngine::Init(const MhwRngHostApi* host, MhwRngPluginId selfId) noexcept 
     savedUserArenaShortcutPage_    = 0U;
     hasSavedUserShortcutPage_      = false;
     hasSavedUserArenaShortcutPage_ = false;
+    hasSavedUserRngProfile_        = false;
+    rngProfileCapturedAtF0_        = false;
+    savedUserRngProfile_           = TasRngProfile{};
+    {
+        std::lock_guard<std::mutex> lk(sweetspotMx_);
+        sweetspotCfg_   = SweetspotConfig{};
+        sweetspotStats_ = SweetspotStats{};
+        sweetspotActive_.store(false, std::memory_order_release);
+    }
     ResetTelemetryThreadCache();
 
     // Resolve tape directory under `<subPluginDir>\tas`
@@ -3075,22 +3097,27 @@ void __fastcall TasEngine::Hook_ObjColConsumeContacts(std::uintptr_t cpObjCol) {
     const auto orig = d.Original<ObjColConsumeContactsFn>();
     if (!orig) return;
     if (!d.IsShuttingDown() && !self.shuttingDown_.load(std::memory_order_acquire) &&
-        self.IsActiveTasSimTickForHooks()) {
+        (self.IsActiveTasSimTickForHooks() || self.IsSweetspotSteeringActive())) {
         struct ScopedConsumeContext {
-            int  prevDepth;
-            bool prevCombat;
-            explicit ScopedConsumeContext(bool isCombat) noexcept
-                : prevDepth(g_consumeContactsDepth), prevCombat(g_consumeContactsIsCombat) {
+            int            prevDepth;
+            bool           prevCombat;
+            std::uintptr_t prevObjCol;
+            explicit ScopedConsumeContext(bool isCombat, std::uintptr_t objCol) noexcept
+                : prevDepth(g_consumeContactsDepth),
+                  prevCombat(g_consumeContactsIsCombat),
+                  prevObjCol(g_consumeContactsObjCol) {
                 g_consumeContactsDepth    = prevDepth + 1;
                 g_consumeContactsIsCombat = isCombat;
+                g_consumeContactsObjCol   = objCol;
             }
             ~ScopedConsumeContext() noexcept {
                 g_consumeContactsDepth    = prevDepth;
                 g_consumeContactsIsCombat = prevCombat;
+                g_consumeContactsObjCol   = prevObjCol;
             }
         };
         const bool isCombat = IsCombatCollisionSEH(self.exeBase_, self.exeEnd_, cpObjCol);
-        ScopedConsumeContext ctxGuard(isCombat);
+        ScopedConsumeContext ctxGuard(isCombat, cpObjCol);
         orig(cpObjCol);
         return;
     }
@@ -3110,20 +3137,73 @@ bool TasEngine::IsActiveTasSimTickForHooks() const noexcept {
     return false;
 }
 
-void __fastcall TasEngine::OnObjColTieBreakRngPre(const MhwRngDrawContext* /*ctx*/,
+void __fastcall TasEngine::OnObjColTieBreakRngPre(const MhwRngDrawContext* ctx,
                                                   MhwRngHookDecision*      ioDecision,
                                                   void*                    userData) {
     if (!ioDecision) return;
     auto* self = static_cast<TasEngine*>(userData);
-    // Fix #2a (#241): Keep condId=0 (kMhwRngActionContinue) for idle and ALL player/weapon/monster
-    // combat collisions; isolate ONLY non-combat ambient prop/endemic collisions into condId='AMB0'.
-    if (!self || self->shuttingDown_.load(std::memory_order_acquire) || !self->IsActiveTasSimTickForHooks() ||
-        g_consumeContactsDepth <= 0 || g_consumeContactsIsCombat) {
+    if (!self || self->shuttingDown_.load(std::memory_order_acquire) || g_consumeContactsDepth <= 0) {
         ioDecision->action = kMhwRngActionContinue;
         return;
     }
-    ioDecision->action = kMhwRngActionClaimCondition;
-    ioDecision->condId = addr::kObjColAmbientRngCondId;
+
+    // 1. Fix #2a (#241): Isolate ONLY non-combat ambient prop/endemic collisions into 'AMB0' during active TAS ticks.
+    if (!g_consumeContactsIsCombat) {
+        if (self->IsActiveTasSimTickForHooks()) {
+            ioDecision->action = kMhwRngActionClaimCondition;
+            ioDecision->condId = addr::kObjColAmbientRngCondId;
+        } else {
+            ioDecision->action = kMhwRngActionContinue;
+        }
+        return;
+    }
+
+    // 2. Generic Weapon Sweetspot ("刃中运") steering (#282): runs in both pre-record practice and TAS playback.
+    //    Zero intervention & strict condId=0 passthrough when mode == Vanilla or tie-group is not mixed!
+    if (self->IsSweetspotSteeringActive() &&
+        ctx != nullptr &&
+        (ctx->callFlags & kMhwRngDrawFlagHasRegs) != 0U &&
+        ctx->callerRegs != nullptr) {
+        const std::uintptr_t cpObjCol  = g_consumeContactsObjCol;
+        const std::uintptr_t callerRbp = static_cast<std::uintptr_t>(ctx->callerRegs->rbp);
+        const std::uint32_t  tieCount  = static_cast<std::uint32_t>(ctx->callerRegs->rsi);
+        const std::uintptr_t callerRbx = static_cast<std::uintptr_t>(ctx->callerRegs->rbx);
+
+        SweetspotTieGroup group{};
+        if (ClassifySweetspotTieGroupSEH(self->exeBase_, self->exeEnd_,
+                                         cpObjCol, callerRbp, tieCount, callerRbx, group)) {
+            struct DrawBridge {
+                const MhwRngDrawContext* drawCtx;
+                static std::uint32_t Draw(void* p) noexcept {
+                    auto* b = static_cast<DrawBridge*>(p);
+                    if (b && b->drawCtx && b->drawCtx->DrawDeterministic) {
+                        return b->drawCtx->DrawDeterministic(addr::kRvaObjColTieBreakRng,
+                                                             addr::kObjColSweetspotRngCondId);
+                    }
+                    return 0U;
+                }
+            } bridge{ ctx };
+
+            std::uint32_t chosenSlot = 0U;
+            bool steered = false;
+            {
+                std::lock_guard<std::mutex> lk(self->sweetspotMx_);
+                steered = SelectSweetspotSlot(self->sweetspotCfg_,
+                                              group.sweetSlots, group.sweetCount,
+                                              group.normalSlots, group.normalCount,
+                                              self->sweetspotStats_,
+                                              &DrawBridge::Draw, &bridge,
+                                              chosenSlot);
+            }
+            if (steered && chosenSlot < tieCount) {
+                ioDecision->action = kMhwRngActionReturnValue;
+                ioDecision->value0 = chosenSlot;
+                return;
+            }
+        }
+    }
+
+    ioDecision->action = kMhwRngActionContinue;
 }
 
 // ============================================================================
@@ -3211,6 +3291,424 @@ void TasEngine::RestoreRngModeIfSaved() noexcept {
         host_->SetEngineMode(savedRngMode_);
         if (host_->Log) {
             host_->Log(selfId_, "[tas] Restored mhw_rng mode -> %s", RngModeName(savedRngMode_));
+        }
+    }
+}
+
+void TasEngine::QueryLiveThkCritSeq(std::uint16_t& outThkSeq,
+                                    std::uint16_t& outCritSeq) const noexcept {
+    outThkSeq  = 0U;
+    outCritSeq = 0U;
+    if (!host_ || shuttingDown_.load(std::memory_order_acquire)) return;
+    std::uint64_t thkDec = 0ULL;
+    if (MhwThk_TryGetTotalDecisions(host_, &thkDec)) {
+        outThkSeq = static_cast<std::uint16_t>(thkDec & 0xFFFFULL);
+    }
+    std::uint64_t critHits = 0ULL;
+    if (MhwCrit_TryGetTotalHits(host_, &critHits)) {
+        outCritSeq = static_cast<std::uint16_t>(critHits & 0xFFFFULL);
+    }
+}
+
+void TasEngine::ApplySweetspotConfig(const SweetspotConfig& cfg, bool resetStats) noexcept {
+    std::lock_guard<std::mutex> lk(sweetspotMx_);
+    sweetspotCfg_ = cfg;
+    if (resetStats) {
+        sweetspotStats_ = SweetspotStats{};
+    }
+    sweetspotActive_.store(cfg.IsSteeringActive(), std::memory_order_release);
+}
+
+bool TasEngine::SetSweetspotMode(const char* rawSpec,
+                                 std::string* outAppliedSpec,
+                                 std::string* outErr) {
+    SweetspotConfig cfg{};
+    if (!ParseSweetspotModeSpec(rawSpec, cfg, outErr)) {
+        return false;
+    }
+    ApplySweetspotConfig(cfg, /*resetStats=*/true);
+    const std::string formatted = FormatSweetspotModeSpec(cfg);
+    if (outAppliedSpec) {
+        *outAppliedSpec = formatted;
+    }
+
+    // When enabling non-vanilla sweetspot steering outside TAS playback (pre-record practice),
+    // ensure MIRA is at least SELECTIVE (never downgrade TAKEOVER!).
+    if (cfg.IsSteeringActive() && HostSupportsEngineMode(host_)) {
+        const std::uint32_t curRng = host_->GetEngineMode();
+        if (curRng == kMhwRngModeOff || curRng == kMhwRngModeObserveOnly) {
+            host_->SetEngineMode(kMhwRngModeSelective);
+            if (host_->Log) {
+                host_->Log(selfId_,
+                           "[tas] Raised mhw_rng mode %s -> SELECTIVE for sweetspot steering (%s)",
+                           RngModeName(curRng), formatted.c_str());
+            }
+        }
+    }
+    if (host_ && host_->Log) {
+        host_->Log(selfId_, "[tas] Sweetspot mode set -> %s", formatted.c_str());
+    }
+    return true;
+}
+
+void TasEngine::ResetSweetspotStats() {
+    std::lock_guard<std::mutex> lk(sweetspotMx_);
+    sweetspotStats_ = SweetspotStats{};
+}
+
+void TasEngine::GetSweetspotSnapshot(std::string& outModeStr, SweetspotStats& outStats) const {
+    SweetspotConfig cfg{};
+    {
+        std::lock_guard<std::mutex> lk(sweetspotMx_);
+        cfg      = sweetspotCfg_;
+        outStats = sweetspotStats_;
+    }
+    outModeStr = FormatSweetspotModeSpec(cfg);
+}
+
+bool TasEngine::SnapshotLiveRngProfile(TasRngProfile& outProfile) const noexcept {
+    outProfile = TasRngProfile{};
+    {
+        std::lock_guard<std::mutex> lk(sweetspotMx_);
+        outProfile.sweetspot = sweetspotCfg_;
+    }
+    if (!host_ || shuttingDown_.load(std::memory_order_acquire)) return true;
+
+    try {
+        // Two-pass probe of optional `mhw.thk` v1 service (NEVER holds stateMx_!)
+        {
+            MhwRngServiceGuard<MhwThkServiceApi> thk(host_, kMhwThkServiceName, kMhwThkApiVersion);
+            if (thk && thk->GetConfigSnapshot) {
+                char presetName[128]{};
+                char presetSha[80]{};
+                char disabledTags[512]{};
+                std::size_t bodyNeed = 0U;
+                std::size_t cmdsNeed = 0U;
+                (void)thk->GetConfigSnapshot(presetName, sizeof(presetName),
+                                             presetSha, sizeof(presetSha),
+                                             disabledTags, sizeof(disabledTags),
+                                             nullptr, 0U, &bodyNeed,
+                                             nullptr, 0U, &cmdsNeed);
+                outProfile.hasThk          = true;
+                outProfile.thkPreset       = presetName;
+                outProfile.thkSha256       = presetSha;
+                outProfile.thkDisabledTags = disabledTags;
+
+                constexpr std::size_t kMaxBodyCap = 8U * 1024U * 1024U;
+                constexpr std::size_t kMaxCmdsCap = 1U * 1024U * 1024U;
+                const bool wantBody = (bodyNeed > 1U && bodyNeed <= kMaxBodyCap);
+                const bool wantCmds = (cmdsNeed > 1U && cmdsNeed <= kMaxCmdsCap);
+                if (wantBody || wantCmds) {
+                    std::string bodyBuf(wantBody ? bodyNeed : 0U, '\0');
+                    std::string cmdsBuf(wantCmds ? cmdsNeed : 0U, '\0');
+                    std::size_t bodyNeed2 = 0U;
+                    std::size_t cmdsNeed2 = 0U;
+                    const bool ok2 = thk->GetConfigSnapshot(
+                        nullptr, 0U, nullptr, 0U, nullptr, 0U,
+                        bodyBuf.empty() ? nullptr : &bodyBuf[0], bodyBuf.size(), &bodyNeed2,
+                        cmdsBuf.empty() ? nullptr : &cmdsBuf[0], cmdsBuf.size(), &cmdsNeed2);
+                    if (!ok2 &&
+                        ((bodyNeed2 > bodyBuf.size() && bodyNeed2 <= kMaxBodyCap) ||
+                         (cmdsNeed2 > cmdsBuf.size() && cmdsNeed2 <= kMaxCmdsCap))) {
+                        if (bodyNeed2 > bodyBuf.size() && bodyNeed2 <= kMaxBodyCap) {
+                            bodyBuf.assign(bodyNeed2, '\0');
+                        }
+                        if (cmdsNeed2 > cmdsBuf.size() && cmdsNeed2 <= kMaxCmdsCap) {
+                            cmdsBuf.assign(cmdsNeed2, '\0');
+                        }
+                        (void)thk->GetConfigSnapshot(
+                            nullptr, 0U, nullptr, 0U, nullptr, 0U,
+                            bodyBuf.empty() ? nullptr : &bodyBuf[0], bodyBuf.size(), &bodyNeed2,
+                            cmdsBuf.empty() ? nullptr : &cmdsBuf[0], cmdsBuf.size(), &cmdsNeed2);
+                    }
+                    if (!bodyBuf.empty()) {
+                        outProfile.thkPresetBody = bodyBuf.c_str();
+                    }
+                    if (!cmdsBuf.empty()) {
+                        outProfile.thkCustomCmdsJoined = cmdsBuf.c_str();
+                    }
+                }
+            }
+        }
+
+        // Probe optional `mhw.crit` v1 service (NEVER holds stateMx_!)
+        {
+            MhwRngServiceGuard<MhwCritServiceApi> crit(host_, kMhwCritServiceName, kMhwCritApiVersion);
+            if (crit && crit->GetConfigSnapshot) {
+                char critMode[256]{};
+                char critRate[64]{};
+                if (crit->GetConfigSnapshot(critMode, sizeof(critMode), critRate, sizeof(critRate))) {
+                    outProfile.hasCrit  = true;
+                    outProfile.critMode = critMode;
+                    outProfile.critRate = (critRate[0] != '\0') ? critRate : "auto";
+                }
+            }
+        }
+    } catch (...) {
+        return false;
+    }
+    return true;
+}
+
+void TasEngine::SnapshotLiveRngProfileIntoMeta(bool isFrame0Latch) noexcept {
+    try {
+        TasRngProfile prof{};
+        (void)SnapshotLiveRngProfile(prof);
+        const std::uint64_t seed = (host_ && host_->GetMasterSeed) ? host_->GetMasterSeed() : 0ULL;
+        const std::string swspStr = FormatSweetspotModeSpec(prof.sweetspot);
+
+        std::vector<std::string> customCmds;
+        if (prof.hasThk && !prof.thkCustomCmdsJoined.empty()) {
+            const std::string& src = prof.thkCustomCmdsJoined;
+            std::size_t pos = 0U;
+            while (pos < src.size()) {
+                std::size_t nl = src.find('\n', pos);
+                if (nl == std::string::npos) nl = src.size();
+                std::size_t end = nl;
+                while (end > pos && (src[end - 1U] == '\r' || src[end - 1U] == ' ' || src[end - 1U] == '\t')) {
+                    --end;
+                }
+                while (pos < end && (src[pos] == ' ' || src[pos] == '\t')) {
+                    ++pos;
+                }
+                if (end > pos) {
+                    customCmds.emplace_back(src.data() + pos, end - pos);
+                }
+                pos = (nl < src.size()) ? (nl + 1U) : src.size();
+            }
+        }
+
+        const std::size_t bodyBytes = prof.thkPresetBody.size();
+        const std::size_t cmdCount  = customCmds.size();
+        {
+            std::lock_guard<std::mutex> lk(stateMx_);
+            if (host_ && host_->GetMasterSeed) {
+                tapeMeta_.rngMasterSeed = seed;
+            }
+            if (prof.hasThk) {
+                tapeMeta_.rngThkPreset       = prof.thkPreset;
+                tapeMeta_.rngThkPresetSha256 = prof.thkSha256;
+                tapeMeta_.rngThkDisabledTags = prof.thkDisabledTags;
+                tapeMeta_.rngThkPresetBody   = prof.thkPresetBody;
+                tapeMeta_.rngThkCustomCmds   = std::move(customCmds);
+            } else {
+                tapeMeta_.rngThkPreset.clear();
+                tapeMeta_.rngThkPresetSha256.clear();
+                tapeMeta_.rngThkDisabledTags.clear();
+                tapeMeta_.rngThkPresetBody.clear();
+                tapeMeta_.rngThkCustomCmds.clear();
+            }
+            if (prof.hasCrit) {
+                tapeMeta_.rngCritMode = prof.critMode;
+                tapeMeta_.rngCritRate = prof.critRate.empty() ? "auto" : prof.critRate;
+            } else {
+                tapeMeta_.rngCritMode.clear();
+                tapeMeta_.rngCritRate = "auto";
+            }
+            tapeMeta_.rngSweetspotMode = swspStr;
+        }
+        rngProfileCapturedAtF0_ = isFrame0Latch;
+
+        if (host_ && host_->Log) {
+            host_->Log(selfId_,
+                       "[tas] Captured %s RNG profile: thk='%s'(body=%zuB,cmds=%zu,has=%d) crit='%s'(rate=%s,has=%d) sweetspot='%s'",
+                       isFrame0Latch ? "F0" : "live",
+                       prof.thkPreset.c_str(), bodyBytes, cmdCount, prof.hasThk ? 1 : 0,
+                       prof.critMode.c_str(), prof.critRate.c_str(), prof.hasCrit ? 1 : 0,
+                       swspStr.c_str());
+        }
+    } catch (...) {
+    }
+}
+
+void TasEngine::SaveUserRngProfileIfNeeded() noexcept {
+    if (hasSavedUserRngProfile_) return;
+    (void)SnapshotLiveRngProfile(savedUserRngProfile_);
+    hasSavedUserRngProfile_ = true;
+    if (host_ && host_->Log) {
+        const std::string swsp = FormatSweetspotModeSpec(savedUserRngProfile_.sweetspot);
+        host_->Log(selfId_,
+                   "[tas] Saved user RNG profile before playback: thk='%s'(has=%d) crit='%s'(rate=%s,has=%d) sweetspot='%s'",
+                   savedUserRngProfile_.thkPreset.c_str(), savedUserRngProfile_.hasThk ? 1 : 0,
+                   savedUserRngProfile_.critMode.c_str(), savedUserRngProfile_.critRate.c_str(),
+                   savedUserRngProfile_.hasCrit ? 1 : 0, swsp.c_str());
+    }
+}
+
+void TasEngine::ResetRngPluginsRuntimeOnMainThread() noexcept {
+    ResetSweetspotStats();
+    if (!shuttingDown_.load(std::memory_order_acquire) && host_ && host_->ExecuteCommand) {
+        (void)host_->ExecuteCommand("thk reset");
+        if (!shuttingDown_.load(std::memory_order_acquire)) {
+            (void)host_->ExecuteCommand("crit reset");
+        }
+    }
+}
+
+void TasEngine::ApplyTapeRngProfileOnMainThread(bool emitChatWarnings) noexcept {
+    SaveUserRngProfileIfNeeded();
+
+    TasTapeMeta meta{};
+    {
+        std::lock_guard<std::mutex> lk(stateMx_);
+        meta = tapeMeta_;
+    }
+
+    const bool allowChatWarn = emitChatWarnings;
+
+    // 1. Apply `mhw.thk` config (or fall back to `thk reset` if service unavailable)
+    bool appliedViaThkSvc = false;
+    if (host_ && !shuttingDown_.load(std::memory_order_acquire)) {
+        MhwRngServiceGuard<MhwThkServiceApi> thk(host_, kMhwThkServiceName, kMhwThkApiVersion);
+        if (thk && thk->ApplyConfig) {
+            appliedViaThkSvc = true;
+            std::string cmdsJoined;
+            try {
+                for (std::size_t i = 0U; i < meta.rngThkCustomCmds.size(); ++i) {
+                    if (meta.rngThkCustomCmds[i].empty()) continue;
+                    if (!cmdsJoined.empty()) cmdsJoined.push_back('\n');
+                    cmdsJoined += meta.rngThkCustomCmds[i];
+                }
+            } catch (...) {
+            }
+            const bool hasPreset = !meta.rngThkPreset.empty() || !meta.rngThkPresetBody.empty();
+            const char* presetName   = meta.rngThkPreset.c_str();
+            const char* presetBody   = meta.rngThkPresetBody.empty() ? nullptr : meta.rngThkPresetBody.c_str();
+            const char* disabledTags = !meta.rngThkDisabledTags.empty()
+                ? meta.rngThkDisabledTags.c_str()
+                : (hasPreset ? nullptr : "");
+            const char* customCmds   = cmdsJoined.empty() ? nullptr : cmdsJoined.c_str();
+            char errBuf[256]{};
+            const bool ok = thk->ApplyConfig(presetName, presetBody, disabledTags, customCmds, errBuf, sizeof(errBuf));
+            if (!ok) {
+                if (host_->Log) {
+                    host_->Log(selfId_, "[tas] WARNING: mhw.thk ApplyConfig('%s') failed: %s",
+                               presetName, errBuf);
+                }
+                if (allowChatWarn && host_->ChatPrintfAsync) {
+                    host_->ChatPrintfAsync("[tas] WARNING: Failed to apply tape THK config ('%s'): %s",
+                                           presetName, errBuf);
+                }
+            } else if (meta.rngThkPresetBody.empty() && !meta.rngThkPreset.empty() &&
+                       !meta.rngThkPresetSha256.empty() && thk->GetConfigSnapshot) {
+                char loadedSha[80]{};
+                (void)thk->GetConfigSnapshot(nullptr, 0U, loadedSha, sizeof(loadedSha),
+                                             nullptr, 0U, nullptr, 0U, nullptr, nullptr, 0U, nullptr);
+                const std::string expectLow = sweetspot_detail::ToLowerAscii(meta.rngThkPresetSha256);
+                const std::string actualLow = sweetspot_detail::ToLowerAscii(std::string(loadedSha));
+                if (!actualLow.empty() && actualLow != expectLow) {
+                    if (host_->Log) {
+                        host_->Log(selfId_,
+                                   "[tas] WARNING: Disk THK preset '%s' SHA-256 mismatch (tape=%s disk=%s)",
+                                   meta.rngThkPreset.c_str(), expectLow.c_str(), actualLow.c_str());
+                    }
+                    if (allowChatWarn && host_->ChatPrintfAsync) {
+                        host_->ChatPrintfAsync(
+                            "[tas] WARNING: Disk THK preset '%s' SHA-256 mismatch (tape=%.12s.. disk=%.12s..) — replay may desync!",
+                            meta.rngThkPreset.c_str(), expectLow.c_str(), actualLow.c_str());
+                    }
+                }
+            }
+        }
+    }
+    if (!appliedViaThkSvc && !shuttingDown_.load(std::memory_order_acquire) && host_ && host_->ExecuteCommand) {
+        (void)host_->ExecuteCommand("thk reset");
+    }
+
+    // 2. Apply `mhw.crit` config (or fall back to `crit reset` if service unavailable)
+    bool appliedViaCritSvc = false;
+    if (host_ && !shuttingDown_.load(std::memory_order_acquire)) {
+        MhwRngServiceGuard<MhwCritServiceApi> crit(host_, kMhwCritServiceName, kMhwCritApiVersion);
+        if (crit && crit->ApplyConfig) {
+            appliedViaCritSvc = true;
+            const char* modeStr = meta.rngCritMode.empty() ? "vanilla" : meta.rngCritMode.c_str();
+            const char* rateStr = meta.rngCritRate.empty() ? "auto" : meta.rngCritRate.c_str();
+            char errBuf[256]{};
+            if (!crit->ApplyConfig(modeStr, rateStr, errBuf, sizeof(errBuf))) {
+                if (host_->Log) {
+                    host_->Log(selfId_, "[tas] WARNING: mhw.crit ApplyConfig('%s', rate='%s') failed: %s",
+                               modeStr, rateStr, errBuf);
+                }
+                if (allowChatWarn && host_->ChatPrintfAsync) {
+                    host_->ChatPrintfAsync("[tas] WARNING: Failed to apply tape Crit config ('%s'): %s",
+                                           modeStr, errBuf);
+                }
+            }
+        }
+    }
+    if (!appliedViaCritSvc && !shuttingDown_.load(std::memory_order_acquire) && host_ && host_->ExecuteCommand) {
+        (void)host_->ExecuteCommand("crit reset");
+    }
+
+    // 3. Apply tape sweetspot mode (default `vanilla`) and reset cursor + stats
+    SweetspotConfig swspCfg{};
+    std::string swspErr;
+    const char* swspSpec = meta.rngSweetspotMode.empty() ? "vanilla" : meta.rngSweetspotMode.c_str();
+    if (!ParseSweetspotModeSpec(swspSpec, swspCfg, &swspErr)) {
+        if (host_ && host_->Log) {
+            host_->Log(selfId_, "[tas] WARNING: Invalid tape sweetspot_mode '%s' (%s); falling back to vanilla",
+                       swspSpec, swspErr.c_str());
+        }
+        if (allowChatWarn && host_ && host_->ChatPrintfAsync) {
+            host_->ChatPrintfAsync("[tas] WARNING: Invalid tape sweetspot_mode '%s'; using vanilla.", swspSpec);
+        }
+        swspCfg = SweetspotConfig{};
+    }
+    ApplySweetspotConfig(swspCfg, /*resetStats=*/true);
+
+    if (host_ && host_->Log) {
+        host_->Log(selfId_,
+                   "[tas] Applied tape RNG profile: thk='%s'(svc=%d,body=%zuB,cmds=%zu) crit='%s'(svc=%d,rate=%s) sweetspot='%s'",
+                   meta.rngThkPreset.c_str(), appliedViaThkSvc ? 1 : 0,
+                   meta.rngThkPresetBody.size(), meta.rngThkCustomCmds.size(),
+                   meta.rngCritMode.empty() ? "vanilla" : meta.rngCritMode.c_str(),
+                   appliedViaCritSvc ? 1 : 0,
+                   meta.rngCritRate.empty() ? "auto" : meta.rngCritRate.c_str(),
+                   FormatSweetspotModeSpec(swspCfg).c_str());
+    }
+}
+
+void TasEngine::RestoreUserRngProfileIfSaved() noexcept {
+    if (!hasSavedUserRngProfile_) return;
+    TasRngProfile saved = std::move(savedUserRngProfile_);
+    savedUserRngProfile_    = TasRngProfile{};
+    hasSavedUserRngProfile_ = false;
+
+    ApplySweetspotConfig(saved.sweetspot, /*resetStats=*/true);
+
+    if (host_) {
+        if (saved.hasThk) {
+            MhwRngServiceGuard<MhwThkServiceApi> thk(host_, kMhwThkServiceName, kMhwThkApiVersion);
+            if (thk && thk->ApplyConfig) {
+                const char* bodyPtr = saved.thkPresetBody.empty() ? nullptr : saved.thkPresetBody.c_str();
+                const char* cmdsPtr = saved.thkCustomCmdsJoined.empty() ? nullptr : saved.thkCustomCmdsJoined.c_str();
+                char errBuf[256]{};
+                if (!thk->ApplyConfig(saved.thkPreset.c_str(), bodyPtr,
+                                      saved.thkDisabledTags.c_str(), cmdsPtr,
+                                      errBuf, sizeof(errBuf)) && host_->Log) {
+                    host_->Log(selfId_, "[tas] WARNING: Restoring user THK profile '%s' failed: %s",
+                               saved.thkPreset.c_str(), errBuf);
+                }
+            }
+        }
+        if (saved.hasCrit) {
+            MhwRngServiceGuard<MhwCritServiceApi> crit(host_, kMhwCritServiceName, kMhwCritApiVersion);
+            if (crit && crit->ApplyConfig) {
+                const char* modeStr = saved.critMode.empty() ? "vanilla" : saved.critMode.c_str();
+                const char* rateStr = saved.critRate.empty() ? "auto" : saved.critRate.c_str();
+                char errBuf[256]{};
+                if (!crit->ApplyConfig(modeStr, rateStr, errBuf, sizeof(errBuf)) && host_->Log) {
+                    host_->Log(selfId_, "[tas] WARNING: Restoring user Crit profile '%s' failed: %s",
+                               modeStr, errBuf);
+                }
+            }
+        }
+        if (host_->Log) {
+            host_->Log(selfId_,
+                       "[tas] Restored user RNG profile: thk='%s'(has=%d) crit='%s'(rate=%s,has=%d) sweetspot='%s'",
+                       saved.thkPreset.c_str(), saved.hasThk ? 1 : 0,
+                       saved.critMode.c_str(), saved.critRate.c_str(), saved.hasCrit ? 1 : 0,
+                       FormatSweetspotModeSpec(saved.sweetspot).c_str());
         }
     }
 }
@@ -3348,6 +3846,7 @@ void TasEngine::RestoreAllEngineOverrides(std::uintptr_t mhMain) noexcept {
         tasOwnsPause_            = false;
     }
     RestoreUserShortcutPageIfSaved();
+    RestoreUserRngProfileIfSaved();
     RestoreRngModeIfSaved();
     paused_.store(false, std::memory_order_release);
     pausedFromRecording_.store(false, std::memory_order_release);
@@ -3370,6 +3869,9 @@ void TasEngine::RestoreAllEngineOverrides(std::uintptr_t mhMain) noexcept {
 void TasEngine::AutoSaveRecordedTapeOnMainThread(const char* reasonTag) noexcept {
     if (!hasUnsavedRecording_.load(std::memory_order_acquire) || frames_.empty()) return;
     try {
+        if (!rngProfileCapturedAtF0_) {
+            SnapshotLiveRngProfileIntoMeta(/*isFrame0Latch=*/false);
+        }
         std::string curName;
         TasTapeMeta meta{};
         std::vector<TasTapeMarker> markers;
@@ -3444,6 +3946,14 @@ bool TasEngine::SaveTapeOnMainThread(const std::string& cleanNameOrEmpty) noexce
         }
 
         MakeDirectoryRecursiveA(tasDir_);
+        const EngineMode curModeSave = static_cast<EngineMode>(mode_.load(std::memory_order_acquire));
+        const bool isMidQuestRecSave = !rngProfileCapturedAtF0_ &&
+            (curModeSave == EngineMode::Recording ||
+             (curModeSave == EngineMode::Paused && pausedFromRecording_.load(std::memory_order_acquire)) ||
+             hasUnsavedRecording_.load(std::memory_order_acquire));
+        if (isMidQuestRecSave) {
+            SnapshotLiveRngProfileIntoMeta(/*isFrame0Latch=*/false);
+        }
         std::string curName;
         TasTapeMeta meta{};
         std::vector<TasTapeMarker> markers;
@@ -3536,6 +4046,7 @@ bool TasEngine::LoadTapeOnMainThread(const std::string& cleanName, std::string* 
         }
 
         hasUnsavedRecording_.store(false, std::memory_order_release);
+        rngProfileCapturedAtF0_ = true; // Preserve loaded tape's [rng] metadata across re-saves
         refFingerprints_.clear();
         refSnaps_.clear();
         hasPrevPlaySnap_ = false;
@@ -3950,7 +4461,10 @@ void TasEngine::FinalizePreviousActiveSimTick() noexcept {
 
         TasDesyncFingerprint fp{};
         TasTelemetrySnapshot snap{};
-        if (CaptureFingerprintSEH(exeBase_, exeEnd_, lastActiveFrame_, 0U, 0U, fp, &snap)) {
+        std::uint16_t liveThkSeq  = 0U;
+        std::uint16_t liveCritSeq = 0U;
+        QueryLiveThkCritSeq(liveThkSeq, liveCritSeq);
+        if (CaptureFingerprintSEH(exeBase_, exeEnd_, lastActiveFrame_, liveThkSeq, liveCritSeq, fp, &snap)) {
             try {
                 recFingerprints_.push_back(fp);
                 recFpCount_.store(static_cast<std::uint32_t>(recFingerprints_.size()), std::memory_order_release);
@@ -3967,7 +4481,10 @@ void TasEngine::FinalizePreviousActiveSimTick() noexcept {
         lastTickWasPlaying_ = false;
         TasDesyncFingerprint fp{};
         TasTelemetrySnapshot snap{};
-        const bool gotFp = CaptureFingerprintSEH(exeBase_, exeEnd_, lastActiveFrame_, 0U, 0U, fp, &snap);
+        std::uint16_t liveThkSeq  = 0U;
+        std::uint16_t liveCritSeq = 0U;
+        QueryLiveThkCritSeq(liveThkSeq, liveCritSeq);
+        const bool gotFp = CaptureFingerprintSEH(exeBase_, exeEnd_, lastActiveFrame_, liveThkSeq, liveCritSeq, fp, &snap);
 
         if (curMode == EngineMode::Verify10 &&
             verify10Active_.load(std::memory_order_acquire) &&
@@ -4223,8 +4740,10 @@ void TasEngine::ProcessPendingActionOnMainThread(std::uintptr_t mhMain) noexcept
             ApplyPauseRegisters(mhMain, false, 0);
             EnsureSingleThreadEnabled(mhMain);
             EnsureRngTakeoverEnabled(true);
+            ResetRngPluginsRuntimeOnMainThread();
             SaveUserShortcutPageIfNeeded();
             SnapshotInitialUiStateIntoMeta();
+            SnapshotLiveRngProfileIntoMeta(/*isFrame0Latch=*/false);
             ResetInputPlaybackTrackers();
             frames_.clear();
             frameCount_.store(0U, std::memory_order_release);
@@ -4289,6 +4808,7 @@ void TasEngine::ProcessPendingActionOnMainThread(std::uintptr_t mhMain) noexcept
             EnsureSingleThreadEnabled(mhMain);
             EnsureRngTakeoverEnabled(true);
             ApplyTapeInitialUiState();
+            ApplyTapeRngProfileOnMainThread();
             ResetInputPlaybackTrackers();
             curFrame_.store(0U, std::memory_order_release);
             virtualClockAnchored_ = false;
@@ -4524,14 +5044,17 @@ void TasEngine::ProcessPendingActionOnMainThread(std::uintptr_t mhMain) noexcept
 }
 
 void TasEngine::ExecuteFrame0SyncBarrier(std::uintptr_t mhMain) noexcept {
-    // 1. Atomic MIRA RNG TAKEOVER + Epoch Reset + sync `thk reset` & `crit reset` on main thread (#59, #60 §1)
-    //    Check shuttingDown_ immediately before ExecuteCommand to avoid AB-BA with MIRA g_lifecycleMx (P0-4).
+    // 1. Atomic MIRA RNG TAKEOVER + Epoch Reset + sync `thk`/`crit`/sweetspot on main thread (#59, #60 §1, #282)
+    //    Check shuttingDown_ immediately before service/command calls to avoid AB-BA with MIRA g_lifecycleMx (P0-4).
     EnsureRngTakeoverEnabled(true);
-    if (!shuttingDown_.load(std::memory_order_acquire) && host_ && host_->ExecuteCommand) {
-        (void)host_->ExecuteCommand("thk reset");
-        if (!shuttingDown_.load(std::memory_order_acquire)) {
-            (void)host_->ExecuteCommand("crit reset");
-        }
+    const PostRestartAction barrierPostAct = GetPostRestartAction();
+    if (barrierPostAct == PostRestartAction::Play ||
+        (barrierPostAct == PostRestartAction::Verify10 && !frames_.empty())) {
+        const bool warnOnce = !verify10Active_.load(std::memory_order_acquire) ||
+                              (verify10Trial_.load(std::memory_order_acquire) == 0U);
+        ApplyTapeRngProfileOnMainThread(warnOnce);
+    } else {
+        ResetRngPluginsRuntimeOnMainThread();
     }
 
     // 2. Flush command controller & camera deltas + side-wall probe / spring damper (#124)
@@ -4618,6 +5141,7 @@ void TasEngine::ExecuteFrame0SyncBarrier(std::uintptr_t mhMain) noexcept {
             hasUnsavedRecording_.store(false, std::memory_order_release);
             SaveUserShortcutPageIfNeeded();
             SnapshotInitialUiStateIntoMeta();
+            SnapshotLiveRngProfileIntoMeta(/*isFrame0Latch=*/true);
             ApplyTurboState(mhMain, false);
             ApplyPauseRegisters(mhMain, false, 0);
             paused_.store(false, std::memory_order_release);
@@ -5020,11 +5544,14 @@ void TasEngine::StepRestartStateMachine(std::uintptr_t mhMain) noexcept {
         EnsureSingleThreadEnabled(mhMain);
         EnsureRngTakeoverEnabled(true);
 
-        // Smoking Gun #2 (#77/#79/#80/#91): restore tape's initial shortcut_page & GUI input mode BEFORE
-        // Better-IN-Q reloads the quest so newly spawned HUD widgets init cleanly!
+        // Smoking Gun #2 (#77/#79/#80/#91, #282): restore tape's initial shortcut_page, GUI input mode,
+        // and RNG (`mhw.thk` / `mhw.crit` / sweetspot) BEFORE Better-IN-Q reloads the quest!
         const PostRestartAction postAct = GetPostRestartAction();
         if (postAct == PostRestartAction::Play || postAct == PostRestartAction::Verify10) {
             ApplyTapeInitialUiState();
+            if (postAct == PostRestartAction::Play || !frames_.empty()) {
+                ApplyTapeRngProfileOnMainThread(/*emitChatWarnings=*/false);
+            }
         }
 
         bool           inQuestNow = false;
@@ -5616,6 +6143,21 @@ void TasEngine::AdvanceVerify10Trial(std::uintptr_t mhMain) noexcept {
             verify10ReportLines_.push_back(std::move(entry));
             } catch (...) {
             }
+        }
+    }
+
+    {
+        std::string swspMode;
+        SweetspotStats swspSt{};
+        GetSweetspotSnapshot(swspMode, swspSt);
+        if (swspMode != "vanilla" && host_ && host_->Log) {
+            host_->Log(selfId_,
+                       "[tas] Sweetspot summary (trial %u/%u): mode='%s' mixed=%llu sweet=%llu normal=%llu cursor=%llu",
+                       trialNo, totalTrials, swspMode.c_str(),
+                       static_cast<unsigned long long>(swspSt.mixedTieBreaks),
+                       static_cast<unsigned long long>(swspSt.sweetWins),
+                       static_cast<unsigned long long>(swspSt.normalWins),
+                       static_cast<unsigned long long>(swspSt.seqCursor));
         }
     }
 
@@ -6666,6 +7208,8 @@ TasStatusSnapshot TasEngine::GetStatusSnapshot() {
         s.tapeName           = tapeName_;
     }
 
+    GetSweetspotSnapshot(s.sweetspotModeStr, s.sweetspotStats);
+
     s.biqConnected = betterInq_.IsConnected();
     if (!s.biqConnected) {
         s.biqConnected = betterInq_.EnsureConnected();
@@ -6676,7 +7220,10 @@ TasStatusSnapshot TasEngine::GetStatusSnapshot() {
     }
 
     if (exeBase_ && exeEnd_ > exeBase_) {
-        s.hasTelemetry = CollectTelemetrySEH(exeBase_, exeEnd_, s.curFrame, 0U, 0U, s.telemetry);
+        std::uint16_t liveThkSeq  = 0U;
+        std::uint16_t liveCritSeq = 0U;
+        QueryLiveThkCritSeq(liveThkSeq, liveCritSeq);
+        s.hasTelemetry = CollectTelemetrySEH(exeBase_, exeEnd_, s.curFrame, liveThkSeq, liveCritSeq, s.telemetry);
     }
     return s;
 }

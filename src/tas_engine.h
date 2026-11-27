@@ -13,11 +13,14 @@
 //    - Better-IN-Q Frame-0 Sync Barrier, auto-save on leaving RECORDING,
 //      and automated `verify10` determinism gate + field-level report
 // ============================================================================
+#include "mhw_crit_api.h"
 #include "mhw_rng_api.h"
+#include "mhw_thk_api.h"
 #include "mhw_world_api.h"
 #include "tas_addresses.h"
 #include "tas_betterinq.h"
 #include "tas_hook.h"
+#include "tas_sweetspot.h"
 #include "tas_tape.h"
 #include "tas_telemetry.h"
 #include "tas_types.h"
@@ -116,8 +119,23 @@ struct TasStatusSnapshot {
     bool                 autoVerifyArmed      = false;
     TasLatchState        latch{};
     std::string          tapeName;
+    std::string          sweetspotModeStr;
+    SweetspotStats       sweetspotStats{};
     TasTelemetrySnapshot telemetry{};
     bool                 hasTelemetry         = false;
+};
+
+struct TasRngProfile {
+    bool            hasThk = false;
+    std::string     thkPreset;
+    std::string     thkSha256;
+    std::string     thkDisabledTags;
+    std::string     thkPresetBody;
+    std::string     thkCustomCmdsJoined;
+    bool            hasCrit = false;
+    std::string     critMode;
+    std::string     critRate = "auto";
+    SweetspotConfig sweetspot{};
 };
 
 class TasEngine {
@@ -191,6 +209,13 @@ public:
     bool GetAutoSkipCg() const noexcept { return autoSkipCg_.load(std::memory_order_acquire); }
     bool SetAutoSkipCg(bool enable);
 
+    // Generic Weapon Sweetspot ("刃中运") Controller (`$rng tas sweetspot ...`)
+    bool SetSweetspotMode(const char* rawSpec, std::string* outAppliedSpec = nullptr, std::string* outErr = nullptr);
+    void ResetSweetspotStats();
+    void GetSweetspotSnapshot(std::string& outModeStr, SweetspotStats& outStats) const;
+    bool IsSweetspotSteeringActive() const noexcept { return sweetspotActive_.load(std::memory_order_acquire); }
+    void QueryLiveThkCritSeq(std::uint16_t& outThkSeq, std::uint16_t& outCritSeq) const noexcept;
+
     // Offline unit-test seams (in-memory mock BetterINQ_ApiV1 & injectable process exit callback)
     using ProcessExitCallback = void(*)(std::uint32_t exitCode, void* userCtx);
     void AttachCustomBetterInqForTest(const BetterINQ_ApiV1& api, BetterINQ_Session session = 1ULL) noexcept;
@@ -257,6 +282,13 @@ private:
     void RestoreSingleThreadIfSaved(std::uintptr_t mhMain) noexcept;
     void EnsureRngTakeoverEnabled(bool resetEpoch) noexcept;
     void RestoreRngModeIfSaved() noexcept;
+    bool SnapshotLiveRngProfile(TasRngProfile& outProfile) const noexcept;
+    void SnapshotLiveRngProfileIntoMeta(bool isFrame0Latch) noexcept;
+    void SaveUserRngProfileIfNeeded() noexcept;
+    void ApplyTapeRngProfileOnMainThread(bool emitChatWarnings = true) noexcept;
+    void RestoreUserRngProfileIfSaved() noexcept;
+    void ResetRngPluginsRuntimeOnMainThread() noexcept;
+    void ApplySweetspotConfig(const SweetspotConfig& cfg, bool resetStats) noexcept;
     void SaveUserShortcutPageIfNeeded() noexcept;
     void RestoreUserShortcutPageIfSaved() noexcept;
     void SnapshotInitialUiStateIntoMeta() noexcept;
@@ -539,6 +571,17 @@ private:
     bool                        verify10RefFpDiffFound_       = false;
     bool                        verify10RequireRefFp_         = false;
     bool                        warnedNativeChatOpen_         = false;
+
+    // Generic weapon sweetspot controller state (strictly leaf mutex; lock-free fast-path atomic)
+    mutable std::mutex          sweetspotMx_;
+    std::atomic<bool>           sweetspotActive_{ false };
+    SweetspotConfig             sweetspotCfg_{};
+    SweetspotStats              sweetspotStats_{};
+
+    // Main-thread saved user `mhw.thk` / `mhw.crit` / sweetspot profile across PLAY/VERIFY
+    bool                        hasSavedUserRngProfile_ = false;
+    bool                        rngProfileCapturedAtF0_ = false;
+    TasRngProfile               savedUserRngProfile_{};
 };
 
 } // namespace tas

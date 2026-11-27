@@ -997,8 +997,35 @@ bool SerializeTapeMtas(const PagedFrameBuffer& frames,
     if (!meta.rngThkDisabledTags.empty()) {
         AppendFmt(outText, "thk_disabled_tags = %s\n", QuoteString(meta.rngThkDisabledTags).c_str());
     }
+    for (const auto& cmd : meta.rngThkCustomCmds) {
+        if (!cmd.empty()) {
+            AppendFmt(outText, "thk_custom_cmd = %s\n", QuoteString(cmd).c_str());
+        }
+    }
     AppendFmt(outText, "crit_mode = %s\n", QuoteString(meta.rngCritMode).c_str());
     AppendFmt(outText, "crit_rate = %s\n", QuoteString(meta.rngCritRate.empty() ? "auto" : meta.rngCritRate).c_str());
+    if (!meta.rngSweetspotMode.empty() && ToLower(Trim(meta.rngSweetspotMode)) != "vanilla") {
+        AppendFmt(outText, "sweetspot_mode = %s\n", QuoteString(meta.rngSweetspotMode).c_str());
+    }
+
+    if (!meta.rngThkPresetBody.empty()) {
+        AppendFmt(outText, "\n[thk_preset_body]\n");
+        const std::string& body = meta.rngThkPresetBody;
+        std::size_t bpos = 0U;
+        for (;;) {
+            const std::size_t bnl = body.find('\n', bpos);
+            const std::size_t end = (bnl == std::string::npos) ? body.size() : bnl;
+            if (end == bpos) {
+                outText += "|\n";
+            } else {
+                outText += "| ";
+                outText.append(body.data() + bpos, end - bpos);
+                outText.push_back('\n');
+            }
+            if (bnl == std::string::npos) break;
+            bpos = bnl + 1U;
+        }
+    }
 
     AppendFmt(outText, "\n[markers]\n");
     for (const auto& m : markers) {
@@ -1132,8 +1159,10 @@ bool ParseTapeMtas(const std::string& text,
     TasTapeMeta tmpMeta{};
     std::vector<TasTapeMarker> tmpMarkers;
 
-    enum class Section { None, Meta, BetterInq, Rng, Markers, Inputs };
+    enum class Section { None, Meta, BetterInq, Rng, ThkPresetBody, Markers, Inputs };
     Section sec = Section::None;
+    std::vector<std::string> tmpThkBodyLines;
+    bool hasThkBody = false;
 
     std::uint32_t prevPad0On   = 0U;
     std::uint32_t prevPad1On   = 0U;
@@ -1158,17 +1187,35 @@ bool ParseTapeMtas(const std::string& text,
             line.erase(0U, 3U);
         }
 
+        if (!line.empty() && line.back() == '\r') {
+            line.pop_back();
+        }
+
+        // Preserve verbatim `| ` / `|` prefixed UTF-8 lines inside `[thk_preset_body]`
+        // BEFORE comment stripping or trimming so `# comments`, whitespace, and
+        // nested `[meta]`/`[rule]`/`[context]` headers survive bit-exact for SHA-256!
+        if (sec == Section::ThkPresetBody && !line.empty() && line[0] == '|') {
+            hasThkBody = true;
+            if (line.size() >= 2U && line[1] == ' ') {
+                tmpThkBodyLines.push_back(line.substr(2U));
+            } else {
+                tmpThkBodyLines.push_back(line.substr(1U));
+            }
+            continue;
+        }
+
         line = Trim(StripCommentOutsideQuotes(line));
         if (line.empty()) continue;
 
         if (line.front() == '[' && line.back() == ']') {
             const std::string name = ToLower(Trim(line.substr(1U, line.size() - 2U)));
-            if (name == "meta")           sec = Section::Meta;
-            else if (name == "betterinq") sec = Section::BetterInq;
-            else if (name == "rng")       sec = Section::Rng;
-            else if (name == "markers")   sec = Section::Markers;
-            else if (name == "inputs")    sec = Section::Inputs;
-            else                          sec = Section::None;
+            if (name == "meta")                 sec = Section::Meta;
+            else if (name == "betterinq")       sec = Section::BetterInq;
+            else if (name == "rng")             sec = Section::Rng;
+            else if (name == "thk_preset_body") sec = Section::ThkPresetBody;
+            else if (name == "markers")         sec = Section::Markers;
+            else if (name == "inputs")          sec = Section::Inputs;
+            else                                sec = Section::None;
             continue;
         }
 
@@ -1234,10 +1281,18 @@ bool ParseTapeMtas(const std::string& text,
                     tmpMeta.rngThkPresetSha256 = Unquote(val);
                 } else if (keyLow == "thk_disabled_tags") {
                     tmpMeta.rngThkDisabledTags = Unquote(val);
+                } else if (keyLow == "thk_custom_cmd") {
+                    const std::string cmd = Unquote(val);
+                    if (!cmd.empty()) {
+                        tmpMeta.rngThkCustomCmds.push_back(cmd);
+                    }
                 } else if (keyLow == "crit_mode") {
                     tmpMeta.rngCritMode = Unquote(val);
                 } else if (keyLow == "crit_rate") {
                     tmpMeta.rngCritRate = Unquote(val);
+                } else if (keyLow == "sweetspot_mode") {
+                    const std::string sm = Unquote(val);
+                    tmpMeta.rngSweetspotMode = sm.empty() ? "vanilla" : sm;
                 }
             } else if (sec == Section::Markers) {
                 TasTapeMarker m{};
@@ -1448,6 +1503,17 @@ bool ParseTapeMtas(const std::string& text,
                 prevHotbarOn = curKbOn;
             }
         }
+    }
+
+    if (hasThkBody) {
+        tmpMeta.rngThkPresetBody.clear();
+        for (std::size_t i = 0U; i < tmpThkBodyLines.size(); ++i) {
+            if (i > 0U) tmpMeta.rngThkPresetBody.push_back('\n');
+            tmpMeta.rngThkPresetBody += tmpThkBodyLines[i];
+        }
+    }
+    if (tmpMeta.rngSweetspotMode.empty()) {
+        tmpMeta.rngSweetspotMode = "vanilla";
     }
 
     tmpMeta.totalFrames = tmpFrames.size();
