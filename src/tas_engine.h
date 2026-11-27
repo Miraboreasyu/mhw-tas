@@ -176,6 +176,7 @@ public:
     bool EditInsertFrames(std::uint32_t atFrame, std::uint32_t count, const TasFrame* framesOrNull, std::string* outErr = nullptr);
     bool EditDeleteFrames(std::uint32_t atFrame, std::uint32_t count, std::string* outErr = nullptr);
     bool EditTruncateFrames(std::uint32_t newCount, std::string* outErr = nullptr);
+    std::uint32_t CurrentFrame() const noexcept { return curFrame_.load(std::memory_order_acquire); }
     std::uint64_t GetTapeEditGen() const noexcept { return tapeEditGen_.load(std::memory_order_acquire); }
     bool IsIpcRunning() const noexcept { return ipcServer_.IsRunning(); }
     std::string GetShmName() const { return ipcServer_.ShmName(); }
@@ -436,6 +437,7 @@ private:
     std::atomic<bool>          inActiveSimTick_{ false };
     std::atomic<bool>          hasActiveInjectFrame_{ false };
     std::atomic<bool>          hasUnsavedRecording_{ false };
+    std::atomic<bool>          hasUnsavedEdits_{ false };
     std::atomic<bool>          restartInProgress_{ false };
     std::atomic<bool>          autoSkipCg_{ true };
     std::atomic<bool>          paused_{ false };
@@ -633,7 +635,7 @@ private:
     TasShmBody                  shmScratch_{};
     TasTelemetrySnapshot        lastPublishedSnap_{};
     bool                        hasLastPublishedSnap_   = false;
-    bool                        shmDirty_               = true;
+    std::atomic<bool>           shmDirty_{ true };
     std::uint64_t               shmLastPublishMs_       = 0ULL;
     std::uint64_t               shmFpRingWriteCount_    = 0ULL;
 };

@@ -12,6 +12,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -44,7 +45,15 @@ public:
                void* userCtx,
                const char* suffixOrNull = nullptr) noexcept;
 
-    // Signals listener thread to exit cleanly, aborts pending RPCs, closes pipe & unmaps SHM.
+    // Phase 1 of shutdown: non-blocking signal to wake pipe thread and abort queued RPCs.
+    // Safe to call BEFORE draining hooks/watchdogs.
+    void SignalStop() noexcept;
+
+    // Phase 2 of shutdown: join pipe thread, mark SHM closed, unmap view & close handles.
+    // Call ONLY AFTER all main-thread hooks/watchdogs that invoke PublishShm/PumpMainThreadRpc have drained.
+    void JoinAndCleanup() noexcept;
+
+    // Convenience two-phase stop (`SignalStop()` + `JoinAndCleanup()`).
     void Stop() noexcept;
 
     bool IsRunning() const noexcept { return running_.load(std::memory_order_acquire); }
@@ -66,8 +75,13 @@ public:
 private:
     struct PendingRpc {
         TasIpcRpcInvocation inv;
-        void*               doneEvent = nullptr; // Win32 HANDLE
-        bool                aborted   = false;
+        void*               doneEvent = nullptr; // Win32 HANDLE (closed in destructor)
+        std::atomic<bool>   aborted{ false };
+
+        PendingRpc() noexcept = default;
+        ~PendingRpc() noexcept;
+        PendingRpc(const PendingRpc&) = delete;
+        PendingRpc& operator=(const PendingRpc&) = delete;
     };
 
     static unsigned long __stdcall PipeThreadEntry(void* param) noexcept;
@@ -91,8 +105,8 @@ private:
     void*             pipeThread_  = nullptr; // Win32 thread HANDLE
     std::uint64_t     localShmSeq_ = 0ULL;
 
-    std::mutex               rpcMx_;
-    std::deque<PendingRpc*>  rpcQueue_;
+    std::mutex                                  rpcMx_;
+    std::deque<std::shared_ptr<PendingRpc>>     rpcQueue_;
 };
 
 } // namespace tas

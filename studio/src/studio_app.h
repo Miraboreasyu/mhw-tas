@@ -31,15 +31,18 @@ public:
 private:
     struct UndoEntry {
         enum class Kind : std::uint8_t { ReplaceRange, Insert, Delete, Truncate };
-        Kind                       kind = Kind::ReplaceRange;
-        std::uint32_t              startFrame = 0U;
-        std::vector<tas::TasFrame> beforeFrames;
-        std::vector<tas::TasFrame> afterFrames;
+        Kind                            kind = Kind::ReplaceRange;
+        std::uint32_t                   startFrame = 0U;
+        bool                            recomputeEdges = true;
+        std::vector<tas::TasFrame>      beforeFrames;
+        std::vector<tas::TasFrame>      afterFrames;
+        std::vector<tas::TasTapeMarker> removedMarkers;
     };
 
     void DetectDefaultTasDir();
     void PollConnectionAndShm();
-    void SyncFramesFromRemote();
+    void SyncFramesFromRemote(bool clearUndo = false, std::uint32_t overrideTotal = 0xFFFFFFFFU);
+    void SyncRecordingTailFromRemote(std::uint32_t remoteTotal);
     void ScanLocalTapeList();
     bool LoadOfflineTapeByName(const char* nameOrPath);
     bool SaveOfflineTapeByName(const char* nameOrPath);
@@ -55,11 +58,18 @@ private:
 
     // Frame edit helpers (updates local mirror + pushes RPC + records Undo)
     void RecomputeEdgesForRange(std::uint32_t firstFrame, std::uint32_t lastFrame);
-    void PushFramesRangeToRemote(std::uint32_t startFrame, std::uint32_t count);
-    void ApplyFrameEdit(std::uint32_t startFrame, const std::vector<tas::TasFrame>& newFrames, bool recordUndo = true);
-    void ApplyInsert(std::uint32_t atFrame, std::uint32_t count, const tas::TasFrame* srcOrNull, bool recordUndo = true);
-    void ApplyDelete(std::uint32_t atFrame, std::uint32_t count, bool recordUndo = true);
-    void ApplyTruncate(std::uint32_t newCount, bool recordUndo = true);
+    bool PushFramesRangeToRemote(std::uint32_t startFrame, std::uint32_t count);
+    bool ApplyFrameEdit(std::uint32_t startFrame,
+                        const std::vector<tas::TasFrame>& newFrames,
+                        bool recordUndo = true,
+                        bool recomputeEdges = true);
+    bool ApplyInsert(std::uint32_t atFrame,
+                     std::uint32_t count,
+                     const tas::TasFrame* srcOrNull,
+                     bool recordUndo = true,
+                     const std::vector<tas::TasTapeMarker>* restoreMarkers = nullptr);
+    bool ApplyDelete(std::uint32_t atFrame, std::uint32_t count, bool recordUndo = true);
+    bool ApplyTruncate(std::uint32_t newCount, bool recordUndo = true);
     void PerformUndo();
     void PerformRedo();
     void SetStatusBanner(const std::string& msg, bool isErr = false);
@@ -67,6 +77,8 @@ private:
     std::uint32_t              startupPid_         = 0U;
     std::string                startupSuffix_;
     std::string                startupTapePath_;
+    std::string                lastSyncedTapeName_;
+    std::uint64_t              lastTailSyncMs_     = 0ULL;
     bool                       hasSyncedOnce_      = false;
     bool                       offlineDirty_       = false;
     int                        ffTargetInput_      = 0;

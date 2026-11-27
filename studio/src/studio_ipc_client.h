@@ -3,7 +3,8 @@
 //  MHW:I 15.23 Standalone TAS Studio — Dual-Channel IPC Client
 //  - Discovers `MonsterHunterWorld.exe` PID automatically (or attaches by PID)
 //  - Lock-free read-only Seqlock SHM polling (`Local\MHW_TAS_SHM_<pid>`)
-//  - Synchronous length-prefixed Named Pipe RPC (`\\.\pipe\mhw_tas_ctrl_<pid>`)
+//  - Overlapped length-prefixed Named Pipe RPC (`\\.\pipe\mhw_tas_ctrl_<pid>`)
+//    with bounded timeouts so a stalled game never freezes the Studio GUI
 // ============================================================================
 #include "tas_ipc_protocol.h"
 #include "tas_tape.h"
@@ -32,11 +33,15 @@ public:
     std::uint32_t ConnectedPid() const noexcept { return pid_; }
     const std::string& LastError() const noexcept { return lastErr_; }
     const tas::TasIpcInfoData& RemoteInfo() const noexcept { return remoteInfo_; }
+    std::uint64_t LastRespEditGen() const noexcept { return lastRespEditGen_; }
+    std::uint32_t LastRespTotalFrames() const noexcept { return lastRespTotalFrames_; }
 
     // Non-blocking lock-free Seqlock SHM read (call every UI frame).
+    // Returns true on a fresh consistent snapshot; returns false on transient contention
+    // (leaving `IsConnected() == true`) or on server close/crash (calling `Disconnect()`).
     bool PollShm(tas::TasShmBody& outBody) noexcept;
 
-    // Raw binary RPC round-trip over Named Pipe.
+    // Raw binary RPC round-trip over overlapped Named Pipe with bounded timeout.
     bool CallRpc(tas::TasIpcOp op,
                  const void* payload,
                  std::uint32_t payloadSize,
@@ -75,12 +80,16 @@ public:
 
 private:
     bool EnsurePipeOpen();
-    bool WriteExact(const void* src, std::size_t bytes) noexcept;
-    bool ReadExact(void* dst, std::size_t bytes) noexcept;
+    bool CheckPipeAlive() noexcept;
+    bool WriteExact(const void* src, std::size_t bytes, std::uint32_t timeoutMs = 4000U) noexcept;
+    bool ReadExact(void* dst, std::size_t bytes, std::uint32_t timeoutMs = 6000U) noexcept;
 
-    bool                connected_   = false;
-    std::uint32_t       pid_         = 0U;
-    std::uint32_t       nextReqId_   = 1U;
+    bool                connected_           = false;
+    std::uint32_t       pid_                 = 0U;
+    std::uint32_t       nextReqId_           = 1U;
+    std::uint64_t       lastRespEditGen_     = 0ULL;
+    std::uint32_t       lastRespTotalFrames_ = 0U;
+    std::uint64_t       lastPipeProbeMs_     = 0ULL;
     std::string         shmName_;
     std::string         pipeName_;
     std::string         lastErr_;
@@ -89,6 +98,7 @@ private:
     void*                     shmHandle_  = nullptr;
     const tas::TasShmLayout*  shmView_    = nullptr;
     void*                     pipeHandle_ = nullptr;
+    void*                     ioEvent_    = nullptr;
 };
 
 } // namespace studio

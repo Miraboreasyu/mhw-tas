@@ -191,8 +191,8 @@ void PrintHelp(const MhwRngHostApi* host) {
         host->ChatPrint("  status | probe | config [auto_skip_cg on|off] | help");
         host->ChatPrint("  record [-r] [name] | play [-r] [name] | stop");
         host->ChatPrint("  pause | resume | step [N] | stepuntil <cond> [arg] [maxF] | ff [-r <name>] [frame|marker|off] | slow <N>");
-        host->ChatPrint("  restart [questId] [pause|rec|play] | rerun <frame> [--1x] | verify [N] [name] [--ff|--ff-all]");
-        host->ChatPrint("  marker [list|add <name> [frame]|del <name>] | sweetspot [status|vanilla|always|never|seq|rate|reset]");
+        host->ChatPrint("  restart [questId] [pause|rec|play] | rerun <frame> [1x|turbo] [questId] | verify [N] [name] [--ff|--ff-all]");
+        host->ChatPrint("  marker [list|add <name> [frame]|del <name>]");
         host->ChatPrint("  latch status|clear | latch btn <Y+B> [pulse|hold]");
         host->ChatPrint("  latch hotbar <F1..F4|1..8|K1..K8> [pulse|hold]");
         host->ChatPrint("  latch stick <lx> <ly> [rx ry] [lt rt] | latch cam <p> <y>|off");
@@ -203,8 +203,8 @@ void PrintHelp(const MhwRngHostApi* host) {
         host->ChatPrint(u8"  status (状态) | probe (Phase0探测) | config [auto_skip_cg on|off] | help (帮助)");
         host->ChatPrint(u8"  record [-r] [名] | play [-r] [名] | stop (停止)");
         host->ChatPrint(u8"  pause | resume | step [N] | stepuntil <条件> [参数] [最大帧] | ff [-r <录像名>] [目标帧|标记|off] | slow <N>");
-        host->ChatPrint(u8"  restart [任务ID] [pause|rec|play] | rerun <目标帧> [--1x] | verify [次数] [名] [--ff|--ff-all]");
-        host->ChatPrint(u8"  marker [list|add <名> [帧]|del <名>] | sweetspot [status|vanilla|always|never|seq|rate|reset]");
+        host->ChatPrint(u8"  restart [任务ID] [pause|rec|play] | rerun <目标帧> [1x|turbo] [任务ID] | verify [次数] [名] [--ff|--ff-all]");
+        host->ChatPrint(u8"  marker [list|add <名> [帧]|del <名>]");
         host->ChatPrint(u8"  latch status|clear | latch btn <Y+B> [pulse|hold]");
         host->ChatPrint(u8"  latch hotbar <F1..F4|1..8|K1..K8> [pulse|hold]");
         host->ChatPrint(u8"  latch stick <lx> <ly> [rx ry] [lt rt] | latch cam <p> <y>|off");
@@ -744,7 +744,7 @@ void __fastcall Cmd_Tas(int argc, const char* const* argv, const char* /*rawArgS
 
     if (StrIEq(sub, "rerun")) {
         if (argc < 2) {
-            ChatPrintSafe(host, "[tas] Usage: $rng tas rerun <targetFrame> [--1x] [questId]");
+            ChatPrintSafe(host, "[tas] Usage: $rng tas rerun <targetFrame> [1x|turbo] [questId]");
             return;
         }
         std::uint32_t targetFrame = 0U;
@@ -757,6 +757,8 @@ void __fastcall Cmd_Tas(int argc, const char* const* argv, const char* /*rawArgS
         for (int i = 2; i < argc; ++i) {
             if (StrIEq(argv[i], "--1x") || StrIEq(argv[i], "1x") || StrIEq(argv[i], "noff")) {
                 useTurbo = false;
+            } else if (StrIEq(argv[i], "turbo") || StrIEq(argv[i], "--turbo") || StrIEq(argv[i], "ff")) {
+                useTurbo = true;
             } else {
                 std::uint32_t parsed = 0U;
                 if (ParseU32(argv[i], parsed) && parsed > 0U) qid = parsed;
@@ -788,7 +790,7 @@ void __fastcall Cmd_Tas(int argc, const char* const* argv, const char* /*rawArgS
                 ChatPrintSafe(host, "[tas] Usage: $rng tas marker add <name> [frame]");
                 return;
             }
-            std::uint32_t f = eng.GetStatusSnapshot().curFrame;
+            std::uint32_t f = eng.CurrentFrame();
             if (argc >= 4 && !ParseU32(argv[3], f)) {
                 ChatPrintfSafe(host, "[tas] Invalid marker frame: %s", argv[3]);
                 return;
@@ -1125,7 +1127,7 @@ MHW_RNG_PLUGIN_EXPORT bool __cdecl MhwRngPlugin_Init(const MhwRngHostApi* host, 
     MhwRng_RegisterSubcommandBi(
         host, selfId,
         "tas",
-        "tas <status|record|play|stop|pause|resume|step|ff|slow|restart|verify|verify10|sweetspot|config|probe|latch|save|load|help>",
+        "tas <status|record|play|stop|pause|resume|step|stepuntil|rerun|ff|slow|restart|marker|verify|verify10|sweetspot|config|probe|latch|save|load|help>",
         u8"确定性 TAS 控制（录制/回放/帧进/刃中运/快捷栏锁存/BetterINQ Frame-0 重开/自动跳CG/verify）",
         "Deterministic TAS control (record/play/step/sweetspot/latch/BetterINQ Frame-0 restart/auto-skip CG/verify)",
         &Cmd_Tas, nullptr);

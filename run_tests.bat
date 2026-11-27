@@ -1,7 +1,7 @@
 @echo off
 :: ============================================================================
 :: Offline Verification & Unit Test Runner for `mods\mhw_tas`
-:: Verifies ALL 7 15.23 hook prologues against `text_1523.bin`, POD sizes,
+:: Verifies ALL 8 15.23 hook prologues against `text_1523.bin`, POD sizes,
 :: PagedFrameBuffer, `.mtas` v1 round-trip (incl. full 102-KBM + Mouse),
 :: `.fp.bin` desync classification + field-level snapshot diff, `tas_hook`
 :: synthetic 5B/6B/8B atomic install/quiescence-unpatch, BetterINQ client,

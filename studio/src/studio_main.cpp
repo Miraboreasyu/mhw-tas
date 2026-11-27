@@ -70,7 +70,7 @@ bool CreateDeviceD3D(HWND hWnd) {
         nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, createDeviceFlags,
         featureLevelArray, 2U, D3D11_SDK_VERSION, &sd,
         &g_pSwapChain, &g_pd3dDevice, &featureLevel, &g_pd3dDeviceContext);
-    if (res == DXGI_ERROR_UNSUPPORTED) {
+    if (FAILED(res)) {
         res = ::D3D11CreateDeviceAndSwapChain(
             nullptr, D3D_DRIVER_TYPE_WARP, nullptr, createDeviceFlags,
             featureLevelArray, 2U, D3D11_SDK_VERSION, &sd,
@@ -155,12 +155,12 @@ void ApplyStudioDarkTheme(float dpiScale) {
     }
 }
 
-std::string WideToUtf8(const wchar_t* ws) {
+std::string WideToCodePage(const wchar_t* ws, UINT cp) {
     if (!ws || ws[0] == L'\0') return std::string();
-    const int need = ::WideCharToMultiByte(CP_UTF8, 0U, ws, -1, nullptr, 0, nullptr, nullptr);
+    const int need = ::WideCharToMultiByte(cp, 0U, ws, -1, nullptr, 0, nullptr, nullptr);
     if (need <= 1) return std::string();
     std::string out(static_cast<std::size_t>(need - 1), '\0');
-    ::WideCharToMultiByte(CP_UTF8, 0U, ws, -1, out.data(), need, nullptr, nullptr);
+    ::WideCharToMultiByte(cp, 0U, ws, -1, out.data(), need, nullptr, nullptr);
     return out;
 }
 
@@ -176,15 +176,16 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
     LPWSTR* argv = ::CommandLineToArgvW(::GetCommandLineW(), &argc);
     if (argv) {
         for (int i = 1; i < argc; ++i) {
-            const std::string arg = WideToUtf8(argv[i]);
+            const std::string arg = WideToCodePage(argv[i], CP_UTF8);
             if (arg == "--smoke-test") {
                 smokeTest = true;
             } else if (arg == "--pid" && i + 1 < argc) {
-                attachPid = static_cast<std::uint32_t>(std::strtoul(WideToUtf8(argv[++i]).c_str(), nullptr, 10));
+                attachPid = static_cast<std::uint32_t>(std::strtoul(WideToCodePage(argv[++i], CP_UTF8).c_str(), nullptr, 10));
             } else if (arg == "--suffix" && i + 1 < argc) {
-                attachSuffix = WideToUtf8(argv[++i]);
+                attachSuffix = WideToCodePage(argv[++i], CP_ACP);
             } else if (arg == "--tape" && i + 1 < argc) {
-                initialTape = WideToUtf8(argv[++i]);
+                // Use CP_ACP to match Win32 ANSI file APIs (`GetFileAttributesA` / `fopen_s`) on non-ASCII Windows paths
+                initialTape = WideToCodePage(argv[++i], CP_ACP);
             }
         }
         ::LocalFree(argv);
@@ -281,9 +282,11 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
         app.TickAndRender();
 
         ImGui::Render();
-        g_pd3dDeviceContext->OMSetRenderTargets(1U, &g_mainRenderTargetView, nullptr);
-        g_pd3dDeviceContext->ClearRenderTargetView(g_mainRenderTargetView, clearColor);
-        ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
+        if (g_mainRenderTargetView) {
+            g_pd3dDeviceContext->OMSetRenderTargets(1U, &g_mainRenderTargetView, nullptr);
+            g_pd3dDeviceContext->ClearRenderTargetView(g_mainRenderTargetView, clearColor);
+            ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
+        }
 
         const HRESULT hr = g_pSwapChain->Present(smokeTest ? 0U : 1U, 0U);
         g_swapChainOccluded = (hr == DXGI_STATUS_OCCLUDED);

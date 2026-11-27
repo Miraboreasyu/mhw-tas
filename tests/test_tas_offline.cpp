@@ -8914,7 +8914,7 @@ bool Test_ConditionGatedStepping() {
     EXPECT(r.triggered, "Test 31: HitstopExit should fire on first post-hitstop frame");
 
     // 5. Fatalis EmActionChange, EmHeadFlinch, EmHeadBreak, EmPhaseChange & timeout
-    s0.hasFatalis = 1U; s0.emActId = 100; s0.emHeadFlinchCurHp = 500.0f; s0.emHeadBreakCount = 0; s0.emPhase = 0;
+    s0.hasFatalis = 1U; s0.emActId = 100; s0.emHeadFlinchMaxHp = 4500.0f; s0.emHeadFlinchCurHp = 500.0f; s0.emHeadBreakCount = 0; s0.emPhase = 0;
     s1 = s0; s1.emActId = 136; s1.emHeadFlinchCurHp = 4500.0f; s1.emHeadBreakCount = 1; s1.emPhase = 1;
     spec.kind = tas::TasCondStepKind::EmActionChange; spec.param = 0U;
     EXPECT(tas::EvaluateCondStep(spec, s0, s0, s1, false, 1U).triggered, "Test 31: EmActionChange failed");
@@ -9377,6 +9377,191 @@ bool Test_StudioIpcClientFullRoundTrip() {
     return true;
 }
 
+// ---- Test 35: Phase 1 Code Review Hardening Regressions (P0/P1/P2) ----
+bool Test_Phase1CodeReviewRegressions() {
+    std::printf("[TEST 35] Phase 1 Code Review Hardening Regressions (P0/P1/P2)...\n");
+
+    // 1. P2-1: CondStep edge cases (already-overcharged frame & Fatalis spawn 0->maxHp flinch)
+    {
+        tas::TasTelemetrySnapshot s0{}, s1{};
+        s0.hasGsWeapon = 1U; s0.gsChargeLevel = 3; s0.gsChargeTimer = 3.10f; s0.gsOverchargeTime = 3.00f;
+        s1 = s0; s1.gsChargeTimer = 3.12f; s1.frame = 1U;
+        tas::TasCondStepSpec ocSpec{ tas::TasCondStepKind::GsOverchargeMargin, {}, 3U, 10U };
+        const auto ocRes = tas::EvaluateCondStep(ocSpec, s0, s0, s1, false, 1U);
+        EXPECT(!ocRes.triggered, "Test 35: already-overcharged frame must NOT falsely trigger GsOverchargeMargin");
+
+        tas::TasTelemetrySnapshot f0{}, f1{};
+        f0.hasFatalis = 1U; f0.emHeadFlinchMaxHp = 0.0f; f0.emHeadFlinchCurHp = 0.0f;
+        f1.hasFatalis = 1U; f1.emHeadFlinchMaxHp = 1350.0f; f1.emHeadFlinchCurHp = 1350.0f; f1.frame = 1U;
+        tas::TasCondStepSpec flSpec{ tas::TasCondStepKind::EmHeadFlinch, {}, 0U, 10U };
+        const auto flRes = tas::EvaluateCondStep(flSpec, f0, f0, f1, false, 1U);
+        EXPECT(!flRes.triggered, "Test 35: Fatalis spawn 0->maxHp must NOT falsely trigger EmHeadFlinch");
+    }
+
+    // 2. P0-1: TasIpcServer::SubmitRpcToMainThread shared_ptr lifetime safety under stop while RPC in-flight
+    {
+        std::atomic<bool> inDispatch{ false };
+        std::atomic<bool> allowExit{ false };
+        struct SlowCtx {
+            std::atomic<bool>* inDispatch;
+            std::atomic<bool>* allowExit;
+        } sctx{ &inDispatch, &allowExit };
+
+        auto slowDispatch = [](tas::TasIpcRpcInvocation& inv, void* ctx) noexcept {
+            auto* c = static_cast<SlowCtx*>(ctx);
+            c->inDispatch->store(true, std::memory_order_release);
+            while (!c->allowExit->load(std::memory_order_acquire)) {
+                ::Sleep(2U);
+            }
+            inv.respHeader.status = static_cast<std::int32_t>(tas::TasIpcStatus::Ok);
+            std::snprintf(inv.respHeader.message, sizeof(inv.respHeader.message), "late ok");
+        };
+
+        const std::uint32_t pid = static_cast<std::uint32_t>(::GetCurrentProcessId());
+        tas::TasIpcServer srv;
+        EXPECT(srv.Start(pid, slowDispatch, &sctx, "ut35"), "Test 35: slow server Start failed");
+        tas::TasShmBody pub{};
+        pub.pid = pid;
+        srv.PublishShm(pub);
+
+        std::thread cliThr([&]() {
+            studio::StudioIpcClient cli;
+            if (cli.Connect(pid, "ut35")) {
+                // Connect() invokes GetInfo -> enters slowDispatch; srv.SignalStop() will abort cleanly without UAF!
+                cli.Disconnect();
+            }
+        });
+
+        // Pump on a helper thread so we can stop server while slowDispatch is still running
+        std::thread pumpThr([&]() {
+            const std::uint64_t t0 = ::GetTickCount64();
+            while (!inDispatch.load(std::memory_order_acquire) && (::GetTickCount64() - t0) < 2000ULL) {
+                (void)srv.PumpMainThreadRpc();
+                ::Sleep(2U);
+            }
+        });
+
+        const std::uint64_t w0 = ::GetTickCount64();
+        while (!inDispatch.load(std::memory_order_acquire) && (::GetTickCount64() - w0) < 2000ULL) {
+            ::Sleep(2U);
+        }
+        EXPECT(inDispatch.load(std::memory_order_acquire), "Test 35: slowDispatch never entered");
+
+        // Trigger SignalStop() BEFORE slowDispatch finishes -> pipe thread wakes cleanly without touching req->inv!
+        srv.SignalStop();
+        cliThr.join();
+        // Now let slowDispatch finish writing to its own shared_ptr<PendingRpc> (zero stack UAF / zero closed-handle SetEvent!)
+        allowExit.store(true, std::memory_order_release);
+        pumpThr.join();
+        srv.JoinAndCleanup();
+    }
+
+    // 3. P0-2 / P1-2 / P2-2: ExecMiraCmd blocks reload/unload, sparse SetFramesRange rejected, SetLatch sanitized,
+    //    and EditSetFramesRange does NOT silently overwrite disk `.mtas` on Stop()!
+    {
+        constexpr std::size_t kFakeImageSize = 0x05200000U;
+        auto* fakeExe = static_cast<std::uint8_t*>(
+            ::VirtualAlloc(nullptr, kFakeImageSize, MEM_RESERVE, PAGE_NOACCESS));
+        EXPECT(fakeExe != nullptr, "Test 35: VirtualAlloc reserve failed");
+        const auto exeBase = reinterpret_cast<std::uintptr_t>(fakeExe);
+        const auto exeEnd  = exeBase + kFakeImageSize;
+
+        struct SynthStub { std::size_t epilogueLen; std::uint8_t epilogue[8]; };
+        const SynthStub kStubs[tas::addr::kHookCount] = {
+            { 1U, { 0xC3 } }, { 6U, { 0x41, 0x5F, 0x41, 0x5E, 0x5D, 0xC3 } },
+            { 1U, { 0xC3 } }, { 1U, { 0xC3 } },
+            { 4U, { 0x41, 0x5F, 0x5D, 0xC3 } }, { 3U, { 0x5F, 0x5D, 0xC3 } },
+            { 8U, { 0x48, 0x83, 0xC4, 0x28, 0x41, 0x5F, 0x5B, 0xC3 } }, { 3U, { 0x5B, 0x5D, 0xC3 } }
+        };
+        for (std::size_t i = 0U; i < tas::addr::kHookCount; ++i) {
+            const tas::HookSpec& sp = tas::addr::kHookSpecs[i];
+            const std::uintptr_t site = exeBase + sp.rva;
+            EXPECT(::VirtualAlloc(reinterpret_cast<void*>(site & ~0xFFFULL), 4096U, MEM_COMMIT, PAGE_EXECUTE_READWRITE) != nullptr,
+                   "Test 35: commit hook page %zu failed", i);
+            std::memcpy(reinterpret_cast<void*>(site), sp.prologue, sp.patchLen);
+            std::memcpy(reinterpret_cast<void*>(site + sp.patchLen), kStubs[i].epilogue, kStubs[i].epilogueLen);
+            ::FlushInstructionCache(::GetCurrentProcess(), reinterpret_cast<void*>(site), 32U);
+        }
+
+        MhwRngHostApi fakeHost{};
+        fakeHost.apiVersion      = kMhwRngApiVersion;
+        fakeHost.structSize      = sizeof(MhwRngHostApi);
+        fakeHost.exeBase         = exeBase;
+        fakeHost.exeEnd          = exeEnd;
+        fakeHost.GetSubPluginDir = &Fake_GetSubPluginDir;
+        fakeHost.Log             = &Fake_Log;
+        fakeHost.ChatPrint       = &Fake_ChatPrint;
+        fakeHost.ChatPrintf      = &Fake_ChatPrintf;
+        fakeHost.ChatPrintAsync  = &Fake_ChatPrintAsync;
+        fakeHost.ChatPrintfAsync = &Fake_ChatPrintfAsync;
+        fakeHost.SetEngineMode   = &Fake_SetEngineMode;
+        fakeHost.GetEngineMode   = &Fake_GetEngineMode;
+        fakeHost.ResetEpoch      = &Fake_ResetEpoch;
+        fakeHost.GetMasterSeed   = &Fake_GetMasterSeed;
+        fakeHost.ExecuteCommand  = &Fake_ExecuteCommand;
+
+        auto& eng = tas::TasEngine::Instance();
+        EXPECT(eng.Init(&fakeHost, 1U), "Test 35: TasEngine::Init failed");
+        std::uint64_t tickSeq = 1ULL;
+        eng.OnHostMainThreadTick(tickSeq);
+
+        const std::uint32_t pid = static_cast<std::uint32_t>(::GetCurrentProcessId());
+        std::atomic<bool> done{ false };
+        int failStep = 0;
+        std::string failErr;
+
+        std::thread cliThr([&]() {
+            struct Guard { std::atomic<bool>& f; ~Guard() { f.store(true, std::memory_order_release); } } g{ done };
+            studio::StudioIpcClient cli;
+            if (!cli.Connect(pid)) { failStep = 1; failErr = cli.LastError(); return; }
+
+            // P0-2: reload/unload over IPC must be rejected cleanly
+            if (cli.ExecMiraCmd("reload tas") || cli.ExecMiraCmd("$rng unload tas")) {
+                failStep = 2; failErr = "reload/unload should have been rejected"; return;
+            }
+            // P2-2: sparse startFrame > frames_.size() must be rejected
+            tas::TasFrame f{};
+            if (cli.SetFramesRange(50000U, &f, 1U)) {
+                failStep = 3; failErr = "sparse SetFramesRange should have been rejected"; return;
+            }
+            // P2-2: NaN stick values in SetLatch must be sanitized to finite 0.0f
+            tas::TasShmLatchPod badPod{};
+            badPod.armed          = 1U;
+            badPod.holdPadButtons = 0xFFFF0000U | tas::kPadBitY;
+            badPod.hasStick       = 1U;
+            badPod.lx             = std::numeric_limits<float>::quiet_NaN();
+            badPod.ly             = 99.0f;
+            if (!cli.SetLatch(badPod)) { failStep = 4; failErr = cli.LastError(); return; }
+            ::Sleep(25U);
+            tas::TasShmBody shm{};
+            if (!cli.PollShm(shm) || shm.latch.holdPadButtons != tas::kPadBitY ||
+                !std::isfinite(shm.latch.lx) || shm.latch.lx != 0.0f || shm.latch.ly != 1.0f) {
+                failStep = 5; failErr = "SetLatch sanitization failed"; return;
+            }
+            // P1-2: EditSetFramesRange marks kShmFlagHasUnsavedRec for Studio UI without auto-saving on Shutdown
+            if (!cli.SetFramesRange(0U, &f, 1U)) { failStep = 6; failErr = cli.LastError(); return; }
+            ::Sleep(25U);
+            if (!cli.PollShm(shm) || (shm.flags & tas::kShmFlagHasUnsavedRec) == 0U) {
+                failStep = 7; failErr = "Unsaved edits flag missing in SHM"; return;
+            }
+            cli.Disconnect();
+        });
+
+        const std::uint64_t t0 = ::GetTickCount64();
+        while (!done.load(std::memory_order_acquire) && (::GetTickCount64() - t0) < 4000ULL) {
+            eng.OnHostMainThreadTick(++tickSeq);
+            ::Sleep(2U);
+        }
+        cliThr.join();
+        eng.Shutdown();
+        ::VirtualFree(fakeExe, 0U, MEM_RELEASE);
+        EXPECT(failStep == 0, "Test 35: IPC hardening failed at step %d (%s)", failStep, failErr.c_str());
+    }
+
+    std::printf("[PASS] Phase 1 Code Review Hardening Regressions verified (P0-1/P0-2/P1-2/P2-1/P2-2)!\n");
+    return true;
+}
+
 } // namespace
 
 int main() {
@@ -9416,11 +9601,12 @@ int main() {
     ok &= Test_PagedFrameBufferHotEdit();
     ok &= Test_IpcShmAndNamedPipeRoundTrip();
     ok &= Test_StudioIpcClientFullRoundTrip();
+    ok &= Test_Phase1CodeReviewRegressions();
 
     if (!ok || g_failed > 0) {
         std::printf("=== FAILED (%d failures) ===\n", g_failed);
         return 1;
     }
-    std::printf("=== ALL 34 OFFLINE TEST SUITES PASSED ===\n");
+    std::printf("=== ALL 35 OFFLINE TEST SUITES PASSED ===\n");
     return 0;
 }

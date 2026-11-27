@@ -283,8 +283,15 @@ inline TasCondStepEvalResult EvaluateCondStep(const TasCondStepSpec& spec,
                 curSnap.gsChargeLevel > 0 &&
                 curSnap.gsChargeTimer > 0.0f &&
                 curSnap.gsOverchargeTime > 0.0f) {
+                const float margin    = static_cast<float>(spec.param) + 1e-4f;
                 const float remFrames = (curSnap.gsOverchargeTime - curSnap.gsChargeTimer) * 60.0f;
-                if (remFrames <= static_cast<float>(spec.param) + 1e-4f) {
+                const bool  prevAbove = (!prevSnap.hasGsWeapon || prevSnap.gsChargeLevel <= 0 ||
+                                         prevSnap.gsOverchargeTime <= 0.0f ||
+                                         ((prevSnap.gsOverchargeTime - prevSnap.gsChargeTimer) * 60.0f) > margin);
+                const bool  startAbove = (!startSnap.hasGsWeapon || startSnap.gsChargeLevel <= 0 ||
+                                          startSnap.gsOverchargeTime <= 0.0f ||
+                                          ((startSnap.gsOverchargeTime - startSnap.gsChargeTimer) * 60.0f) > margin);
+                if (remFrames >= -1.0f && remFrames <= margin && (startAbove || prevAbove)) {
                     res.triggered = true;
                     std::snprintf(res.reason, sizeof(res.reason),
                                   "GS overcharge margin %.1fF <= %uF (Lv%d) @ F%u (+%uF)",
@@ -324,12 +331,16 @@ inline TasCondStepEvalResult EvaluateCondStep(const TasCondStepSpec& spec,
                                       curSnap.plActSet, curSnap.plActId, curSnap.frame, elapsedFrames);
                         return res;
                     }
-                } else if (startSnap.hasPlayer &&
-                           (curSnap.plActSet != startSnap.plActSet || curSnap.plActId != startSnap.plActId)) {
+                } else if ((startSnap.hasPlayer &&
+                            (curSnap.plActSet != startSnap.plActSet || curSnap.plActId != startSnap.plActId)) ||
+                           (!startSnap.hasPlayer && prevSnap.hasPlayer &&
+                            (curSnap.plActSet != prevSnap.plActSet || curSnap.plActId != prevSnap.plActId))) {
+                    const std::int32_t fromSet = startSnap.hasPlayer ? startSnap.plActSet : prevSnap.plActSet;
+                    const std::int32_t fromId  = startSnap.hasPlayer ? startSnap.plActId  : prevSnap.plActId;
                     res.triggered = true;
                     std::snprintf(res.reason, sizeof(res.reason),
                                   "Player action changed %d:%d -> %d:%d @ F%u (+%uF)",
-                                  startSnap.plActSet, startSnap.plActId,
+                                  fromSet, fromId,
                                   curSnap.plActSet, curSnap.plActId,
                                   curSnap.frame, elapsedFrames);
                     return res;
@@ -401,10 +412,11 @@ inline TasCondStepEvalResult EvaluateCondStep(const TasCondStepSpec& spec,
             break;
         }
         case TasCondStepKind::EmHeadFlinch: {
-            if (curSnap.hasFatalis && prevSnap.hasFatalis) {
+            if (curSnap.hasFatalis && prevSnap.hasFatalis &&
+                prevSnap.emHeadFlinchMaxHp > 0.0f && prevSnap.emHeadFlinchCurHp > 0.0f) {
                 // Fatalis head flinch resets curFlinchHp upward (back to maxHp) or drops <= 0
                 const bool resetUp = (curSnap.emHeadFlinchCurHp > prevSnap.emHeadFlinchCurHp + 1.0f);
-                const bool hitZero = (prevSnap.emHeadFlinchCurHp > 0.0f && curSnap.emHeadFlinchCurHp <= 0.0f);
+                const bool hitZero = (curSnap.emHeadFlinchCurHp <= 0.0f);
                 if (resetUp || hitZero) {
                     res.triggered = true;
                     std::snprintf(res.reason, sizeof(res.reason),

@@ -45,7 +45,7 @@ build.bat --deploy
 :: Build standalone external editor build\mhw_tas_studio.exe
 studio\build_studio.bat
 
-:: Run all 34 offline & IPC verification suites
+:: Run all 35 offline & IPC verification suites
 :: (set MHW_TEXT_BIN to an unpacked 15.23 .text dump for Test 1 prologue verification)
 run_tests.bat
 ```
@@ -76,7 +76,7 @@ Studio hotkeys (when not typing in a text field): `Space` (Pause/Resume), `F`/`G
 | `play [-r] [name]` | Play loaded/named `.mtas` tape immediately or after Frame-0 restart (`-r`) |
 | `stop` | Auto-save unsaved recording, restore engine/THK/Crit/sweetspot overrides, and return to `IDLE` |
 | `pause` / `resume` / `step [N]` | Freeze `sMain`, resume, or advance exact `+N` simulation frames |
-| `stepuntil <cond> [param] [maxF] \| cancel` | Zero-hook 0-overshoot condition-gated stepping (`charge`, `overcharge`, `cancel`, `plact`, `idle`, `hitstop`, `hitstop_end`, `emact`, `flinch`, `headbreak`, `phase`) |
+| `stepuntil <cond> [param] [maxF] \| off \| stop` | Zero-hook 0-overshoot condition-gated stepping (`charge`, `overcharge`, `cancel`, `plact`, `idle`, `hitstop`, `hitstop_end`, `emact`, `flinch`, `headbreak`, `phase`) |
 | `rerun <frame> [1x\|turbo] [questId]` | Re-run the in-memory (edited) tape from Frame 0 and auto-pause at `<frame>` without overwriting disk `.mtas` |
 | `ff [-r <name>] [frame\|marker\|off]` | Toggle or run Turbo Tier-1 fast-forward to an exact frame/marker or full tape |
 | `slow <N>` | Exact-60 Hz `1/N` slow-motion cadence (`1..60`) |

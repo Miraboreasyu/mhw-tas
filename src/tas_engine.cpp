@@ -2758,7 +2758,9 @@ void TasEngine::Shutdown() noexcept {
 
     shuttingDown_.store(true, std::memory_order_release);
     CancelCondStepInternal();
-    ipcServer_.Stop();
+    // Signal IPC pipe thread to stop early (non-blocking); join/unmap SHM ONLY AFTER
+    // watchdog & all 8 hooks have quiescence-drained so no callback touches shmView_!
+    ipcServer_.SignalStop();
     autoVerifyArmed_.store(false, std::memory_order_release);
     autoVerifyExitOnComplete_     = false;
     autoVerifyAutoSkipCgOverride_ = false;
@@ -2808,6 +2810,9 @@ void TasEngine::Shutdown() noexcept {
         }
     }
     installedHookMask_.store(0U, std::memory_order_release);
+
+    // 1b. Now that watchdog & all 8 hooks have drained, safely join IPC thread and unmap SHM
+    ipcServer_.JoinAndCleanup();
 
     // 2. Auto-save any unsaved recording before releasing buffers (#57 #1)
     AutoSaveRecordedTapeOnMainThread("shutdown");
@@ -4022,13 +4027,16 @@ bool TasEngine::SaveTapeOnMainThread(const std::string& cleanNameOrEmpty) noexce
         }
 
         hasUnsavedRecording_.store(false, std::memory_order_release);
-        if (!recFingerprints_.empty()) {
+        hasUnsavedEdits_.store(false, std::memory_order_release);
+        shmDirty_.store(true, std::memory_order_release);
+        // Only overwrite `.fp.bin` when recorded fingerprints cover the full tape (never truncate on partial RerunTo!)
+        if (!recFingerprints_.empty() && recFingerprints_.size() == frames_.size()) {
             std::string fpErr;
             (void)SaveFingerprintsBin(fpPath.c_str(), recFingerprints_.data(), recFingerprints_.size(), &fpErr);
             refFingerprints_ = recFingerprints_;
             refFpCount_.store(static_cast<std::uint32_t>(refFingerprints_.size()), std::memory_order_release);
         }
-        if (!recSnaps_.empty()) {
+        if (!recSnaps_.empty() && recSnaps_.size() == frames_.size()) {
             refSnaps_ = recSnaps_;
         }
 
@@ -4079,6 +4087,7 @@ bool TasEngine::LoadTapeOnMainThread(const std::string& cleanName, std::string* 
         }
 
         hasUnsavedRecording_.store(false, std::memory_order_release);
+        hasUnsavedEdits_.store(false, std::memory_order_release);
         rngProfileCapturedAtF0_ = true; // Preserve loaded tape's [rng] metadata across re-saves
         refFingerprints_.clear();
         refSnaps_.clear();
@@ -4089,7 +4098,7 @@ bool TasEngine::LoadTapeOnMainThread(const std::string& cleanName, std::string* 
 
         curFrame_.store(0U, std::memory_order_release);
         tapeEditGen_.fetch_add(1ULL, std::memory_order_release);
-        shmDirty_ = true;
+        shmDirty_.store(true, std::memory_order_release);
         return true;
     } catch (...) {
         if (outErr) {
@@ -4636,7 +4645,7 @@ void TasEngine::FinalizePreviousActiveSimTick() noexcept {
             if (condStepActive_.load(std::memory_order_acquire)) {
                 EvaluateCondStepAfterTick(snap, curMode);
             }
-            PublishShmOnMainThread(&snap, &fp, /*forcePublish=*/true);
+            PublishShmOnMainThread(&snap, &fp, /*forcePublish=*/!turboActive_.load(std::memory_order_acquire));
         }
         return;
     }
@@ -4648,11 +4657,14 @@ void TasEngine::FinalizePreviousActiveSimTick() noexcept {
         std::uint16_t liveCritSeq = 0U;
         QueryLiveThkCritSeq(liveThkSeq, liveCritSeq);
         const std::uint32_t fNow = curFrame_.load(std::memory_order_acquire);
-        if (CollectTelemetrySEH(exeBase_, exeEnd_, fNow, liveThkSeq, liveCritSeq, snap)) {
-            if (condStepActive_.load(std::memory_order_acquire)) {
-                EvaluateCondStepAfterTick(snap, curMode);
-            }
+        const bool gotSnap = CollectTelemetrySEH(exeBase_, exeEnd_, fNow, liveThkSeq, liveCritSeq, snap);
+        if (condStepActive_.load(std::memory_order_acquire)) {
+            EvaluateCondStepAfterTick(snap, curMode);
+        }
+        if (gotSnap) {
             PublishShmOnMainThread(&snap, nullptr, /*forcePublish=*/true);
+        } else {
+            PublishShmOnMainThread(nullptr, nullptr, /*forcePublish=*/true);
         }
     }
 }
@@ -5152,7 +5164,7 @@ void TasEngine::ProcessPendingActionOnMainThread(std::uintptr_t mhMain) noexcept
                 }
                 ApplyPauseRegisters(mhMain, true, 1);
             }
-            shmDirty_ = true;
+            shmDirty_.store(true, std::memory_order_release);
             if (host_ && host_->Log) {
                 host_->Log(selfId_, "[tas] StepUntil armed: %s @ F%u (mode=%s)",
                            FormatCondStepSpec(condStepSpec_).c_str(), fNow, ModeName(curM));
@@ -5161,7 +5173,7 @@ void TasEngine::ProcessPendingActionOnMainThread(std::uintptr_t mhMain) noexcept
         }
         case PendingCmdKind::CancelStepUntil: {
             CancelCondStepInternal();
-            shmDirty_ = true;
+            shmDirty_.store(true, std::memory_order_release);
             break;
         }
         case PendingCmdKind::RerunTo: {
@@ -5193,7 +5205,7 @@ void TasEngine::ProcessPendingActionOnMainThread(std::uintptr_t mhMain) noexcept
             ApplyTurboState(mhMain, false);
             ApplyPauseRegisters(mhMain, false, 0);
             mode_.store(static_cast<std::uint8_t>(EngineMode::Restarting), std::memory_order_release);
-            shmDirty_ = true;
+            shmDirty_.store(true, std::memory_order_release);
             if (host_ && host_->Log) {
                 const std::string activeTape = copyTapeNameLocked();
                 host_->Log(selfId_, "[tas] Main-thread RerunTo queued (Q%u, tape='%s', %uF in-mem, turbo=%d, tgt=F%u)",
@@ -5361,6 +5373,10 @@ void TasEngine::ExecuteFrame0SyncBarrier(std::uintptr_t mhMain) noexcept {
                                "[tas] Frame-0 Sync Barrier latched -> PLAYING '%s' (%uF, Q%u, Turbo Tier-1 tgt=%s%u)",
                                activeTape.c_str(), frames_.size(), restartQuestId_,
                                hasTgt ? "F" : "full/", hasTgt ? tgtFrame : 0U);
+                } else if (hasTgt) {
+                    host_->Log(selfId_,
+                               "[tas] Frame-0 Sync Barrier latched -> PLAYING '%s' (%uF, Q%u, 1x -> F%u)",
+                               activeTape.c_str(), frames_.size(), restartQuestId_, tgtFrame);
                 } else {
                     host_->Log(selfId_, "[tas] Frame-0 Sync Barrier latched -> PLAYING '%s' (%uF, Q%u)",
                                activeTape.c_str(), frames_.size(), restartQuestId_);
@@ -5375,6 +5391,10 @@ void TasEngine::ExecuteFrame0SyncBarrier(std::uintptr_t mhMain) noexcept {
                     host_->ChatPrintfAsync(
                         "[tas] Frame-0 latched -> PLAYING '%s' (%uF, Turbo Tier-1 full tape).",
                         activeTape.c_str(), frames_.size());
+                } else if (hasTgt) {
+                    host_->ChatPrintfAsync(
+                        "[tas] Frame-0 latched -> PLAYING '%s' (%uF, 1x -> F%u).",
+                        activeTape.c_str(), frames_.size(), tgtFrame);
                 } else {
                     host_->ChatPrintfAsync("[tas] Frame-0 Sync Barrier latched -> PLAYING '%s' (%uF).",
                                            activeTape.c_str(), frames_.size());
@@ -6399,14 +6419,19 @@ void TasEngine::OnMainUpdateTiming(std::uintptr_t mhMain) noexcept {
     // 3. Evaluate 0-overshoot Auto-Pause at Frame K / tape end BEFORE calling orig
     if (pendingAutoPause_) {
         pendingAutoPause_ = false;
+        const EngineMode prevMode = static_cast<EngineMode>(mode_.load(std::memory_order_acquire));
+        CancelCondStepInternal();
         hasActiveInjectFrame_.store(false, std::memory_order_release);
         ApplyTurboState(mhMain, false);
         ApplyPauseRegisters(mhMain, true, 0);
         const std::uint32_t curF = curFrame_.load(std::memory_order_acquire);
         paused_.store(true, std::memory_order_release);
-        pausedFromPlaying_.store(curF < frames_.size(), std::memory_order_release);
+        const bool wasRec = (prevMode == EngineMode::Recording);
+        pausedFromRecording_.store(wasRec, std::memory_order_release);
+        pausedFromPlaying_.store(!wasRec && curF < frames_.size(), std::memory_order_release);
         hasFfTarget_.store(false, std::memory_order_release);
         mode_.store(static_cast<std::uint8_t>(EngineMode::Paused), std::memory_order_release);
+        shmDirty_.store(true, std::memory_order_release);
         if (host_ && host_->ChatPrintfAsync) {
             if (!refFingerprints_.empty() && !hasFirstDivergence_.load(std::memory_order_acquire)) {
                 host_->ChatPrintfAsync(
@@ -7515,7 +7540,7 @@ void TasEngine::EvaluateCondStepAfterTick(const TasTelemetrySnapshot& curSnap,
         if (curMode == EngineMode::Playing || curMode == EngineMode::Recording) {
             pendingAutoPause_ = true;
         }
-        shmDirty_ = true;
+        shmDirty_.store(true, std::memory_order_release);
         if (host_ && host_->Log) {
             host_->Log(selfId_, "[tas] StepUntil %s: %s",
                        res.triggered ? "TRIGGERED" : "TIMEOUT", res.reason);
@@ -7525,7 +7550,23 @@ void TasEngine::EvaluateCondStepAfterTick(const TasTelemetrySnapshot& curSnap,
                                    res.triggered ? "stopped" : "timeout", res.reason);
         }
     } else if (curMode == EngineMode::Paused) {
-        condStepArmNextTick_ = true;
+        if (pausedFromPlaying_.load(std::memory_order_acquire) &&
+            curFrame_.load(std::memory_order_acquire) >= frames_.size()) {
+            condStepActive_.store(false, std::memory_order_release);
+            condStepTimedOut_    = true;
+            condStepArmNextTick_ = false;
+            try {
+                condStepLastReason_ = "Reached end of tape before condition triggered";
+            } catch (...) {
+            }
+            pausedFromPlaying_.store(false, std::memory_order_release);
+            shmDirty_.store(true, std::memory_order_release);
+            if (host_ && host_->ChatPrintAsync) {
+                host_->ChatPrintAsync("[tas] StepUntil stopped: reached end of tape.");
+            }
+        } else {
+            condStepArmNextTick_ = true;
+        }
     }
 }
 
@@ -7620,6 +7661,11 @@ bool TasEngine::AddOrUpdateMarker(std::uint32_t frame, const char* name, std::st
             }
         }
         if (!updated) {
+            constexpr std::size_t kMaxMarkers = 4096U;
+            if (tapeMarkers_.size() >= kMaxMarkers) {
+                if (outErr) *outErr = "Marker limit reached (max 4096)";
+                return false;
+            }
             TasTapeMarker mk{};
             mk.frame = frame;
             mk.name  = clean;
@@ -7631,9 +7677,9 @@ bool TasEngine::AddOrUpdateMarker(std::uint32_t frame, const char* name, std::st
                       return a.name < b.name;
                   });
     }
-    hasUnsavedRecording_.store(true, std::memory_order_release);
+    hasUnsavedEdits_.store(true, std::memory_order_release);
     tapeEditGen_.fetch_add(1ULL, std::memory_order_release);
-    shmDirty_ = true;
+    shmDirty_.store(true, std::memory_order_release);
     return true;
 }
 
@@ -7656,9 +7702,9 @@ bool TasEngine::DeleteMarker(const char* name, std::string* outErr) {
         if (outErr) *outErr = "Marker not found";
         return false;
     }
-    hasUnsavedRecording_.store(true, std::memory_order_release);
+    hasUnsavedEdits_.store(true, std::memory_order_release);
     tapeEditGen_.fetch_add(1ULL, std::memory_order_release);
-    shmDirty_ = true;
+    shmDirty_.store(true, std::memory_order_release);
     return true;
 }
 
@@ -7695,6 +7741,11 @@ bool TasEngine::EditSetFramesRange(std::uint32_t startFrame,
     }
     std::lock_guard<std::mutex> lk(stateMx_);
     if (!IsHotEditAllowedLocked(outErr)) return false;
+    const std::uint32_t curSz = frames_.size();
+    if (startFrame > curSz) {
+        if (outErr) *outErr = "Start frame out of bounds (contiguous edits/appends only)";
+        return false;
+    }
     if (startFrame > PagedFrameBuffer::kMaxFrames ||
         count > (PagedFrameBuffer::kMaxFrames - startFrame)) {
         if (outErr) *outErr = "Frame range exceeds maximum buffer capacity";
@@ -7707,9 +7758,9 @@ bool TasEngine::EditSetFramesRange(std::uint32_t startFrame,
         }
     }
     frameCount_.store(frames_.size(), std::memory_order_release);
-    hasUnsavedRecording_.store(true, std::memory_order_release);
+    hasUnsavedEdits_.store(true, std::memory_order_release);
     tapeEditGen_.fetch_add(1ULL, std::memory_order_release);
-    shmDirty_ = true;
+    shmDirty_.store(true, std::memory_order_release);
     return true;
 }
 
@@ -7733,9 +7784,9 @@ bool TasEngine::EditInsertFrames(std::uint32_t atFrame,
         }
     }
     frameCount_.store(frames_.size(), std::memory_order_release);
-    hasUnsavedRecording_.store(true, std::memory_order_release);
+    hasUnsavedEdits_.store(true, std::memory_order_release);
     tapeEditGen_.fetch_add(1ULL, std::memory_order_release);
-    shmDirty_ = true;
+    shmDirty_.store(true, std::memory_order_release);
     return true;
 }
 
@@ -7771,9 +7822,9 @@ bool TasEngine::EditDeleteFrames(std::uint32_t atFrame,
         curFrame_.store(afterSz, std::memory_order_release);
     }
     frameCount_.store(afterSz, std::memory_order_release);
-    hasUnsavedRecording_.store(true, std::memory_order_release);
+    hasUnsavedEdits_.store(true, std::memory_order_release);
     tapeEditGen_.fetch_add(1ULL, std::memory_order_release);
-    shmDirty_ = true;
+    shmDirty_.store(true, std::memory_order_release);
     return true;
 }
 
@@ -7792,9 +7843,9 @@ bool TasEngine::EditTruncateFrames(std::uint32_t newCount, std::string* outErr) 
         curFrame_.store(newCount, std::memory_order_release);
     }
     frameCount_.store(newCount, std::memory_order_release);
-    hasUnsavedRecording_.store(true, std::memory_order_release);
+    hasUnsavedEdits_.store(true, std::memory_order_release);
     tapeEditGen_.fetch_add(1ULL, std::memory_order_release);
-    shmDirty_ = true;
+    shmDirty_.store(true, std::memory_order_release);
     return true;
 }
 
@@ -7803,142 +7854,151 @@ void TasEngine::PublishShmOnMainThread(const TasTelemetrySnapshot* optFreshSnap,
                                        bool forcePublish) noexcept {
     if (!ipcServer_.IsRunning() || shuttingDown_.load(std::memory_order_acquire)) return;
 
-    if (optNewFp != nullptr) {
-        const std::size_t slot = static_cast<std::size_t>(shmFpRingWriteCount_ % kTasShmFpRingSz);
-        shmScratch_.fpRing[slot] = *optNewFp;
-        ++shmFpRingWriteCount_;
-        shmDirty_ = true;
-    }
-    if (optFreshSnap != nullptr) {
-        lastPublishedSnap_    = *optFreshSnap;
-        hasLastPublishedSnap_ = true;
-        shmDirty_             = true;
-    }
-
-    const std::uint64_t nowMs = ::GetTickCount64();
-    if (!forcePublish && !shmDirty_ && (nowMs - shmLastPublishMs_) < 16ULL) {
-        return;
-    }
-
-    // If no fresh telemetry was passed and we're due for a periodic refresh, collect read-only SEH telemetry
-    if (optFreshSnap == nullptr && exeBase_ && exeEnd_ > exeBase_ &&
-        (forcePublish || (nowMs - shmLastPublishMs_) >= 16ULL)) {
-        std::uint16_t liveThkSeq  = 0U;
-        std::uint16_t liveCritSeq = 0U;
-        QueryLiveThkCritSeq(liveThkSeq, liveCritSeq);
-        TasTelemetrySnapshot liveSnap{};
-        const std::uint32_t curF = curFrame_.load(std::memory_order_acquire);
-        if (CollectTelemetrySEH(exeBase_, exeEnd_, curF, liveThkSeq, liveCritSeq, liveSnap)) {
-            lastPublishedSnap_    = liveSnap;
-            hasLastPublishedSnap_ = true;
+    try {
+        if (optNewFp != nullptr) {
+            const std::size_t slot = static_cast<std::size_t>(shmFpRingWriteCount_ % kTasShmFpRingSz);
+            shmScratch_.fpRing[slot] = *optNewFp;
+            ++shmFpRingWriteCount_;
+            shmDirty_.store(true, std::memory_order_release);
         }
+        if (optFreshSnap != nullptr) {
+            lastPublishedSnap_    = *optFreshSnap;
+            hasLastPublishedSnap_ = true;
+            shmDirty_.store(true, std::memory_order_release);
+        }
+
+        const std::uint64_t nowMs     = ::GetTickCount64();
+        const bool          highSpeed = turboActive_.load(std::memory_order_acquire) ||
+                                        verify10Active_.load(std::memory_order_acquire);
+        const bool          due16ms   = (nowMs - shmLastPublishMs_) >= 16ULL;
+        if (!forcePublish && !due16ms && (highSpeed || !shmDirty_.load(std::memory_order_acquire))) {
+            return;
+        }
+
+        // If no fresh telemetry was passed and we're due for a periodic refresh, collect read-only SEH telemetry
+        if (optFreshSnap == nullptr && exeBase_ && exeEnd_ > exeBase_ && (forcePublish || due16ms)) {
+            std::uint16_t liveThkSeq  = 0U;
+            std::uint16_t liveCritSeq = 0U;
+            QueryLiveThkCritSeq(liveThkSeq, liveCritSeq);
+            TasTelemetrySnapshot liveSnap{};
+            const std::uint32_t curF = curFrame_.load(std::memory_order_acquire);
+            if (CollectTelemetrySEH(exeBase_, exeEnd_, curF, liveThkSeq, liveCritSeq, liveSnap)) {
+                lastPublishedSnap_    = liveSnap;
+                hasLastPublishedSnap_ = true;
+            }
+        }
+
+        shmLastPublishMs_ = nowMs;
+        shmDirty_.store(false, std::memory_order_release);
+
+        auto copyStr = [](char* dst, std::size_t cap, const std::string& src) noexcept {
+            if (!dst || cap == 0U) return;
+            const std::size_t n = (src.size() < cap - 1U) ? src.size() : (cap - 1U);
+            if (n > 0U) std::memcpy(dst, src.data(), n);
+            dst[n] = '\0';
+        };
+        auto copyCStr = [](char* dst, std::size_t cap, const char* src) noexcept {
+            if (!dst || cap == 0U) return;
+            if (!src) { dst[0] = '\0'; return; }
+            const std::size_t len = std::strlen(src);
+            const std::size_t n   = (len < cap - 1U) ? len : (cap - 1U);
+            if (n > 0U) std::memcpy(dst, src, n);
+            dst[n] = '\0';
+        };
+
+        std::uint32_t flags = kShmFlagNone;
+        if (paused_.load(std::memory_order_acquire))                flags |= kShmFlagPaused;
+        if (turboActive_.load(std::memory_order_acquire))           flags |= kShmFlagTurbo;
+        if (hasFfTarget_.load(std::memory_order_acquire))           flags |= kShmFlagHasFfTarget;
+        if (verify10Active_.load(std::memory_order_acquire))        flags |= kShmFlagVerifyActive;
+        if (condStepActive_.load(std::memory_order_acquire))        flags |= kShmFlagCondStepActive;
+        if (betterInq_.IsConnected())                               flags |= kShmFlagBiqConnected;
+        if (hasFirstDivergence_.load(std::memory_order_acquire))    flags |= kShmFlagHasDivergence;
+        if (hasLastPublishedSnap_)                                  flags |= kShmFlagHasTelemetry;
+        if (hasUnsavedRecording_.load(std::memory_order_acquire) ||
+            hasUnsavedEdits_.load(std::memory_order_acquire))       flags |= kShmFlagHasUnsavedRec;
+        if (autoSkipCg_.load(std::memory_order_acquire))            flags |= kShmFlagAutoSkipCg;
+        if (pausedFromRecording_.load(std::memory_order_acquire))   flags |= kShmFlagPausedFromRec;
+        if (pausedFromPlaying_.load(std::memory_order_acquire))     flags |= kShmFlagPausedFromPlay;
+        if (sweetspotActive_.load(std::memory_order_acquire))       flags |= kShmFlagSweetspotActive;
+        if (condStepTriggered_)                                     flags |= kShmFlagCondStepTriggered;
+        if (condStepTimedOut_)                                      flags |= kShmFlagCondStepTimedOut;
+        if (externalPauseWarned_.load(std::memory_order_acquire))   flags |= kShmFlagExternalPauseWarn;
+
+        shmScratch_.pid                   = static_cast<std::uint32_t>(::GetCurrentProcessId());
+        shmScratch_.flags                 = flags;
+        shmScratch_.exeBase               = static_cast<std::uint64_t>(exeBase_);
+        shmScratch_.mainTimingTicks       = mainTimingTicks_.load(std::memory_order_acquire);
+        shmScratch_.simTickCounter        = simTickCounter_.load(std::memory_order_acquire);
+        shmScratch_.tapeEditGen           = tapeEditGen_.load(std::memory_order_acquire);
+        shmScratch_.fpRingWriteCount      = shmFpRingWriteCount_;
+        shmScratch_.curFrame              = curFrame_.load(std::memory_order_acquire);
+        shmScratch_.totalFrames           = frameCount_.load(std::memory_order_acquire);
+        shmScratch_.ffTargetFrame         = ffTargetFrame_.load(std::memory_order_acquire);
+        shmScratch_.slowFactor            = slowFactor_.load(std::memory_order_acquire);
+        shmScratch_.installedHookMask     = installedHookMask_.load(std::memory_order_acquire);
+        shmScratch_.rngMode               = HostSupportsEngineMode(host_) ? host_->GetEngineMode() : 0U;
+        shmScratch_.recFpCount            = recFpCount_.load(std::memory_order_acquire);
+        shmScratch_.refFpCount            = refFpCount_.load(std::memory_order_acquire);
+        shmScratch_.verifyTrial           = verify10Trial_.load(std::memory_order_acquire);
+        shmScratch_.verifyTotalTrials     = verify10TotalTrials_.load(std::memory_order_acquire);
+        shmScratch_.verifyPassed          = verify10Passed_.load(std::memory_order_acquire);
+        shmScratch_.condStepParam         = condStepSpec_.param;
+        shmScratch_.condStepMaxFrames     = condStepSpec_.maxFrames;
+        shmScratch_.condStepElapsedFrames = condStepElapsed_;
+        shmScratch_.mode                  = mode_.load(std::memory_order_acquire);
+        shmScratch_.hook0Health           = static_cast<std::uint8_t>(GetHook0Health());
+        shmScratch_.condStepKind          = static_cast<std::uint8_t>(condStepSpec_.kind);
+        shmScratch_.masterSeed            = (host_ && host_->GetMasterSeed) ? host_->GetMasterSeed() : 0ULL;
+
+        std::uint8_t  thrCreated = 0U;
+        std::uint32_t curThr     = 0U;
+        std::uint32_t curReqThr  = 0U;
+        const std::uintptr_t mhMain = cachedMhMain_.load(std::memory_order_acquire);
+        if (ReadMainThreadFieldsSEH(mhMain, thrCreated, curThr, curReqThr)) {
+            shmScratch_.liveThreadNum = curThr;
+        }
+
+        // Zero-allocation direct POD/char copy under stateMx_ (never deep-copy TasTapeMeta!)
+        {
+            std::lock_guard<std::mutex> lk(stateMx_);
+            shmScratch_.latch.holdPadButtons  = latch_.holdPadButtons;
+            shmScratch_.latch.pulsePadButtons = latch_.pulsePadButtons;
+            shmScratch_.latch.cmdButtons      = latch_.cmdButtons;
+            shmScratch_.latch.lx              = latch_.lx;
+            shmScratch_.latch.ly              = latch_.ly;
+            shmScratch_.latch.rx              = latch_.rx;
+            shmScratch_.latch.ry              = latch_.ry;
+            shmScratch_.latch.lt              = latch_.lt;
+            shmScratch_.latch.rt              = latch_.rt;
+            shmScratch_.latch.camPitch        = latch_.camPitch;
+            shmScratch_.latch.camYaw          = latch_.camYaw;
+            shmScratch_.latch.holdHotbar      = latch_.holdHotbar;
+            shmScratch_.latch.pulseHotbar     = latch_.pulseHotbar;
+            shmScratch_.latch.armed           = latch_.armed ? 1U : 0U;
+            shmScratch_.latch.hasStick        = latch_.hasStick ? 1U : 0U;
+            shmScratch_.latch.hasCam          = latch_.hasCam ? 1U : 0U;
+            shmScratch_.latch.hasCmdOverride  = latch_.hasCmdOverride ? 1U : 0U;
+
+            copyStr(shmScratch_.tapeName, sizeof(shmScratch_.tapeName), tapeName_);
+            copyStr(shmScratch_.thkPreset, sizeof(shmScratch_.thkPreset), tapeMeta_.rngThkPreset);
+            copyCStr(shmScratch_.critMode, sizeof(shmScratch_.critMode),
+                     tapeMeta_.rngCritMode.empty() ? "vanilla" : tapeMeta_.rngCritMode.c_str());
+            copyCStr(shmScratch_.critRate, sizeof(shmScratch_.critRate),
+                     tapeMeta_.rngCritRate.empty() ? "auto" : tapeMeta_.rngCritRate.c_str());
+            shmScratch_.firstDivergence = firstDivergence_;
+        }
+
+        std::string swspMode;
+        GetSweetspotSnapshot(swspMode, shmScratch_.sweetspotStats);
+        copyStr(shmScratch_.sweetspotMode, sizeof(shmScratch_.sweetspotMode), swspMode);
+        copyStr(shmScratch_.lastCondStepReason, sizeof(shmScratch_.lastCondStepReason), condStepLastReason_);
+
+        shmScratch_.telemetry = lastPublishedSnap_;
+
+        ipcServer_.PublishShm(shmScratch_);
+    } catch (...) {
     }
-
-    shmLastPublishMs_ = nowMs;
-    shmDirty_         = false;
-
-    auto copyStr = [](char* dst, std::size_t cap, const std::string& src) noexcept {
-        if (!dst || cap == 0U) return;
-        const std::size_t n = (src.size() < cap - 1U) ? src.size() : (cap - 1U);
-        if (n > 0U) std::memcpy(dst, src.data(), n);
-        dst[n] = '\0';
-    };
-
-    std::uint32_t flags = kShmFlagNone;
-    if (paused_.load(std::memory_order_acquire))                flags |= kShmFlagPaused;
-    if (turboActive_.load(std::memory_order_acquire))           flags |= kShmFlagTurbo;
-    if (hasFfTarget_.load(std::memory_order_acquire))           flags |= kShmFlagHasFfTarget;
-    if (verify10Active_.load(std::memory_order_acquire))        flags |= kShmFlagVerifyActive;
-    if (condStepActive_.load(std::memory_order_acquire))        flags |= kShmFlagCondStepActive;
-    if (betterInq_.IsConnected())                               flags |= kShmFlagBiqConnected;
-    if (hasFirstDivergence_.load(std::memory_order_acquire))    flags |= kShmFlagHasDivergence;
-    if (hasLastPublishedSnap_)                                  flags |= kShmFlagHasTelemetry;
-    if (hasUnsavedRecording_.load(std::memory_order_acquire))   flags |= kShmFlagHasUnsavedRec;
-    if (autoSkipCg_.load(std::memory_order_acquire))            flags |= kShmFlagAutoSkipCg;
-    if (pausedFromRecording_.load(std::memory_order_acquire))   flags |= kShmFlagPausedFromRec;
-    if (pausedFromPlaying_.load(std::memory_order_acquire))     flags |= kShmFlagPausedFromPlay;
-    if (sweetspotActive_.load(std::memory_order_acquire))       flags |= kShmFlagSweetspotActive;
-    if (condStepTriggered_)                                     flags |= kShmFlagCondStepTriggered;
-    if (condStepTimedOut_)                                      flags |= kShmFlagCondStepTimedOut;
-    if (externalPauseWarned_.load(std::memory_order_acquire))   flags |= kShmFlagExternalPauseWarn;
-
-    shmScratch_.pid                   = static_cast<std::uint32_t>(::GetCurrentProcessId());
-    shmScratch_.flags                 = flags;
-    shmScratch_.exeBase               = static_cast<std::uint64_t>(exeBase_);
-    shmScratch_.mainTimingTicks       = mainTimingTicks_.load(std::memory_order_acquire);
-    shmScratch_.simTickCounter        = simTickCounter_.load(std::memory_order_acquire);
-    shmScratch_.tapeEditGen           = tapeEditGen_.load(std::memory_order_acquire);
-    shmScratch_.fpRingWriteCount      = shmFpRingWriteCount_;
-    shmScratch_.curFrame              = curFrame_.load(std::memory_order_acquire);
-    shmScratch_.totalFrames           = frameCount_.load(std::memory_order_acquire);
-    shmScratch_.ffTargetFrame         = ffTargetFrame_.load(std::memory_order_acquire);
-    shmScratch_.slowFactor            = slowFactor_.load(std::memory_order_acquire);
-    shmScratch_.installedHookMask     = installedHookMask_.load(std::memory_order_acquire);
-    shmScratch_.rngMode               = HostSupportsEngineMode(host_) ? host_->GetEngineMode() : 0U;
-    shmScratch_.recFpCount            = recFpCount_.load(std::memory_order_acquire);
-    shmScratch_.refFpCount            = refFpCount_.load(std::memory_order_acquire);
-    shmScratch_.verifyTrial           = verify10Trial_.load(std::memory_order_acquire);
-    shmScratch_.verifyTotalTrials     = verify10TotalTrials_.load(std::memory_order_acquire);
-    shmScratch_.verifyPassed          = verify10Passed_.load(std::memory_order_acquire);
-    shmScratch_.condStepParam         = condStepSpec_.param;
-    shmScratch_.condStepMaxFrames     = condStepSpec_.maxFrames;
-    shmScratch_.condStepElapsedFrames = condStepElapsed_;
-    shmScratch_.mode                  = mode_.load(std::memory_order_acquire);
-    shmScratch_.hook0Health           = static_cast<std::uint8_t>(GetHook0Health());
-    shmScratch_.condStepKind          = static_cast<std::uint8_t>(condStepSpec_.kind);
-    shmScratch_.masterSeed            = (host_ && host_->GetMasterSeed) ? host_->GetMasterSeed() : 0ULL;
-
-    std::uint8_t  thrCreated = 0U;
-    std::uint32_t curThr     = 0U;
-    std::uint32_t curReqThr  = 0U;
-    const std::uintptr_t mhMain = cachedMhMain_.load(std::memory_order_acquire);
-    if (ReadMainThreadFieldsSEH(mhMain, thrCreated, curThr, curReqThr)) {
-        shmScratch_.liveThreadNum = curThr;
-    }
-
-    TasLatchState latchCopy{};
-    std::string   tapeNameCopy;
-    TasTapeMeta   metaCopy{};
-    TasFingerprintDiff divCopy{};
-    {
-        std::lock_guard<std::mutex> lk(stateMx_);
-        latchCopy    = latch_;
-        tapeNameCopy = tapeName_;
-        metaCopy     = tapeMeta_;
-        divCopy      = firstDivergence_;
-    }
-
-    shmScratch_.latch.holdPadButtons  = latchCopy.holdPadButtons;
-    shmScratch_.latch.pulsePadButtons = latchCopy.pulsePadButtons;
-    shmScratch_.latch.cmdButtons      = latchCopy.cmdButtons;
-    shmScratch_.latch.lx              = latchCopy.lx;
-    shmScratch_.latch.ly              = latchCopy.ly;
-    shmScratch_.latch.rx              = latchCopy.rx;
-    shmScratch_.latch.ry              = latchCopy.ry;
-    shmScratch_.latch.lt              = latchCopy.lt;
-    shmScratch_.latch.rt              = latchCopy.rt;
-    shmScratch_.latch.camPitch        = latchCopy.camPitch;
-    shmScratch_.latch.camYaw          = latchCopy.camYaw;
-    shmScratch_.latch.holdHotbar      = latchCopy.holdHotbar;
-    shmScratch_.latch.pulseHotbar     = latchCopy.pulseHotbar;
-    shmScratch_.latch.armed           = latchCopy.armed ? 1U : 0U;
-    shmScratch_.latch.hasStick        = latchCopy.hasStick ? 1U : 0U;
-    shmScratch_.latch.hasCam          = latchCopy.hasCam ? 1U : 0U;
-    shmScratch_.latch.hasCmdOverride  = latchCopy.hasCmdOverride ? 1U : 0U;
-
-    std::string swspMode;
-    GetSweetspotSnapshot(swspMode, shmScratch_.sweetspotStats);
-    copyStr(shmScratch_.tapeName, sizeof(shmScratch_.tapeName), tapeNameCopy);
-    copyStr(shmScratch_.thkPreset, sizeof(shmScratch_.thkPreset), metaCopy.rngThkPreset);
-    copyStr(shmScratch_.critMode, sizeof(shmScratch_.critMode), metaCopy.rngCritMode.empty() ? "vanilla" : metaCopy.rngCritMode);
-    copyStr(shmScratch_.critRate, sizeof(shmScratch_.critRate), metaCopy.rngCritRate.empty() ? "auto" : metaCopy.rngCritRate);
-    copyStr(shmScratch_.sweetspotMode, sizeof(shmScratch_.sweetspotMode), swspMode);
-    copyStr(shmScratch_.lastCondStepReason, sizeof(shmScratch_.lastCondStepReason), condStepLastReason_);
-
-    shmScratch_.telemetry       = lastPublishedSnap_;
-    shmScratch_.firstDivergence = divCopy;
-
-    ipcServer_.PublishShm(shmScratch_);
 }
 
 void TasEngine::DispatchIpcRpcStatic(TasIpcRpcInvocation& inv, void* userCtx) noexcept {
@@ -7971,7 +8031,12 @@ void TasEngine::DispatchIpcRpcOnMainThread(TasIpcRpcInvocation& inv) noexcept {
         return true;
     };
 
-    switch (inv.op) {
+    auto finiteOrZero = [](float v) noexcept -> float {
+        return std::isfinite(v) ? v : 0.0f;
+    };
+
+    try {
+        switch (inv.op) {
         case TasIpcOp::GetInfo: {
             TasIpcInfoData info{};
             info.pid             = static_cast<std::uint32_t>(::GetCurrentProcessId());
@@ -8079,30 +8144,30 @@ void TasEngine::DispatchIpcRpcOnMainThread(TasIpcRpcInvocation& inv) noexcept {
             {
                 std::lock_guard<std::mutex> lk(stateMx_);
                 latch_.armed           = (pod.armed != 0U);
-                latch_.holdPadButtons  = pod.holdPadButtons;
-                latch_.pulsePadButtons = pod.pulsePadButtons;
-                latch_.holdHotbar      = pod.holdHotbar;
-                latch_.pulseHotbar     = pod.pulseHotbar;
+                latch_.holdPadButtons  = pod.holdPadButtons & 0xFFFFU;
+                latch_.pulsePadButtons = pod.pulsePadButtons & 0xFFFFU;
+                latch_.holdHotbar      = static_cast<std::uint16_t>(pod.holdHotbar & kHotbarAllMask);
+                latch_.pulseHotbar     = static_cast<std::uint16_t>(pod.pulseHotbar & kHotbarAllMask);
                 latch_.hasStick        = (pod.hasStick != 0U);
-                latch_.lx              = pod.lx;
-                latch_.ly              = pod.ly;
-                latch_.rx              = pod.rx;
-                latch_.ry              = pod.ry;
-                latch_.lt              = pod.lt;
-                latch_.rt              = pod.rt;
+                latch_.lx              = ClampUnit(finiteOrZero(pod.lx));
+                latch_.ly              = ClampUnit(finiteOrZero(pod.ly));
+                latch_.rx              = ClampUnit(finiteOrZero(pod.rx));
+                latch_.ry              = ClampUnit(finiteOrZero(pod.ry));
+                latch_.lt              = Clamp01(finiteOrZero(pod.lt));
+                latch_.rt              = Clamp01(finiteOrZero(pod.rt));
                 latch_.hasCam          = (pod.hasCam != 0U);
-                latch_.camPitch        = pod.camPitch;
-                latch_.camYaw          = pod.camYaw;
+                latch_.camPitch        = finiteOrZero(pod.camPitch);
+                latch_.camYaw          = finiteOrZero(pod.camYaw);
                 latch_.hasCmdOverride  = (pod.hasCmdOverride != 0U);
-                latch_.cmdButtons      = pod.cmdButtons;
+                latch_.cmdButtons      = pod.cmdButtons & addr::kCmdCtrlButtonsMask;
             }
-            shmDirty_ = true;
+            shmDirty_.store(true, std::memory_order_release);
             setResp(TasIpcStatus::Ok, "latch updated");
             break;
         }
         case TasIpcOp::ClearLatch:
             ClearLatch();
-            shmDirty_ = true;
+            shmDirty_.store(true, std::memory_order_release);
             setResp(TasIpcStatus::Ok, "latch cleared");
             break;
         case TasIpcOp::SaveTape: {
@@ -8230,7 +8295,14 @@ void TasEngine::DispatchIpcRpcOnMainThread(TasIpcRpcInvocation& inv) noexcept {
             req.text[sizeof(req.text) - 1U] = '\0';
             std::string applied, err;
             const bool ok = SetSweetspotMode(req.text, &applied, &err);
-            shmDirty_ = true;
+            if (ok && !frames_.empty()) {
+                std::lock_guard<std::mutex> lk(stateMx_);
+                if (IsHotEditAllowedLocked(nullptr)) {
+                    tapeMeta_.rngSweetspotMode = applied;
+                    hasUnsavedEdits_.store(true, std::memory_order_release);
+                }
+            }
+            shmDirty_.store(true, std::memory_order_release);
             setResp(ok ? TasIpcStatus::Ok : TasIpcStatus::BadRequest, ok ? applied.c_str() : err.c_str());
             break;
         }
@@ -8242,14 +8314,46 @@ void TasEngine::DispatchIpcRpcOnMainThread(TasIpcRpcInvocation& inv) noexcept {
                 setResp(TasIpcStatus::NotInitialized, "MIRA ExecuteCommand unavailable");
                 break;
             }
+            // Reject self-lifecycle commands (`reload`/`unload`) over IPC to prevent AB-BA Shutdown self-deadlock
+            std::string low = TrimAscii(req.text);
+            for (char& c : low) {
+                if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+            }
+            if (low.rfind("$rng ", 0U) == 0U) {
+                low = TrimAscii(low.substr(5U));
+            }
+            const bool isLifecycle =
+                (low == "reload" || low == "unload" ||
+                 low.rfind("reload ", 0U) == 0U || low.rfind("unload ", 0U) == 0U ||
+                 low.rfind("plugin reload", 0U) == 0U || low.rfind("plugin unload", 0U) == 0U);
+            if (isLifecycle) {
+                setResp(TasIpcStatus::BusyOrInvalid, "Plugin reload/unload cannot be executed over TAS IPC (use in-game ~ console)");
+                break;
+            }
             const bool ok = host_->ExecuteCommand(req.text);
-            shmDirty_ = true;
+            if (ok && !frames_.empty() &&
+                (low.rfind("thk ", 0U) == 0U || low.rfind("crit ", 0U) == 0U)) {
+                bool canPin = false;
+                {
+                    std::lock_guard<std::mutex> lk(stateMx_);
+                    canPin = IsHotEditAllowedLocked(nullptr);
+                }
+                if (canPin) {
+                    SnapshotLiveRngProfileIntoMeta(/*isFrame0Latch=*/false);
+                    hasUnsavedEdits_.store(true, std::memory_order_release);
+                }
+            }
+            shmDirty_.store(true, std::memory_order_release);
             setResp(ok ? TasIpcStatus::Ok : TasIpcStatus::BadRequest, ok ? "executed" : "command rejected");
             break;
         }
         default:
             setResp(TasIpcStatus::UnsupportedOp, "unsupported IPC op");
             break;
+        }
+    } catch (...) {
+        inv.respData.clear();
+        setResp(TasIpcStatus::InternalError, "Unhandled C++ exception in RPC dispatch");
     }
 }
 

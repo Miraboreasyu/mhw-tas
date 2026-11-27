@@ -176,7 +176,7 @@ float ComputeStickMag(float x, float y) noexcept {
     return (m > 1.0f) ? 1.0f : m;
 }
 
-void ApplyPadBitChangeToFrame(tas::TasFrame& f, std::uint32_t padBit, int cmdBit, bool set) noexcept {
+void ApplyPadBitChangeToFrame(tas::TasFrame& f, std::uint32_t padBit, int /*cmdBit*/, bool set) noexcept {
     if (set) {
         f.pad[0].on |= padBit;
         f.pad[1].on |= padBit;
@@ -192,12 +192,39 @@ void ApplyPadBitChangeToFrame(tas::TasFrame& f, std::uint32_t padBit, int cmdBit
         f.pad[1].rt = f.pad[0].rt;
     }
     f.flags |= static_cast<std::uint8_t>(tas::kTasFrameFlagHasPad0 | tas::kTasFrameFlagHasPad1);
-    if (cmdBit >= 0 && cmdBit < 46) {
-        const std::uint64_t cm = (1ULL << static_cast<unsigned>(cmdBit));
-        if (set) f.cmdButtons |= cm;
-        else     f.cmdButtons &= ~cm;
-        f.flags |= tas::kTasFrameFlagHasCmdCtrl;
+    // Clear `HasCmdCtrl` on button edits so MHW's `cHumanController` natively synthesizes the exact
+    // multi-bit context-dependent 46-bit `cmdButtons` mask from `sMhPad` (matching `BuildLatchFrame`).
+    f.flags     &= static_cast<std::uint8_t>(~tas::kTasFrameFlagHasCmdCtrl);
+    f.cmdButtons = 0ULL;
+}
+
+void UpdateStickDirBits(tas::TasPadChannel& ch, bool isRight, float x, float y) noexcept {
+    constexpr float kDirThresh = 0.35f;
+    const std::uint32_t mask = isRight ? 0x00F00000U : 0x000F0000U;
+    ch.on &= ~mask;
+    if (!isRight) {
+        if (y >  kDirThresh) ch.on |= 0x00010000U;
+        if (x >  kDirThresh) ch.on |= 0x00020000U;
+        if (y < -kDirThresh) ch.on |= 0x00040000U;
+        if (x < -kDirThresh) ch.on |= 0x00080000U;
+    } else {
+        if (y >  kDirThresh) ch.on |= 0x00100000U;
+        if (x >  kDirThresh) ch.on |= 0x00200000U;
+        if (y < -kDirThresh) ch.on |= 0x00400000U;
+        if (x < -kDirThresh) ch.on |= 0x00800000U;
     }
+}
+
+std::string SanitizeMarkerNameStudio(const char* raw) {
+    std::string clean;
+    if (!raw) return clean;
+    for (const char* p = raw; *p != '\0' && clean.size() < 63U; ++p) {
+        const unsigned char c = static_cast<unsigned char>(*p);
+        if (c >= 0x20U && c != 0x7FU && c != '"' && c != '\r' && c != '\n') {
+            clean.push_back(*p);
+        }
+    }
+    return clean;
 }
 
 void FormatHotbarSummary(std::uint16_t mask, char* buf, std::size_t cap) noexcept {
@@ -380,6 +407,9 @@ bool TasStudioApp::LoadOfflineTapeByName(const char* nameOrPath) {
     }
     offlineMeta_ = std::move(meta);
     markers_     = std::move(mks);
+    if (offlineMeta_.questId > 0U) {
+        questIdInput_ = static_cast<int>(offlineMeta_.questId);
+    }
     undoStack_.clear();
     redoStack_.clear();
     offlineDirty_ = false;
@@ -457,20 +487,48 @@ void TasStudioApp::PollConnectionAndShm() {
 
     if (ipc_.PollShm(shm_)) {
         hasShm_ = true;
-        if (!hasSyncedOnce_ || shm_.tapeEditGen != lastSyncedEditGen_ ||
-            (shm_.mode == 1U && shm_.totalFrames > frames_.size())) {
-            SyncFramesFromRemote();
+        const bool isRec = (shm_.mode == 1U);
+        if (!hasSyncedOnce_) {
+            SyncFramesFromRemote(/*clearUndo=*/true);
+        } else if (isRec) {
+            // During live 60Hz recording, tail-append new frames throttled (~8Hz) instead of O(N^2) full resync!
+            if (shm_.totalFrames < frames_.size()) {
+                SyncFramesFromRemote(/*clearUndo=*/true);
+            } else if (shm_.totalFrames > frames_.size() && (nowMs - lastTailSyncMs_) >= 125ULL) {
+                lastTailSyncMs_ = nowMs;
+                SyncRecordingTailFromRemote(shm_.totalFrames);
+            }
+        } else if (shm_.tapeEditGen != lastSyncedEditGen_) {
+            SyncFramesFromRemote(/*clearUndo=*/false);
         }
-    } else {
+    } else if (!ipc_.IsConnected()) {
         hasShm_ = false;
         SetStatusBanner(ipc_.LastError(), true);
     }
 }
 
-void TasStudioApp::SyncFramesFromRemote() {
+void TasStudioApp::SyncRecordingTailFromRemote(std::uint32_t remoteTotal) {
+    if (!ipc_.IsConnected() || remoteTotal <= frames_.size()) return;
+    constexpr std::uint32_t kChunk = 2048U;
+    std::uint32_t offset = static_cast<std::uint32_t>(frames_.size());
+    while (offset < remoteTotal) {
+        const std::uint32_t want = std::min<std::uint32_t>(kChunk, remoteTotal - offset);
+        std::vector<tas::TasFrame> batch;
+        if (!ipc_.GetFramesRange(offset, want, batch)) {
+            return;
+        }
+        if (batch.empty()) break;
+        frames_.insert(frames_.end(), batch.begin(), batch.end());
+        offset += static_cast<std::uint32_t>(batch.size());
+        if (batch.size() < want) break;
+    }
+    lastSyncedEditGen_ = ipc_.LastRespEditGen();
+}
+
+void TasStudioApp::SyncFramesFromRemote(bool clearUndo, std::uint32_t overrideTotal) {
     if (!ipc_.IsConnected()) return;
 
-    const std::uint32_t total = shm_.totalFrames;
+    const std::uint32_t total = (overrideTotal != 0xFFFFFFFFU) ? overrideTotal : shm_.totalFrames;
     std::vector<tas::TasFrame> pulled;
     pulled.reserve(total);
 
@@ -491,12 +549,20 @@ void TasStudioApp::SyncFramesFromRemote() {
 
     frames_ = std::move(pulled);
     ipc_.GetMarkers(markers_);
-    lastSyncedEditGen_ = shm_.tapeEditGen;
+    lastSyncedEditGen_ = (ipc_.LastRespEditGen() != 0ULL) ? ipc_.LastRespEditGen() : shm_.tapeEditGen;
     hasSyncedOnce_     = true;
     offlineDirty_      = false;
 
-    if (shm_.tapeName[0] != '\0') {
-        std::snprintf(tapeNameBuf_, sizeof(tapeNameBuf_), "%s", shm_.tapeName);
+    const std::string remoteName = shm_.tapeName[0] ? std::string(shm_.tapeName)
+                                                    : std::string(ipc_.RemoteInfo().tapeName);
+    if (clearUndo || (!remoteName.empty() && remoteName != lastSyncedTapeName_)) {
+        undoStack_.clear();
+        redoStack_.clear();
+        lastSyncedTapeName_ = remoteName;
+    }
+
+    if (!remoteName.empty()) {
+        std::snprintf(tapeNameBuf_, sizeof(tapeNameBuf_), "%s", remoteName.c_str());
     }
     if (shm_.slowFactor >= 1U) {
         slowFactorInput_ = static_cast<int>(shm_.slowFactor);
@@ -522,15 +588,18 @@ void TasStudioApp::RecomputeEdgesForRange(std::uint32_t firstFrame, std::uint32_
         const std::uint16_t prevKb = (i > 0U) ? frames_[i - 1U].kbmHotbarOn : 0U;
         frames_[i].pad[0].trg    = frames_[i].pad[0].on & ~prevP0;
         frames_[i].pad[0].rel    = (~frames_[i].pad[0].on) & prevP0;
+        frames_[i].pad[0].rep    = frames_[i].pad[0].trg;
         frames_[i].pad[1].trg    = frames_[i].pad[1].on & ~prevP1;
         frames_[i].pad[1].rel    = (~frames_[i].pad[1].on) & prevP1;
+        frames_[i].pad[1].rep    = frames_[i].pad[1].trg;
         frames_[i].kbmHotbarTrig = static_cast<std::uint16_t>(frames_[i].kbmHotbarOn & ~prevKb);
         frames_[i].kbmHotbarRel  = static_cast<std::uint16_t>((~frames_[i].kbmHotbarOn) & prevKb);
     }
 }
 
-void TasStudioApp::PushFramesRangeToRemote(std::uint32_t startFrame, std::uint32_t count) {
-    if (!ipc_.IsConnected() || count == 0U || startFrame >= frames_.size()) return;
+bool TasStudioApp::PushFramesRangeToRemote(std::uint32_t startFrame, std::uint32_t count) {
+    if (!ipc_.IsConnected()) return true;
+    if (count == 0U || startFrame >= frames_.size()) return true;
     const std::uint32_t clamped = std::min<std::uint32_t>(
         count, static_cast<std::uint32_t>(frames_.size()) - startFrame);
     constexpr std::uint32_t kBatch = 2048U;
@@ -540,40 +609,49 @@ void TasStudioApp::PushFramesRangeToRemote(std::uint32_t startFrame, std::uint32
         const std::uint32_t n = std::min<std::uint32_t>(kBatch, clamped - done);
         if (!ipc_.SetFramesRange(startFrame + done, frames_.data() + startFrame + done, n, &msg)) {
             SetStatusBanner("Remote SetFramesRange failed: " + (msg.empty() ? ipc_.LastError() : msg), true);
-            return;
+            return false;
         }
+        lastSyncedEditGen_ = ipc_.LastRespEditGen();
         done += n;
     }
-    if (ipc_.PollShm(shm_)) {
-        lastSyncedEditGen_ = shm_.tapeEditGen;
-    }
+    return true;
 }
 
-void TasStudioApp::ApplyFrameEdit(std::uint32_t startFrame,
+bool TasStudioApp::ApplyFrameEdit(std::uint32_t startFrame,
                                   const std::vector<tas::TasFrame>& newFrames,
-                                  bool recordUndo) {
-    if (newFrames.empty() || startFrame >= frames_.size()) return;
+                                  bool recordUndo,
+                                  bool recomputeEdges) {
+    if (newFrames.empty() || startFrame >= frames_.size()) return false;
     const std::uint32_t count = std::min<std::uint32_t>(
         static_cast<std::uint32_t>(newFrames.size()),
         static_cast<std::uint32_t>(frames_.size()) - startFrame);
 
-    // Include one trailing frame in snapshot/push so recomputed rising/falling edges stay consistent
-    const std::uint32_t snapCount = std::min<std::uint32_t>(
-        count + 1U, static_cast<std::uint32_t>(frames_.size()) - startFrame);
+    const std::uint32_t snapCount = recomputeEdges
+        ? std::min<std::uint32_t>(count + 1U, static_cast<std::uint32_t>(frames_.size()) - startFrame)
+        : count;
 
-    UndoEntry entry{};
-    if (recordUndo) {
-        entry.kind       = UndoEntry::Kind::ReplaceRange;
-        entry.startFrame = startFrame;
-        entry.beforeFrames.assign(frames_.begin() + startFrame, frames_.begin() + startFrame + snapCount);
-    }
-
+    std::vector<tas::TasFrame> beforeSnap(frames_.begin() + startFrame, frames_.begin() + startFrame + snapCount);
     for (std::uint32_t i = 0U; i < count; ++i) {
         frames_[startFrame + i] = newFrames[i];
     }
-    RecomputeEdgesForRange(startFrame, startFrame + count - 1U);
+    if (recomputeEdges) {
+        RecomputeEdgesForRange(startFrame, startFrame + count - 1U);
+    }
+
+    if (!PushFramesRangeToRemote(startFrame, snapCount)) {
+        // Roll back local frames so Studio stays in sync with remote engine
+        for (std::uint32_t i = 0U; i < snapCount; ++i) {
+            frames_[startFrame + i] = beforeSnap[i];
+        }
+        return false;
+    }
 
     if (recordUndo) {
+        UndoEntry entry{};
+        entry.kind           = UndoEntry::Kind::ReplaceRange;
+        entry.startFrame     = startFrame;
+        entry.recomputeEdges = recomputeEdges;
+        entry.beforeFrames   = std::move(beforeSnap);
         entry.afterFrames.assign(frames_.begin() + startFrame, frames_.begin() + startFrame + snapCount);
         undoStack_.push_back(std::move(entry));
         if (undoStack_.size() > kMaxUndoEntries) undoStack_.pop_front();
@@ -582,19 +660,20 @@ void TasStudioApp::ApplyFrameEdit(std::uint32_t startFrame,
 
     lastEditedFrame_ = static_cast<std::int32_t>(startFrame + count - 1U);
     offlineDirty_    = true;
-    PushFramesRangeToRemote(startFrame, snapCount);
 
     char msg[128]{};
     std::snprintf(msg, sizeof(msg), "Edited F%u..F%u (%u frame%s)",
                   startFrame, startFrame + count - 1U, count, (count == 1U) ? "" : "s");
     SetStatusBanner(msg, false);
+    return true;
 }
 
-void TasStudioApp::ApplyInsert(std::uint32_t atFrame,
+bool TasStudioApp::ApplyInsert(std::uint32_t atFrame,
                                std::uint32_t count,
                                const tas::TasFrame* srcOrNull,
-                               bool recordUndo) {
-    if (count == 0U || atFrame > frames_.size()) return;
+                               bool recordUndo,
+                               const std::vector<tas::TasTapeMarker>* restoreMarkers) {
+    if (count == 0U || atFrame > frames_.size()) return false;
 
     std::vector<tas::TasFrame> toInsert(count);
     if (srcOrNull) {
@@ -602,10 +681,21 @@ void TasStudioApp::ApplyInsert(std::uint32_t atFrame,
     }
 
     if (ipc_.IsConnected()) {
+        constexpr std::uint32_t kBatch = 2048U;
+        std::uint32_t done = 0U;
         std::string msg;
-        if (!ipc_.InsertFrames(atFrame, count, srcOrNull ? toInsert.data() : nullptr, &msg)) {
-            SetStatusBanner("Remote InsertFrames failed: " + (msg.empty() ? ipc_.LastError() : msg), true);
-            return;
+        while (done < count) {
+            const std::uint32_t n = std::min<std::uint32_t>(kBatch, count - done);
+            const tas::TasFrame* ptr = srcOrNull ? (toInsert.data() + done) : nullptr;
+            if (!ipc_.InsertFrames(atFrame + done, n, ptr, &msg)) {
+                SetStatusBanner("Remote InsertFrames failed: " + (msg.empty() ? ipc_.LastError() : msg), true);
+                if (done > 0U) {
+                    hasSyncedOnce_ = false;
+                }
+                return false;
+            }
+            lastSyncedEditGen_ = ipc_.LastRespEditGen();
+            done += n;
         }
     }
 
@@ -613,16 +703,32 @@ void TasStudioApp::ApplyInsert(std::uint32_t atFrame,
     for (auto& mk : markers_) {
         if (mk.frame >= atFrame) mk.frame += count;
     }
+    if (restoreMarkers && !restoreMarkers->empty()) {
+        for (const auto& rmk : *restoreMarkers) {
+            if (ipc_.IsConnected()) {
+                if (ipc_.SetMarker(rmk.frame, rmk.name.c_str())) {
+                    lastSyncedEditGen_ = ipc_.LastRespEditGen();
+                }
+            }
+            markers_.push_back(rmk);
+        }
+        std::sort(markers_.begin(), markers_.end(),
+                  [](const tas::TasTapeMarker& a, const tas::TasTapeMarker& b) {
+                      if (a.frame != b.frame) return a.frame < b.frame;
+                      return a.name < b.name;
+                  });
+    }
     RecomputeEdgesForRange(atFrame, atFrame + count - 1U);
     if (ipc_.IsConnected()) {
-        PushFramesRangeToRemote(atFrame, std::min<std::uint32_t>(count + 1U, static_cast<std::uint32_t>(frames_.size()) - atFrame));
+        (void)PushFramesRangeToRemote(
+            atFrame, std::min<std::uint32_t>(count + 1U, static_cast<std::uint32_t>(frames_.size()) - atFrame));
     }
 
     if (recordUndo) {
         UndoEntry entry{};
-        entry.kind        = UndoEntry::Kind::Insert;
-        entry.startFrame  = atFrame;
-        entry.afterFrames = toInsert;
+        entry.kind       = UndoEntry::Kind::Insert;
+        entry.startFrame = atFrame;
+        entry.afterFrames.assign(frames_.begin() + atFrame, frames_.begin() + atFrame + count);
         undoStack_.push_back(std::move(entry));
         if (undoStack_.size() > kMaxUndoEntries) undoStack_.pop_front();
         redoStack_.clear();
@@ -634,25 +740,42 @@ void TasStudioApp::ApplyInsert(std::uint32_t atFrame,
     std::snprintf(msg, sizeof(msg), "Inserted %u frame(s) at F%u (total=%zu)",
                   count, atFrame, frames_.size());
     SetStatusBanner(msg, false);
+    return true;
 }
 
-void TasStudioApp::ApplyDelete(std::uint32_t atFrame, std::uint32_t count, bool recordUndo) {
-    if (count == 0U || atFrame >= frames_.size()) return;
+bool TasStudioApp::ApplyDelete(std::uint32_t atFrame, std::uint32_t count, bool recordUndo) {
+    if (count == 0U || atFrame >= frames_.size()) return false;
     const std::uint32_t actual = std::min<std::uint32_t>(
         count, static_cast<std::uint32_t>(frames_.size()) - atFrame);
 
     std::vector<tas::TasFrame> removed(frames_.begin() + atFrame, frames_.begin() + atFrame + actual);
 
     if (ipc_.IsConnected()) {
+        constexpr std::uint32_t kBatch = 2048U;
+        std::uint32_t remaining = actual;
         std::string msg;
-        if (!ipc_.DeleteFrames(atFrame, actual, &msg)) {
-            SetStatusBanner("Remote DeleteFrames failed: " + (msg.empty() ? ipc_.LastError() : msg), true);
-            return;
+        while (remaining > 0U) {
+            const std::uint32_t n = std::min<std::uint32_t>(kBatch, remaining);
+            if (!ipc_.DeleteFrames(atFrame, n, &msg)) {
+                SetStatusBanner("Remote DeleteFrames failed: " + (msg.empty() ? ipc_.LastError() : msg), true);
+                if (remaining < actual) {
+                    hasSyncedOnce_ = false;
+                }
+                return false;
+            }
+            lastSyncedEditGen_ = ipc_.LastRespEditGen();
+            remaining -= n;
         }
     }
 
     frames_.erase(frames_.begin() + atFrame, frames_.begin() + atFrame + actual);
     const std::uint32_t delEnd = atFrame + actual;
+    std::vector<tas::TasTapeMarker> removedMarkers;
+    for (const auto& m : markers_) {
+        if (m.frame >= atFrame && m.frame < delEnd) {
+            removedMarkers.push_back(m);
+        }
+    }
     markers_.erase(
         std::remove_if(markers_.begin(), markers_.end(),
                        [atFrame, delEnd](const tas::TasTapeMarker& m) {
@@ -665,17 +788,16 @@ void TasStudioApp::ApplyDelete(std::uint32_t atFrame, std::uint32_t count, bool 
     if (atFrame < frames_.size()) {
         RecomputeEdgesForRange(atFrame, atFrame);
         if (ipc_.IsConnected()) {
-            PushFramesRangeToRemote(atFrame, 1U);
+            (void)PushFramesRangeToRemote(atFrame, 1U);
         }
-    } else if (ipc_.IsConnected() && ipc_.PollShm(shm_)) {
-        lastSyncedEditGen_ = shm_.tapeEditGen;
     }
 
     if (recordUndo) {
         UndoEntry entry{};
-        entry.kind         = UndoEntry::Kind::Delete;
-        entry.startFrame   = atFrame;
-        entry.beforeFrames = std::move(removed);
+        entry.kind           = UndoEntry::Kind::Delete;
+        entry.startFrame     = atFrame;
+        entry.beforeFrames   = std::move(removed);
+        entry.removedMarkers = std::move(removedMarkers);
         undoStack_.push_back(std::move(entry));
         if (undoStack_.size() > kMaxUndoEntries) undoStack_.pop_front();
         redoStack_.clear();
@@ -694,22 +816,27 @@ void TasStudioApp::ApplyDelete(std::uint32_t atFrame, std::uint32_t count, bool 
     std::snprintf(msg, sizeof(msg), "Deleted %u frame(s) at F%u (total=%zu)",
                   actual, atFrame, frames_.size());
     SetStatusBanner(msg, false);
+    return true;
 }
 
-void TasStudioApp::ApplyTruncate(std::uint32_t newCount, bool recordUndo) {
-    if (newCount >= frames_.size()) return;
+bool TasStudioApp::ApplyTruncate(std::uint32_t newCount, bool recordUndo) {
+    if (newCount >= frames_.size()) return false;
     std::vector<tas::TasFrame> tail(frames_.begin() + newCount, frames_.end());
 
     if (ipc_.IsConnected()) {
         std::string msg;
         if (!ipc_.TruncateFrames(newCount, &msg)) {
             SetStatusBanner("Remote TruncateFrames failed: " + (msg.empty() ? ipc_.LastError() : msg), true);
-            return;
+            return false;
         }
-        if (ipc_.PollShm(shm_)) lastSyncedEditGen_ = shm_.tapeEditGen;
+        lastSyncedEditGen_ = ipc_.LastRespEditGen();
     }
 
     frames_.resize(newCount);
+    std::vector<tas::TasTapeMarker> removedMarkers;
+    for (const auto& m : markers_) {
+        if (m.frame > newCount) removedMarkers.push_back(m);
+    }
     markers_.erase(
         std::remove_if(markers_.begin(), markers_.end(),
                        [newCount](const tas::TasTapeMarker& m) { return m.frame > newCount; }),
@@ -717,9 +844,10 @@ void TasStudioApp::ApplyTruncate(std::uint32_t newCount, bool recordUndo) {
 
     if (recordUndo) {
         UndoEntry entry{};
-        entry.kind         = UndoEntry::Kind::Truncate;
-        entry.startFrame   = newCount;
-        entry.beforeFrames = std::move(tail);
+        entry.kind           = UndoEntry::Kind::Truncate;
+        entry.startFrame     = newCount;
+        entry.beforeFrames   = std::move(tail);
+        entry.removedMarkers = std::move(removedMarkers);
         undoStack_.push_back(std::move(entry));
         if (undoStack_.size() > kMaxUndoEntries) undoStack_.pop_front();
         redoStack_.clear();
@@ -737,52 +865,64 @@ void TasStudioApp::ApplyTruncate(std::uint32_t newCount, bool recordUndo) {
     char msg[128]{};
     std::snprintf(msg, sizeof(msg), "Truncated tape to %u frames", newCount);
     SetStatusBanner(msg, false);
+    return true;
 }
 
 void TasStudioApp::PerformUndo() {
     if (undoStack_.empty()) return;
     UndoEntry e = std::move(undoStack_.back());
-    undoStack_.pop_back();
+    bool ok = false;
 
     switch (e.kind) {
         case UndoEntry::Kind::ReplaceRange:
-            ApplyFrameEdit(e.startFrame, e.beforeFrames, false);
+            ok = ApplyFrameEdit(e.startFrame, e.beforeFrames, false, e.recomputeEdges);
             break;
         case UndoEntry::Kind::Insert:
-            ApplyDelete(e.startFrame, static_cast<std::uint32_t>(e.afterFrames.size()), false);
+            ok = ApplyDelete(e.startFrame, static_cast<std::uint32_t>(e.afterFrames.size()), false);
             break;
         case UndoEntry::Kind::Delete:
         case UndoEntry::Kind::Truncate:
-            ApplyInsert(e.startFrame, static_cast<std::uint32_t>(e.beforeFrames.size()),
-                        e.beforeFrames.data(), false);
+            ok = ApplyInsert(e.startFrame, static_cast<std::uint32_t>(e.beforeFrames.size()),
+                             e.beforeFrames.data(), false, &e.removedMarkers);
             break;
     }
-    redoStack_.push_back(std::move(e));
-    SetStatusBanner("Undo applied", false);
+    if (ok) {
+        undoStack_.pop_back();
+        redoStack_.push_back(std::move(e));
+        SetStatusBanner("Undo applied", false);
+    } else {
+        // Restore moved entry back onto undoStack_ so no history is lost
+        undoStack_.back() = std::move(e);
+    }
 }
 
 void TasStudioApp::PerformRedo() {
     if (redoStack_.empty()) return;
     UndoEntry e = std::move(redoStack_.back());
-    redoStack_.pop_back();
+    bool ok = false;
 
     switch (e.kind) {
         case UndoEntry::Kind::ReplaceRange:
-            ApplyFrameEdit(e.startFrame, e.afterFrames, false);
+            ok = ApplyFrameEdit(e.startFrame, e.afterFrames, false, e.recomputeEdges);
             break;
         case UndoEntry::Kind::Insert:
-            ApplyInsert(e.startFrame, static_cast<std::uint32_t>(e.afterFrames.size()),
-                        e.afterFrames.data(), false);
+            ok = ApplyInsert(e.startFrame, static_cast<std::uint32_t>(e.afterFrames.size()),
+                             e.afterFrames.data(), false);
             break;
         case UndoEntry::Kind::Delete:
-            ApplyDelete(e.startFrame, static_cast<std::uint32_t>(e.beforeFrames.size()), false);
+            ok = ApplyDelete(e.startFrame, static_cast<std::uint32_t>(e.beforeFrames.size()), false);
             break;
         case UndoEntry::Kind::Truncate:
-            ApplyTruncate(e.startFrame, false);
+            ok = ApplyTruncate(e.startFrame, false);
             break;
     }
-    undoStack_.push_back(std::move(e));
-    SetStatusBanner("Redo applied", false);
+    if (ok) {
+        redoStack_.pop_back();
+        undoStack_.push_back(std::move(e));
+        SetStatusBanner("Redo applied", false);
+    } else {
+        redoStack_.back() = std::move(e);
+    }
 }
 
 void TasStudioApp::HandleHotkeys() {
@@ -1002,7 +1142,7 @@ void TasStudioApp::RenderMenuAndToolbar() {
             const bool ok = ipc_.LoadTape(tapeNameBuf_, &msg);
             if (ok) {
                 hasSyncedOnce_ = false;
-                SyncFramesFromRemote();
+                SyncFramesFromRemote(/*clearUndo=*/true, ipc_.LastRespTotalFrames());
             }
             SetStatusBanner(ok ? ("Loaded: " + msg) : ipc_.LastError(), !ok);
         } else {
@@ -1085,6 +1225,12 @@ void TasStudioApp::RenderMenuAndToolbar() {
         const bool ok = ipc_.RequestRestart(static_cast<std::uint32_t>(questIdInput_), 0U, &msg);
         SetStatusBanner(ok ? msg : ipc_.LastError(), !ok);
     }
+    ImGui::SameLine();
+    ImGui::Text("Q");
+    ImGui::SameLine();
+    ImGui::SetNextItemWidth(56.0f);
+    ImGui::InputInt("##QuestId", &questIdInput_, 0, 0);
+    if (questIdInput_ < 1) questIdInput_ = static_cast<int>(tas::addr::kQuestIdFatalis);
 
     ImGui::SameLine();
     ImGui::TextDisabled("|");
@@ -1218,7 +1364,11 @@ void TasStudioApp::RenderTelemetryPanel() {
 
             // Frostcraft Bar
             char fcTxt[48]{};
-            std::snprintf(fcTxt, sizeof(fcTxt), "Frostcraft T%d (%.1f%%)", t.frostcraftTier, static_cast<double>(t.frostcraftGauge));
+            if (t.frostcraftTier >= 0 && t.frostcraftTier <= 3) {
+                std::snprintf(fcTxt, sizeof(fcTxt), "Frostcraft T%d (%.1f%%)", t.frostcraftTier, static_cast<double>(t.frostcraftGauge));
+            } else {
+                std::snprintf(fcTxt, sizeof(fcTxt), "Frostcraft T- (%.1f%%)", static_cast<double>(t.frostcraftGauge));
+            }
             ImGui::PushStyleColor(ImGuiCol_PlotHistogram, ImVec4(0.35f, 0.80f, 0.98f, 1.0f));
             ImGui::ProgressBar(std::clamp(t.frostcraftGauge / 100.0f, 0.0f, 1.0f), ImVec2(-1.0f, 0.0f), fcTxt);
             ImGui::PopStyleColor();
@@ -1411,10 +1561,14 @@ void TasStudioApp::RenderPianoRollPanel() {
             for (auto& fr : patch) {
                 fr.pad[0].lx = editLx_; fr.pad[0].ly = editLy_; fr.pad[0].lMag = mag;
                 fr.pad[1].lx = editLx_; fr.pad[1].ly = editLy_; fr.pad[1].lMag = mag;
-                fr.cmdLx     = editLx_; fr.cmdLy     = editLy_;
-                fr.flags    |= static_cast<std::uint8_t>(tas::kTasFrameFlagHasPad0 | tas::kTasFrameFlagHasPad1 | tas::kTasFrameFlagHasCmdCtrl);
+                UpdateStickDirBits(fr.pad[0], false, editLx_, editLy_);
+                UpdateStickDirBits(fr.pad[1], false, editLx_, editLy_);
+                if ((fr.flags & tas::kTasFrameFlagHasCmdCtrl) != 0U) {
+                    fr.cmdLx = editLx_; fr.cmdLy = editLy_;
+                }
+                fr.flags |= static_cast<std::uint8_t>(tas::kTasFrameFlagHasPad0 | tas::kTasFrameFlagHasPad1);
             }
-            ApplyFrameEdit(static_cast<std::uint32_t>(selStart_), patch, true);
+            ApplyFrameEdit(static_cast<std::uint32_t>(selStart_), patch, true, true);
         }
         ImGui::SameLine();
         ImGui::SetNextItemWidth(72.0f); ImGui::DragFloat("Rx", &editRx_, 0.02f, -1.0f, 1.0f, "%.2f");
@@ -1427,10 +1581,14 @@ void TasStudioApp::RenderPianoRollPanel() {
             for (auto& fr : patch) {
                 fr.pad[0].rx = editRx_; fr.pad[0].ry = editRy_; fr.pad[0].rMag = mag;
                 fr.pad[1].rx = editRx_; fr.pad[1].ry = editRy_; fr.pad[1].rMag = mag;
-                fr.cmdRx     = editRx_; fr.cmdRy     = editRy_;
-                fr.flags    |= static_cast<std::uint8_t>(tas::kTasFrameFlagHasPad0 | tas::kTasFrameFlagHasPad1 | tas::kTasFrameFlagHasCmdCtrl);
+                UpdateStickDirBits(fr.pad[0], true, editRx_, editRy_);
+                UpdateStickDirBits(fr.pad[1], true, editRx_, editRy_);
+                if ((fr.flags & tas::kTasFrameFlagHasCmdCtrl) != 0U) {
+                    fr.cmdRx = editRx_; fr.cmdRy = editRy_;
+                }
+                fr.flags |= static_cast<std::uint8_t>(tas::kTasFrameFlagHasPad0 | tas::kTasFrameFlagHasPad1);
             }
-            ApplyFrameEdit(static_cast<std::uint32_t>(selStart_), patch, true);
+            ApplyFrameEdit(static_cast<std::uint32_t>(selStart_), patch, true, true);
         }
 
         // Camera Ramp (explicitly reminding CAM(N-1) -> Act(N) 1-frame lead)
@@ -1452,7 +1610,7 @@ void TasStudioApp::RenderPianoRollPanel() {
                 patch[i].camPitch       = editCamPitch0_ + (editCamPitch1_ - editCamPitch0_) * t;
                 patch[i].camYaw         = editCamYaw0_   + (editCamYaw1_   - editCamYaw0_)   * t;
             }
-            ApplyFrameEdit(static_cast<std::uint32_t>(selStart_), patch, true);
+            ApplyFrameEdit(static_cast<std::uint32_t>(selStart_), patch, true, /*recomputeEdges=*/false);
         }
         ImGui::SameLine();
         if (ImGui::SmallButton("Clear CAM")) {
@@ -1461,7 +1619,7 @@ void TasStudioApp::RenderPianoRollPanel() {
                 fr.hasCamOverride = 0U;
                 fr.flags         &= static_cast<std::uint8_t>(~tas::kTasFrameFlagHasCam);
             }
-            ApplyFrameEdit(static_cast<std::uint32_t>(selStart_), patch, true);
+            ApplyFrameEdit(static_cast<std::uint32_t>(selStart_), patch, true, /*recomputeEdges=*/false);
         }
         ImGui::SameLine();
         if (ipc_.IsConnected() && hasShm_ && shm_.telemetry.hasCamera && ImGui::SmallButton("Pick Live CAM")) {
@@ -1833,12 +1991,22 @@ void TasStudioApp::RenderStepAndLatchPanel() {
 
         ImGui::BeginDisabled(!conn);
         if (ImGui::Button("Apply Latch")) {
-            uiLatch_.armed = 1U;
-            uiLatch_.lt    = ((uiLatch_.holdPadButtons | uiLatch_.pulsePadButtons) & tas::kPadBitLT) ? 1.0f : 0.0f;
-            uiLatch_.rt    = ((uiLatch_.holdPadButtons | uiLatch_.pulsePadButtons) & tas::kPadBitRT) ? 1.0f : 0.0f;
+            const bool anyInput =
+                (uiLatch_.holdPadButtons != 0U) || (uiLatch_.pulsePadButtons != 0U) ||
+                (uiLatch_.holdHotbar != 0U) || (uiLatch_.pulseHotbar != 0U) ||
+                (uiLatch_.hasStick != 0U) || (uiLatch_.hasCam != 0U) || (uiLatch_.hasCmdOverride != 0U);
             std::string msg;
-            const bool ok = ipc_.SetLatch(uiLatch_, &msg);
-            SetStatusBanner(ok ? "Latch applied" : ipc_.LastError(), !ok);
+            if (!anyInput) {
+                uiLatch_.armed = 0U;
+                const bool ok = ipc_.ClearLatch(&msg);
+                SetStatusBanner(ok ? "Latch cleared (no active inputs)" : ipc_.LastError(), !ok);
+            } else {
+                uiLatch_.armed = 1U;
+                uiLatch_.lt    = ((uiLatch_.holdPadButtons | uiLatch_.pulsePadButtons) & tas::kPadBitLT) ? 1.0f : 0.0f;
+                uiLatch_.rt    = ((uiLatch_.holdPadButtons | uiLatch_.pulsePadButtons) & tas::kPadBitRT) ? 1.0f : 0.0f;
+                const bool ok = ipc_.SetLatch(uiLatch_, &msg);
+                SetStatusBanner(ok ? "Latch applied" : ipc_.LastError(), !ok);
+            }
         }
         ImGui::SameLine();
         if (ImGui::Button("Clear Latch")) {
@@ -1987,23 +2155,34 @@ void TasStudioApp::RenderRngMarkersDesyncPanel() {
                 if (conn) {
                     std::string m;
                     const bool ok = ipc_.SetMarker(static_cast<std::uint32_t>(markerFrameInput_), markerNameBuf_, &m);
-                    if (ok) ipc_.GetMarkers(markers_);
+                    if (ok) {
+                        lastSyncedEditGen_ = ipc_.LastRespEditGen();
+                        ipc_.GetMarkers(markers_);
+                    }
                     SetStatusBanner(ok ? m : ipc_.LastError(), !ok);
                 } else {
-                    bool updated = false;
-                    for (auto& mk : markers_) {
-                        if (mk.name == markerNameBuf_) {
-                            mk.frame = static_cast<std::uint32_t>(markerFrameInput_);
-                            updated  = true;
-                            break;
+                    const std::string clean = SanitizeMarkerNameStudio(markerNameBuf_);
+                    if (clean.empty()) {
+                        SetStatusBanner("Marker name contains no valid characters", true);
+                    } else {
+                        bool updated = false;
+                        for (auto& mk : markers_) {
+                            if (mk.name == clean) {
+                                mk.frame = static_cast<std::uint32_t>(markerFrameInput_);
+                                updated  = true;
+                                break;
+                            }
                         }
+                        if (!updated) {
+                            markers_.push_back(tas::TasTapeMarker{ static_cast<std::uint32_t>(markerFrameInput_), clean });
+                        }
+                        std::sort(markers_.begin(), markers_.end(),
+                                  [](const tas::TasTapeMarker& a, const tas::TasTapeMarker& b) {
+                                      if (a.frame != b.frame) return a.frame < b.frame;
+                                      return a.name < b.name;
+                                  });
+                        offlineDirty_ = true;
                     }
-                    if (!updated) {
-                        markers_.push_back(tas::TasTapeMarker{ static_cast<std::uint32_t>(markerFrameInput_), markerNameBuf_ });
-                    }
-                    std::sort(markers_.begin(), markers_.end(),
-                              [](const tas::TasTapeMarker& a, const tas::TasTapeMarker& b) { return a.frame < b.frame; });
-                    offlineDirty_ = true;
                 }
             }
 
@@ -2046,7 +2225,10 @@ void TasStudioApp::RenderRngMarkersDesyncPanel() {
                     if (conn) {
                         std::string m;
                         const bool ok = ipc_.DeleteMarker(pendingDelete.c_str(), &m);
-                        if (ok) ipc_.GetMarkers(markers_);
+                        if (ok) {
+                            lastSyncedEditGen_ = ipc_.LastRespEditGen();
+                            ipc_.GetMarkers(markers_);
+                        }
                         SetStatusBanner(ok ? m : ipc_.LastError(), !ok);
                     } else {
                         markers_.erase(

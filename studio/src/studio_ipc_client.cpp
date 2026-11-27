@@ -15,10 +15,16 @@ namespace studio {
 
 namespace {
 
-inline bool ReadShmSeqlockReadOnly(const tas::TasShmLayout* shm,
-                                   tas::TasShmBody& outBody,
-                                   std::uint32_t maxRetries = 32U) noexcept {
-    if (!shm) return false;
+enum class ShmReadStatus : std::uint8_t {
+    Ok        = 0,
+    Contended = 1,
+    Closed    = 2
+};
+
+inline ShmReadStatus ReadShmSeqlockReadOnly(const tas::TasShmLayout* shm,
+                                            tas::TasShmBody& outBody,
+                                            std::uint32_t maxRetries = 32U) noexcept {
+    if (!shm) return ShmReadStatus::Closed;
     const auto* seqPtr = reinterpret_cast<const volatile std::uint64_t*>(&shm->seq);
     for (std::uint32_t attempt = 0U; attempt < maxRetries; ++attempt) {
         const std::uint64_t s1 = *seqPtr;
@@ -30,14 +36,14 @@ inline bool ReadShmSeqlockReadOnly(const tas::TasShmLayout* shm,
         if (shm->magic != tas::kTasShmMagic ||
             shm->version != tas::kTasShmVersion ||
             shm->bodySize != sizeof(tas::TasShmBody)) {
-            return false;
+            return ShmReadStatus::Closed;
         }
         std::memcpy(&outBody, &shm->body, sizeof(tas::TasShmBody));
         std::atomic_thread_fence(std::memory_order_acquire);
         const std::uint64_t s2 = *seqPtr;
-        if (s1 == s2) return true;
+        if (s1 == s2) return ShmReadStatus::Ok;
     }
-    return false;
+    return ShmReadStatus::Contended;
 }
 
 } // namespace
@@ -95,15 +101,24 @@ bool StudioIpcClient::Connect(std::uint32_t pid, const char* suffixOrNull) {
     }
 
     tas::TasShmBody testBody{};
-    if (!ReadShmSeqlockReadOnly(view, testBody)) {
+    if (ReadShmSeqlockReadOnly(view, testBody, 64U) == ShmReadStatus::Closed) {
         ::UnmapViewOfFile(view);
         ::CloseHandle(hMap);
         lastErr_ = "SHM magic/version mismatch";
         return false;
     }
 
+    HANDLE hEv = ::CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!hEv) {
+        ::UnmapViewOfFile(view);
+        ::CloseHandle(hMap);
+        lastErr_ = "CreateEventW failed";
+        return false;
+    }
+
     shmHandle_ = hMap;
     shmView_   = view;
+    ioEvent_   = hEv;
     if (!EnsurePipeOpen()) {
         Disconnect();
         return false;
@@ -111,9 +126,14 @@ bool StudioIpcClient::Connect(std::uint32_t pid, const char* suffixOrNull) {
 
     connected_ = true;
     tas::TasIpcInfoData info{};
-    if (GetInfo(info)) {
-        remoteInfo_ = info;
+    if (!GetInfo(info)) {
+        const std::string err = lastErr_.empty() ? "GetInfo handshake failed" : lastErr_;
+        Disconnect();
+        lastErr_ = err;
+        return false;
     }
+    remoteInfo_      = info;
+    lastPipeProbeMs_ = ::GetTickCount64();
     lastErr_.clear();
     return true;
 }
@@ -124,6 +144,10 @@ void StudioIpcClient::Disconnect() noexcept {
         ::CloseHandle(static_cast<HANDLE>(pipeHandle_));
     }
     pipeHandle_ = nullptr;
+    if (ioEvent_) {
+        ::CloseHandle(static_cast<HANDLE>(ioEvent_));
+        ioEvent_ = nullptr;
+    }
     if (shmView_) {
         ::UnmapViewOfFile(shmView_);
         shmView_ = nullptr;
@@ -132,8 +156,10 @@ void StudioIpcClient::Disconnect() noexcept {
         ::CloseHandle(static_cast<HANDLE>(shmHandle_));
         shmHandle_ = nullptr;
     }
-    pid_ = 0U;
-    remoteInfo_ = tas::TasIpcInfoData{};
+    pid_                 = 0U;
+    lastRespEditGen_     = 0ULL;
+    lastRespTotalFrames_ = 0U;
+    remoteInfo_          = tas::TasIpcInfoData{};
 }
 
 bool StudioIpcClient::EnsurePipeOpen() {
@@ -146,14 +172,14 @@ bool StudioIpcClient::EnsurePipeOpen() {
         0U,
         nullptr,
         OPEN_EXISTING,
-        0U,
+        FILE_FLAG_OVERLAPPED,
         nullptr);
     if (hp == INVALID_HANDLE_VALUE) {
         const DWORD err = ::GetLastError();
         if (err == ERROR_PIPE_BUSY) {
             if (::WaitNamedPipeA(pipeName_.c_str(), 1000U)) {
                 hp = ::CreateFileA(pipeName_.c_str(), GENERIC_READ | GENERIC_WRITE,
-                                   0U, nullptr, OPEN_EXISTING, 0U, nullptr);
+                                   0U, nullptr, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr);
             }
         }
     }
@@ -168,44 +194,98 @@ bool StudioIpcClient::EnsurePipeOpen() {
     return true;
 }
 
-bool StudioIpcClient::PollShm(tas::TasShmBody& outBody) noexcept {
-    if (!connected_ || !shmView_) return false;
-    if (!ReadShmSeqlockReadOnly(shmView_, outBody)) {
-        // Server unloaded or exited (`magic` set to 0 on shutdown)
-        Disconnect();
-        lastErr_ = "Disconnected (rng_tas unloaded or MHW exited)";
-        return false;
+bool StudioIpcClient::CheckPipeAlive() noexcept {
+    if (!pipeHandle_ || pipeHandle_ == INVALID_HANDLE_VALUE) return false;
+    DWORD avail = 0U;
+    if (!::PeekNamedPipe(static_cast<HANDLE>(pipeHandle_), nullptr, 0U, nullptr, &avail, nullptr)) {
+        const DWORD err = ::GetLastError();
+        if (err == ERROR_BROKEN_PIPE || err == ERROR_PIPE_NOT_CONNECTED || err == ERROR_INVALID_HANDLE) {
+            return false;
+        }
     }
     return true;
 }
 
-bool StudioIpcClient::WriteExact(const void* src, std::size_t bytes) noexcept {
-    if (!pipeHandle_ || pipeHandle_ == INVALID_HANDLE_VALUE) return false;
-    HANDLE hp = static_cast<HANDLE>(pipeHandle_);
-    const auto* in = static_cast<const std::uint8_t*>(src);
-    std::size_t done = 0U;
-    while (done < bytes) {
-        const DWORD chunk = static_cast<DWORD>((bytes - done > 65536U) ? 65536U : (bytes - done));
-        DWORD wr = 0U;
-        if (!::WriteFile(hp, in + done, chunk, &wr, nullptr) || wr == 0U) {
+bool StudioIpcClient::PollShm(tas::TasShmBody& outBody) noexcept {
+    if (!connected_ || !shmView_) return false;
+
+    const ShmReadStatus st = ReadShmSeqlockReadOnly(shmView_, outBody);
+    if (st == ShmReadStatus::Closed) {
+        Disconnect();
+        lastErr_ = "Disconnected (rng_tas unloaded or MHW exited)";
+        return false;
+    }
+
+    // Periodically probe pipe health (~500ms) so hard MHW crashes without Shutdown() are detected promptly
+    const std::uint64_t nowMs = ::GetTickCount64();
+    if ((nowMs - lastPipeProbeMs_) >= 500ULL) {
+        lastPipeProbeMs_ = nowMs;
+        if (!CheckPipeAlive()) {
+            Disconnect();
+            lastErr_ = "Disconnected (MHW pipe closed)";
             return false;
         }
+    }
+
+    // Transient seqlock contention: stay connected and keep last snapshot
+    return (st == ShmReadStatus::Ok);
+}
+
+bool StudioIpcClient::WriteExact(const void* src, std::size_t bytes, std::uint32_t timeoutMs) noexcept {
+    if (!pipeHandle_ || pipeHandle_ == INVALID_HANDLE_VALUE || !ioEvent_) return false;
+    HANDLE hp = static_cast<HANDLE>(pipeHandle_);
+    HANDLE ev = static_cast<HANDLE>(ioEvent_);
+    const auto* in = static_cast<const std::uint8_t*>(src);
+    std::size_t done = 0U;
+
+    while (done < bytes) {
+        ::ResetEvent(ev);
+        OVERLAPPED ov{};
+        ov.hEvent = ev;
+        const DWORD chunk = static_cast<DWORD>((bytes - done > 65536U) ? 65536U : (bytes - done));
+        DWORD wr = 0U;
+        if (!::WriteFile(hp, in + done, chunk, &wr, &ov)) {
+            const DWORD err = ::GetLastError();
+            if (err != ERROR_IO_PENDING) return false;
+            const DWORD w = ::WaitForSingleObject(ev, timeoutMs);
+            if (w != WAIT_OBJECT_0) {
+                ::CancelIoEx(hp, &ov);
+                ::GetOverlappedResult(hp, &ov, &wr, TRUE);
+                return false;
+            }
+            if (!::GetOverlappedResult(hp, &ov, &wr, FALSE)) return false;
+        }
+        if (wr == 0U) return false;
         done += wr;
     }
     return true;
 }
 
-bool StudioIpcClient::ReadExact(void* dst, std::size_t bytes) noexcept {
-    if (!pipeHandle_ || pipeHandle_ == INVALID_HANDLE_VALUE) return false;
+bool StudioIpcClient::ReadExact(void* dst, std::size_t bytes, std::uint32_t timeoutMs) noexcept {
+    if (!pipeHandle_ || pipeHandle_ == INVALID_HANDLE_VALUE || !ioEvent_) return false;
     HANDLE hp = static_cast<HANDLE>(pipeHandle_);
+    HANDLE ev = static_cast<HANDLE>(ioEvent_);
     auto* out = static_cast<std::uint8_t*>(dst);
     std::size_t done = 0U;
+
     while (done < bytes) {
+        ::ResetEvent(ev);
+        OVERLAPPED ov{};
+        ov.hEvent = ev;
         const DWORD chunk = static_cast<DWORD>((bytes - done > 65536U) ? 65536U : (bytes - done));
         DWORD rd = 0U;
-        if (!::ReadFile(hp, out + done, chunk, &rd, nullptr) || rd == 0U) {
-            return false;
+        if (!::ReadFile(hp, out + done, chunk, &rd, &ov)) {
+            const DWORD err = ::GetLastError();
+            if (err != ERROR_IO_PENDING) return false;
+            const DWORD w = ::WaitForSingleObject(ev, timeoutMs);
+            if (w != WAIT_OBJECT_0) {
+                ::CancelIoEx(hp, &ov);
+                ::GetOverlappedResult(hp, &ov, &rd, TRUE);
+                return false;
+            }
+            if (!::GetOverlappedResult(hp, &ov, &rd, FALSE)) return false;
         }
+        if (rd == 0U) return false;
         done += rd;
     }
     return true;
@@ -218,7 +298,12 @@ bool StudioIpcClient::CallRpc(tas::TasIpcOp op,
                               std::vector<std::uint8_t>* outData) {
     outResp = tas::TasIpcRespHeader{};
     if (outData) outData->clear();
-    if (!connected_ && !EnsurePipeOpen()) {
+    if (!connected_ || !shmView_) {
+        lastErr_ = "Not connected";
+        return false;
+    }
+    if (payloadSize > 0U && !payload) {
+        lastErr_ = "Null RPC payload";
         return false;
     }
     if (!EnsurePipeOpen()) {
@@ -234,19 +319,20 @@ bool StudioIpcClient::CallRpc(tas::TasIpcOp op,
     hdr.payloadSize = payloadSize;
 
     if (!WriteExact(&hdr, sizeof(hdr)) ||
-        (payloadSize > 0U && payload && !WriteExact(payload, payloadSize))) {
+        (payloadSize > 0U && !WriteExact(payload, payloadSize))) {
         Disconnect();
-        lastErr_ = "Pipe write failed (disconnected)";
+        lastErr_ = "Pipe write failed or timed out (disconnected)";
         return false;
     }
 
     tas::TasIpcMsgHeader replyHdr{};
     if (!ReadExact(&replyHdr, sizeof(replyHdr))) {
         Disconnect();
-        lastErr_ = "Pipe read failed (disconnected)";
+        lastErr_ = "Pipe read failed or timed out (disconnected)";
         return false;
     }
     if (replyHdr.magic != tas::kTasIpcMagic ||
+        replyHdr.version != tas::kTasIpcVersion ||
         replyHdr.op != static_cast<std::uint16_t>(tas::TasIpcOp::Response) ||
         replyHdr.reqId != reqId ||
         replyHdr.payloadSize < sizeof(tas::TasIpcRespHeader) ||
@@ -264,6 +350,11 @@ bool StudioIpcClient::CallRpc(tas::TasIpcOp op,
     outResp.message[sizeof(outResp.message) - 1U] = '\0';
 
     const std::size_t extra = replyHdr.payloadSize - sizeof(outResp);
+    if (outResp.dataSize != extra) {
+        Disconnect();
+        lastErr_ = "RPC response dataSize mismatch";
+        return false;
+    }
     if (extra > 0U) {
         std::vector<std::uint8_t> tmp(extra);
         if (!ReadExact(tmp.data(), extra)) {
@@ -273,6 +364,9 @@ bool StudioIpcClient::CallRpc(tas::TasIpcOp op,
         }
         if (outData) *outData = std::move(tmp);
     }
+
+    lastRespEditGen_     = outResp.tapeEditGen;
+    lastRespTotalFrames_ = outResp.totalFrames;
 
     const bool ok = (outResp.status == static_cast<std::int32_t>(tas::TasIpcStatus::Ok));
     if (!ok) {

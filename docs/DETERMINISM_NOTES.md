@@ -81,7 +81,7 @@ Executed symmetrically inside `ExecuteFrame0SyncBarrier` -> `FlushCmdCtrlAndCame
 
 ## 3. Verified Phase 0 & Phase 1 Benchmarks
 
-Validated with **`34/34` offline & IPC C++ test suites** (`0` `/W4` warnings; `rng_tas.dll`, `rng_thk.dll`, and `rng_crit.dll` all import `KERNEL32.dll` only), GUI DX11 smoke-test on `mhw_tas_studio.exe` (`p2_nova.mtas` 12,426F load + 5 rendered frames, exit `0`), and live Quest `66845` (Fatalis Greatsword, Camp -> Arena -> 1st Headbreak -> P1->P2 Nova -> P2 Combat, `12,426` frames / `207.1 s`):
+Validated with **`35/35` offline & IPC C++ test suites** (`0` `/W4` warnings; `rng_tas.dll`, `rng_thk.dll`, and `rng_crit.dll` all import `KERNEL32.dll` only), GUI DX11 smoke-test on `mhw_tas_studio.exe` (`p2_nova.mtas` 12,426F load + 5 rendered frames, exit `0`), and live Quest `66845` (Fatalis Greatsword, Camp -> Arena -> 1st Headbreak -> P1->P2 Nova -> P2 Combat, `12,426` frames / `207.1 s`):
 
 - **5-Trial Turbo Soak (`ff=all`, `62,130` total frames)**: **`5 / 5 PASS` (0-diff across all `12,426` frames, `final F12425 EXACT`, exit code `0`)** — Trial 1 `212.2 fps` (`3.54x`, `purgedCollNodes=0`), Trials 2..5 `167.2–174.2 fps` (`2.79x–2.90x`, `purgedCollNodes=13`).
 - **`1x` vs `TURBO` Parity (`ff=compare`, `24,852` total frames)**: **`2 / 2 PASS` (0-diff across all `12,426` frames, `final F12425 EXACT`, exit code `0`)** — Trial 1 `1x` `60.0 fps` (`207.11 s`, `purgedCollNodes=0`) vs Trial 2 `TURBO` `169.0 fps` (`2.82x`, `73.55 s`, `purgedCollNodes=13`).

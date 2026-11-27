@@ -22,7 +22,19 @@ inline void CloseHandleSafe(void*& h) noexcept {
     h = nullptr;
 }
 
+void PinCurrentModuleForSafety() noexcept {
+    HMODULE hSelf = nullptr;
+    (void)::GetModuleHandleExW(
+        GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+        reinterpret_cast<LPCWSTR>(&PinCurrentModuleForSafety),
+        &hSelf);
+}
+
 } // namespace
+
+TasIpcServer::PendingRpc::~PendingRpc() noexcept {
+    CloseHandleSafe(doneEvent);
+}
 
 bool TasIpcServer::Start(std::uint32_t pid,
                          TasIpcDispatchFn dispatchFn,
@@ -31,21 +43,25 @@ bool TasIpcServer::Start(std::uint32_t pid,
     if (running_.load(std::memory_order_acquire)) return true;
     if (!dispatchFn) return false;
 
-    dispatchFn_ = dispatchFn;
-    userCtx_    = userCtx;
-    stopRequested_.store(false, std::memory_order_release);
+    try {
+        dispatchFn_ = dispatchFn;
+        userCtx_    = userCtx;
+        stopRequested_.store(false, std::memory_order_release);
 
-    char shmBuf[128]{};
-    char pipeBuf[128]{};
-    if (suffixOrNull && suffixOrNull[0] != '\0') {
-        std::snprintf(shmBuf,  sizeof(shmBuf),  "Local\\MHW_TAS_SHM_%u_%s",  pid, suffixOrNull);
-        std::snprintf(pipeBuf, sizeof(pipeBuf), "\\\\.\\pipe\\mhw_tas_ctrl_%u_%s", pid, suffixOrNull);
-    } else {
-        std::snprintf(shmBuf,  sizeof(shmBuf),  "Local\\MHW_TAS_SHM_%u",  pid);
-        std::snprintf(pipeBuf, sizeof(pipeBuf), "\\\\.\\pipe\\mhw_tas_ctrl_%u", pid);
+        char shmBuf[128]{};
+        char pipeBuf[128]{};
+        if (suffixOrNull && suffixOrNull[0] != '\0') {
+            std::snprintf(shmBuf,  sizeof(shmBuf),  "Local\\MHW_TAS_SHM_%u_%s",  pid, suffixOrNull);
+            std::snprintf(pipeBuf, sizeof(pipeBuf), "\\\\.\\pipe\\mhw_tas_ctrl_%u_%s", pid, suffixOrNull);
+        } else {
+            std::snprintf(shmBuf,  sizeof(shmBuf),  "Local\\MHW_TAS_SHM_%u",  pid);
+            std::snprintf(pipeBuf, sizeof(pipeBuf), "\\\\.\\pipe\\mhw_tas_ctrl_%u", pid);
+        }
+        shmName_  = shmBuf;
+        pipeName_ = pipeBuf;
+    } catch (...) {
+        return false;
     }
-    shmName_  = shmBuf;
-    pipeName_ = pipeBuf;
 
     // 1. Create 64 KB Seqlock Shared Memory
     HANDLE hMap = ::CreateFileMappingA(
@@ -96,33 +112,41 @@ bool TasIpcServer::Start(std::uint32_t pid,
     return true;
 }
 
-void TasIpcServer::Stop() noexcept {
+void TasIpcServer::SignalStop() noexcept {
     stopRequested_.store(true, std::memory_order_release);
     if (stopEvent_) {
         ::SetEvent(static_cast<HANDLE>(stopEvent_));
     }
 
-    // Abort any RPC currently waiting on main thread so pipe thread unblocks immediately
+    // Abort any RPC currently waiting in queue so pipe thread unblocks immediately
+    std::deque<std::shared_ptr<PendingRpc>> abortedList;
     {
         std::lock_guard<std::mutex> lk(rpcMx_);
-        while (!rpcQueue_.empty()) {
-            PendingRpc* p = rpcQueue_.front();
-            rpcQueue_.pop_front();
-            if (p) {
-                p->aborted = true;
-                if (p->doneEvent) {
-                    ::SetEvent(static_cast<HANDLE>(p->doneEvent));
-                }
+        abortedList.swap(rpcQueue_);
+    }
+    for (auto& p : abortedList) {
+        if (p) {
+            p->aborted.store(true, std::memory_order_release);
+            if (p->doneEvent) {
+                ::SetEvent(static_cast<HANDLE>(p->doneEvent));
             }
         }
     }
+}
 
+void TasIpcServer::JoinAndCleanup() noexcept {
+    SignalStop();
+
+    bool pipeExitedCleanly = true;
     if (pipeThread_) {
         HANDLE hThr = static_cast<HANDLE>(pipeThread_);
         if (::WaitForSingleObject(hThr, 2000U) == WAIT_TIMEOUT) {
-            // Wake once more if needed
             if (stopEvent_) ::SetEvent(static_cast<HANDLE>(stopEvent_));
-            ::WaitForSingleObject(hThr, 1000U);
+            if (::WaitForSingleObject(hThr, 1000U) == WAIT_TIMEOUT) {
+                pipeExitedCleanly = false;
+                // Prevent FreeLibrary unmap crash if the background thread could not join in time
+                PinCurrentModuleForSafety();
+            }
         }
         ::CloseHandle(hThr);
         pipeThread_ = nullptr;
@@ -140,9 +164,16 @@ void TasIpcServer::Stop() noexcept {
         shmView_ = nullptr;
     }
     CloseHandleSafe(shmHandle_);
-    CloseHandleSafe(stopEvent_);
+    if (pipeExitedCleanly) {
+        CloseHandleSafe(stopEvent_);
+    }
     dispatchFn_ = nullptr;
     userCtx_    = nullptr;
+}
+
+void TasIpcServer::Stop() noexcept {
+    SignalStop();
+    JoinAndCleanup();
 }
 
 void TasIpcServer::PublishShm(const TasShmBody& body) noexcept {
@@ -190,18 +221,26 @@ bool TasIpcServer::ReadShmSeqlock(const TasShmLayout* shm,
 }
 
 std::uint32_t TasIpcServer::PumpMainThreadRpc() noexcept {
-    if (!dispatchFn_) return 0U;
+    if (!dispatchFn_ || stopRequested_.load(std::memory_order_acquire)) return 0U;
 
     std::uint32_t processed = 0U;
     for (;;) {
-        PendingRpc* req = nullptr;
+        std::shared_ptr<PendingRpc> req;
         {
             std::lock_guard<std::mutex> lk(rpcMx_);
             if (rpcQueue_.empty()) break;
-            req = rpcQueue_.front();
+            req = std::move(rpcQueue_.front());
             rpcQueue_.pop_front();
         }
         if (!req) continue;
+        if (req->aborted.load(std::memory_order_acquire) ||
+            stopRequested_.load(std::memory_order_acquire)) {
+            req->aborted.store(true, std::memory_order_release);
+            if (req->doneEvent) {
+                ::SetEvent(static_cast<HANDLE>(req->doneEvent));
+            }
+            continue;
+        }
         try {
             dispatchFn_(req->inv, userCtx_);
         } catch (...) {
@@ -325,6 +364,15 @@ bool TasIpcServer::WriteExactOverlapped(void* hPipeVoid, const void* src, std::s
 }
 
 bool TasIpcServer::SubmitRpcToMainThread(TasIpcRpcInvocation& inv, std::uint32_t timeoutMs) noexcept {
+    std::shared_ptr<PendingRpc> req;
+    try {
+        req = std::make_shared<PendingRpc>();
+    } catch (...) {
+        inv.respHeader.status = static_cast<std::int32_t>(TasIpcStatus::InternalError);
+        std::snprintf(inv.respHeader.message, sizeof(inv.respHeader.message), "Out of memory");
+        return false;
+    }
+
     HANDLE hDone = ::CreateEventW(nullptr, TRUE, FALSE, nullptr);
     if (!hDone) {
         inv.respHeader.status = static_cast<std::int32_t>(TasIpcStatus::InternalError);
@@ -332,47 +380,48 @@ bool TasIpcServer::SubmitRpcToMainThread(TasIpcRpcInvocation& inv, std::uint32_t
         return false;
     }
 
-    PendingRpc req{};
-    req.inv       = std::move(inv);
-    req.doneEvent = hDone;
-    req.aborted   = false;
+    const TasIpcOp      savedOp    = inv.op;
+    const std::uint32_t savedReqId = inv.reqId;
+    req->inv       = std::move(inv);
+    req->doneEvent = hDone;
+    req->aborted.store(false, std::memory_order_release);
 
     {
         std::lock_guard<std::mutex> lk(rpcMx_);
         if (stopRequested_.load(std::memory_order_acquire)) {
-            inv = std::move(req.inv);
-            ::CloseHandle(hDone);
+            inv = std::move(req->inv);
             inv.respHeader.status = static_cast<std::int32_t>(TasIpcStatus::NotInitialized);
             std::snprintf(inv.respHeader.message, sizeof(inv.respHeader.message), "IPC server shutting down");
             return false;
         }
-        rpcQueue_.push_back(&req);
+        try {
+            rpcQueue_.push_back(req);
+        } catch (...) {
+            inv = std::move(req->inv);
+            inv.respHeader.status = static_cast<std::int32_t>(TasIpcStatus::InternalError);
+            std::snprintf(inv.respHeader.message, sizeof(inv.respHeader.message), "RPC queue allocation failed");
+            return false;
+        }
     }
 
     HANDLE waits[2] = { hDone, static_cast<HANDLE>(stopEvent_) };
     const DWORD w = ::WaitForMultipleObjects(2U, waits, FALSE, timeoutMs);
     if (w != WAIT_OBJECT_0) {
-        // Safely unlink if still queued; if already popped by main thread, wait briefly for it to finish
-        bool wasQueued = false;
+        // Unlink if still queued. If already popped by main thread, do NOT touch `req->inv` or close `doneEvent`:
+        // the main thread owns its own `shared_ptr<PendingRpc>` and will release it safely upon completion!
         {
             std::lock_guard<std::mutex> lk(rpcMx_);
             for (auto it = rpcQueue_.begin(); it != rpcQueue_.end(); ++it) {
-                if (*it == &req) {
+                if (*it == req) {
                     rpcQueue_.erase(it);
-                    wasQueued = true;
                     break;
                 }
             }
         }
-        if (!wasQueued) {
-            // Main thread already popped `&req` and is executing dispatchFn_; wait for signal before destroying stack `req`
-            ::WaitForSingleObject(hDone, 5000U);
-            inv = std::move(req.inv);
-            ::CloseHandle(hDone);
-            return !req.aborted;
-        }
-        inv = std::move(req.inv);
-        ::CloseHandle(hDone);
+        req->aborted.store(true, std::memory_order_release);
+        inv = TasIpcRpcInvocation{};
+        inv.op    = savedOp;
+        inv.reqId = savedReqId;
         inv.respHeader.status = static_cast<std::int32_t>(
             (w == WAIT_TIMEOUT) ? TasIpcStatus::Timeout : TasIpcStatus::NotInitialized);
         std::snprintf(inv.respHeader.message, sizeof(inv.respHeader.message),
@@ -380,13 +429,16 @@ bool TasIpcServer::SubmitRpcToMainThread(TasIpcRpcInvocation& inv, std::uint32_t
         return false;
     }
 
-    inv = std::move(req.inv);
-    ::CloseHandle(hDone);
-    if (req.aborted) {
+    if (req->aborted.load(std::memory_order_acquire)) {
+        inv = TasIpcRpcInvocation{};
+        inv.op    = savedOp;
+        inv.reqId = savedReqId;
         inv.respHeader.status = static_cast<std::int32_t>(TasIpcStatus::NotInitialized);
         std::snprintf(inv.respHeader.message, sizeof(inv.respHeader.message), "IPC server stopped");
         return false;
     }
+
+    inv = std::move(req->inv);
     return true;
 }
 
@@ -420,6 +472,14 @@ bool TasIpcServer::ServeSingleClient(void* hPipeVoid) noexcept {
             std::snprintf(inv.respHeader.message, sizeof(inv.respHeader.message), "pong");
         } else {
             (void)SubmitRpcToMainThread(inv, 5000U);
+        }
+
+        const std::size_t totalRespBytes = sizeof(TasIpcRespHeader) + inv.respData.size();
+        if (totalRespBytes > kTasIpcMaxPayload) {
+            inv.respData.clear();
+            inv.respHeader.status = static_cast<std::int32_t>(TasIpcStatus::InternalError);
+            std::snprintf(inv.respHeader.message, sizeof(inv.respHeader.message),
+                          "Response payload exceeds max IPC limit");
         }
 
         inv.respHeader.dataSize = static_cast<std::uint32_t>(inv.respData.size());
