@@ -41,10 +41,11 @@ enum class EngineMode : std::uint8_t {
 };
 
 enum class PostRestartAction : std::uint8_t {
-    Pause    = 0,
-    Record   = 1,
-    Play     = 2,
-    Verify10 = 3
+    Pause            = 0,
+    Record           = 1,
+    Play             = 2,
+    Verify10         = 3,
+    AutoVerifyWarmup = 4
 };
 
 enum class VerifyFfMode : std::uint8_t {
@@ -472,10 +473,13 @@ private:
     std::uint32_t               verify10RefArenaFrame_ = 0xFFFFFFFFU;
     std::uint32_t               verify10CurArenaFrame_ = 0xFFFFFFFFU;
     std::uint32_t               lastAutoSkipLogQuest_  = 0U;
+    std::uint32_t               autoVerifyWarmupQuestId_ = addr::kQuestIdFatalis;
+    std::uint32_t               autoVerifyWarmupTrials_  = 2U;
     std::uint16_t               latchPrevHotbarOn_     = 0U;
     std::uint8_t                savedFixedFrameRate_   = 0U;
     char                        lastAutoSkipLogPath_   = 0;
     VerifyFfMode                verify10FfMode_        = VerifyFfMode::Off;
+    VerifyFfMode                autoVerifyWarmupFfMode_= VerifyFfMode::Compare;
 
     bool                        postRestartTurbo_      = false;
     bool                        postRestartHasFfTarget_= false;

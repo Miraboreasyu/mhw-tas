@@ -4125,9 +4125,10 @@ bool Test_AutoSkipCgAndUnattendedAutoVerify() {
            "Test 16(c1): Fired prematurely before ready_settle_ms!");
 
     ::Sleep(140);
-    callMainTick(mhMainPtr); // Settle elapsed -> consumes oneshot enabled=0 & starts Verify10!
-    EXPECT(eng.GetStatusSnapshot().mode == tas::EngineMode::Verify10 && !eng.GetStatusSnapshot().autoVerifyArmed,
-           "Test 16(c1): AutoVerify did not transition to Verify10 after ready_settle_ms!");
+    callMainTick(mhMainPtr); // Settle elapsed -> consumes oneshot enabled=0 & starts Hub warm-up entry (`Restarting`)!
+    EXPECT(eng.GetStatusSnapshot().mode == tas::EngineMode::Restarting && !eng.GetStatusSnapshot().autoVerifyArmed,
+           "Test 16(c1): Hub-origin AutoVerify did not enter Restarting warm-up after ready_settle_ms (mode=%u)!",
+           static_cast<unsigned>(eng.GetStatusSnapshot().mode));
 
     std::string consumedIni;
     EXPECT(ReadTextFileToString("build\\test_tas_engine_tmp\\tas\\autoverify.ini", consumedIni) &&
@@ -4135,7 +4136,9 @@ bool Test_AutoSkipCgAndUnattendedAutoVerify() {
            "Test 16(c1): Oneshot autoverify.ini was NOT atomically rewritten to enabled=0 BEFORE run:\n%s",
            consumedIni.c_str());
 
-    // Trial 1 Hub -> Loading -> Quest 66845 Opening CG (Path A) during WaitingControl -> auto-skip -> Frame-0!
+    // Warm-up Hub -> Loading -> Quest 66845 Opening CG (Path A) during WaitingControl -> auto-skip -> launches Verify10!
+    callMainTick(mhMainPtr); // IssueRequest (warmup req #1) -> WaitingLeave
+    EXPECT(g_mockBiq.requestCount == 1U, "Test 16(c1): Expected warm-up RequestRestart #1 (got %u)", g_mockBiq.requestCount);
     g_mockBiq.status.loading = 1U;
     callMainTick(mhMainPtr); // WaitingLeave -> WaitingControl
     g_mockBiq.status.loading      = 0U;
@@ -4147,21 +4150,38 @@ bool Test_AutoSkipCgAndUnattendedAutoVerify() {
     *reinterpret_cast<std::uint8_t*>(evDemoPtr + tas::addr::kOffEventDemoSkipReq)  = 0U;
     clearUiPad();
     callMainTick(mhMainPtr); // Still in CG (WaitingControl, not controllable yet)
-    callPadMove(padPtr);     // MUST auto-skip opening CG during WaitingControl!
+    callPadMove(padPtr);     // MUST auto-skip opening CG during warm-up WaitingControl!
     EXPECT((getUiPadTrg() & kCustomSkipMask) == kCustomSkipMask,
-           "Test 16(c1): Auto-skip CG did not fire during Verify10 WaitingControl!");
+           "Test 16(c1): Auto-skip CG did not fire during warm-up WaitingControl!");
 
-    // CG skipped -> player becomes controllable -> Frame-0 latches (Trial 1 @ 1x)
+    // Warm-up CG skipped -> player controllable -> warm-up completes -> immediately launches 2-trial in-quest Verify10!
     *reinterpret_cast<std::uint8_t*>(evDemoPtr + tas::addr::kOffEventDemoSkipReq)  = 1U;
     *reinterpret_cast<std::uint32_t*>(evDemoPtr + tas::addr::kOffEventDemoState)   = 0U;
     *reinterpret_cast<std::uint8_t*>(plPtr + tas::addr::kOffPlCommandRestrictFlag) = 0U;
     callCmdUpdate(cmdCtrlPtr);
+    callMainTick(mhMainPtr); // Warm-up Frame-0 completes -> StartVerify10OnMainThread (mode=Verify10, stage=IssueRequest)
+    EXPECT(eng.GetStatusSnapshot().mode == tas::EngineMode::Verify10,
+           "Test 16(c1): Warm-up completion did not launch Verify10 (mode=%u)!",
+           static_cast<unsigned>(eng.GetStatusSnapshot().mode));
+
+    // Trial 1 in-quest QuickReset -> Loading -> Frame-0 (Trial 1 @ 1x)
+    callMainTick(mhMainPtr); // IssueRequest (Trial 1 req #2, preInQ=1!) -> WaitingLeave
+    EXPECT(g_mockBiq.requestCount == 2U, "Test 16(c1): Expected Trial 1 in-quest RequestRestart #2 (got %u)", g_mockBiq.requestCount);
+    g_mockBiq.status.loading = 1U;
+    *reinterpret_cast<std::uint32_t*>(sQuestPtr + 0x0038U) = 0U;
+    callMainTick(mhMainPtr); // WaitingLeave -> WaitingControl
+    g_mockBiq.status.loading      = 0U;
+    g_mockBiq.status.restartStage = 0;
+    *reinterpret_cast<std::uint32_t*>(sQuestPtr + 0x0038U) = 2U;
+    *reinterpret_cast<std::uint32_t*>(sQuestPtr + 0x004CU) = 66845U;
+    callCmdUpdate(cmdCtrlPtr);
     callMainTick(mhMainPtr); // Frame-0 Trial 1 (1x)
     EXPECT(!eng.GetStatusSnapshot().turboActive, "Test 16(c1): Trial 1 should be 1x");
     for (int f = 1; f < 4; ++f) callMainTick(mhMainPtr);
-    callMainTick(mhMainPtr); // Completes Trial 1 -> issues Restart Trial 2!
+    callMainTick(mhMainPtr); // Completes Trial 1 -> issues Restart Trial 2 (req #3)!
 
-    // Trial 2 reload -> Frame-0 latches (Trial 2 @ TURBO) -> completes -> exitCode == 0!
+    // Trial 2 in-quest QuickReset -> Frame-0 latches (Trial 2 @ TURBO) -> completes -> exitCode == 0!
+    EXPECT(g_mockBiq.requestCount == 3U, "Test 16(c1): Expected Trial 2 in-quest RequestRestart #3 (got %u)", g_mockBiq.requestCount);
     g_mockBiq.status.loading = 1U;
     *reinterpret_cast<std::uint32_t*>(sQuestPtr + 0x0038U) = 0U;
     callMainTick(mhMainPtr);
@@ -4226,6 +4246,52 @@ bool Test_AutoSkipCgAndUnattendedAutoVerify() {
     EXPECT(ReadTextFileToString("build\\test_tas_engine_tmp\\tas\\autoverify.ini", iniAfterFail) &&
            iniAfterFail.find("enabled = 0") != std::string::npos,
            "Test 16(c2): autoverify.ini not disarmed on load failure!");
+
+    eng.Shutdown();
+
+    // --- (c3) QoL 2: Hub warm-up entry abort (BetterINQ ERR_DORMANT) -> writes `ABORTED_WARMUP_*` + exits with code 1! ---
+    {
+        FILE* jf = nullptr;
+        EXPECT(fopen_s(&jf, "build\\test_tas_engine_tmp\\tas\\autoverify.ini", "wb") == 0 && jf != nullptr,
+               "Test 16(c3): Failed to create warmup-abort autoverify.ini");
+        std::fprintf(jf,
+                     "[autoverify]\n"
+                     "enabled = 1\n"
+                     "oneshot = 1\n"
+                     "tape = auto16\n"
+                     "trials = 2\n"
+                     "ff = compare\n"
+                     "quest_id = 66845\n"
+                     "auto_exit = 1\n"
+                     "ready_settle_ms = 0\n");
+        std::fclose(jf);
+    }
+    ::DeleteFileA("build\\test_tas_engine_tmp\\tas\\verify10_report.txt");
+    *reinterpret_cast<std::uint32_t*>(sQuestPtr + 0x0038U) = 0U;
+    *reinterpret_cast<std::uint32_t*>(sQuestPtr + 0x004CU) = 0U;
+    g_mockBiq = MockBetterInqState{};
+    g_mockBiq.status.ready           = 1U;
+    g_mockBiq.status.enabled         = 1U;
+    g_mockBiq.status.characterLinked = 1U;
+    g_mockBiq.status.startupReady    = 1U;
+    g_mockBiq.setStage1OnReq         = false;
+    g_mockBiq.cmdState               = BETTERINQ_CMD_FAILED;
+    g_mockBiq.cmdResult              = BETTERINQ_ERR_DORMANT;
+
+    MockExitState16 exitWarmupFail{};
+    EXPECT(eng.Init(&fakeHost, 1U), "Test 16(c3): Init failed");
+    eng.AttachCustomBetterInqForTest(mockBiqApi, 118ULL);
+    eng.SetCustomProcessExitForTest(&MockExitCb16, &exitWarmupFail);
+    callMainTick(mhMainPtr); // settle=0 -> Hub warm-up Restarting -> IssueRequest
+    callMainTick(mhMainPtr); // WaitingLeave sees ERR_DORMANT -> ABORTED_WARMUP_BIQ_ASYNC_FAIL + exitCode=1!
+
+    std::string repWarmupAbort;
+    EXPECT(exitWarmupFail.count == 1U && exitWarmupFail.code == 1U,
+           "Test 16(c3): Expected exit callback with code=1 on warm-up abort (cnt=%u code=%u)",
+           exitWarmupFail.count, exitWarmupFail.code);
+    EXPECT(ReadTextFileToString("build\\test_tas_engine_tmp\\tas\\verify10_report.txt", repWarmupAbort) &&
+           repWarmupAbort.find("status = ABORTED_WARMUP_") != std::string::npos,
+           "Test 16(c3): Missing ABORTED_WARMUP_* in verify10_report.txt:\n%s", repWarmupAbort.c_str());
 
     eng.Shutdown();
     ::DeleteFileA("build\\test_tas_engine_tmp\\tas\\mhw_tas.ini");
@@ -5073,6 +5139,277 @@ bool Test_CodeReviewHardening() {
     return true;
 }
 
+// ---- Test 19: #173/#176 Synchronous Native Loading Gate (Bug A) & Cold Hub Parity Resets (Bug B):
+//               (a) Cold Hub `IssueRequest` immediately locks single-thread (`mThreadNum 5->1`) BEFORE departure
+//               (b) Native `uGUINowLoading+0x1D04` drives departure & latches Frame-0 synchronously even when
+//                   Better-IN-Q's async `biSt.loading` lags at `1`!
+//               (c) Frame-0 resets `uPlayer+0x13CC0` (`emoteId = 0xFFFFFFFF`) and `uMhCamera` 50-float dt ring
+//                   (`+0x12A8..+0x136F = 1/60.0f`, `+0x1370 = 0`, `+0x1376 = 0`)
+//               (d) Negative guard: when native `dispState != 0` and async `biSt.loading == 0`, F0 MUST NOT latch! ----
+bool Test_SyncNativeLoadingAndColdHubParity() {
+    constexpr std::size_t kFakeImageSize = 0x05200000U;
+    auto* fakeExe = static_cast<std::uint8_t*>(
+        ::VirtualAlloc(nullptr, kFakeImageSize, MEM_RESERVE, PAGE_NOACCESS));
+    EXPECT(fakeExe != nullptr, "Test 19: VirtualAlloc reserve failed");
+
+    const auto exeBase = reinterpret_cast<std::uintptr_t>(fakeExe);
+    const auto exeEnd  = exeBase + kFakeImageSize;
+
+    struct SynthStub {
+        std::size_t  epilogueLen;
+        std::uint8_t epilogue[8];
+    };
+    const SynthStub kStubs[tas::addr::kHookCount] = {
+        { 1U, { 0xC3 } },
+        { 6U, { 0x41, 0x5F, 0x41, 0x5E, 0x5D, 0xC3 } },
+        { 1U, { 0xC3 } },
+        { 1U, { 0xC3 } },
+        { 4U, { 0x41, 0x5F, 0x5D, 0xC3 } },
+        { 3U, { 0x5F, 0x5D, 0xC3 } },
+        { 8U, { 0x48, 0x83, 0xC4, 0x28, 0x41, 0x5F, 0x5B, 0xC3 } }
+    };
+    for (std::size_t i = 0U; i < tas::addr::kHookCount; ++i) {
+        const tas::HookSpec& sp = tas::addr::kHookSpecs[i];
+        const std::uintptr_t site = exeBase + sp.rva;
+        const std::uintptr_t page = site & ~0xFFFULL;
+        EXPECT(::VirtualAlloc(reinterpret_cast<void*>(page), 4096U, MEM_COMMIT, PAGE_EXECUTE_READWRITE) != nullptr,
+               "Test 19: commit hook page %zu failed", i);
+        std::memcpy(reinterpret_cast<void*>(site), sp.prologue, sp.patchLen);
+        if (i == 0U) {
+            auto* tail = reinterpret_cast<std::uint8_t*>(site + sp.patchLen);
+            tail[0] = 0xFFU; tail[1] = 0x25U;
+            std::memset(tail + 2U, 0, 4U);
+            const std::uint64_t bodyAddr = reinterpret_cast<std::uintptr_t>(&FakeMainUpdateTimingBody15);
+            std::memcpy(tail + 6U, &bodyAddr, 8U);
+        } else {
+            std::memcpy(reinterpret_cast<void*>(site + sp.patchLen), kStubs[i].epilogue, kStubs[i].epilogueLen);
+        }
+        ::FlushInstructionCache(::GetCurrentProcess(), reinterpret_cast<void*>(site), 32U);
+    }
+
+    const std::uint32_t singletonPages[] = {
+        0x0500C000U, 0x0500E000U, 0x05013000U, 0x05123000U, 0x051C4000U, 0x051C5000U
+    };
+    for (std::uint32_t pg : singletonPages) {
+        EXPECT(::VirtualAlloc(reinterpret_cast<void*>(exeBase + pg), 4096U, MEM_COMMIT, PAGE_READWRITE) != nullptr,
+               "Test 19: commit singleton page 0x%X failed", pg);
+    }
+
+    std::vector<std::uint8_t> fakeMhMain(0xB0000U, 0U);
+    std::vector<std::uint8_t> fakeRender(0x20000U, 0U);
+    std::vector<std::uint8_t> fakeCamSys(0x1000U, 0U);
+    std::vector<std::uint8_t> fakeCamUnit(0x2000U, 0U);
+    std::vector<std::uint8_t> fakeSPlayer(0xB000U, 0U);
+    std::vector<std::uint8_t> fakePlayer(0x14000U, 0U);
+    std::vector<std::uint8_t> fakeSQuest(0x2B000U, 0U);
+    std::vector<std::uint8_t> fakeCmdCtrl(0x1000U, 0U);
+    std::vector<std::uint8_t> fakePad(0x2000U, 0U);
+    std::vector<std::uint8_t> fakeKb(0x4000U, 0U);
+    std::vector<std::uint8_t> fakeMouse(0x2000U, 0U);
+    std::vector<std::uint8_t> fakeSMouse(0x200U, 0U);
+    std::vector<std::uint8_t> fakeGui(0x16000U, 0U);
+    std::vector<std::uintptr_t> fakeGuiArr(8U, 0U);
+    std::vector<std::uint8_t> fakeLoadGui(0x2000U, 0U);
+
+    const auto mhMainPtr  = reinterpret_cast<std::uintptr_t>(fakeMhMain.data());
+    const auto renderPtr  = reinterpret_cast<std::uintptr_t>(fakeRender.data());
+    const auto camSysPtr  = reinterpret_cast<std::uintptr_t>(fakeCamSys.data());
+    const auto camUnitPtr = reinterpret_cast<std::uintptr_t>(fakeCamUnit.data());
+    const auto sPlayerPtr = reinterpret_cast<std::uintptr_t>(fakeSPlayer.data());
+    const auto plPtr      = reinterpret_cast<std::uintptr_t>(fakePlayer.data());
+    const auto sQuestPtr  = reinterpret_cast<std::uintptr_t>(fakeSQuest.data());
+    const auto cmdCtrlPtr = reinterpret_cast<std::uintptr_t>(fakeCmdCtrl.data());
+    const auto padPtr     = reinterpret_cast<std::uintptr_t>(fakePad.data());
+    const auto kbPtr      = reinterpret_cast<std::uintptr_t>(fakeKb.data());
+    const auto mousePtr   = reinterpret_cast<std::uintptr_t>(fakeMouse.data());
+    const auto sMousePtr  = reinterpret_cast<std::uintptr_t>(fakeSMouse.data());
+    const auto guiPtr     = reinterpret_cast<std::uintptr_t>(fakeGui.data());
+    const auto guiArrPtr  = reinterpret_cast<std::uintptr_t>(fakeGuiArr.data());
+    const auto loadGuiPtr = reinterpret_cast<std::uintptr_t>(fakeLoadGui.data());
+
+    fakeGuiArr[4] = loadGuiPtr;
+    *reinterpret_cast<std::uint32_t*>(guiPtr + tas::addr::kOffMhGuiListCount) = 8U;
+    *reinterpret_cast<std::uintptr_t*>(guiPtr + tas::addr::kOffMhGuiListArray) = guiArrPtr;
+    *reinterpret_cast<std::uint32_t*>(loadGuiPtr + tas::addr::kOffGuiDispState) = 0U;
+
+    *reinterpret_cast<std::uintptr_t*>(exeBase + tas::addr::kRvaSMhMainPtr)     = mhMainPtr;
+    *reinterpret_cast<std::uintptr_t*>(exeBase + tas::addr::kRvaSMhRenderPtr)   = renderPtr;
+    *reinterpret_cast<std::uintptr_t*>(exeBase + tas::addr::kRvaSMhGuiPtr)      = guiPtr;
+    *reinterpret_cast<std::uintptr_t*>(exeBase + tas::addr::kRvaSMhPadPtr)      = padPtr;
+    *reinterpret_cast<std::uintptr_t*>(exeBase + tas::addr::kRvaSMhKeyboardPtr) = kbPtr;
+    *reinterpret_cast<std::uintptr_t*>(exeBase + tas::addr::kRvaSMhMousePtr)    = mousePtr;
+    *reinterpret_cast<std::uintptr_t*>(exeBase + tas::addr::kRvaSMousePtr)      = sMousePtr;
+    *reinterpret_cast<std::uintptr_t*>(exeBase + tas::addr::kRvaSPlayerPtr)     = sPlayerPtr;
+    *reinterpret_cast<std::uintptr_t*>(exeBase + tas::addr::kRvaSQuestPtr)      = sQuestPtr;
+
+    *reinterpret_cast<std::uintptr_t*>(mhMainPtr + tas::addr::kOffMhMainCamera)        = camSysPtr;
+    *reinterpret_cast<std::uint8_t*>(mhMainPtr + tas::addr::kOffMainThreadsCreated)    = 1U;
+    *reinterpret_cast<std::uint32_t*>(mhMainPtr + tas::addr::kOffMainThreadNum)        = 5U;
+    *reinterpret_cast<std::uint32_t*>(mhMainPtr + tas::addr::kOffMainRequestThreadNum) = 5U;
+    *reinterpret_cast<float*>(mhMainPtr + tas::addr::kOffMainFpsLimit)                 = 60.0f;
+    *reinterpret_cast<std::uint8_t*>(camSysPtr + 0x0070U)                              = 1U;
+    *reinterpret_cast<std::uintptr_t*>(camSysPtr + tas::addr::kOffVpCameraPtr)         = camUnitPtr;
+
+    *reinterpret_cast<std::uint8_t*>(plPtr + tas::addr::kOffUnitAliveFlags)        = 0x0EU;
+    *reinterpret_cast<std::uint8_t*>(plPtr + tas::addr::kOffPlMainFlags)           = 0x01U;
+    *reinterpret_cast<std::uint8_t*>(plPtr + tas::addr::kOffPlCommandRestrictFlag) = 0U;
+    *reinterpret_cast<std::uint32_t*>(sPlayerPtr + tas::addr::kOffSPlayerGlobalCnt)  = 1U;
+    *reinterpret_cast<std::uintptr_t*>(sPlayerPtr + tas::addr::kOffSPlayerGlobalArr) = plPtr;
+    *reinterpret_cast<std::uintptr_t*>(cmdCtrlPtr + tas::addr::kOffCmdCtrlOwner)     = plPtr;
+
+    // Start in Cold Seliana Hub (`inQuest == 0`) with dirty emoteId & non-60Hz camera dt ring!
+    *reinterpret_cast<std::uint32_t*>(sQuestPtr + 0x0038U) = 0U;
+    *reinterpret_cast<std::uint32_t*>(sQuestPtr + 0x004CU) = 0U;
+    *reinterpret_cast<std::uint32_t*>(plPtr + tas::addr::kOffPlEmoteId) = 0x32U;
+    for (std::uint32_t i = 0U; i < tas::addr::kCamDtRingCount; ++i) {
+        reinterpret_cast<float*>(camUnitPtr + tas::addr::kOffCamDtRing)[i] = 0.042f + static_cast<float>(i) * 0.001f;
+    }
+    *reinterpret_cast<std::uint32_t*>(camUnitPtr + tas::addr::kOffCamDtRingIdx)  = 37U;
+    *reinterpret_cast<std::uint8_t*>(camUnitPtr + tas::addr::kOffCamDtSpikeFlag) = 1U;
+    // Dirty horizontal shoulder-lead IIR state (#180/#183)
+    *reinterpret_cast<float*>(camUnitPtr + tas::addr::kOffCamShoulderOffset) = -12.345f;
+    *reinterpret_cast<float*>(camUnitPtr + tas::addr::kOffCamShoulderTimer)  = 1.75f;
+    *reinterpret_cast<float*>(camUnitPtr + tas::addr::kOffCamShoulderWeight) = 0.875f;
+
+    ::CreateDirectoryA("build\\test_tas_engine_tmp", nullptr);
+    ::CreateDirectoryA("build\\test_tas_engine_tmp\\tas", nullptr);
+    {
+        tas::PagedFrameBuffer buf;
+        for (int i = 0; i < 3; ++i) {
+            tas::TasFrame tf{};
+            tf.flags = tas::kTasFrameFlagHasPad0;
+            tf.pad[0].on = tas::kPadBitY;
+            EXPECT(buf.pushBack(tf), "Test 19: seed tape pushBack failed");
+        }
+        tas::TasTapeMeta meta{};
+        meta.questId = 66845U;
+        std::vector<tas::TasTapeMarker> markers;
+        std::string saveErr;
+        EXPECT(tas::SaveTapeMtas("build\\test_tas_engine_tmp\\tas\\sync19.mtas", buf, meta, markers, &saveErr),
+               "Test 19: SaveTapeMtas(sync19) failed: %s", saveErr.c_str());
+    }
+
+    g_mockBiq = MockBetterInqState{};
+    g_mockBiq.status.ready           = 1U;
+    g_mockBiq.status.enabled         = 1U;
+    g_mockBiq.status.characterLinked = 1U;
+    g_mockBiq.status.startupReady    = 1U;
+    g_mockBiq.status.loading         = 0U;
+    g_mockBiq.status.restartStage    = 0;
+    g_mockBiq.setStage1OnReq         = true;
+    g_mockBiq.cmdState               = BETTERINQ_CMD_COMPLETED;
+    g_mockBiq.cmdResult              = BETTERINQ_OK;
+
+    BetterINQ_ApiV1 mockBiqApi{};
+    mockBiqApi.structSize       = sizeof(BetterINQ_ApiV1);
+    mockBiqApi.version          = BETTERINQ_API_VERSION_1;
+    mockBiqApi.Release          = &MockBiq_Release;
+    mockBiqApi.GetStatus        = &MockBiq_GetStatus;
+    mockBiqApi.RequestRestart   = &MockBiq_RequestRestart;
+    mockBiqApi.GetCommandStatus = &MockBiq_GetCommandStatus;
+
+    MhwRngHostApi fakeHost{};
+    fakeHost.apiVersion       = kMhwRngApiVersion;
+    fakeHost.structSize       = sizeof(MhwRngHostApi);
+    fakeHost.exeBase          = exeBase;
+    fakeHost.exeEnd           = exeEnd;
+    fakeHost.GetSubPluginDir  = &Fake_GetSubPluginDir;
+    fakeHost.Log              = &Fake_Log;
+    fakeHost.ChatPrint        = &Fake_ChatPrint;
+    fakeHost.ChatPrintf       = &Fake_ChatPrintf;
+    fakeHost.ChatPrintAsync   = &Fake_ChatPrintAsync;
+    fakeHost.ChatPrintfAsync  = &Fake_ChatPrintfAsync;
+    fakeHost.SetEngineMode    = &Fake_SetEngineMode;
+    fakeHost.GetEngineMode    = &Fake_GetEngineMode;
+    fakeHost.ResetEpoch       = &Fake_ResetEpoch;
+    fakeHost.GetMasterSeed    = &Fake_GetMasterSeed;
+    fakeHost.ExecuteCommand   = &Fake_ExecuteCommand;
+
+    auto& eng = tas::TasEngine::Instance();
+    EXPECT(eng.Init(&fakeHost, 1U), "Test 19: Init failed");
+    eng.AttachCustomBetterInqForTest(mockBiqApi, 190ULL);
+
+    using TickFn = void(__fastcall*)(std::uintptr_t);
+    const auto callMainTick  = reinterpret_cast<TickFn>(exeBase + tas::addr::kRvaMainUpdateTiming);
+    const auto callCmdUpdate = reinterpret_cast<TickFn>(exeBase + tas::addr::kRvaPlCmdCtrlUpdate);
+
+    // --- (a) Cold Hub IssueRequest MUST engage single-thread (`5 -> 1`) immediately BEFORE departure! ---
+    EXPECT(eng.StartPlay("sync19", /*viaRestart=*/true), "Test 19(a): StartPlay -r failed");
+    callMainTick(mhMainPtr); // Runs IssueRequest -> RequestRestart
+    EXPECT(g_mockBiq.requestCount == 1U &&
+           *reinterpret_cast<const std::uint32_t*>(mhMainPtr + tas::addr::kOffMainThreadNum) == 1U &&
+           *reinterpret_cast<const std::uint32_t*>(mhMainPtr + tas::addr::kOffMainRequestThreadNum) == 1U,
+           "Test 19(a): Cold Hub IssueRequest did not lock single-thread (+0xCC=%u +0xD0=%u)",
+           *reinterpret_cast<const std::uint32_t*>(mhMainPtr + tas::addr::kOffMainThreadNum),
+           *reinterpret_cast<const std::uint32_t*>(mhMainPtr + tas::addr::kOffMainRequestThreadNum));
+
+    // --- (b) Native uGUINowLoading+0x1D04 drives WaitingLeave & WaitingControl even if biSt.loading lags! ---
+    // Native loading turns ON (`dispState = 2`), while async Better-IN-Q `biSt.loading` still reads 0!
+    *reinterpret_cast<std::uint32_t*>(loadGuiPtr + tas::addr::kOffGuiDispState) = 2U;
+    g_mockBiq.status.loading      = 0U;
+    g_mockBiq.status.restartStage = 0;
+    callMainTick(mhMainPtr); // WaitingLeave sees nativeLoading=true -> WaitingControl (sawLoadingAfterLeave_=true)
+
+    // Enter Quest 66845 (`inQuest=1`, `cmdAllowed=1`), keep native loading ON (`dispState = 3` fade-out)
+    // while async `biSt.loading = 0` -> MUST NOT prematurely latch Frame-0!
+    *reinterpret_cast<std::uint32_t*>(sQuestPtr + 0x0038U) = 2U;
+    *reinterpret_cast<std::uint32_t*>(sQuestPtr + 0x004CU) = 66845U;
+    *reinterpret_cast<std::uint32_t*>(sQuestPtr + 0x0054U) = 2U;
+    *reinterpret_cast<std::uint32_t*>(loadGuiPtr + tas::addr::kOffGuiDispState) = 3U;
+    g_mockBiq.status.loading = 0U;
+    callCmdUpdate(cmdCtrlPtr);
+    callMainTick(mhMainPtr);
+    EXPECT(eng.GetStatusSnapshot().mode == tas::EngineMode::Restarting,
+           "Test 19(d): Prematurely latched Frame-0 while native uGUINowLoading dispState==3!");
+
+    // Now native loading clears to 0 on exact sim tick, while async `biSt.loading` LAGS STALE at 1!
+    *reinterpret_cast<std::uint32_t*>(loadGuiPtr + tas::addr::kOffGuiDispState) = 0U;
+    g_mockBiq.status.loading = 1U; // Stale 16ms BetterINQ snapshot!
+    callCmdUpdate(cmdCtrlPtr);
+    callMainTick(mhMainPtr); // MUST latch Frame-0 synchronously on this exact tick!
+    EXPECT(eng.GetStatusSnapshot().mode == tas::EngineMode::Playing &&
+           eng.GetStatusSnapshot().curFrame == 1U,
+           "Test 19(b): Failed to latch Frame-0 synchronously on native dispState==0 when biSt.loading lagged at 1 (mode=%u curF=%u)!",
+           static_cast<unsigned>(eng.GetStatusSnapshot().mode), eng.GetStatusSnapshot().curFrame);
+
+    // --- (c) Verify Frame-0 Bug B(b) emoteId reset & Bug B(c) 50-float camera dt ring reset ---
+    EXPECT(*reinterpret_cast<const std::uint32_t*>(plPtr + tas::addr::kOffPlEmoteId) == 0xFFFFFFFFU,
+           "Test 19(c): Frame-0 did not reset uPlayer+0x13CC0 emoteId to 0xFFFFFFFF (got 0x%X)",
+           *reinterpret_cast<const std::uint32_t*>(plPtr + tas::addr::kOffPlEmoteId));
+    EXPECT(*reinterpret_cast<const std::uint32_t*>(camUnitPtr + tas::addr::kOffCamDtRingIdx) == 0U &&
+           *reinterpret_cast<const std::uint8_t*>(camUnitPtr + tas::addr::kOffCamDtSpikeFlag) == 0U,
+           "Test 19(c): Frame-0 did not reset uMhCamera dt ring idx/spikeFlag!");
+    const float kExpDt = 1.0f / 60.0f;
+    std::uint32_t expDtBits = 0U;
+    std::memcpy(&expDtBits, &kExpDt, 4U);
+    for (std::uint32_t i = 0U; i < tas::addr::kCamDtRingCount; ++i) {
+        std::uint32_t gotBits = 0U;
+        std::memcpy(&gotBits, fakeCamUnit.data() + tas::addr::kOffCamDtRing + i * 4U, 4U);
+        EXPECT(gotBits == expDtBits,
+               "Test 19(c): uMhCamera dt ring[%u] mismatch (got 0x%08X exp 0x%08X)", i, gotBits, expDtBits);
+    }
+    // Verify Frame-0 horizontal shoulder-lead IIR reset (+0xF74=0.0f, +0xF90=0.0f, +0xF94=0.5f = 0x3F000000)
+    {
+        std::uint32_t offBits = 0U, tmrBits = 0U, wgtBits = 0U;
+        std::memcpy(&offBits, fakeCamUnit.data() + tas::addr::kOffCamShoulderOffset, 4U);
+        std::memcpy(&tmrBits, fakeCamUnit.data() + tas::addr::kOffCamShoulderTimer,  4U);
+        std::memcpy(&wgtBits, fakeCamUnit.data() + tas::addr::kOffCamShoulderWeight, 4U);
+        EXPECT(offBits == 0x00000000U && tmrBits == 0x00000000U && wgtBits == 0x3F000000U,
+               "Test 19(c): uMhCamera shoulder IIR not reset to (0.0f, 0.0f, 0.5f): got (0x%08X, 0x%08X, 0x%08X)",
+               offBits, tmrBits, wgtBits);
+    }
+
+    eng.Shutdown();
+    ::DeleteFileA("build\\test_tas_engine_tmp\\tas\\sync19.mtas");
+    ::DeleteFileA("build\\test_tas_engine_tmp\\tas\\sync19.fp.bin");
+    ::RemoveDirectoryA("build\\test_tas_engine_tmp\\tas");
+    ::RemoveDirectoryA("build\\test_tas_engine_tmp");
+    ::VirtualFree(fakeExe, 0U, MEM_RELEASE);
+
+    std::printf("[PASS] #173/#176 synchronous native uGUINowLoading gate (beats stale biSt.loading) + cold Hub single-thread / emoteId / 50F cam dt ring resets verified!\n");
+    return true;
+}
+
 } // namespace
 
 int main() {
@@ -5096,11 +5433,12 @@ int main() {
     ok &= Test_AutoSkipCgAndUnattendedAutoVerify();
     ok &= Test_InputIsolationAndPreFrame0Blocking();
     ok &= Test_CodeReviewHardening();
+    ok &= Test_SyncNativeLoadingAndColdHubParity();
 
     if (!ok || g_failed > 0) {
         std::printf("=== FAILED (%d failures) ===\n", g_failed);
         return 1;
     }
-    std::printf("=== ALL 18 OFFLINE TEST SUITES PASSED ===\n");
+    std::printf("=== ALL 19 OFFLINE TEST SUITES PASSED ===\n");
     return 0;
 }

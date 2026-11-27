@@ -252,6 +252,11 @@ constexpr std::size_t kOffSMhMouseAccumX               = 0x1550U; // int32_t
 constexpr std::size_t kOffSMhMouseAccumY               = 0x1554U; // int32_t
 
 // sMhGUI active input device mode (`0x141AE0300` writer, `uGUIHudItemRingShortcut` 13x reader)
+// & native loading screen chain (`0x141ADEC0D..0x141ADEC27`, `0x14107DA06`, #176 Bug A)
+constexpr std::size_t kOffMhGuiListCount               = 0x00268U; // uint32_t GUI slot count (must be > 4)
+constexpr std::size_t kOffMhGuiListArray               = 0x00278U; // uintptr_t* GUI slot pointer array
+constexpr std::size_t kOffMhGuiLoadingSlotOff          = 0x00020U; // guiArr[4] -> uGUINowLoading*
+constexpr std::size_t kOffGuiDispState                 = 0x01D04U; // uint32_t (0=Idle/Hidden, 1..3=Loading/Busy)
 constexpr std::size_t kOffMhGuiOverlayBlock            = 0x146CAU; // uint8_t (0 = overlay/chat not blocking CG skip, #137)
 constexpr std::size_t kOffMhGuiInputMode               = 0x15D74U; // uint32_t (0=Gamepad, 1=Mouse, 2=Keyboard)
 constexpr std::size_t kOffMhGuiButtonMode              = 0x15D78U; // uint32_t button-prompt mirror (0/1/2)
@@ -314,6 +319,15 @@ constexpr std::size_t kOffCamInputYaw                  = 0x0A7CU; // float
 constexpr std::size_t kOffCamPadPitch                  = 0x0A90U; // float
 constexpr std::size_t kOffCamPadYaw                    = 0x0A94U; // float
 constexpr std::size_t kOffCamAutoTerrainPitch          = 0x15E8U; // uint8_t
+// uMhCamera lateral/shoulder-lead exponential IIR offset (ctor 0x141F9C5F0..0x141F9C62D, #180/#183)
+constexpr std::size_t kOffCamShoulderOffset            = 0x0F74U; // float (init 0.0f)
+constexpr std::size_t kOffCamShoulderTimer             = 0x0F90U; // float (init 0.0f)
+constexpr std::size_t kOffCamShoulderWeight            = 0x0F94U; // float (init 0.5f = 0x3F000000 neutral)
+// uMhCamera 50-frame dt smoothing ring buffer (ctor 0x141F9CF7D = 1/60.0f, #176 Bug B)
+constexpr std::size_t   kOffCamDtRing                  = 0x12A8U; // float[50] (init 0x3C888889 = 1/60.0f)
+constexpr std::uint32_t kCamDtRingCount                = 50U;
+constexpr std::size_t   kOffCamDtRingIdx               = 0x1370U; // uint32_t write index (init 0U)
+constexpr std::size_t   kOffCamDtSpikeFlag             = 0x1376U; // uint8_t spike flag (init 0U)
 // uMhCamera auto-framing spring damper (ctor 0x141F9CC00..0x141F9CF75, #124)
 constexpr std::size_t kOffCamSpringVft                 = 0x16E0U; // uintptr_t vtable/ptr (DO NOT WRITE)
 constexpr std::size_t kOffCamSpringSnapFlag            = 0x16E8U; // uint8_t (init 1U)

@@ -943,14 +943,84 @@ bool ResetCameraAutoFramingSpringSEH(std::uintptr_t camUnit) noexcept {
     }
 }
 
+bool ResetCameraDtRingSEH(std::uintptr_t camUnit) noexcept {
+    if (!IsUserPtr(camUnit)) return false;
+    __try {
+        // Exact ctor 0x141F9CF7D (`0x3C888889` = 1/60.0f) 50-frame dt ring buffer (#176 Bug B)
+        auto* dtRing = reinterpret_cast<volatile float*>(camUnit + addr::kOffCamDtRing);
+        for (std::uint32_t i = 0U; i < addr::kCamDtRingCount; ++i) {
+            dtRing[i] = kFixedDeltaSec;
+        }
+        *reinterpret_cast<volatile std::uint32_t*>(camUnit + addr::kOffCamDtRingIdx)   = 0U;
+        *reinterpret_cast<volatile std::uint8_t*>(camUnit + addr::kOffCamDtSpikeFlag)  = 0U;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+bool ResetCameraShoulderOffsetSEH(std::uintptr_t camUnit) noexcept {
+    if (!IsUserPtr(camUnit)) return false;
+    __try {
+        // Exact ctor 0x141F9C5F0..0x141F9C62D horizontal shoulder-lead IIR state (#180/#183)
+        *reinterpret_cast<volatile float*>(camUnit + addr::kOffCamShoulderOffset) = 0.0f;
+        *reinterpret_cast<volatile float*>(camUnit + addr::kOffCamShoulderTimer)  = 0.0f;
+        *reinterpret_cast<volatile float*>(camUnit + addr::kOffCamShoulderWeight) = 0.5f;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+bool ResetPlayerEmoteIdSEH(std::uintptr_t uPlayer) noexcept {
+    if (!IsUserPtr(uPlayer)) return false;
+    __try {
+        // Exact uPlayer::ctor 0x142032284 (`mov dword ptr [rbx + 0x13cc0], 0xffffffff`, #176 Bug B)
+        *reinterpret_cast<volatile std::uint32_t*>(uPlayer + addr::kOffPlEmoteId) = 0xFFFFFFFFU;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+bool ReadNativeLoadingStateSEH(std::uintptr_t exeBase,
+                               std::uintptr_t exeEnd,
+                               bool&          outLoading) noexcept {
+    outLoading = false;
+    if (!exeBase || exeEnd < exeBase + addr::kRvaSMhGuiPtr + 8U) return false;
+    __try {
+        // Synchronous main-thread uGUINowLoading state (`0x141ADEC0D..0x141ADEC27`, `0x14107DA06`, #176 Bug A)
+        const std::uintptr_t gui = *reinterpret_cast<const std::uintptr_t*>(exeBase + addr::kRvaSMhGuiPtr);
+        if (!IsUserPtr(gui)) return false;
+        const std::uint32_t guiCnt = *reinterpret_cast<const std::uint32_t*>(gui + addr::kOffMhGuiListCount);
+        if (guiCnt <= 4U) return false;
+        const std::uintptr_t guiArr = *reinterpret_cast<const std::uintptr_t*>(gui + addr::kOffMhGuiListArray);
+        if (!IsUserPtr(guiArr)) return false;
+        const std::uintptr_t loadGui = *reinterpret_cast<const std::uintptr_t*>(guiArr + addr::kOffMhGuiLoadingSlotOff);
+        if (!IsUserPtr(loadGui)) return false;
+        const std::uint32_t dispState = *reinterpret_cast<const std::uint32_t*>(loadGui + addr::kOffGuiDispState);
+        outLoading = (dispState != 0U);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        outLoading = false;
+        return false;
+    }
+}
+
 void FlushCmdCtrlAndCameraSEH(std::uintptr_t exeBase,
                               std::uintptr_t uPlayer,
                               std::uintptr_t cmdCtrl,
                               std::uintptr_t camUnit,
-                              bool* outWallProbeReset = nullptr,
-                              bool* outCamSpringReset = nullptr) noexcept {
+                              bool* outWallProbeReset   = nullptr,
+                              bool* outCamSpringReset   = nullptr,
+                              bool* outCamDtRingReset   = nullptr,
+                              bool* outCamShoulderReset = nullptr,
+                              bool* outEmoteReset       = nullptr) noexcept {
     bool wpReset = false;
     bool spReset = false;
+    bool dtReset = false;
+    bool shReset = false;
+    bool emReset = false;
     __try {
         SuppressLiveMouseAndKbCamSEH(exeBase, true);
         if (IsUserPtr(uPlayer)) {
@@ -972,11 +1042,18 @@ void FlushCmdCtrlAndCameraSEH(std::uintptr_t exeBase,
         }
     } __except (EXCEPTION_EXECUTE_HANDLER) {
     }
-    // Isolated SEH resets for side-wall raycast probe + auto-framing spring damper (#124)
+    // Isolated SEH resets for side-wall raycast probe, auto-framing spring damper (#124),
+    // 50-frame camera dt ring, horizontal shoulder-lead IIR & player emoteId (#176/#183)
     wpReset = ResetHumanControllerWallProbeSEH(uPlayer);
     spReset = ResetCameraAutoFramingSpringSEH(camUnit);
-    if (outWallProbeReset) *outWallProbeReset = wpReset;
-    if (outCamSpringReset) *outCamSpringReset = spReset;
+    dtReset = ResetCameraDtRingSEH(camUnit);
+    shReset = ResetCameraShoulderOffsetSEH(camUnit);
+    emReset = ResetPlayerEmoteIdSEH(uPlayer);
+    if (outWallProbeReset)   *outWallProbeReset   = wpReset;
+    if (outCamSpringReset)   *outCamSpringReset   = spReset;
+    if (outCamDtRingReset)   *outCamDtRingReset   = dtReset;
+    if (outCamShoulderReset) *outCamShoulderReset = shReset;
+    if (outEmoteReset)       *outEmoteReset       = emReset;
 }
 
 void ApplyCameraPreOrigSEH(std::uintptr_t exeBase, std::uintptr_t camUnit, const TasFrame& frame) noexcept {
@@ -1536,11 +1613,12 @@ const char* TasEngine::Hook0HealthName(Hook0Health h) noexcept {
 
 const char* TasEngine::PostRestartActionName(PostRestartAction a) noexcept {
     switch (a) {
-        case PostRestartAction::Pause:    return "PAUSE";
-        case PostRestartAction::Record:   return "RECORD";
-        case PostRestartAction::Play:     return "PLAY";
-        case PostRestartAction::Verify10: return "VERIFY10";
-        default:                          return "UNKNOWN";
+        case PostRestartAction::Pause:            return "PAUSE";
+        case PostRestartAction::Record:           return "RECORD";
+        case PostRestartAction::Play:             return "PLAY";
+        case PostRestartAction::Verify10:         return "VERIFY10";
+        case PostRestartAction::AutoVerifyWarmup: return "AUTOVERIFY_WARMUP";
+        default:                                  return "UNKNOWN";
     }
 }
 
@@ -1589,7 +1667,9 @@ bool TasEngine::ShouldUseTurboForVerifyTrial(std::uint32_t trialZeroBased) const
 bool TasEngine::ShouldBlockLiveInputDuringRestart(EngineMode curMode) const noexcept {
     if (curMode == EngineMode::Restarting) {
         const PostRestartAction post = GetPostRestartAction();
-        return post == PostRestartAction::Play || post == PostRestartAction::Verify10;
+        return post == PostRestartAction::Play ||
+               post == PostRestartAction::Verify10 ||
+               post == PostRestartAction::AutoVerifyWarmup;
     }
     if (curMode == EngineMode::Verify10 && GetRestartStage() != RestartStage::None) {
         return true;
@@ -1923,6 +2003,37 @@ void TasEngine::StepAutoVerifyTriggerOnMainThread(std::uintptr_t mhMain) noexcep
     }
     if (qid == 0U) qid = addr::kQuestIdFatalis;
 
+    // Hub warm-up entry (#189): when triggered from Seliana/Astera Hub (`!inQuest`), perform 1 warm-up
+    // quest entry first so ALL 1..N verify trials execute the identical in-quest QuickReset path!
+    bool           inQuestNow = false;
+    std::uint32_t  questIdNow = 0U;
+    std::uintptr_t curPlNow   = 0U;
+    PollRestartWorldState(inQuestNow, questIdNow, curPlNow);
+    if (!inQuestNow) {
+        autoVerifyWarmupQuestId_ = qid;
+        autoVerifyWarmupTrials_  = autoVerifyJob_.trials;
+        autoVerifyWarmupFfMode_  = autoVerifyJob_.ffMode;
+        verify10Active_.store(false, std::memory_order_release);
+        verify10Trial_.store(0U, std::memory_order_release);
+        verify10TotalTrials_.store(autoVerifyJob_.trials, std::memory_order_release);
+        verify10Passed_.store(0U, std::memory_order_release);
+        verify10FfMode_       = autoVerifyJob_.ffMode;
+        verify10TargetFrames_ = !frames_.empty() ? frames_.size() : kDefaultVerify10Frames;
+        verify10HasRef_       = false;
+        verify10ReportLines_.clear();
+        BeginRestartSequence(qid, PostRestartAction::AutoVerifyWarmup);
+        hasActiveInjectFrame_.store(false, std::memory_order_release);
+        ApplyTurboState(mhMain, false);
+        ApplyPauseRegisters(mhMain, false, 0);
+        mode_.store(static_cast<std::uint8_t>(EngineMode::Restarting), std::memory_order_release);
+        if (host_ && host_->Log) {
+            host_->Log(selfId_,
+                       "[tas] Auto-verify triggered in Hub (!inQuest) -> starting warm-up entry into Q%u before %u-trial verify...",
+                       qid, autoVerifyJob_.trials);
+        }
+        return;
+    }
+
     StartVerify10OnMainThread(mhMain, qid, autoVerifyJob_.trials, autoVerifyJob_.ffMode);
 }
 
@@ -2102,6 +2213,9 @@ bool TasEngine::Init(const MhwRngHostApi* host, MhwRngPluginId selfId) noexcept 
     autoVerifyExitOnComplete_      = false;
     autoVerifyAutoSkipCgOverride_  = false;
     autoVerifyJob_                 = AutoVerifyJobConfig{};
+    autoVerifyWarmupQuestId_       = addr::kQuestIdFatalis;
+    autoVerifyWarmupTrials_        = 2U;
+    autoVerifyWarmupFfMode_        = VerifyFfMode::Compare;
     customExitCb_                  = nullptr;
     customExitCtx_                 = nullptr;
     savedThreadNum_                = 0U;
@@ -3845,16 +3959,24 @@ void TasEngine::ExecuteFrame0SyncBarrier(std::uintptr_t mhMain) noexcept {
         }
     }
 
-    // 2. Flush command controller & camera deltas + side-wall probe / spring damper (#124) + pad/kbm trackers
+    // 2. Flush command controller & camera deltas + side-wall probe / spring damper (#124)
+    //    + camera 50-frame dt ring & player emoteId (#176 Bug B) + pad/kbm trackers
     const std::uintptr_t uPlayer = FindMainPlayerSEH(exeBase_, exeEnd_);
     const std::uintptr_t cmdCtrl = cachedMainCmdCtrl_.load(std::memory_order_acquire);
     const std::uintptr_t camUnit = FindActiveCameraSEH(exeBase_, exeEnd_);
-    bool wallProbeReset = false;
-    bool camSpringReset = false;
-    FlushCmdCtrlAndCameraSEH(exeBase_, uPlayer, cmdCtrl, camUnit, &wallProbeReset, &camSpringReset);
+    bool wallProbeReset   = false;
+    bool camSpringReset   = false;
+    bool camDtRingReset   = false;
+    bool camShoulderReset = false;
+    bool emoteReset       = false;
+    FlushCmdCtrlAndCameraSEH(exeBase_, uPlayer, cmdCtrl, camUnit,
+                             &wallProbeReset, &camSpringReset, &camDtRingReset,
+                             &camShoulderReset, &emoteReset);
     if (host_ && host_->Log) {
-        host_->Log(selfId_, "[tas] Frame-0 camera/wall-probe reset: wallProbe=%d camSpring=%d",
-                   wallProbeReset ? 1 : 0, camSpringReset ? 1 : 0);
+        host_->Log(selfId_,
+                   "[tas] Frame-0 camera/wall-probe reset: wallProbe=%d camSpring=%d camDtRing=%d camShldr=%d emoteRst=%d",
+                   wallProbeReset ? 1 : 0, camSpringReset ? 1 : 0,
+                   camDtRingReset ? 1 : 0, camShoulderReset ? 1 : 0, emoteReset ? 1 : 0);
     }
     StopPadVibrationViaExeSEH(exeBase_, exeEnd_, true);
     ResetInputPlaybackTrackers();
@@ -4014,6 +4136,23 @@ void TasEngine::ExecuteFrame0SyncBarrier(std::uintptr_t mhMain) noexcept {
             }
             break;
         }
+        case PostRestartAction::AutoVerifyWarmup: {
+            // Hub warm-up quest entry complete (opening CG auto-skipped, hunter controllable inside Q<qid>):
+            // immediately launch full N-trial verify so ALL 1..N trials share the identical in-quest QuickReset path (#189)!
+            if (host_ && host_->Log) {
+                host_->Log(selfId_,
+                           "[tas] Auto-verify warmup quest entry complete (Q%u) -> launching %u-trial verify...",
+                           autoVerifyWarmupQuestId_, autoVerifyWarmupTrials_);
+            }
+            if (host_ && host_->ChatPrintfAsync) {
+                host_->ChatPrintfAsync(
+                    "[tas] Auto-verify warmup quest entry complete (Q%u) -> launching %u-trial verify...",
+                    autoVerifyWarmupQuestId_, autoVerifyWarmupTrials_);
+            }
+            StartVerify10OnMainThread(mhMain, autoVerifyWarmupQuestId_,
+                                      autoVerifyWarmupTrials_, autoVerifyWarmupFfMode_);
+            break;
+        }
     }
 }
 
@@ -4095,20 +4234,34 @@ void TasEngine::AbortRestartOnMainThread(std::uintptr_t mhMain,
                                          const char* abortStatusTag,
                                          const char* reasonDetail) noexcept {
     const bool wasVerify = verify10Active_.load(std::memory_order_acquire);
+    const bool wasWarmup = (GetPostRestartAction() == PostRestartAction::AutoVerifyWarmup);
     SetRestartStage(RestartStage::None);
     verify10Active_.store(false, std::memory_order_release);
-    if (wasVerify) {
+    if (wasVerify || wasWarmup) {
+        std::string statusTag;
         try {
-            verify10ReportLines_.push_back(
-                std::string("[abort] ") + (reasonDetail ? reasonDetail : "restart aborted"));
+            const char* rawTag = abortStatusTag ? abortStatusTag : "ABORTED_RESTART";
+            if (wasWarmup && !wasVerify) {
+                const char* suffix = (std::strncmp(rawTag, "ABORTED_", 8U) == 0) ? (rawTag + 8U) : rawTag;
+                statusTag = std::string("ABORTED_WARMUP_") + suffix;
+                verify10ReportLines_.push_back(
+                    std::string("[abort] Warmup quest entry failed: ") + (reasonDetail ? reasonDetail : "restart aborted"));
+            } else {
+                statusTag = rawTag;
+                verify10ReportLines_.push_back(
+                    std::string("[abort] ") + (reasonDetail ? reasonDetail : "restart aborted"));
+            }
         } catch (...) {
         }
-        WriteVerify10ReportFile(false, abortStatusTag ? abortStatusTag : "ABORTED_RESTART");
+        WriteVerify10ReportFile(false, statusTag.empty() ? "ABORTED_RESTART" : statusTag.c_str());
     }
     RestoreAllEngineOverrides(mhMain);
     mode_.store(static_cast<std::uint8_t>(EngineMode::Idle), std::memory_order_release);
-    if (wasVerify) {
-        TriggerAutoVerifyExitIfArmed(mhMain, false, abortStatusTag ? abortStatusTag : "ABORTED_RESTART");
+    if (wasVerify || wasWarmup) {
+        TriggerAutoVerifyExitIfArmed(mhMain, false,
+                                     (wasWarmup && !wasVerify)
+                                         ? "ABORTED_WARMUP"
+                                         : (abortStatusTag ? abortStatusTag : "ABORTED_RESTART"));
     }
 }
 
@@ -4172,14 +4325,21 @@ void TasEngine::StepRestartStateMachine(std::uintptr_t mhMain) noexcept {
     BetterINQ_Status biSt{};
     const bool gotBiSt = betterInq_.IsConnected() ? betterInq_.GetStatus(biSt) : false;
 
+    // Synchronous main-thread uGUINowLoading check (#176 Bug A — eliminates BetterINQ Sleep(16) F0 race;
+    // falls back to biSt.loading only if the native GUI pointer chain is unavailable).
+    bool nativeLoading = false;
+    const bool hasNativeLoading = ReadNativeLoadingStateSEH(exeBase_, exeEnd_, nativeLoading);
+    const bool isLoading = hasNativeLoading ? nativeLoading : (biSt.loading != 0U);
+
     // Outer timeout safeguard across ALL stages (IssueRequest / WaitingLeave / WaitingControl)
     if (nowMs - restartStartMs_ > kRestartTimeoutMs) {
         const RestartStage failedStage = curStage;
         if (host_ && host_->Log) {
             host_->Log(selfId_,
-                       "[tas] Restart timed out after %llus (stage=%u preInQ=%d biqOk=%d load=%u biqStage=%d startupReady=%u cmdDone=%d cmdRes=%s retries=%u/%u sawLeave=%d sawLoad=%d sawLoad0=%d).",
+                       "[tas] Restart timed out after %llus (stage=%u preInQ=%d biqOk=%d nativeLoad=%d(ok=%d) biqLoad=%u biqStage=%d startupReady=%u cmdDone=%d cmdRes=%s retries=%u/%u sawLeave=%d sawLoad=%d sawLoad0=%d).",
                        static_cast<unsigned long long>(kRestartTimeoutMs / 1000ULL),
                        static_cast<unsigned>(failedStage), preRestartInQuest_ ? 1 : 0, gotBiSt ? 1 : 0,
+                       nativeLoading ? 1 : 0, hasNativeLoading ? 1 : 0,
                        static_cast<unsigned>(biSt.loading), biSt.restartStage,
                        static_cast<unsigned>(biSt.startupReady), restartCmdDone_ ? 1 : 0,
                        BetterInqClient::ResultName(restartCmdResult_),
@@ -4192,7 +4352,7 @@ void TasEngine::StepRestartStateMachine(std::uintptr_t mhMain) noexcept {
                 "[tas] Restart timed out after %llus (stage=%u preInQ=%d load=%u biqStage=%d cmd=%s retries=%u/%u -> IDLE).",
                 static_cast<unsigned long long>(kRestartTimeoutMs / 1000ULL),
                 static_cast<unsigned>(failedStage), preRestartInQuest_ ? 1 : 0,
-                static_cast<unsigned>(biSt.loading), biSt.restartStage,
+                isLoading ? 1U : 0U, biSt.restartStage,
                 BetterInqClient::ResultName(restartCmdResult_),
                 restartRetryCount_, restartAbortRetryCount_);
         }
@@ -4237,21 +4397,24 @@ void TasEngine::StepRestartStateMachine(std::uintptr_t mhMain) noexcept {
 
         // Pre-issue readiness wait (#110): wait for characterLinked, startupReady, loading==0,
         // restartStage==0, and retry backoff instead of firing into ERR_BUSY / CantQ().
-        if (!st.characterLinked || !st.startupReady || st.loading != 0U || st.restartStage != 0 ||
+        const bool issueLoading = (st.loading != 0U) || (hasNativeLoading && nativeLoading);
+        if (!st.characterLinked || !st.startupReady || issueLoading || st.restartStage != 0 ||
             nowMs < restartNextRetryMs_) {
             if (!restartWaitLogged_ && nowMs >= restartNextRetryMs_) {
                 restartWaitLogged_ = true;
                 if (host_ && host_->Log) {
                     host_->Log(selfId_,
-                               "[tas] Waiting for BetterINQ readiness (link=%u startupReady=%u load=%u biqStage=%d)...",
+                               "[tas] Waiting for BetterINQ readiness (link=%u startupReady=%u load=%u nativeLoad=%d biqStage=%d)...",
                                st.characterLinked, st.startupReady,
-                               static_cast<unsigned>(st.loading), st.restartStage);
+                               static_cast<unsigned>(st.loading), nativeLoading ? 1 : 0, st.restartStage);
                 }
             }
             return;
         }
 
-        // Engage TAKEOVER + ResetEpoch PRE-restart so load/spawn RNG is also deterministic (#59, #60 §1)
+        // Engage single-thread + fixed 60Hz timing AND TAKEOVER + ResetEpoch PRE-restart so cold Hub
+        // Trial 1 loads identically to in-quest Trials 2..N (#59, #60 §1, #176 Bug B(a))!
+        EnsureSingleThreadEnabled(mhMain);
         EnsureRngTakeoverEnabled(true);
 
         // Smoking Gun #2 (#77/#79/#80/#91): restore tape's initial shortcut_page & GUI input mode BEFORE
@@ -4407,30 +4570,31 @@ void TasEngine::StepRestartStateMachine(std::uintptr_t mhMain) noexcept {
             }
         }
 
-        // 3. Hub vs In-Quest departure check (#110): NEVER exit WaitingLeave on stale `!inQuest` from Hub!
+        // 3. Hub vs In-Quest departure check (#110, #176 Bug A): NEVER exit WaitingLeave on stale `!inQuest` from Hub!
         const bool departed = preRestartInQuest_
-            ? (leaveEv || !inQuest || biSt.loading == 1U || ptrDiff)
-            : (biSt.loading == 1U || enterEv || (inQuest && questId == restartQuestId_) || ptrDiff);
+            ? (leaveEv || !inQuest || isLoading || ptrDiff)
+            : (isLoading || enterEv || (inQuest && questId == restartQuestId_) || ptrDiff);
         if (departed) {
             sawRestartLeave_      = true;
-            sawLoadingAfterLeave_ = (biSt.loading == 1U);
+            sawLoadingAfterLeave_ = isLoading;
             sawLoadingFallToZero_ = false;
             const std::uintptr_t cmdCtrl = cachedMainCmdCtrl_.load(std::memory_order_acquire);
-            prevCmdAllowed_ = (biSt.loading == 0U && inQuest) &&
+            prevCmdAllowed_ = (!isLoading && inQuest) &&
                               CheckPlayerControllableSEH(exeBase_, exeEnd_, curPl, cmdCtrl);
             SetRestartStage(RestartStage::WaitingControl);
             if (host_ && host_->Log) {
                 host_->Log(selfId_,
-                           "[tas] Restart departed (preInQ=%d leaveEv=%d enterEv=%d inQuest=%d qid=%u load=%u ptrDiff=%d) -> WaitingControl",
+                           "[tas] Restart departed (preInQ=%d leaveEv=%d enterEv=%d inQuest=%d qid=%u nativeLoad=%d(ok=%d) biqLoad=%u ptrDiff=%d) -> WaitingControl",
                            preRestartInQuest_ ? 1 : 0, leaveEv ? 1 : 0, enterEv ? 1 : 0,
-                           inQuest ? 1 : 0, questId, static_cast<unsigned>(biSt.loading), ptrDiff ? 1 : 0);
+                           inQuest ? 1 : 0, questId, nativeLoading ? 1 : 0, hasNativeLoading ? 1 : 0,
+                           static_cast<unsigned>(biSt.loading), ptrDiff ? 1 : 0);
             }
             return;
         }
 
         // 4. Catch CantQ() & BetterINQ 12s RestartWatchdog aborts (`restartStage == 0`) with auto-retry (up to 3x)
         if (restartCmdDone_ && restartCmdResult_ == BETTERINQ_OK &&
-            biSt.restartStage == 0 && biSt.loading == 0U) {
+            biSt.restartStage == 0 && !isLoading) {
             const std::uint64_t stallLimitMs = sawRestartActive_ ? 1000ULL : 2500ULL;
             if (restartInactiveMs_ == 0ULL) {
                 restartInactiveMs_ = nowMs;
@@ -4477,9 +4641,9 @@ void TasEngine::StepRestartStateMachine(std::uintptr_t mhMain) noexcept {
     }
 
     if (curStage == RestartStage::WaitingControl) {
-        if (biSt.loading == 1U) {
+        if (isLoading) {
             sawLoadingAfterLeave_ = true;
-        } else if (sawLoadingAfterLeave_ && biSt.loading == 0U) {
+        } else if (sawLoadingAfterLeave_) {
             sawLoadingFallToZero_ = true;
         }
 
@@ -4495,7 +4659,7 @@ void TasEngine::StepRestartStateMachine(std::uintptr_t mhMain) noexcept {
                                         lastMainCmdCtrlTick_.load(std::memory_order_acquire) <= 2ULL);
         const bool cmdAllowed        = cmdTickFresh && CheckPlayerControllableSEH(exeBase_, exeEnd_, curPl, cmdCtrl);
 
-        const bool baseReady = (biSt.loading == 0U) &&
+        const bool baseReady = (!isLoading) &&
                                (biSt.restartStage == 0) &&
                                inQuest &&
                                (questId == restartQuestId_) &&
