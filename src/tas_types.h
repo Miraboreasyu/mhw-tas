@@ -655,6 +655,46 @@ struct PagedFrameBuffer {
         return true;
     }
 
+    // Hot-edit helpers (main-thread / paused or idle only)
+    bool insertFrames(std::uint32_t at, std::uint32_t insertCount, const TasFrame* srcOrNull = nullptr) noexcept {
+        if (insertCount == 0U) return true;
+        const std::uint32_t cur = count.load(std::memory_order_relaxed);
+        if (at > cur || insertCount > (kMaxFrames - cur)) return false;
+        const std::uint32_t newCount = cur + insertCount;
+        if (!resize(newCount)) return false;
+        // Shift [at .. cur-1] -> [at + insertCount .. newCount-1] from back to front
+        for (std::uint32_t i = cur; i > at; --i) {
+            const std::uint32_t srcIdx = i - 1U;
+            const std::uint32_t dstIdx = srcIdx + insertCount;
+            (*this)[dstIdx] = (*this)[srcIdx];
+        }
+        TasFrame zero{};
+        for (std::uint32_t k = 0U; k < insertCount; ++k) {
+            (*this)[at + k] = srcOrNull ? srcOrNull[k] : zero;
+        }
+        return true;
+    }
+
+    bool deleteFrames(std::uint32_t at, std::uint32_t delCount) noexcept {
+        if (delCount == 0U) return true;
+        const std::uint32_t cur = count.load(std::memory_order_relaxed);
+        if (at >= cur) return false;
+        const std::uint32_t actualDel = (delCount > (cur - at)) ? (cur - at) : delCount;
+        const std::uint32_t tailStart = at + actualDel;
+        for (std::uint32_t i = tailStart; i < cur; ++i) {
+            (*this)[i - actualDel] = (*this)[i];
+        }
+        count.store(cur - actualDel, std::memory_order_release);
+        return true;
+    }
+
+    bool truncate(std::uint32_t newCount) noexcept {
+        const std::uint32_t cur = count.load(std::memory_order_relaxed);
+        if (newCount > cur) return false;
+        count.store(newCount, std::memory_order_release);
+        return true;
+    }
+
     void freeAllPages() noexcept {
         count.store(0U, std::memory_order_release);
         for (std::uint32_t p = 0U; p < kMaxPages; ++p) {

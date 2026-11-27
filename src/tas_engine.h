@@ -19,7 +19,9 @@
 #include "mhw_world_api.h"
 #include "tas_addresses.h"
 #include "tas_betterinq.h"
+#include "tas_condstep.h"
 #include "tas_hook.h"
+#include "tas_ipc.h"
 #include "tas_sweetspot.h"
 #include "tas_tape.h"
 #include "tas_telemetry.h"
@@ -161,6 +163,23 @@ public:
     bool Pause();
     bool Resume();
     bool StepFrames(std::uint32_t count);
+    bool StepUntil(const TasCondStepSpec& spec);
+    bool CancelStepUntil();
+    bool RerunTo(std::uint32_t targetFrame, bool useTurbo = true, std::uint32_t questId = addr::kQuestIdFatalis);
+
+    // Marker & Hot-Edit API (main thread / paused or idle)
+    std::vector<TasTapeMarker> GetMarkersSnapshot() const;
+    bool AddOrUpdateMarker(std::uint32_t frame, const char* name, std::string* outErr = nullptr);
+    bool DeleteMarker(const char* name, std::string* outErr = nullptr);
+    bool EditGetFramesRange(std::uint32_t startFrame, std::uint32_t count, std::vector<TasFrame>& outFrames) const;
+    bool EditSetFramesRange(std::uint32_t startFrame, const TasFrame* frames, std::uint32_t count, std::string* outErr = nullptr);
+    bool EditInsertFrames(std::uint32_t atFrame, std::uint32_t count, const TasFrame* framesOrNull, std::string* outErr = nullptr);
+    bool EditDeleteFrames(std::uint32_t atFrame, std::uint32_t count, std::string* outErr = nullptr);
+    bool EditTruncateFrames(std::uint32_t newCount, std::string* outErr = nullptr);
+    std::uint64_t GetTapeEditGen() const noexcept { return tapeEditGen_.load(std::memory_order_acquire); }
+    bool IsIpcRunning() const noexcept { return ipcServer_.IsRunning(); }
+    std::string GetShmName() const { return ipcServer_.ShmName(); }
+    std::string GetPipeName() const { return ipcServer_.PipeName(); }
 
     // Turbo Tier-1 fast-forward (`ff` toggle, `ff off`, `ff <frame|marker>`, or `ff -r <tape> [frame|marker]`)
     bool SetFastForward(bool hasTarget, std::uint32_t targetFrame);
@@ -335,20 +354,33 @@ private:
         postRestartAction_.store(static_cast<std::uint8_t>(act), std::memory_order_release);
     }
 
+    // IPC server helpers (called on main sim thread)
+    static void DispatchIpcRpcStatic(TasIpcRpcInvocation& inv, void* userCtx) noexcept;
+    void DispatchIpcRpcOnMainThread(TasIpcRpcInvocation& inv) noexcept;
+    void PublishShmOnMainThread(const TasTelemetrySnapshot* optFreshSnap,
+                                const TasDesyncFingerprint* optNewFp,
+                                bool forcePublish) noexcept;
+    void CancelCondStepInternal() noexcept;
+    void EvaluateCondStepAfterTick(const TasTelemetrySnapshot& curSnap, EngineMode curMode) noexcept;
+    bool IsHotEditAllowedLocked(std::string* outErr) const;
+
     enum class PendingCmdKind : std::uint8_t {
-        None       = 0,
-        Stop       = 1,
-        Pause      = 2,
-        Resume     = 3,
-        Step       = 4,
-        StartRec   = 5,
-        StartPlay  = 6,
-        Restart    = 7,
-        Verify10   = 8,
-        SetTurbo   = 9,
-        SetSlowMo  = 10,
-        SaveTape   = 11,
-        LoadTape   = 12
+        None            = 0,
+        Stop            = 1,
+        Pause           = 2,
+        Resume          = 3,
+        Step            = 4,
+        StartRec        = 5,
+        StartPlay       = 6,
+        Restart         = 7,
+        Verify10        = 8,
+        SetTurbo        = 9,
+        SetSlowMo       = 10,
+        SaveTape        = 11,
+        LoadTape        = 12,
+        StepUntil       = 13,
+        CancelStepUntil = 14,
+        RerunTo         = 15
     };
 
     struct PendingCmd {
@@ -359,6 +391,7 @@ private:
         bool              argBool2   = false;
         PostRestartAction postAction = PostRestartAction::Pause;
         VerifyFfMode      verifyFf   = VerifyFfMode::Off;
+        TasCondStepSpec   condSpec{};
         std::string       argStr;
         std::string       argStr2;
     };
@@ -582,6 +615,27 @@ private:
     bool                        hasSavedUserRngProfile_ = false;
     bool                        rngProfileCapturedAtF0_ = false;
     TasRngProfile               savedUserRngProfile_{};
+
+    // Phase 1A: Condition-Gated Stepping + Hot-Edit generation + Dual-Channel IPC
+    std::atomic<std::uint64_t>  tapeEditGen_{ 1ULL };
+    std::atomic<bool>           condStepActive_{ false };
+    TasCondStepSpec             condStepSpec_{};
+    TasTelemetrySnapshot        condStepStartSnap_{};
+    TasTelemetrySnapshot        condStepPrevSnap_{};
+    std::uint32_t               condStepElapsed_        = 0U;
+    bool                        condStepSawHitstop_     = false;
+    bool                        condStepTriggered_      = false;
+    bool                        condStepTimedOut_       = false;
+    bool                        condStepArmNextTick_    = false;
+    std::string                 condStepLastReason_;
+
+    TasIpcServer                ipcServer_;
+    TasShmBody                  shmScratch_{};
+    TasTelemetrySnapshot        lastPublishedSnap_{};
+    bool                        hasLastPublishedSnap_   = false;
+    bool                        shmDirty_               = true;
+    std::uint64_t               shmLastPublishMs_       = 0ULL;
+    std::uint64_t               shmFpRingWriteCount_    = 0ULL;
 };
 
 } // namespace tas

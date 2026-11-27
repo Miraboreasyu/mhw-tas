@@ -17,6 +17,7 @@ out/
 *.tmp*
 autoverify.ini
 mhw_tas.ini
+imgui.ini
 verify10_report.txt
 desync_last.txt
 

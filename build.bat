@@ -66,6 +66,7 @@ cl.exe /nologo /std:c++17 /O2 /GL /GR- ^
     "%SRCDIR%\tas_telemetry.cpp" ^
     "%SRCDIR%\tas_betterinq.cpp" ^
     "%SRCDIR%\tas_tape.cpp" ^
+    "%SRCDIR%\tas_ipc.cpp" ^
     "%SRCDIR%\tas_engine.cpp" ^
     "%SRCDIR%\plugin_main.cpp" ^
     /Fe:"%OUTDIR%\rng_tas.dll" ^

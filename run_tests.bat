@@ -58,13 +58,15 @@ if not exist "%OUTDIR%" mkdir "%OUTDIR%"
 echo ===== Building test_tas_offline.exe =====
 cl.exe /nologo /std:c++17 /O2 /MP /W4 /WX- /EHsc /MT /utf-8 ^
     /D "WIN32" /D "NDEBUG" /D "NOMINMAX" ^
-    /I "%SRCDIR%" /I "%INCDIR%" ^
+    /I "%SRCDIR%" /I "%INCDIR%" /I "%ROOT%studio\src" ^
     "%ROOT%tests\test_tas_offline.cpp" ^
     "%SRCDIR%\tas_hook.cpp" ^
     "%SRCDIR%\tas_telemetry.cpp" ^
     "%SRCDIR%\tas_betterinq.cpp" ^
     "%SRCDIR%\tas_tape.cpp" ^
+    "%SRCDIR%\tas_ipc.cpp" ^
     "%SRCDIR%\tas_engine.cpp" ^
+    "%ROOT%studio\src\studio_ipc_client.cpp" ^
     /Fe:"%OUTDIR%\test_tas_offline.exe" ^
     /Fo:"%OUTDIR%\\" ^
     /link kernel32.lib

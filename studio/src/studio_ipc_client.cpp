@@ -1,0 +1,555 @@
+// ============================================================================
+//  MHW:I 15.23 Standalone TAS Studio — Dual-Channel IPC Client Implementation
+// ============================================================================
+#include "studio_ipc_client.h"
+
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <tlhelp32.h>
+
+#include <atomic>
+#include <cstdio>
+#include <cstring>
+
+namespace studio {
+
+namespace {
+
+inline bool ReadShmSeqlockReadOnly(const tas::TasShmLayout* shm,
+                                   tas::TasShmBody& outBody,
+                                   std::uint32_t maxRetries = 32U) noexcept {
+    if (!shm) return false;
+    const auto* seqPtr = reinterpret_cast<const volatile std::uint64_t*>(&shm->seq);
+    for (std::uint32_t attempt = 0U; attempt < maxRetries; ++attempt) {
+        const std::uint64_t s1 = *seqPtr;
+        std::atomic_thread_fence(std::memory_order_acquire);
+        if ((s1 & 1ULL) != 0ULL) {
+            ::SwitchToThread();
+            continue;
+        }
+        if (shm->magic != tas::kTasShmMagic ||
+            shm->version != tas::kTasShmVersion ||
+            shm->bodySize != sizeof(tas::TasShmBody)) {
+            return false;
+        }
+        std::memcpy(&outBody, &shm->body, sizeof(tas::TasShmBody));
+        std::atomic_thread_fence(std::memory_order_acquire);
+        const std::uint64_t s2 = *seqPtr;
+        if (s1 == s2) return true;
+    }
+    return false;
+}
+
+} // namespace
+
+std::uint32_t StudioIpcClient::FindMhwProcessId() noexcept {
+    HANDLE snap = ::CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0U);
+    if (snap == INVALID_HANDLE_VALUE) return 0U;
+
+    PROCESSENTRY32W pe{};
+    pe.dwSize = sizeof(pe);
+    std::uint32_t found = 0U;
+    if (::Process32FirstW(snap, &pe)) {
+        do {
+            if (::_wcsicmp(pe.szExeFile, L"MonsterHunterWorld.exe") == 0) {
+                found = static_cast<std::uint32_t>(pe.th32ProcessID);
+                break;
+            }
+        } while (::Process32NextW(snap, &pe));
+    }
+    ::CloseHandle(snap);
+    return found;
+}
+
+bool StudioIpcClient::Connect(std::uint32_t pid, const char* suffixOrNull) {
+    Disconnect();
+    if (pid == 0U) {
+        lastErr_ = "Invalid PID (0)";
+        return false;
+    }
+
+    char shmBuf[128]{};
+    char pipeBuf[128]{};
+    if (suffixOrNull && suffixOrNull[0] != '\0') {
+        std::snprintf(shmBuf,  sizeof(shmBuf),  "Local\\MHW_TAS_SHM_%u_%s",  pid, suffixOrNull);
+        std::snprintf(pipeBuf, sizeof(pipeBuf), "\\\\.\\pipe\\mhw_tas_ctrl_%u_%s", pid, suffixOrNull);
+    } else {
+        std::snprintf(shmBuf,  sizeof(shmBuf),  "Local\\MHW_TAS_SHM_%u",  pid);
+        std::snprintf(pipeBuf, sizeof(pipeBuf), "\\\\.\\pipe\\mhw_tas_ctrl_%u", pid);
+    }
+    shmName_  = shmBuf;
+    pipeName_ = pipeBuf;
+    pid_      = pid;
+
+    HANDLE hMap = ::OpenFileMappingA(FILE_MAP_READ, FALSE, shmName_.c_str());
+    if (!hMap) {
+        lastErr_ = "SHM not found (is rng_tas.dll loaded in MHW?)";
+        return false;
+    }
+    const auto* view = static_cast<const tas::TasShmLayout*>(
+        ::MapViewOfFile(hMap, FILE_MAP_READ, 0U, 0U, tas::kTasShmSize));
+    if (!view) {
+        ::CloseHandle(hMap);
+        lastErr_ = "MapViewOfFile failed";
+        return false;
+    }
+
+    tas::TasShmBody testBody{};
+    if (!ReadShmSeqlockReadOnly(view, testBody)) {
+        ::UnmapViewOfFile(view);
+        ::CloseHandle(hMap);
+        lastErr_ = "SHM magic/version mismatch";
+        return false;
+    }
+
+    shmHandle_ = hMap;
+    shmView_   = view;
+    if (!EnsurePipeOpen()) {
+        Disconnect();
+        return false;
+    }
+
+    connected_ = true;
+    tas::TasIpcInfoData info{};
+    if (GetInfo(info)) {
+        remoteInfo_ = info;
+    }
+    lastErr_.clear();
+    return true;
+}
+
+void StudioIpcClient::Disconnect() noexcept {
+    connected_ = false;
+    if (pipeHandle_ && pipeHandle_ != INVALID_HANDLE_VALUE) {
+        ::CloseHandle(static_cast<HANDLE>(pipeHandle_));
+    }
+    pipeHandle_ = nullptr;
+    if (shmView_) {
+        ::UnmapViewOfFile(shmView_);
+        shmView_ = nullptr;
+    }
+    if (shmHandle_) {
+        ::CloseHandle(static_cast<HANDLE>(shmHandle_));
+        shmHandle_ = nullptr;
+    }
+    pid_ = 0U;
+    remoteInfo_ = tas::TasIpcInfoData{};
+}
+
+bool StudioIpcClient::EnsurePipeOpen() {
+    if (pipeHandle_ && pipeHandle_ != INVALID_HANDLE_VALUE) return true;
+    if (pipeName_.empty()) return false;
+
+    HANDLE hp = ::CreateFileA(
+        pipeName_.c_str(),
+        GENERIC_READ | GENERIC_WRITE,
+        0U,
+        nullptr,
+        OPEN_EXISTING,
+        0U,
+        nullptr);
+    if (hp == INVALID_HANDLE_VALUE) {
+        const DWORD err = ::GetLastError();
+        if (err == ERROR_PIPE_BUSY) {
+            if (::WaitNamedPipeA(pipeName_.c_str(), 1000U)) {
+                hp = ::CreateFileA(pipeName_.c_str(), GENERIC_READ | GENERIC_WRITE,
+                                   0U, nullptr, OPEN_EXISTING, 0U, nullptr);
+            }
+        }
+    }
+    if (hp == INVALID_HANDLE_VALUE) {
+        char buf[128]{};
+        std::snprintf(buf, sizeof(buf), "Pipe open failed (err=%lu)",
+                      static_cast<unsigned long>(::GetLastError()));
+        lastErr_ = buf;
+        return false;
+    }
+    pipeHandle_ = hp;
+    return true;
+}
+
+bool StudioIpcClient::PollShm(tas::TasShmBody& outBody) noexcept {
+    if (!connected_ || !shmView_) return false;
+    if (!ReadShmSeqlockReadOnly(shmView_, outBody)) {
+        // Server unloaded or exited (`magic` set to 0 on shutdown)
+        Disconnect();
+        lastErr_ = "Disconnected (rng_tas unloaded or MHW exited)";
+        return false;
+    }
+    return true;
+}
+
+bool StudioIpcClient::WriteExact(const void* src, std::size_t bytes) noexcept {
+    if (!pipeHandle_ || pipeHandle_ == INVALID_HANDLE_VALUE) return false;
+    HANDLE hp = static_cast<HANDLE>(pipeHandle_);
+    const auto* in = static_cast<const std::uint8_t*>(src);
+    std::size_t done = 0U;
+    while (done < bytes) {
+        const DWORD chunk = static_cast<DWORD>((bytes - done > 65536U) ? 65536U : (bytes - done));
+        DWORD wr = 0U;
+        if (!::WriteFile(hp, in + done, chunk, &wr, nullptr) || wr == 0U) {
+            return false;
+        }
+        done += wr;
+    }
+    return true;
+}
+
+bool StudioIpcClient::ReadExact(void* dst, std::size_t bytes) noexcept {
+    if (!pipeHandle_ || pipeHandle_ == INVALID_HANDLE_VALUE) return false;
+    HANDLE hp = static_cast<HANDLE>(pipeHandle_);
+    auto* out = static_cast<std::uint8_t*>(dst);
+    std::size_t done = 0U;
+    while (done < bytes) {
+        const DWORD chunk = static_cast<DWORD>((bytes - done > 65536U) ? 65536U : (bytes - done));
+        DWORD rd = 0U;
+        if (!::ReadFile(hp, out + done, chunk, &rd, nullptr) || rd == 0U) {
+            return false;
+        }
+        done += rd;
+    }
+    return true;
+}
+
+bool StudioIpcClient::CallRpc(tas::TasIpcOp op,
+                              const void* payload,
+                              std::uint32_t payloadSize,
+                              tas::TasIpcRespHeader& outResp,
+                              std::vector<std::uint8_t>* outData) {
+    outResp = tas::TasIpcRespHeader{};
+    if (outData) outData->clear();
+    if (!connected_ && !EnsurePipeOpen()) {
+        return false;
+    }
+    if (!EnsurePipeOpen()) {
+        return false;
+    }
+
+    const std::uint32_t reqId = nextReqId_++;
+    tas::TasIpcMsgHeader hdr{};
+    hdr.magic       = tas::kTasIpcMagic;
+    hdr.version     = tas::kTasIpcVersion;
+    hdr.op          = static_cast<std::uint16_t>(op);
+    hdr.reqId       = reqId;
+    hdr.payloadSize = payloadSize;
+
+    if (!WriteExact(&hdr, sizeof(hdr)) ||
+        (payloadSize > 0U && payload && !WriteExact(payload, payloadSize))) {
+        Disconnect();
+        lastErr_ = "Pipe write failed (disconnected)";
+        return false;
+    }
+
+    tas::TasIpcMsgHeader replyHdr{};
+    if (!ReadExact(&replyHdr, sizeof(replyHdr))) {
+        Disconnect();
+        lastErr_ = "Pipe read failed (disconnected)";
+        return false;
+    }
+    if (replyHdr.magic != tas::kTasIpcMagic ||
+        replyHdr.op != static_cast<std::uint16_t>(tas::TasIpcOp::Response) ||
+        replyHdr.reqId != reqId ||
+        replyHdr.payloadSize < sizeof(tas::TasIpcRespHeader) ||
+        replyHdr.payloadSize > tas::kTasIpcMaxPayload) {
+        Disconnect();
+        lastErr_ = "Malformed RPC response envelope";
+        return false;
+    }
+
+    if (!ReadExact(&outResp, sizeof(outResp))) {
+        Disconnect();
+        lastErr_ = "Pipe read response header failed";
+        return false;
+    }
+    outResp.message[sizeof(outResp.message) - 1U] = '\0';
+
+    const std::size_t extra = replyHdr.payloadSize - sizeof(outResp);
+    if (extra > 0U) {
+        std::vector<std::uint8_t> tmp(extra);
+        if (!ReadExact(tmp.data(), extra)) {
+            Disconnect();
+            lastErr_ = "Pipe read response payload failed";
+            return false;
+        }
+        if (outData) *outData = std::move(tmp);
+    }
+
+    const bool ok = (outResp.status == static_cast<std::int32_t>(tas::TasIpcStatus::Ok));
+    if (!ok) {
+        lastErr_ = outResp.message[0] ? outResp.message : "RPC returned error";
+    }
+    return ok;
+}
+
+bool StudioIpcClient::Ping(std::string* outMsg) {
+    tas::TasIpcRespHeader resp{};
+    const bool ok = CallRpc(tas::TasIpcOp::Ping, nullptr, 0U, resp);
+    if (outMsg) *outMsg = resp.message;
+    return ok;
+}
+
+bool StudioIpcClient::GetInfo(tas::TasIpcInfoData& outInfo) {
+    tas::TasIpcRespHeader resp{};
+    std::vector<std::uint8_t> data;
+    if (!CallRpc(tas::TasIpcOp::GetInfo, nullptr, 0U, resp, &data)) return false;
+    if (data.size() < sizeof(tas::TasIpcInfoData)) return false;
+    std::memcpy(&outInfo, data.data(), sizeof(outInfo));
+    outInfo.tasDir[sizeof(outInfo.tasDir) - 1U]     = '\0';
+    outInfo.tapeName[sizeof(outInfo.tapeName) - 1U] = '\0';
+    return true;
+}
+
+bool StudioIpcClient::Pause(std::string* outMsg) {
+    tas::TasIpcRespHeader resp{};
+    const bool ok = CallRpc(tas::TasIpcOp::Pause, nullptr, 0U, resp);
+    if (outMsg) *outMsg = resp.message;
+    return ok;
+}
+
+bool StudioIpcClient::Resume(std::string* outMsg) {
+    tas::TasIpcRespHeader resp{};
+    const bool ok = CallRpc(tas::TasIpcOp::Resume, nullptr, 0U, resp);
+    if (outMsg) *outMsg = resp.message;
+    return ok;
+}
+
+bool StudioIpcClient::Stop(std::string* outMsg) {
+    tas::TasIpcRespHeader resp{};
+    const bool ok = CallRpc(tas::TasIpcOp::Stop, nullptr, 0U, resp);
+    if (outMsg) *outMsg = resp.message;
+    return ok;
+}
+
+bool StudioIpcClient::StepFrames(std::uint32_t count, std::string* outMsg) {
+    tas::TasIpcStepReq req{ count };
+    tas::TasIpcRespHeader resp{};
+    const bool ok = CallRpc(tas::TasIpcOp::StepFrames, &req, sizeof(req), resp);
+    if (outMsg) *outMsg = resp.message;
+    return ok;
+}
+
+bool StudioIpcClient::StartRecord(const char* tapeName, bool viaRestart, std::uint32_t questId, std::string* outMsg) {
+    tas::TasIpcRecPlayReq req{};
+    req.questId    = questId;
+    req.viaRestart = viaRestart ? 1U : 0U;
+    if (tapeName) std::snprintf(req.tapeName, sizeof(req.tapeName), "%s", tapeName);
+    tas::TasIpcRespHeader resp{};
+    const bool ok = CallRpc(tas::TasIpcOp::Record, &req, sizeof(req), resp);
+    if (outMsg) *outMsg = resp.message;
+    return ok;
+}
+
+bool StudioIpcClient::StartPlay(const char* tapeName, bool viaRestart, std::uint32_t questId, std::string* outMsg) {
+    tas::TasIpcRecPlayReq req{};
+    req.questId    = questId;
+    req.viaRestart = viaRestart ? 1U : 0U;
+    if (tapeName) std::snprintf(req.tapeName, sizeof(req.tapeName), "%s", tapeName);
+    tas::TasIpcRespHeader resp{};
+    const bool ok = CallRpc(tas::TasIpcOp::Play, &req, sizeof(req), resp);
+    if (outMsg) *outMsg = resp.message;
+    return ok;
+}
+
+bool StudioIpcClient::SetFastForward(bool enable, bool hasTarget, std::uint32_t targetFrame,
+                                     const char* markerOrNull, std::string* outMsg) {
+    tas::TasIpcFfReq req{};
+    req.enable      = enable ? 1U : 0U;
+    req.hasTarget   = hasTarget ? 1U : 0U;
+    req.targetFrame = targetFrame;
+    if (markerOrNull) std::snprintf(req.markerName, sizeof(req.markerName), "%s", markerOrNull);
+    tas::TasIpcRespHeader resp{};
+    const bool ok = CallRpc(tas::TasIpcOp::SetFastForward, &req, sizeof(req), resp);
+    if (outMsg) *outMsg = resp.message;
+    return ok;
+}
+
+bool StudioIpcClient::SetSlowMo(std::uint32_t factor, std::string* outMsg) {
+    tas::TasIpcSlowMoReq req{ factor };
+    tas::TasIpcRespHeader resp{};
+    const bool ok = CallRpc(tas::TasIpcOp::SetSlowMo, &req, sizeof(req), resp);
+    if (outMsg) *outMsg = resp.message;
+    return ok;
+}
+
+bool StudioIpcClient::RequestRestart(std::uint32_t questId, std::uint8_t postAction, std::string* outMsg) {
+    tas::TasIpcRestartReq req{};
+    req.questId    = questId;
+    req.postAction = postAction;
+    tas::TasIpcRespHeader resp{};
+    const bool ok = CallRpc(tas::TasIpcOp::RequestRestart, &req, sizeof(req), resp);
+    if (outMsg) *outMsg = resp.message;
+    return ok;
+}
+
+bool StudioIpcClient::RerunTo(std::uint32_t targetFrame, bool useTurbo, std::uint32_t questId, std::string* outMsg) {
+    tas::TasIpcRerunToReq req{};
+    req.targetFrame = targetFrame;
+    req.questId     = questId;
+    req.useTurbo    = useTurbo ? 1U : 0U;
+    tas::TasIpcRespHeader resp{};
+    const bool ok = CallRpc(tas::TasIpcOp::RerunTo, &req, sizeof(req), resp);
+    if (outMsg) *outMsg = resp.message;
+    return ok;
+}
+
+bool StudioIpcClient::StepUntil(const tas::TasCondStepSpec& spec, std::string* outMsg) {
+    tas::TasIpcRespHeader resp{};
+    const bool ok = CallRpc(tas::TasIpcOp::StepUntil, &spec, sizeof(spec), resp);
+    if (outMsg) *outMsg = resp.message;
+    return ok;
+}
+
+bool StudioIpcClient::CancelStepUntil(std::string* outMsg) {
+    tas::TasIpcRespHeader resp{};
+    const bool ok = CallRpc(tas::TasIpcOp::CancelStepUntil, nullptr, 0U, resp);
+    if (outMsg) *outMsg = resp.message;
+    return ok;
+}
+
+bool StudioIpcClient::SetLatch(const tas::TasShmLatchPod& pod, std::string* outMsg) {
+    tas::TasIpcRespHeader resp{};
+    const bool ok = CallRpc(tas::TasIpcOp::SetLatch, &pod, sizeof(pod), resp);
+    if (outMsg) *outMsg = resp.message;
+    return ok;
+}
+
+bool StudioIpcClient::ClearLatch(std::string* outMsg) {
+    tas::TasIpcRespHeader resp{};
+    const bool ok = CallRpc(tas::TasIpcOp::ClearLatch, nullptr, 0U, resp);
+    if (outMsg) *outMsg = resp.message;
+    return ok;
+}
+
+bool StudioIpcClient::SaveTape(const char* tapeName, std::string* outMsg) {
+    tas::TasIpcTapeNameReq req{};
+    if (tapeName) std::snprintf(req.tapeName, sizeof(req.tapeName), "%s", tapeName);
+    tas::TasIpcRespHeader resp{};
+    const bool ok = CallRpc(tas::TasIpcOp::SaveTape, &req, sizeof(req), resp);
+    if (outMsg) *outMsg = resp.message;
+    return ok;
+}
+
+bool StudioIpcClient::LoadTape(const char* tapeName, std::string* outMsg) {
+    tas::TasIpcTapeNameReq req{};
+    if (tapeName) std::snprintf(req.tapeName, sizeof(req.tapeName), "%s", tapeName);
+    tas::TasIpcRespHeader resp{};
+    const bool ok = CallRpc(tas::TasIpcOp::LoadTape, &req, sizeof(req), resp);
+    if (outMsg) *outMsg = resp.message;
+    return ok;
+}
+
+bool StudioIpcClient::GetFramesRange(std::uint32_t startFrame, std::uint32_t count,
+                                     std::vector<tas::TasFrame>& outFrames) {
+    outFrames.clear();
+    tas::TasIpcFramesRangeReq req{ startFrame, count };
+    tas::TasIpcRespHeader resp{};
+    std::vector<std::uint8_t> data;
+    if (!CallRpc(tas::TasIpcOp::GetFramesRange, &req, sizeof(req), resp, &data)) return false;
+    const std::size_t n = data.size() / sizeof(tas::TasFrame);
+    outFrames.resize(n);
+    if (n > 0U) {
+        std::memcpy(outFrames.data(), data.data(), n * sizeof(tas::TasFrame));
+    }
+    return true;
+}
+
+bool StudioIpcClient::SetFramesRange(std::uint32_t startFrame, const tas::TasFrame* frames,
+                                     std::uint32_t count, std::string* outMsg) {
+    if (!frames || count == 0U || count > tas::kTasIpcMaxFrameBatch) return false;
+    std::vector<std::uint8_t> buf(sizeof(tas::TasIpcFramesRangeReq) + static_cast<std::size_t>(count) * sizeof(tas::TasFrame));
+    tas::TasIpcFramesRangeReq req{ startFrame, count };
+    std::memcpy(buf.data(), &req, sizeof(req));
+    std::memcpy(buf.data() + sizeof(req), frames, static_cast<std::size_t>(count) * sizeof(tas::TasFrame));
+    tas::TasIpcRespHeader resp{};
+    const bool ok = CallRpc(tas::TasIpcOp::SetFramesRange, buf.data(), static_cast<std::uint32_t>(buf.size()), resp);
+    if (outMsg) *outMsg = resp.message;
+    return ok;
+}
+
+bool StudioIpcClient::InsertFrames(std::uint32_t atFrame, std::uint32_t count,
+                                   const tas::TasFrame* framesOrNull, std::string* outMsg) {
+    if (count == 0U || count > tas::kTasIpcMaxFrameBatch) return false;
+    const std::size_t extra = framesOrNull ? (static_cast<std::size_t>(count) * sizeof(tas::TasFrame)) : 0U;
+    std::vector<std::uint8_t> buf(sizeof(tas::TasIpcFramesRangeReq) + extra);
+    tas::TasIpcFramesRangeReq req{ atFrame, count };
+    std::memcpy(buf.data(), &req, sizeof(req));
+    if (framesOrNull) std::memcpy(buf.data() + sizeof(req), framesOrNull, extra);
+    tas::TasIpcRespHeader resp{};
+    const bool ok = CallRpc(tas::TasIpcOp::InsertFrames, buf.data(), static_cast<std::uint32_t>(buf.size()), resp);
+    if (outMsg) *outMsg = resp.message;
+    return ok;
+}
+
+bool StudioIpcClient::DeleteFrames(std::uint32_t atFrame, std::uint32_t count, std::string* outMsg) {
+    tas::TasIpcFramesRangeReq req{ atFrame, count };
+    tas::TasIpcRespHeader resp{};
+    const bool ok = CallRpc(tas::TasIpcOp::DeleteFrames, &req, sizeof(req), resp);
+    if (outMsg) *outMsg = resp.message;
+    return ok;
+}
+
+bool StudioIpcClient::TruncateFrames(std::uint32_t newCount, std::string* outMsg) {
+    tas::TasIpcTruncateReq req{ newCount };
+    tas::TasIpcRespHeader resp{};
+    const bool ok = CallRpc(tas::TasIpcOp::TruncateFrames, &req, sizeof(req), resp);
+    if (outMsg) *outMsg = resp.message;
+    return ok;
+}
+
+bool StudioIpcClient::GetMarkers(std::vector<tas::TasTapeMarker>& outMarkers) {
+    outMarkers.clear();
+    tas::TasIpcRespHeader resp{};
+    std::vector<std::uint8_t> data;
+    if (!CallRpc(tas::TasIpcOp::GetMarkers, nullptr, 0U, resp, &data)) return false;
+    const std::size_t n = data.size() / sizeof(tas::TasIpcMarkerEntry);
+    outMarkers.reserve(n);
+    const auto* entries = reinterpret_cast<const tas::TasIpcMarkerEntry*>(data.data());
+    for (std::size_t i = 0U; i < n; ++i) {
+        tas::TasTapeMarker mk{};
+        mk.frame = entries[i].frame;
+        char nm[65]{};
+        std::memcpy(nm, entries[i].name, 64U);
+        mk.name = nm;
+        outMarkers.push_back(std::move(mk));
+    }
+    return true;
+}
+
+bool StudioIpcClient::SetMarker(std::uint32_t frame, const char* name, std::string* outMsg) {
+    tas::TasIpcMarkerEntry req{};
+    req.frame = frame;
+    if (name) std::snprintf(req.name, sizeof(req.name), "%s", name);
+    tas::TasIpcRespHeader resp{};
+    const bool ok = CallRpc(tas::TasIpcOp::SetMarker, &req, sizeof(req), resp);
+    if (outMsg) *outMsg = resp.message;
+    return ok;
+}
+
+bool StudioIpcClient::DeleteMarker(const char* name, std::string* outMsg) {
+    tas::TasIpcMarkerEntry req{};
+    if (name) std::snprintf(req.name, sizeof(req.name), "%s", name);
+    tas::TasIpcRespHeader resp{};
+    const bool ok = CallRpc(tas::TasIpcOp::DeleteMarker, &req, sizeof(req), resp);
+    if (outMsg) *outMsg = resp.message;
+    return ok;
+}
+
+bool StudioIpcClient::SetSweetspot(const char* spec, std::string* outMsg) {
+    tas::TasIpcTextReq req{};
+    if (spec) std::snprintf(req.text, sizeof(req.text), "%s", spec);
+    tas::TasIpcRespHeader resp{};
+    const bool ok = CallRpc(tas::TasIpcOp::SetSweetspot, &req, sizeof(req), resp);
+    if (outMsg) *outMsg = resp.message;
+    return ok;
+}
+
+bool StudioIpcClient::ExecMiraCmd(const char* cmdLine, std::string* outMsg) {
+    tas::TasIpcTextReq req{};
+    if (cmdLine) std::snprintf(req.text, sizeof(req.text), "%s", cmdLine);
+    tas::TasIpcRespHeader resp{};
+    const bool ok = CallRpc(tas::TasIpcOp::ExecMiraCmd, &req, sizeof(req), resp);
+    if (outMsg) *outMsg = resp.message;
+    return ok;
+}
+
+} // namespace studio

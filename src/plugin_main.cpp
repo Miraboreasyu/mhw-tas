@@ -190,8 +190,9 @@ void PrintHelp(const MhwRngHostApi* host) {
         host->ChatPrint("[tas] Commands ($rng tas <cmd>):");
         host->ChatPrint("  status | probe | config [auto_skip_cg on|off] | help");
         host->ChatPrint("  record [-r] [name] | play [-r] [name] | stop");
-        host->ChatPrint("  pause | resume | step [N] | ff [-r <name>] [frame|marker|off] | slow <N>");
-        host->ChatPrint("  restart [questId] [pause|rec|play] | verify [N] [name] [--ff|--ff-all]");
+        host->ChatPrint("  pause | resume | step [N] | stepuntil <cond> [arg] [maxF] | ff [-r <name>] [frame|marker|off] | slow <N>");
+        host->ChatPrint("  restart [questId] [pause|rec|play] | rerun <frame> [--1x] | verify [N] [name] [--ff|--ff-all]");
+        host->ChatPrint("  marker [list|add <name> [frame]|del <name>] | sweetspot [status|vanilla|always|never|seq|rate|reset]");
         host->ChatPrint("  latch status|clear | latch btn <Y+B> [pulse|hold]");
         host->ChatPrint("  latch hotbar <F1..F4|1..8|K1..K8> [pulse|hold]");
         host->ChatPrint("  latch stick <lx> <ly> [rx ry] [lt rt] | latch cam <p> <y>|off");
@@ -201,8 +202,9 @@ void PrintHelp(const MhwRngHostApi* host) {
         host->ChatPrint(u8"[tas] 指令列表 ($rng tas <指令>):");
         host->ChatPrint(u8"  status (状态) | probe (Phase0探测) | config [auto_skip_cg on|off] | help (帮助)");
         host->ChatPrint(u8"  record [-r] [名] | play [-r] [名] | stop (停止)");
-        host->ChatPrint(u8"  pause | resume | step [N] | ff [-r <录像名>] [目标帧|标记|off] | slow <N>");
-        host->ChatPrint(u8"  restart [任务ID] [pause|rec|play] | verify [次数] [名] [--ff|--ff-all]");
+        host->ChatPrint(u8"  pause | resume | step [N] | stepuntil <条件> [参数] [最大帧] | ff [-r <录像名>] [目标帧|标记|off] | slow <N>");
+        host->ChatPrint(u8"  restart [任务ID] [pause|rec|play] | rerun <目标帧> [--1x] | verify [次数] [名] [--ff|--ff-all]");
+        host->ChatPrint(u8"  marker [list|add <名> [帧]|del <名>] | sweetspot [status|vanilla|always|never|seq|rate|reset]");
         host->ChatPrint(u8"  latch status|clear | latch btn <Y+B> [pulse|hold]");
         host->ChatPrint(u8"  latch hotbar <F1..F4|1..8|K1..K8> [pulse|hold]");
         host->ChatPrint(u8"  latch stick <lx> <ly> [rx ry] [lt rt] | latch cam <p> <y>|off");
@@ -717,6 +719,105 @@ void __fastcall Cmd_Tas(int argc, const char* const* argv, const char* /*rawArgS
         return;
     }
 
+    if (StrIEq(sub, "stepuntil") || StrIEq(sub, "su")) {
+        if (argc < 2) {
+            ChatPrintSafe(host, "[tas] Usage: $rng tas stepuntil <charge [1-3]|overcharge [N]|cancel|plact [id]|idle|hitstop|hitstop_end|emact [id]|flinch|headbreak|phase|off> [maxF]");
+            return;
+        }
+        if (StrIEq(argv[1], "off") || StrIEq(argv[1], "cancel_step") || StrIEq(argv[1], "stop")) {
+            (void)eng.CancelStepUntil();
+            ChatPrintSafe(host, "[tas] Condition-gated stepping cancelled.");
+            return;
+        }
+        tas::TasCondStepSpec spec{};
+        std::string err;
+        if (!tas::ParseCondStepArgs(argc - 1, argv + 1, spec, &err)) {
+            ChatPrintfSafe(host, "[tas] Invalid stepuntil spec: %s", err.c_str());
+            return;
+        }
+        if (eng.StepUntil(spec)) {
+            ChatPrintfSafe(host, "[tas] Condition-gated stepping armed: %s", tas::FormatCondStepSpec(spec).c_str());
+            WarnIfHook0Stalled(host, eng, "stepuntil");
+        }
+        return;
+    }
+
+    if (StrIEq(sub, "rerun")) {
+        if (argc < 2) {
+            ChatPrintSafe(host, "[tas] Usage: $rng tas rerun <targetFrame> [--1x] [questId]");
+            return;
+        }
+        std::uint32_t targetFrame = 0U;
+        if (!ParseU32(argv[1], targetFrame)) {
+            ChatPrintfSafe(host, "[tas] Invalid rerun target frame: %s", argv[1]);
+            return;
+        }
+        bool useTurbo = true;
+        std::uint32_t qid = tas::addr::kQuestIdFatalis;
+        for (int i = 2; i < argc; ++i) {
+            if (StrIEq(argv[i], "--1x") || StrIEq(argv[i], "1x") || StrIEq(argv[i], "noff")) {
+                useTurbo = false;
+            } else {
+                std::uint32_t parsed = 0U;
+                if (ParseU32(argv[i], parsed) && parsed > 0U) qid = parsed;
+            }
+        }
+        if (eng.RerunTo(targetFrame, useTurbo, qid)) {
+            ChatPrintfSafe(host, "[tas] In-memory Rerun queued -> auto-pause @ F%u (%s, Q%u)...",
+                           targetFrame, useTurbo ? "Turbo Tier-1" : "1x", qid);
+            WarnIfHook0Stalled(host, eng, "rerun");
+        }
+        return;
+    }
+
+    if (StrIEq(sub, "marker") || StrIEq(sub, "mk")) {
+        if (argc < 2 || StrIEq(argv[1], "list") || StrIEq(argv[1], "ls")) {
+            const auto mks = eng.GetMarkersSnapshot();
+            if (mks.empty()) {
+                ChatPrintSafe(host, "[tas] No markers in current tape.");
+                return;
+            }
+            ChatPrintfSafe(host, "[tas] Markers (%zu):", mks.size());
+            for (const auto& m : mks) {
+                ChatPrintfSafe(host, "  F%u : %s", m.frame, m.name.c_str());
+            }
+            return;
+        }
+        if (StrIEq(argv[1], "add") || StrIEq(argv[1], "set")) {
+            if (argc < 3) {
+                ChatPrintSafe(host, "[tas] Usage: $rng tas marker add <name> [frame]");
+                return;
+            }
+            std::uint32_t f = eng.GetStatusSnapshot().curFrame;
+            if (argc >= 4 && !ParseU32(argv[3], f)) {
+                ChatPrintfSafe(host, "[tas] Invalid marker frame: %s", argv[3]);
+                return;
+            }
+            std::string err;
+            if (eng.AddOrUpdateMarker(f, argv[2], &err)) {
+                ChatPrintfSafe(host, "[tas] Marker '%s' set @ F%u.", argv[2], f);
+            } else {
+                ChatPrintfSafe(host, "[tas] Marker add failed: %s", err.c_str());
+            }
+            return;
+        }
+        if (StrIEq(argv[1], "del") || StrIEq(argv[1], "rm")) {
+            if (argc < 3) {
+                ChatPrintSafe(host, "[tas] Usage: $rng tas marker del <name>");
+                return;
+            }
+            std::string err;
+            if (eng.DeleteMarker(argv[2], &err)) {
+                ChatPrintfSafe(host, "[tas] Marker '%s' removed.", argv[2]);
+            } else {
+                ChatPrintfSafe(host, "[tas] Marker del failed: %s", err.c_str());
+            }
+            return;
+        }
+        ChatPrintSafe(host, "[tas] Usage: $rng tas marker [list|add <name> [frame]|del <name>]");
+        return;
+    }
+
     if (StrIEq(sub, "restart")) {
         std::uint32_t qid = tas::addr::kQuestIdFatalis;
         tas::PostRestartAction act = tas::PostRestartAction::Pause;
@@ -881,7 +982,8 @@ void __fastcall Complete_Tas(const char* /*subcmd*/,
     if (argc <= 0) {
         static constexpr const char* kTop[] = {
             "status", "record", "stop", "play", "ff", "slow", "pause", "resume",
-            "step", "restart", "verify", "verify10", "sweetspot", "config", "probe", "latch", "save", "load", "help"
+            "step", "stepuntil", "rerun", "marker", "restart", "verify", "verify10",
+            "sweetspot", "config", "probe", "latch", "save", "load", "help"
         };
         for (const char* c : kTop) addCand(c, sinkCtx);
         return;
@@ -897,6 +999,15 @@ void __fastcall Complete_Tas(const char* /*subcmd*/,
         } else if (StrIEq(argv[0], "step")) {
             static constexpr const char* kSteps[] = { "1", "5", "10", "30", "60" };
             for (const char* c : kSteps) addCand(c, sinkCtx);
+        } else if (StrIEq(argv[0], "stepuntil") || StrIEq(argv[0], "su")) {
+            static constexpr const char* kConds[] = {
+                "charge", "overcharge", "cancel", "plact", "idle",
+                "hitstop", "hitstop_end", "emact", "flinch", "headbreak", "phase", "off"
+            };
+            for (const char* c : kConds) addCand(c, sinkCtx);
+        } else if (StrIEq(argv[0], "marker") || StrIEq(argv[0], "mk")) {
+            static constexpr const char* kMk[] = { "list", "add", "del" };
+            for (const char* c : kMk) addCand(c, sinkCtx);
         } else if (StrIEq(argv[0], "slow")) {
             static constexpr const char* kSlow[] = { "1", "2", "4", "5", "10" };
             for (const char* c : kSlow) addCand(c, sinkCtx);

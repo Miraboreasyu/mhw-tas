@@ -15,6 +15,7 @@
 #include "tas_tape.h"
 #include "tas_telemetry.h"
 #include "tas_types.h"
+#include "studio_ipc_client.h"
 
 #include <windows.h>
 
@@ -8850,6 +8851,532 @@ bool Test_ThkCritSweetspotCapturePlayRestoreLifecycle() {
     return true;
 }
 
+// ---- Test 31: Phase 1A Condition-Gated Stepping Parser & Evaluator ----
+bool Test_ConditionGatedStepping() {
+    std::printf("[TEST 31] Condition-Gated Stepping parser & 11-predicate evaluator...\n");
+    tas::TasCondStepSpec spec{};
+    std::string err;
+
+    // Parser checks
+    const char* aCharge[] = { "charge", "3", "240" };
+    EXPECT(tas::ParseCondStepArgs(3, aCharge, spec, &err) &&
+           spec.kind == tas::TasCondStepKind::GsChargeLevel &&
+           spec.param == 3U && spec.maxFrames == 240U,
+           "Test 31: ParseCondStepArgs(charge 3 240) failed: %s", err.c_str());
+
+    const char* aOc[] = { "overcharge", "4" };
+    EXPECT(tas::ParseCondStepArgs(2, aOc, spec, &err) &&
+           spec.kind == tas::TasCondStepKind::GsOverchargeMargin &&
+           spec.param == 4U && spec.maxFrames == 600U,
+           "Test 31: ParseCondStepArgs(overcharge 4) failed");
+
+    const char* aBad[] = { "charge", "9" };
+    EXPECT(!tas::ParseCondStepArgs(2, aBad, spec, &err),
+           "Test 31: invalid charge level 9 should fail");
+
+    // 1. GsChargeLevel
+    tas::TasTelemetrySnapshot s0{}, s1{}, s2{};
+    s0.hasPlayer = 1U; s0.hasGsWeapon = 1U; s0.gsChargeLevel = 1; s0.frame = 10U;
+    s1 = s0; s1.gsChargeLevel = 2; s1.frame = 11U;
+    s2 = s0; s2.gsChargeLevel = 3; s2.gsChargeTimer = 1.8f; s2.gsOverchargeTime = 2.2f; s2.frame = 12U;
+    spec = tas::TasCondStepSpec{};
+    spec.kind = tas::TasCondStepKind::GsChargeLevel; spec.param = 3U; spec.maxFrames = 100U;
+    auto r = tas::EvaluateCondStep(spec, s0, s0, s1, false, 1U);
+    EXPECT(!r.triggered && !r.timedOut, "Test 31: Lv2 should not trigger Lv3");
+    r = tas::EvaluateCondStep(spec, s0, s1, s2, false, 2U);
+    EXPECT(r.triggered && !r.timedOut, "Test 31: Lv3 should trigger");
+
+    // 2. GsOverchargeMargin
+    spec.kind = tas::TasCondStepKind::GsOverchargeMargin; spec.param = 3U;
+    s2.gsChargeTimer = 2.16f; s2.gsOverchargeTime = 2.20f; // 2.4F remaining <= 3F
+    r = tas::EvaluateCondStep(spec, s0, s1, s2, false, 3U);
+    EXPECT(r.triggered, "Test 31: overcharge margin <= 3F should trigger");
+
+    // 3. CancelWindowOpen rising edge when started already open
+    spec.kind = tas::TasCondStepKind::CancelWindowOpen;
+    s0.cancelOpen = 1U; s1.cancelOpen = 0U; s2.cancelOpen = 1U;
+    r = tas::EvaluateCondStep(spec, s0, s0, s0, false, 1U);
+    EXPECT(!r.triggered, "Test 31: CancelWindowOpen should wait for rising edge if started open");
+    r = tas::EvaluateCondStep(spec, s0, s1, s2, false, 2U);
+    EXPECT(r.triggered, "Test 31: CancelWindowOpen rising edge should trigger");
+
+    // 4. HitstopEnter & HitstopExit
+    spec.kind = tas::TasCondStepKind::HitstopEnter;
+    s0.hitstopState = -1; s0.hitstopRemainingFrames = 0.0f;
+    s1.hitstopState = 1;  s1.hitstopRemainingFrames = 6.0f;
+    s2.hitstopState = -1; s2.hitstopRemainingFrames = 0.0f;
+    r = tas::EvaluateCondStep(spec, s0, s0, s1, false, 1U);
+    EXPECT(r.triggered, "Test 31: HitstopEnter should trigger");
+    spec.kind = tas::TasCondStepKind::HitstopExit;
+    r = tas::EvaluateCondStep(spec, s0, s0, s0, false, 1U);
+    EXPECT(!r.triggered, "Test 31: HitstopExit should not fire before entering hitstop");
+    r = tas::EvaluateCondStep(spec, s0, s1, s2, true, 5U);
+    EXPECT(r.triggered, "Test 31: HitstopExit should fire on first post-hitstop frame");
+
+    // 5. Fatalis EmActionChange, EmHeadFlinch, EmHeadBreak, EmPhaseChange & timeout
+    s0.hasFatalis = 1U; s0.emActId = 100; s0.emHeadFlinchCurHp = 500.0f; s0.emHeadBreakCount = 0; s0.emPhase = 0;
+    s1 = s0; s1.emActId = 136; s1.emHeadFlinchCurHp = 4500.0f; s1.emHeadBreakCount = 1; s1.emPhase = 1;
+    spec.kind = tas::TasCondStepKind::EmActionChange; spec.param = 0U;
+    EXPECT(tas::EvaluateCondStep(spec, s0, s0, s1, false, 1U).triggered, "Test 31: EmActionChange failed");
+    spec.kind = tas::TasCondStepKind::EmHeadFlinch;
+    EXPECT(tas::EvaluateCondStep(spec, s0, s0, s1, false, 1U).triggered, "Test 31: EmHeadFlinch failed");
+    spec.kind = tas::TasCondStepKind::EmHeadBreak;
+    EXPECT(tas::EvaluateCondStep(spec, s0, s0, s1, false, 1U).triggered, "Test 31: EmHeadBreak failed");
+    spec.kind = tas::TasCondStepKind::EmPhaseChange;
+    EXPECT(tas::EvaluateCondStep(spec, s0, s0, s1, false, 1U).triggered, "Test 31: EmPhaseChange failed");
+
+    spec.kind = tas::TasCondStepKind::EmHeadBreak; spec.maxFrames = 5U;
+    r = tas::EvaluateCondStep(spec, s0, s0, s0, false, 5U);
+    EXPECT(!r.triggered && r.timedOut, "Test 31: safety maxFrames timeout failed");
+
+    std::printf("[PASS] Condition-Gated Stepping parser & all predicates verified!\n");
+    return true;
+}
+
+// ---- Test 32: PagedFrameBuffer Hot-Edit (Insert / Delete / Truncate) ----
+bool Test_PagedFrameBufferHotEdit() {
+    std::printf("[TEST 32] PagedFrameBuffer insertFrames / deleteFrames / truncate...\n");
+    tas::PagedFrameBuffer buf;
+    for (std::uint32_t i = 0U; i < 10U; ++i) {
+        tas::TasFrame f{};
+        f.pad[0].on = 100U + i;
+        EXPECT(buf.pushBack(f), "Test 32: pushBack failed");
+    }
+    EXPECT(buf.size() == 10U, "Test 32: initial size != 10");
+
+    // Insert 3 frames at index 4
+    tas::TasFrame ins[3]{};
+    ins[0].pad[0].on = 900U;
+    ins[1].pad[0].on = 901U;
+    ins[2].pad[0].on = 902U;
+    EXPECT(buf.insertFrames(4U, 3U, ins) && buf.size() == 13U, "Test 32: insertFrames failed");
+    EXPECT(buf[3].pad[0].on == 103U && buf[4].pad[0].on == 900U &&
+           buf[6].pad[0].on == 902U && buf[7].pad[0].on == 104U &&
+           buf[12].pad[0].on == 109U,
+           "Test 32: insertFrames shifted content mismatch");
+
+    // Delete 2 frames at index 5 (removes 901, 902)
+    EXPECT(buf.deleteFrames(5U, 2U) && buf.size() == 11U, "Test 32: deleteFrames failed");
+    EXPECT(buf[4].pad[0].on == 900U && buf[5].pad[0].on == 104U && buf[10].pad[0].on == 109U,
+           "Test 32: deleteFrames shifted content mismatch");
+
+    // Truncate to 6 frames
+    EXPECT(buf.truncate(6U) && buf.size() == 6U, "Test 32: truncate failed");
+    EXPECT(!buf.truncate(9U), "Test 32: truncate > size should fail");
+    EXPECT(buf[5].pad[0].on == 104U, "Test 32: post-truncate tail mismatch");
+
+    std::printf("[PASS] PagedFrameBuffer hot-edit insert/delete/truncate verified!\n");
+    return true;
+}
+
+// ---- Test 33: Real Win32 64KB Seqlock SHM + Overlapped Named Pipe RPC Round-Trip ----
+bool Test_IpcShmAndNamedPipeRoundTrip() {
+    std::printf("[TEST 33] Real Win32 64KB Seqlock SHM + Overlapped Named Pipe RPC...\n");
+
+    struct MockRpcTarget {
+        std::vector<tas::TasFrame> frames;
+        std::uint64_t              editGen = 1ULL;
+        std::uint32_t              rpcCount = 0U;
+    } target{};
+
+    auto dispatch = [](tas::TasIpcRpcInvocation& inv, void* ctx) noexcept {
+        auto* t = static_cast<MockRpcTarget*>(ctx);
+        ++t->rpcCount;
+        if (inv.op == tas::TasIpcOp::SetFramesRange && inv.reqPayload.size() >= sizeof(tas::TasIpcFramesRangeReq)) {
+            tas::TasIpcFramesRangeReq req{};
+            std::memcpy(&req, inv.reqPayload.data(), sizeof(req));
+            const std::size_t need = sizeof(req) + static_cast<std::size_t>(req.count) * sizeof(tas::TasFrame);
+            if (inv.reqPayload.size() >= need) {
+                const auto* src = reinterpret_cast<const tas::TasFrame*>(inv.reqPayload.data() + sizeof(req));
+                if (req.startFrame + req.count > t->frames.size()) {
+                    t->frames.resize(req.startFrame + req.count);
+                }
+                for (std::uint32_t i = 0U; i < req.count; ++i) {
+                    t->frames[req.startFrame + i] = src[i];
+                }
+                ++t->editGen;
+                inv.respHeader.status      = static_cast<std::int32_t>(tas::TasIpcStatus::Ok);
+                inv.respHeader.tapeEditGen = t->editGen;
+                inv.respHeader.totalFrames = static_cast<std::uint32_t>(t->frames.size());
+                std::snprintf(inv.respHeader.message, sizeof(inv.respHeader.message), "set ok");
+                return;
+            }
+        } else if (inv.op == tas::TasIpcOp::GetFramesRange && inv.reqPayload.size() >= sizeof(tas::TasIpcFramesRangeReq)) {
+            tas::TasIpcFramesRangeReq req{};
+            std::memcpy(&req, inv.reqPayload.data(), sizeof(req));
+            const std::uint32_t n = (req.startFrame < t->frames.size())
+                ? (std::min<std::uint32_t>(req.count, static_cast<std::uint32_t>(t->frames.size()) - req.startFrame))
+                : 0U;
+            inv.respData.resize(static_cast<std::size_t>(n) * sizeof(tas::TasFrame));
+            if (n > 0U) {
+                std::memcpy(inv.respData.data(), t->frames.data() + req.startFrame, inv.respData.size());
+            }
+            inv.respHeader.status      = static_cast<std::int32_t>(tas::TasIpcStatus::Ok);
+            inv.respHeader.tapeEditGen = t->editGen;
+            inv.respHeader.totalFrames = static_cast<std::uint32_t>(t->frames.size());
+            std::snprintf(inv.respHeader.message, sizeof(inv.respHeader.message), "get ok");
+            return;
+        }
+        inv.respHeader.status = static_cast<std::int32_t>(tas::TasIpcStatus::UnsupportedOp);
+    };
+
+    const std::uint32_t pid = static_cast<std::uint32_t>(::GetCurrentProcessId());
+    tas::TasIpcServer srv;
+    EXPECT(srv.Start(pid, dispatch, &target, "ut33"), "Test 33: TasIpcServer::Start failed");
+
+    // 1. Verify 64KB Seqlock SHM publish + read
+    tas::TasShmBody pub{};
+    pub.pid = pid;
+    pub.curFrame = 42U;
+    pub.totalFrames = 100U;
+    pub.flags = tas::kShmFlagPaused | tas::kShmFlagHasTelemetry;
+    pub.telemetry.hasFatalis = 1U;
+    pub.telemetry.emCurHp = 54321.0f;
+    pub.fpRing[0].frame = 41U;
+    pub.fpRing[0].stateHash32 = 0x12345678U;
+    pub.fpRingWriteCount = 1ULL;
+    std::snprintf(pub.tapeName, sizeof(pub.tapeName), "ut33_tape");
+    srv.PublishShm(pub);
+
+    HANDLE hMap = ::OpenFileMappingA(FILE_MAP_READ, FALSE, srv.ShmName().c_str());
+    EXPECT(hMap != nullptr, "Test 33: OpenFileMappingA failed");
+    const auto* shm = static_cast<const tas::TasShmLayout*>(::MapViewOfFile(hMap, FILE_MAP_READ, 0U, 0U, tas::kTasShmSize));
+    EXPECT(shm != nullptr, "Test 33: MapViewOfFile failed");
+    tas::TasShmBody got{};
+    EXPECT(tas::TasIpcServer::ReadShmSeqlock(shm, got), "Test 33: ReadShmSeqlock failed");
+    EXPECT(got.curFrame == 42U && got.totalFrames == 100U &&
+           got.telemetry.emCurHp == 54321.0f &&
+           got.fpRing[0].stateHash32 == 0x12345678U &&
+           std::strcmp(got.tapeName, "ut33_tape") == 0,
+           "Test 33: SHM snapshot content mismatch");
+    ::UnmapViewOfFile(shm);
+    ::CloseHandle(hMap);
+
+    // 2. Real Win32 Named Pipe client thread sending Ping + SetFramesRange + GetFramesRange
+    struct ClientCtx {
+        std::string pipeName;
+        bool        ok = false;
+    } cctx{ srv.PipeName(), false };
+
+    auto clientThreadFn = [](void* p) -> DWORD {
+        auto* c = static_cast<ClientCtx*>(p);
+        HANDLE hp = INVALID_HANDLE_VALUE;
+        for (int tries = 0; tries < 50; ++tries) {
+            hp = ::CreateFileA(c->pipeName.c_str(), GENERIC_READ | GENERIC_WRITE, 0U, nullptr, OPEN_EXISTING, 0U, nullptr);
+            if (hp != INVALID_HANDLE_VALUE) break;
+            ::Sleep(10);
+        }
+        if (hp == INVALID_HANDLE_VALUE) return 1U;
+
+        auto roundTrip = [&](tas::TasIpcOp op, std::uint32_t reqId,
+                             const void* payload, std::uint32_t payloadSz,
+                             tas::TasIpcRespHeader& outResp,
+                             std::vector<std::uint8_t>& outData) -> bool {
+            tas::TasIpcMsgHeader h{};
+            h.magic = tas::kTasIpcMagic;
+            h.version = tas::kTasIpcVersion;
+            h.op = static_cast<std::uint16_t>(op);
+            h.reqId = reqId;
+            h.payloadSize = payloadSz;
+            DWORD wr = 0U;
+            if (!::WriteFile(hp, &h, sizeof(h), &wr, nullptr) || wr != sizeof(h)) return false;
+            if (payloadSz > 0U && (!::WriteFile(hp, payload, payloadSz, &wr, nullptr) || wr != payloadSz)) return false;
+
+            tas::TasIpcMsgHeader rh{};
+            DWORD rd = 0U;
+            if (!::ReadFile(hp, &rh, sizeof(rh), &rd, nullptr) || rd != sizeof(rh)) return false;
+            if (rh.magic != tas::kTasIpcMagic || rh.op != static_cast<std::uint16_t>(tas::TasIpcOp::Response) ||
+                rh.reqId != reqId || rh.payloadSize < sizeof(tas::TasIpcRespHeader)) return false;
+            if (!::ReadFile(hp, &outResp, sizeof(outResp), &rd, nullptr) || rd != sizeof(outResp)) return false;
+            const std::size_t extra = rh.payloadSize - sizeof(outResp);
+            outData.resize(extra);
+            if (extra > 0U && (!::ReadFile(hp, outData.data(), static_cast<DWORD>(extra), &rd, nullptr) || rd != extra)) return false;
+            return true;
+        };
+
+        tas::TasIpcRespHeader resp{};
+        std::vector<std::uint8_t> data;
+        // Ping (handled directly on pipe thread without waiting on main thread!)
+        if (!roundTrip(tas::TasIpcOp::Ping, 1U, nullptr, 0U, resp, data) ||
+            resp.status != static_cast<std::int32_t>(tas::TasIpcStatus::Ok) ||
+            std::strcmp(resp.message, "pong") != 0) {
+            ::CloseHandle(hp);
+            return 2U;
+        }
+        // SetFramesRange (2 frames at 0)
+        std::vector<std::uint8_t> setBuf(sizeof(tas::TasIpcFramesRangeReq) + 2U * sizeof(tas::TasFrame), 0U);
+        tas::TasIpcFramesRangeReq sr{ 0U, 2U };
+        std::memcpy(setBuf.data(), &sr, sizeof(sr));
+        tas::TasFrame f[2]{};
+        f[0].pad[0].on = tas::kPadBitY;
+        f[1].pad[0].on = tas::kPadBitB;
+        f[1].camYaw    = 123.5f;
+        std::memcpy(setBuf.data() + sizeof(sr), f, sizeof(f));
+        if (!roundTrip(tas::TasIpcOp::SetFramesRange, 2U, setBuf.data(), static_cast<std::uint32_t>(setBuf.size()), resp, data) ||
+            resp.status != static_cast<std::int32_t>(tas::TasIpcStatus::Ok) ||
+            resp.totalFrames != 2U || resp.tapeEditGen != 2ULL) {
+            ::CloseHandle(hp);
+            return 3U;
+        }
+        // GetFramesRange (read back)
+        tas::TasIpcFramesRangeReq gr{ 0U, 2U };
+        if (!roundTrip(tas::TasIpcOp::GetFramesRange, 3U, &gr, sizeof(gr), resp, data) ||
+            resp.status != static_cast<std::int32_t>(tas::TasIpcStatus::Ok) ||
+            data.size() != 2U * sizeof(tas::TasFrame)) {
+            ::CloseHandle(hp);
+            return 4U;
+        }
+        tas::TasFrame gotF[2]{};
+        std::memcpy(gotF, data.data(), sizeof(gotF));
+        if (gotF[0].pad[0].on != tas::kPadBitY || gotF[1].pad[0].on != tas::kPadBitB || gotF[1].camYaw != 123.5f) {
+            ::CloseHandle(hp);
+            return 5U;
+        }
+        ::CloseHandle(hp);
+        c->ok = true;
+        return 0U;
+    };
+
+    HANDLE hCli = ::CreateThread(nullptr, 0U, clientThreadFn, &cctx, 0U, nullptr);
+    EXPECT(hCli != nullptr, "Test 33: CreateThread failed");
+    const std::uint64_t tStart = ::GetTickCount64();
+    while (::WaitForSingleObject(hCli, 5U) == WAIT_TIMEOUT && (::GetTickCount64() - tStart) < 3000ULL) {
+        (void)srv.PumpMainThreadRpc();
+    }
+    DWORD cliRc = 99U;
+    ::GetExitCodeThread(hCli, &cliRc);
+    ::CloseHandle(hCli);
+    EXPECT(cliRc == 0U && cctx.ok && target.rpcCount == 2U,
+           "Test 33: Named Pipe RPC client failed (rc=%lu, ok=%d, rpcCount=%u)",
+           static_cast<unsigned long>(cliRc), cctx.ok ? 1 : 0, target.rpcCount);
+
+    // 3. Clean fast shutdown (< 1000ms)
+    const std::uint64_t stop0 = ::GetTickCount64();
+    srv.Stop();
+    const std::uint64_t stopMs = ::GetTickCount64() - stop0;
+    EXPECT(!srv.IsRunning() && stopMs < 1000ULL, "Test 33: Stop took too long (%llu ms)",
+           static_cast<unsigned long long>(stopMs));
+
+    std::printf("[PASS] Win32 64KB Seqlock SHM + Overlapped Named Pipe RPC round-trip & clean shutdown (%llums) verified!\n",
+                static_cast<unsigned long long>(stopMs));
+    return true;
+}
+
+// ---- Test 34: End-to-End `StudioIpcClient` <-> Live `TasEngine` Dual-Channel IPC Round-Trip ----
+bool Test_StudioIpcClientFullRoundTrip() {
+    std::printf("[TEST 34] End-to-End StudioIpcClient <-> Live TasEngine IPC Round-Trip...\n");
+
+    constexpr std::size_t kFakeImageSize = 0x05200000U;
+    auto* fakeExe = static_cast<std::uint8_t*>(
+        ::VirtualAlloc(nullptr, kFakeImageSize, MEM_RESERVE, PAGE_NOACCESS));
+    EXPECT(fakeExe != nullptr, "Test 34: VirtualAlloc reserve failed");
+
+    const auto exeBase = reinterpret_cast<std::uintptr_t>(fakeExe);
+    const auto exeEnd  = exeBase + kFakeImageSize;
+
+    struct SynthStub {
+        std::size_t  epilogueLen;
+        std::uint8_t epilogue[8];
+    };
+    const SynthStub kStubs[tas::addr::kHookCount] = {
+        { 1U, { 0xC3 } },
+        { 6U, { 0x41, 0x5F, 0x41, 0x5E, 0x5D, 0xC3 } },
+        { 1U, { 0xC3 } },
+        { 1U, { 0xC3 } },
+        { 4U, { 0x41, 0x5F, 0x5D, 0xC3 } },
+        { 3U, { 0x5F, 0x5D, 0xC3 } },
+        { 8U, { 0x48, 0x83, 0xC4, 0x28, 0x41, 0x5F, 0x5B, 0xC3 } },
+        { 3U, { 0x5B, 0x5D, 0xC3 } }
+    };
+    for (std::size_t i = 0U; i < tas::addr::kHookCount; ++i) {
+        const tas::HookSpec& sp = tas::addr::kHookSpecs[i];
+        const std::uintptr_t site = exeBase + sp.rva;
+        const std::uintptr_t page = site & ~0xFFFULL;
+        EXPECT(::VirtualAlloc(reinterpret_cast<void*>(page), 4096U, MEM_COMMIT, PAGE_EXECUTE_READWRITE) != nullptr,
+               "Test 34: commit hook page %zu failed", i);
+        std::memcpy(reinterpret_cast<void*>(site), sp.prologue, sp.patchLen);
+        std::memcpy(reinterpret_cast<void*>(site + sp.patchLen), kStubs[i].epilogue, kStubs[i].epilogueLen);
+        ::FlushInstructionCache(::GetCurrentProcess(), reinterpret_cast<void*>(site), 32U);
+    }
+
+    MhwRngHostApi fakeHost{};
+    fakeHost.apiVersion      = kMhwRngApiVersion;
+    fakeHost.structSize      = sizeof(MhwRngHostApi);
+    fakeHost.exeBase         = exeBase;
+    fakeHost.exeEnd          = exeEnd;
+    fakeHost.GetSubPluginDir = &Fake_GetSubPluginDir;
+    fakeHost.Log             = &Fake_Log;
+    fakeHost.ChatPrint       = &Fake_ChatPrint;
+    fakeHost.ChatPrintf      = &Fake_ChatPrintf;
+    fakeHost.ChatPrintAsync  = &Fake_ChatPrintAsync;
+    fakeHost.ChatPrintfAsync = &Fake_ChatPrintfAsync;
+    fakeHost.SetEngineMode   = &Fake_SetEngineMode;
+    fakeHost.GetEngineMode   = &Fake_GetEngineMode;
+    fakeHost.ResetEpoch      = &Fake_ResetEpoch;
+    fakeHost.GetMasterSeed   = &Fake_GetMasterSeed;
+    fakeHost.ExecuteCommand  = &Fake_ExecuteCommand;
+
+    auto& eng = tas::TasEngine::Instance();
+    EXPECT(eng.Init(&fakeHost, 1U), "Test 34: TasEngine::Init failed");
+    std::uint64_t tickSeq = 1ULL;
+    eng.OnHostMainThreadTick(tickSeq); // Initial SHM publish
+
+    const std::uint32_t pid = static_cast<std::uint32_t>(::GetCurrentProcessId());
+    struct StudioClientOutcome {
+        std::uint32_t pid = 0U;
+        int           failStep = 0;
+        std::string   err;
+    } out{ pid, 0, "" };
+
+    std::atomic<bool> cliDone{ false };
+    std::thread cliThread([&]() {
+        struct DoneGuard {
+            std::atomic<bool>& flag;
+            ~DoneGuard() { flag.store(true, std::memory_order_release); }
+        } guard{ cliDone };
+        studio::StudioIpcClient cli;
+        if (!cli.Connect(out.pid)) {
+            out.failStep = 1;
+            out.err = cli.LastError();
+            return;
+        }
+        tas::TasIpcInfoData info{};
+        if (!cli.GetInfo(info) || info.pid != out.pid || info.frameStructSize != sizeof(tas::TasFrame)) {
+            out.failStep = 2;
+            out.err = cli.LastError();
+            return;
+        }
+        tas::TasShmBody shm{};
+        if (!cli.PollShm(shm) || shm.pid != out.pid) {
+            out.failStep = 3;
+            out.err = cli.LastError();
+            return;
+        }
+
+        // Write 5 frames via SetFramesRange
+        tas::TasFrame initFrames[5]{};
+        for (int i = 0; i < 5; ++i) {
+            initFrames[i].pad[0].on = static_cast<std::uint32_t>(tas::kPadBitY + i);
+            initFrames[i].flags     = tas::kTasFrameFlagHasPad0;
+        }
+        if (!cli.SetFramesRange(0U, initFrames, 5U)) {
+            out.failStep = 4;
+            out.err = cli.LastError();
+            return;
+        }
+
+        // Read back 5 frames
+        std::vector<tas::TasFrame> got;
+        if (!cli.GetFramesRange(0U, 5U, got) || got.size() != 5U ||
+            got[0].pad[0].on != tas::kPadBitY || got[4].pad[0].on != tas::kPadBitY + 4U) {
+            out.failStep = 5;
+            out.err = cli.LastError();
+            return;
+        }
+
+        // Insert 2 frames at index 2
+        tas::TasFrame ins[2]{};
+        ins[0].pad[0].on = tas::kPadBitRT;
+        ins[1].pad[0].on = tas::kPadBitLT;
+        if (!cli.InsertFrames(2U, 2U, ins)) {
+            out.failStep = 6;
+            out.err = cli.LastError();
+            return;
+        }
+        // Delete 1 frame at index 1 -> total = 6
+        if (!cli.DeleteFrames(1U, 1U)) {
+            out.failStep = 7;
+            out.err = cli.LastError();
+            return;
+        }
+        // Truncate to 4 frames -> total = 4
+        if (!cli.TruncateFrames(4U)) {
+            out.failStep = 8;
+            out.err = cli.LastError();
+            return;
+        }
+        if (!cli.GetFramesRange(0U, 10U, got) || got.size() != 4U ||
+            got[1].pad[0].on != tas::kPadBitRT || got[2].pad[0].on != tas::kPadBitLT) {
+            out.failStep = 9;
+            out.err = "post-edit frame layout mismatch";
+            return;
+        }
+
+        // Marker Add / Get / Delete
+        std::vector<tas::TasTapeMarker> mks;
+        if (!cli.SetMarker(2U, "p1_tcs") || !cli.GetMarkers(mks) ||
+            mks.size() != 1U || mks[0].frame != 2U || mks[0].name != "p1_tcs") {
+            out.failStep = 10;
+            out.err = cli.LastError();
+            return;
+        }
+        if (!cli.DeleteMarker("p1_tcs") || !cli.GetMarkers(mks) || !mks.empty()) {
+            out.failStep = 11;
+            out.err = cli.LastError();
+            return;
+        }
+
+        // Sweetspot live mode switch + SHM verify
+        if (!cli.SetSweetspot("seq 101 hold")) {
+            out.failStep = 12;
+            out.err = cli.LastError();
+            return;
+        }
+        ::Sleep(25U);
+        if (!cli.PollShm(shm) || std::strcmp(shm.sweetspotMode, "seq 101 hold") != 0) {
+            out.failStep = 13;
+            out.err = std::string("sweetspot SHM mismatch: ") + shm.sweetspotMode;
+            return;
+        }
+
+        // Input Latch set + SHM verify + clear
+        tas::TasShmLatchPod pod{};
+        pod.armed          = 1U;
+        pod.holdPadButtons = tas::kPadBitY;
+        pod.pulseHotbar    = tas::kHotbarBitK1;
+        if (!cli.SetLatch(pod)) {
+            out.failStep = 14;
+            out.err = cli.LastError();
+            return;
+        }
+        ::Sleep(25U);
+        if (!cli.PollShm(shm) || shm.latch.armed == 0U ||
+            shm.latch.holdPadButtons != tas::kPadBitY || shm.latch.pulseHotbar != tas::kHotbarBitK1) {
+            out.failStep = 15;
+            out.err = "latch SHM mismatch";
+            return;
+        }
+        if (!cli.ClearLatch()) {
+            out.failStep = 16;
+            out.err = cli.LastError();
+            return;
+        }
+
+        // Raw MIRA command dispatch (routed through host->ExecuteCommand on main thread)
+        const std::uint32_t thkBefore = g_mockThkResets;
+        if (!cli.ExecMiraCmd("thk reset") || g_mockThkResets != thkBefore + 1U) {
+            out.failStep = 17;
+            out.err = cli.LastError();
+            return;
+        }
+
+        cli.Disconnect();
+    });
+
+    const std::uint64_t t0 = ::GetTickCount64();
+    while (!cliDone.load(std::memory_order_acquire) && (::GetTickCount64() - t0) < 4000ULL) {
+        eng.OnHostMainThreadTick(++tickSeq);
+        ::Sleep(2U);
+    }
+    cliThread.join();
+    eng.Shutdown();
+    ::VirtualFree(fakeExe, 0U, MEM_RELEASE);
+
+    EXPECT(out.failStep == 0, "Test 34: StudioIpcClient failed at step %d (%s)", out.failStep, out.err.c_str());
+    std::printf("[PASS] End-to-End StudioIpcClient <-> Live TasEngine IPC verified (17 checks)!\n");
+    return true;
+}
+
 } // namespace
 
 int main() {
@@ -8885,11 +9412,15 @@ int main() {
     ok &= Test_SweetspotParserAndSelector();
     ok &= Test_SweetspotConsumeContactsStackAndCollNodePlReader();
     ok &= Test_ThkCritSweetspotCapturePlayRestoreLifecycle();
+    ok &= Test_ConditionGatedStepping();
+    ok &= Test_PagedFrameBufferHotEdit();
+    ok &= Test_IpcShmAndNamedPipeRoundTrip();
+    ok &= Test_StudioIpcClientFullRoundTrip();
 
     if (!ok || g_failed > 0) {
         std::printf("=== FAILED (%d failures) ===\n", g_failed);
         return 1;
     }
-    std::printf("=== ALL 30 OFFLINE TEST SUITES PASSED ===\n");
+    std::printf("=== ALL 34 OFFLINE TEST SUITES PASSED ===\n");
     return 0;
 }

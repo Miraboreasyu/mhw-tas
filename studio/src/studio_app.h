@@ -1,0 +1,142 @@
+#pragma once
+// ============================================================================
+//  MHW:I 15.23 Standalone TAS Studio — Main ImGui Application State & Panels
+// ============================================================================
+#include "studio_ipc_client.h"
+#include "tas_tape.h"
+
+#include <cstdint>
+#include <deque>
+#include <string>
+#include <vector>
+
+namespace studio {
+
+class TasStudioApp {
+public:
+    TasStudioApp() noexcept = default;
+    ~TasStudioApp() noexcept = default;
+
+    void SetStartupOptions(std::uint32_t attachPid,
+                           const char* attachSuffix,
+                           const char* initialTapePath);
+    void Init();
+    void Shutdown();
+    void TickAndRender();
+
+    bool IsConnected() const noexcept { return ipc_.IsConnected(); }
+    std::size_t FrameCount() const noexcept { return frames_.size(); }
+    const std::string& StatusMessage() const noexcept { return statusMsg_; }
+
+private:
+    struct UndoEntry {
+        enum class Kind : std::uint8_t { ReplaceRange, Insert, Delete, Truncate };
+        Kind                       kind = Kind::ReplaceRange;
+        std::uint32_t              startFrame = 0U;
+        std::vector<tas::TasFrame> beforeFrames;
+        std::vector<tas::TasFrame> afterFrames;
+    };
+
+    void DetectDefaultTasDir();
+    void PollConnectionAndShm();
+    void SyncFramesFromRemote();
+    void ScanLocalTapeList();
+    bool LoadOfflineTapeByName(const char* nameOrPath);
+    bool SaveOfflineTapeByName(const char* nameOrPath);
+    void HandleHotkeys();
+    void SetupDefaultDockLayout(unsigned int dockId);
+
+    // Panels
+    void RenderMenuAndToolbar();
+    void RenderTelemetryPanel();
+    void RenderPianoRollPanel();
+    void RenderStepAndLatchPanel();
+    void RenderRngMarkersDesyncPanel();
+
+    // Frame edit helpers (updates local mirror + pushes RPC + records Undo)
+    void RecomputeEdgesForRange(std::uint32_t firstFrame, std::uint32_t lastFrame);
+    void PushFramesRangeToRemote(std::uint32_t startFrame, std::uint32_t count);
+    void ApplyFrameEdit(std::uint32_t startFrame, const std::vector<tas::TasFrame>& newFrames, bool recordUndo = true);
+    void ApplyInsert(std::uint32_t atFrame, std::uint32_t count, const tas::TasFrame* srcOrNull, bool recordUndo = true);
+    void ApplyDelete(std::uint32_t atFrame, std::uint32_t count, bool recordUndo = true);
+    void ApplyTruncate(std::uint32_t newCount, bool recordUndo = true);
+    void PerformUndo();
+    void PerformRedo();
+    void SetStatusBanner(const std::string& msg, bool isErr = false);
+
+    std::uint32_t              startupPid_         = 0U;
+    std::string                startupSuffix_;
+    std::string                startupTapePath_;
+    bool                       hasSyncedOnce_      = false;
+    bool                       offlineDirty_       = false;
+    int                        ffTargetInput_      = 0;
+
+    StudioIpcClient            ipc_;
+    tas::TasShmBody            shm_{};
+    bool                       hasShm_             = false;
+    bool                       autoConnect_        = true;
+    std::uint64_t              lastReconnectMs_    = 0ULL;
+    std::uint64_t              lastSyncedEditGen_  = 0ULL;
+    int                        manualPidInput_     = 0;
+
+    // Local tape mirror (live-synced when connected, or offline-loaded from disk)
+    std::vector<tas::TasFrame>      frames_;
+    std::vector<tas::TasTapeMarker> markers_;
+    tas::TasTapeMeta                offlineMeta_{};
+    std::string                     tasDir_;
+    std::vector<std::string>        availableTapes_;
+    char                            tapeNameBuf_[64] = "p2_nova";
+
+    // Piano-roll selection & editing state
+    std::int32_t               selStart_           = 0;
+    std::int32_t               selEnd_             = 0;
+    std::int32_t               lastEditedFrame_    = 0;
+    int                        rerunOffset_        = 60;
+    bool                       rerunTurbo_         = true;
+    bool                       followPlayhead_     = true;
+    bool                       scrollToFrameReq_   = false;
+    std::uint32_t              scrollTargetFrame_  = 0U;
+    int                        insertCountInput_   = 1;
+    int                        slowFactorInput_    = 1;
+    int                        questIdInput_       = 66845;
+
+    // Range cam/stick editor inputs
+    float                      editLx_             = 0.0f;
+    float                      editLy_             = 0.0f;
+    float                      editRx_             = 0.0f;
+    float                      editRy_             = 0.0f;
+    float                      editCamPitch0_      = 0.0f;
+    float                      editCamYaw0_        = 0.0f;
+    float                      editCamPitch1_      = 0.0f;
+    float                      editCamYaw1_        = 0.0f;
+
+    // Condition-gated stepping inputs
+    int                        condMaxFrames_      = 600;
+    int                        condOverchargeF_    = 3;
+    int                        condActIdInput_     = 0;
+
+    // Input Latch UI state
+    tas::TasShmLatchPod        uiLatch_{};
+
+    // RNG / Marker inputs
+    char                       markerNameBuf_[64]  = "p1_hit";
+    int                        markerFrameInput_   = 0;
+    char                       swspSeqBuf_[64]     = "10110";
+    int                        swspSeqEndIdx_      = 0; // 0=loop,1=hold,2=vanilla
+    int                        swspRatePct_        = 100;
+    char                       thkPresetBuf_[64]   = "fatalis_p1_nasty";
+    char                       critCmdBuf_[128]    = "seq 10110";
+    char                       critRateBuf_[16]    = "auto";
+    char                       miraCmdBuf_[256]    = "";
+
+    // Undo / Redo stacks
+    std::deque<UndoEntry>      undoStack_;
+    std::deque<UndoEntry>      redoStack_;
+
+    // Status bar feedback
+    std::string                statusMsg_          = "Ready (waiting for MonsterHunterWorld.exe or open offline .mtas)";
+    bool                       statusIsErr_        = false;
+    bool                       dockInitialized_    = false;
+};
+
+} // namespace studio

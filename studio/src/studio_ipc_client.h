@@ -1,0 +1,94 @@
+#pragma once
+// ============================================================================
+//  MHW:I 15.23 Standalone TAS Studio — Dual-Channel IPC Client
+//  - Discovers `MonsterHunterWorld.exe` PID automatically (or attaches by PID)
+//  - Lock-free read-only Seqlock SHM polling (`Local\MHW_TAS_SHM_<pid>`)
+//  - Synchronous length-prefixed Named Pipe RPC (`\\.\pipe\mhw_tas_ctrl_<pid>`)
+// ============================================================================
+#include "tas_ipc_protocol.h"
+#include "tas_tape.h"
+
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace studio {
+
+class StudioIpcClient {
+public:
+    StudioIpcClient() noexcept = default;
+    ~StudioIpcClient() noexcept { Disconnect(); }
+
+    StudioIpcClient(const StudioIpcClient&) = delete;
+    StudioIpcClient& operator=(const StudioIpcClient&) = delete;
+
+    // Auto-detects `MonsterHunterWorld.exe` PID (returns 0 if not running).
+    static std::uint32_t FindMhwProcessId() noexcept;
+
+    bool Connect(std::uint32_t pid, const char* suffixOrNull = nullptr);
+    void Disconnect() noexcept;
+
+    bool IsConnected() const noexcept { return connected_; }
+    std::uint32_t ConnectedPid() const noexcept { return pid_; }
+    const std::string& LastError() const noexcept { return lastErr_; }
+    const tas::TasIpcInfoData& RemoteInfo() const noexcept { return remoteInfo_; }
+
+    // Non-blocking lock-free Seqlock SHM read (call every UI frame).
+    bool PollShm(tas::TasShmBody& outBody) noexcept;
+
+    // Raw binary RPC round-trip over Named Pipe.
+    bool CallRpc(tas::TasIpcOp op,
+                 const void* payload,
+                 std::uint32_t payloadSize,
+                 tas::TasIpcRespHeader& outResp,
+                 std::vector<std::uint8_t>* outData = nullptr);
+
+    // Typed high-level RPC helpers
+    bool Ping(std::string* outMsg = nullptr);
+    bool GetInfo(tas::TasIpcInfoData& outInfo);
+    bool Pause(std::string* outMsg = nullptr);
+    bool Resume(std::string* outMsg = nullptr);
+    bool Stop(std::string* outMsg = nullptr);
+    bool StepFrames(std::uint32_t count, std::string* outMsg = nullptr);
+    bool StartRecord(const char* tapeName, bool viaRestart, std::uint32_t questId, std::string* outMsg = nullptr);
+    bool StartPlay(const char* tapeName, bool viaRestart, std::uint32_t questId, std::string* outMsg = nullptr);
+    bool SetFastForward(bool enable, bool hasTarget, std::uint32_t targetFrame, const char* markerOrNull, std::string* outMsg = nullptr);
+    bool SetSlowMo(std::uint32_t factor, std::string* outMsg = nullptr);
+    bool RequestRestart(std::uint32_t questId, std::uint8_t postAction, std::string* outMsg = nullptr);
+    bool RerunTo(std::uint32_t targetFrame, bool useTurbo, std::uint32_t questId, std::string* outMsg = nullptr);
+    bool StepUntil(const tas::TasCondStepSpec& spec, std::string* outMsg = nullptr);
+    bool CancelStepUntil(std::string* outMsg = nullptr);
+    bool SetLatch(const tas::TasShmLatchPod& pod, std::string* outMsg = nullptr);
+    bool ClearLatch(std::string* outMsg = nullptr);
+    bool SaveTape(const char* tapeName, std::string* outMsg = nullptr);
+    bool LoadTape(const char* tapeName, std::string* outMsg = nullptr);
+    bool GetFramesRange(std::uint32_t startFrame, std::uint32_t count, std::vector<tas::TasFrame>& outFrames);
+    bool SetFramesRange(std::uint32_t startFrame, const tas::TasFrame* frames, std::uint32_t count, std::string* outMsg = nullptr);
+    bool InsertFrames(std::uint32_t atFrame, std::uint32_t count, const tas::TasFrame* framesOrNull, std::string* outMsg = nullptr);
+    bool DeleteFrames(std::uint32_t atFrame, std::uint32_t count, std::string* outMsg = nullptr);
+    bool TruncateFrames(std::uint32_t newCount, std::string* outMsg = nullptr);
+    bool GetMarkers(std::vector<tas::TasTapeMarker>& outMarkers);
+    bool SetMarker(std::uint32_t frame, const char* name, std::string* outMsg = nullptr);
+    bool DeleteMarker(const char* name, std::string* outMsg = nullptr);
+    bool SetSweetspot(const char* spec, std::string* outMsg = nullptr);
+    bool ExecMiraCmd(const char* cmdLine, std::string* outMsg = nullptr);
+
+private:
+    bool EnsurePipeOpen();
+    bool WriteExact(const void* src, std::size_t bytes) noexcept;
+    bool ReadExact(void* dst, std::size_t bytes) noexcept;
+
+    bool                connected_   = false;
+    std::uint32_t       pid_         = 0U;
+    std::uint32_t       nextReqId_   = 1U;
+    std::string         shmName_;
+    std::string         pipeName_;
+    std::string         lastErr_;
+    tas::TasIpcInfoData remoteInfo_{};
+
+    void*                     shmHandle_  = nullptr;
+    const tas::TasShmLayout*  shmView_    = nullptr;
+    void*                     pipeHandle_ = nullptr;
+};
+
+} // namespace studio

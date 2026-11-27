@@ -1,0 +1,296 @@
+#pragma once
+// ============================================================================
+//  MHW:I 15.23 Standalone TAS — Shared IPC Wire Contract (SHM + Named Pipe)
+//  - Zero `<windows.h>` dependency; shared verbatim by `rng_tas.dll`,
+//    `test_tas_offline.exe`, and `mhw_tas_studio.exe`.
+//  - Read Channel : `Local\MHW_TAS_SHM_<pid>` (exact 64 KB Seqlock snapshot +
+//                   256-slot 64-byte fingerprint ring buffer)
+//  - Write Channel: `\\.\pipe\mhw_tas_ctrl_<pid>` (length-prefixed binary RPC,
+//                   all state mutations strictly dispatched on game main thread)
+// ============================================================================
+#include "tas_condstep.h"
+#include "tas_sweetspot.h"
+#include "tas_types.h"
+
+#include <cstddef>
+#include <cstdint>
+#include <type_traits>
+
+namespace tas {
+
+// ============================================================================
+//  1. 64 KB Seqlock Shared Memory (`Local\MHW_TAS_SHM_<pid>`)
+// ============================================================================
+
+constexpr std::uint32_t kTasShmMagic    = 0x5341544DU; // 'MTAS'
+constexpr std::uint32_t kTasShmVersion  = 1U;
+constexpr std::size_t   kTasShmSize     = 65536U;      // Exactly 64 KB
+constexpr std::size_t   kTasShmFpRingSz = 256U;        // 256 * 64B = 16 KB
+
+enum TasShmFlags : std::uint32_t {
+    kShmFlagNone               = 0U,
+    kShmFlagPaused             = 1U << 0,
+    kShmFlagTurbo              = 1U << 1,
+    kShmFlagHasFfTarget        = 1U << 2,
+    kShmFlagVerifyActive       = 1U << 3,
+    kShmFlagCondStepActive     = 1U << 4,
+    kShmFlagBiqConnected       = 1U << 5,
+    kShmFlagHasDivergence      = 1U << 6,
+    kShmFlagHasTelemetry       = 1U << 7,
+    kShmFlagHasUnsavedRec      = 1U << 8,
+    kShmFlagAutoSkipCg         = 1U << 9,
+    kShmFlagPausedFromRec      = 1U << 10,
+    kShmFlagPausedFromPlay     = 1U << 11,
+    kShmFlagSweetspotActive    = 1U << 12,
+    kShmFlagCondStepTriggered  = 1U << 13,
+    kShmFlagCondStepTimedOut   = 1U << 14,
+    kShmFlagExternalPauseWarn  = 1U << 15
+};
+
+// Pure POD mirror of `TasLatchState` with explicit layout (no `bool` ABI drift)
+struct alignas(8) TasShmLatchPod {
+    std::uint32_t holdPadButtons;
+    std::uint32_t pulsePadButtons;
+    std::uint64_t cmdButtons;
+    float         lx;
+    float         ly;
+    float         rx;
+    float         ry;
+    float         lt;
+    float         rt;
+    float         camPitch;
+    float         camYaw;
+    std::uint16_t holdHotbar;
+    std::uint16_t pulseHotbar;
+    std::uint8_t  armed;
+    std::uint8_t  hasStick;
+    std::uint8_t  hasCam;
+    std::uint8_t  hasCmdOverride;
+};
+static_assert(std::is_trivially_copyable_v<TasShmLatchPod>, "TasShmLatchPod must be POD");
+static_assert(sizeof(TasShmLatchPod) == 56, "TasShmLatchPod must be 56 bytes");
+
+struct alignas(8) TasShmBody {
+    std::uint32_t        pid;
+    std::uint32_t        flags;              // TasShmFlags bitmask
+    std::uint64_t        exeBase;
+    std::uint64_t        mainTimingTicks;
+    std::uint64_t        simTickCounter;
+    std::uint64_t        tapeEditGen;        // Incremented on any tape/marker/load mutation
+    std::uint64_t        fpRingWriteCount;   // Total fingerprints written into fpRing (idx = count % 256)
+
+    std::uint32_t        curFrame;
+    std::uint32_t        totalFrames;
+    std::uint32_t        ffTargetFrame;
+    std::uint32_t        slowFactor;
+    std::uint32_t        installedHookMask;
+    std::uint32_t        rngMode;
+    std::uint32_t        liveThreadNum;
+    std::uint32_t        recFpCount;
+    std::uint32_t        refFpCount;
+    std::uint32_t        verifyTrial;
+    std::uint32_t        verifyTotalTrials;
+    std::uint32_t        verifyPassed;
+
+    std::uint32_t        condStepParam;
+    std::uint32_t        condStepMaxFrames;
+    std::uint32_t        condStepElapsedFrames;
+    std::uint8_t         mode;               // EngineMode
+    std::uint8_t         hook0Health;        // Hook0Health
+    std::uint8_t         condStepKind;       // TasCondStepKind
+    std::uint8_t         pad0;
+
+    std::uint64_t        masterSeed;
+    SweetspotStats       sweetspotStats;
+    TasShmLatchPod       latch;
+
+    char                 tapeName[64];
+    char                 thkPreset[64];
+    char                 critMode[64];
+    char                 critRate[16];
+    char                 sweetspotMode[64];
+    char                 lastCondStepReason[128];
+
+    TasTelemetrySnapshot telemetry;
+    TasFingerprintDiff   firstDivergence;
+    TasDesyncFingerprint fpRing[kTasShmFpRingSz]; // 16,384 bytes
+};
+static_assert(std::is_trivially_copyable_v<TasShmBody>, "TasShmBody must be POD");
+static_assert(sizeof(TasShmBody) <= (kTasShmSize - 64U), "TasShmBody must fit in 64KB - 64B header");
+
+struct alignas(64) TasShmLayout {
+    std::uint64_t seq;          // Seqlock sequence: even=stable, odd=writing
+    std::uint32_t magic;        // kTasShmMagic
+    std::uint32_t version;      // kTasShmVersion
+    std::uint32_t bodySize;     // sizeof(TasShmBody)
+    std::uint32_t headerPad0;
+    std::uint64_t headerPad1[5];
+    TasShmBody    body;
+    std::uint8_t  reserved[kTasShmSize - 64U - sizeof(TasShmBody)];
+};
+static_assert(offsetof(TasShmLayout, body) == 64U, "TasShmLayout header must be 64 bytes");
+static_assert(sizeof(TasShmLayout) == kTasShmSize, "TasShmLayout must be exactly 65536 bytes");
+
+// ============================================================================
+//  2. Length-Prefixed Binary Named Pipe RPC (`\\.\pipe\mhw_tas_ctrl_<pid>`)
+// ============================================================================
+
+constexpr std::uint32_t kTasIpcMagic         = 0x43504954U; // 'TIPC'
+constexpr std::uint16_t kTasIpcVersion       = 1U;
+constexpr std::uint32_t kTasIpcMaxPayload    = 4U * 1024U * 1024U; // 4 MB cap
+constexpr std::uint32_t kTasIpcMaxFrameBatch = 4096U;              // 4096 * 280B = ~1.14 MB
+
+enum class TasIpcOp : std::uint16_t {
+    Invalid         = 0,
+    Ping            = 1,
+    GetInfo         = 2,
+
+    // Playback / Recording / Stepping / Restart Controls
+    Pause           = 10,
+    Resume          = 11,
+    StepFrames      = 12,
+    Stop            = 13,
+    Record          = 14,
+    Play            = 15,
+    SetFastForward  = 16,
+    SetSlowMo       = 17,
+    RequestRestart  = 18,
+    RerunTo         = 19,
+
+    // Condition-Gated Stepping
+    StepUntil       = 20,
+    CancelStepUntil = 21,
+
+    // Input Latch
+    SetLatch        = 30,
+    ClearLatch      = 31,
+
+    // Tape File I/O
+    SaveTape        = 40,
+    LoadTape        = 41,
+
+    // Hot-Edit Frame Buffer Operations (strictly main-thread executed)
+    GetFramesRange  = 50,
+    SetFramesRange  = 51,
+    InsertFrames    = 52,
+    DeleteFrames    = 53,
+    TruncateFrames  = 54,
+
+    // Marker Operations
+    GetMarkers      = 60,
+    SetMarker       = 61,
+    DeleteMarker    = 62,
+
+    // RNG / Sweetspot Interop
+    SetSweetspot    = 70,
+    ExecMiraCmd     = 71,
+
+    // Response envelope opcode (reply to any request)
+    Response        = 0x8000U
+};
+
+enum class TasIpcStatus : std::int32_t {
+    Ok              = 0,
+    BadRequest      = -1,
+    NotInitialized  = -2,
+    BusyOrInvalid   = -3,
+    OutOfRange      = -4,
+    Timeout         = -5,
+    InternalError   = -6,
+    UnsupportedOp   = -7
+};
+
+#pragma pack(push, 4)
+struct TasIpcMsgHeader {
+    std::uint32_t magic;       // kTasIpcMagic
+    std::uint16_t version;     // kTasIpcVersion
+    std::uint16_t op;          // TasIpcOp
+    std::uint32_t reqId;       // Echoed in Response
+    std::uint32_t payloadSize; // Byte count immediately following header
+};
+static_assert(sizeof(TasIpcMsgHeader) == 16, "TasIpcMsgHeader must be 16 bytes");
+
+struct TasIpcRespHeader {
+    std::int32_t  status;      // TasIpcStatus
+    std::uint32_t dataSize;    // Optional trailing binary payload bytes after msg[160]
+    std::uint64_t tapeEditGen;
+    std::uint32_t curFrame;
+    std::uint32_t totalFrames;
+    char          message[160];
+};
+static_assert(sizeof(TasIpcRespHeader) == 184, "TasIpcRespHeader must be 184 bytes");
+
+struct TasIpcInfoData {
+    std::uint32_t pid;
+    std::uint32_t ipcVersion;
+    std::uint32_t shmVersion;
+    std::uint32_t frameStructSize;
+    char          tasDir[260];
+    char          tapeName[64];
+};
+static_assert(sizeof(TasIpcInfoData) == 340, "TasIpcInfoData must be 340 bytes");
+
+struct TasIpcStepReq {
+    std::uint32_t count;
+};
+
+struct TasIpcRecPlayReq {
+    std::uint32_t questId;
+    std::uint8_t  viaRestart;
+    std::uint8_t  pad[3];
+    char          tapeName[64];
+};
+
+struct TasIpcFfReq {
+    std::uint8_t  enable;
+    std::uint8_t  hasTarget;
+    std::uint8_t  pad[2];
+    std::uint32_t targetFrame;
+    char          markerName[64];
+};
+
+struct TasIpcSlowMoReq {
+    std::uint32_t factor;
+};
+
+struct TasIpcRestartReq {
+    std::uint32_t questId;
+    std::uint8_t  postAction; // PostRestartAction
+    std::uint8_t  pad[3];
+};
+
+struct TasIpcRerunToReq {
+    std::uint32_t targetFrame;
+    std::uint32_t questId;
+    std::uint8_t  useTurbo; // 1 = Turbo Tier-1 fast-forward, 0 = 1x
+    std::uint8_t  pad[3];
+};
+
+struct TasIpcTapeNameReq {
+    char tapeName[64];
+};
+
+struct TasIpcFramesRangeReq {
+    std::uint32_t startFrame;
+    std::uint32_t count;
+    // For SetFramesRange: followed by `count * sizeof(TasFrame)` bytes
+    // For InsertFrames  : if payload > sizeof(TasIpcFramesRangeReq), followed by `count * sizeof(TasFrame)` bytes;
+    //                     otherwise zero-initialized neutral frames are inserted.
+};
+
+struct TasIpcTruncateReq {
+    std::uint32_t newCount;
+};
+
+struct TasIpcMarkerEntry {
+    std::uint32_t frame;
+    char          name[64];
+};
+static_assert(sizeof(TasIpcMarkerEntry) == 68, "TasIpcMarkerEntry must be 68 bytes");
+
+struct TasIpcTextReq {
+    char text[256];
+};
+#pragma pack(pop)
+
+} // namespace tas

@@ -1,0 +1,2115 @@
+// ============================================================================
+//  MHW:I 15.23 Standalone TAS Studio — Dear ImGui Application Implementation
+// ============================================================================
+#include "studio_app.h"
+#include "tas_addresses.h"
+
+#include "imgui.h"
+#include "imgui_internal.h"
+
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+
+namespace studio {
+
+namespace {
+
+constexpr std::size_t kMaxUndoEntries = 128U;
+constexpr float       kRadToDeg       = 57.2957795f;
+
+struct PadColDef {
+    const char*   label;
+    std::uint32_t padBit;
+    int           cmdBit; // -1 if no direct cPlayerCommandController bit
+};
+
+constexpr PadColDef kPianoPadCols[] = {
+    { "Y",  tas::kPadBitY,  tas::kCmdBitAtk1  },
+    { "B",  tas::kPadBitB,  tas::kCmdBitAtk2  },
+    { "A",  tas::kPadBitA,  tas::kCmdBitDodge },
+    { "X",  tas::kPadBitX,  tas::kCmdBitItem  },
+    { "LB", tas::kPadBitLB, tas::kCmdBitUse   },
+    { "RB", tas::kPadBitRB, tas::kCmdBitDash  },
+    { "LT", tas::kPadBitLT, tas::kCmdBitAim   },
+    { "RT", tas::kPadBitRT, tas::kCmdBitSpec  },
+};
+
+struct ExtraPadBitDef {
+    const char*   label;
+    std::uint32_t padBit;
+    int           cmdBit;
+};
+
+constexpr ExtraPadBitDef kLatchPadDefs[] = {
+    { "Y (Atk1)",  tas::kPadBitY,     tas::kCmdBitAtk1  },
+    { "B (Atk2)",  tas::kPadBitB,     tas::kCmdBitAtk2  },
+    { "A (Dodge)", tas::kPadBitA,     tas::kCmdBitDodge },
+    { "X (Item)",  tas::kPadBitX,     tas::kCmdBitItem  },
+    { "LB",        tas::kPadBitLB,    tas::kCmdBitUse   },
+    { "RB (Dash)", tas::kPadBitRB,    tas::kCmdBitDash  },
+    { "LT (Aim)",  tas::kPadBitLT,    tas::kCmdBitAim   },
+    { "RT (Spec)", tas::kPadBitRT,    tas::kCmdBitSpec  },
+    { "L3",        tas::kPadBitL3,    tas::kCmdBitL3    },
+    { "R3",        tas::kPadBitR3,    tas::kCmdBitR3    },
+    { "Start",     tas::kPadBitStart, -1                },
+    { "Back",      tas::kPadBitBack,  -1                },
+    { "DU",        tas::kPadBitDU,    -1                },
+    { "DR",        tas::kPadBitDR,    -1                },
+    { "DD",        tas::kPadBitDD,    -1                },
+    { "DL",        tas::kPadBitDL,    -1                },
+};
+
+const char* EngineModeLabel(std::uint8_t m) noexcept {
+    switch (m) {
+        case 0: return "IDLE";
+        case 1: return "REC";
+        case 2: return "PLAY";
+        case 3: return "PAUSED";
+        case 4: return "RESTART";
+        case 5: return "VERIFY";
+        default: return "UNK";
+    }
+}
+
+ImVec4 EngineModeColor(std::uint8_t m, bool paused) noexcept {
+    if (paused || m == 3U) return ImVec4(0.95f, 0.72f, 0.20f, 1.0f);
+    switch (m) {
+        case 1: return ImVec4(0.95f, 0.28f, 0.28f, 1.0f);
+        case 2: return ImVec4(0.28f, 0.85f, 0.45f, 1.0f);
+        case 4: return ImVec4(0.35f, 0.75f, 0.98f, 1.0f);
+        case 5: return ImVec4(0.75f, 0.50f, 0.98f, 1.0f);
+        default: return ImVec4(0.65f, 0.68f, 0.72f, 1.0f);
+    }
+}
+
+const char* RngModeLabel(std::uint32_t m) noexcept {
+    switch (m) {
+        case 0: return "OFF";
+        case 1: return "OBSERVE";
+        case 2: return "TAKEOVER";
+        case 3: return "SELECTIVE";
+        default: return "UNK";
+    }
+}
+
+const char* GsChargeTypeLabel(std::int32_t t) noexcept {
+    switch (t) {
+        case 0:  return "CS";
+        case 1:  return "SCS";
+        case 2:  return "TCS";
+        default: return "-";
+    }
+}
+
+const char* HitstopStateLabel(std::int32_t s) noexcept {
+    switch (s) {
+        case 0:  return "PRE";
+        case 1:  return "RAMP";
+        case 2:  return "POST";
+        default: return "OFF";
+    }
+}
+
+const char* DesyncCauseLabel(tas::TasDesyncCause c) noexcept {
+    switch (c) {
+        case tas::TasDesyncCause::None:               return "None";
+        case tas::TasDesyncCause::FrameIndexMismatch: return "FrameIndexMismatch";
+        case tas::TasDesyncCause::InputOrCamera:      return "InputOrCamera";
+        case tas::TasDesyncCause::RngOrThk:           return "RngOrThk";
+        case tas::TasDesyncCause::CritOrHitbox:       return "CritOrHitbox";
+        case tas::TasDesyncCause::PreAnchorCampDrift: return "PreAnchorCampDrift";
+        case tas::TasDesyncCause::HashOnlySubtle:     return "HashOnlySubtle";
+        default:                                      return "Unknown";
+    }
+}
+
+bool DirectoryExists(const std::string& path) noexcept {
+    if (path.empty()) return false;
+    const DWORD attr = ::GetFileAttributesA(path.c_str());
+    return (attr != INVALID_FILE_ATTRIBUTES) && ((attr & FILE_ATTRIBUTE_DIRECTORY) != 0U);
+}
+
+bool FileExists(const std::string& path) noexcept {
+    if (path.empty()) return false;
+    const DWORD attr = ::GetFileAttributesA(path.c_str());
+    return (attr != INVALID_FILE_ATTRIBUTES) && ((attr & FILE_ATTRIBUTE_DIRECTORY) == 0U);
+}
+
+std::string JoinPath(const std::string& dir, const std::string& file) {
+    if (dir.empty()) return file;
+    const char last = dir.back();
+    if (last == '\\' || last == '/') return dir + file;
+    return dir + "\\" + file;
+}
+
+std::string StripMtasExt(const std::string& name) {
+    if (name.size() >= 5U) {
+        std::string tail = name.substr(name.size() - 5U);
+        for (char& c : tail) {
+            if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+        }
+        if (tail == ".mtas") return name.substr(0U, name.size() - 5U);
+    }
+    return name;
+}
+
+std::string ResolveMtasPath(const std::string& tasDir, const char* nameOrPath) {
+    if (!nameOrPath || nameOrPath[0] == '\0') return std::string();
+    std::string s(nameOrPath);
+    if (s.find('\\') != std::string::npos || s.find('/') != std::string::npos || s.find(':') != std::string::npos) {
+        return s;
+    }
+    std::string base = StripMtasExt(s);
+    return JoinPath(tasDir, base + ".mtas");
+}
+
+float ComputeStickMag(float x, float y) noexcept {
+    const float m = std::sqrt(x * x + y * y);
+    return (m > 1.0f) ? 1.0f : m;
+}
+
+void ApplyPadBitChangeToFrame(tas::TasFrame& f, std::uint32_t padBit, int cmdBit, bool set) noexcept {
+    if (set) {
+        f.pad[0].on |= padBit;
+        f.pad[1].on |= padBit;
+    } else {
+        f.pad[0].on &= ~padBit;
+        f.pad[1].on &= ~padBit;
+    }
+    if (padBit == tas::kPadBitLT) {
+        f.pad[0].lt = set ? 1.0f : 0.0f;
+        f.pad[1].lt = f.pad[0].lt;
+    } else if (padBit == tas::kPadBitRT) {
+        f.pad[0].rt = set ? 1.0f : 0.0f;
+        f.pad[1].rt = f.pad[0].rt;
+    }
+    f.flags |= static_cast<std::uint8_t>(tas::kTasFrameFlagHasPad0 | tas::kTasFrameFlagHasPad1);
+    if (cmdBit >= 0 && cmdBit < 46) {
+        const std::uint64_t cm = (1ULL << static_cast<unsigned>(cmdBit));
+        if (set) f.cmdButtons |= cm;
+        else     f.cmdButtons &= ~cm;
+        f.flags |= tas::kTasFrameFlagHasCmdCtrl;
+    }
+}
+
+void FormatHotbarSummary(std::uint16_t mask, char* buf, std::size_t cap) noexcept {
+    if (!buf || cap == 0U) return;
+    if ((mask & tas::kHotbarAllMask) == 0U) {
+        buf[0] = '-';
+        buf[1] = '\0';
+        return;
+    }
+    std::size_t pos = 0U;
+    auto append = [&](const char* tok) {
+        const std::size_t n = std::strlen(tok);
+        if (pos > 0U && pos + 1U < cap) buf[pos++] = '+';
+        const std::size_t avail = (pos < cap) ? (cap - 1U - pos) : 0U;
+        const std::size_t cp = (n < avail) ? n : avail;
+        if (cp > 0U) {
+            std::memcpy(buf + pos, tok, cp);
+            pos += cp;
+        }
+    };
+    for (int i = 0; i < 4; ++i) {
+        if ((mask & static_cast<std::uint16_t>(1U << i)) != 0U) {
+            char t[8]{};
+            std::snprintf(t, sizeof(t), "F%d", i + 1);
+            append(t);
+        }
+    }
+    for (int i = 0; i < 8; ++i) {
+        if ((mask & static_cast<std::uint16_t>(1U << (4 + i))) != 0U) {
+            char t[8]{};
+            std::snprintf(t, sizeof(t), "K%d", i + 1);
+            append(t);
+        }
+    }
+    buf[pos] = '\0';
+}
+
+void FormatQuestTimer(double sec, char* buf, std::size_t cap) noexcept {
+    if (!buf || cap == 0U) return;
+    if (sec < 0.0 || !std::isfinite(sec)) {
+        std::snprintf(buf, cap, "--:--.--");
+        return;
+    }
+    const int totalCs = static_cast<int>(sec * 100.0 + 0.5);
+    const int cs = totalCs % 100;
+    const int totalSec = totalCs / 100;
+    const int s = totalSec % 60;
+    const int m = totalSec / 60;
+    std::snprintf(buf, cap, "%02d:%02d.%02d", m, s, cs);
+}
+
+} // namespace
+
+void TasStudioApp::SetStartupOptions(std::uint32_t attachPid,
+                                     const char* attachSuffix,
+                                     const char* initialTapePath) {
+    startupPid_      = attachPid;
+    startupSuffix_   = attachSuffix ? attachSuffix : "";
+    startupTapePath_ = initialTapePath ? initialTapePath : "";
+}
+
+void TasStudioApp::DetectDefaultTasDir() {
+    if (!startupTapePath_.empty()) {
+        const std::size_t sep = startupTapePath_.find_last_of("\\/");
+        if (sep != std::string::npos) {
+            const std::string dir = startupTapePath_.substr(0U, sep);
+            if (DirectoryExists(dir)) {
+                tasDir_ = dir;
+                return;
+            }
+        }
+    }
+
+    char exePath[MAX_PATH]{};
+    if (::GetModuleFileNameA(nullptr, exePath, MAX_PATH) > 0U) {
+        std::string dir(exePath);
+        const std::size_t sep = dir.find_last_of("\\/");
+        if (sep != std::string::npos) {
+            dir.resize(sep);
+            const std::string nearTas = JoinPath(dir, "tas");
+            if (DirectoryExists(nearTas)) {
+                tasDir_ = nearTas;
+                return;
+            }
+        }
+    }
+
+    // Standard Steam install lookup via ProgramFiles(x86) environment variable
+    char pf86[MAX_PATH]{};
+    if (::GetEnvironmentVariableA("ProgramFiles(x86)", pf86, MAX_PATH) > 0U) {
+        const std::string steamTas = std::string(pf86) +
+            "\\Steam\\steamapps\\common\\Monster Hunter World\\nativePC\\plugins\\mhw_rng\\tas";
+        if (DirectoryExists(steamTas)) {
+            tasDir_ = steamTas;
+            return;
+        }
+    }
+
+    tasDir_ = ".";
+}
+
+void TasStudioApp::Init() {
+    DetectDefaultTasDir();
+    ScanLocalTapeList();
+
+    if (startupPid_ != 0U) {
+        const char* suf = startupSuffix_.empty() ? nullptr : startupSuffix_.c_str();
+        if (ipc_.Connect(startupPid_, suf)) {
+            if (ipc_.RemoteInfo().tasDir[0] != '\0') {
+                tasDir_ = ipc_.RemoteInfo().tasDir;
+                ScanLocalTapeList();
+            }
+            if (ipc_.RemoteInfo().tapeName[0] != '\0') {
+                std::snprintf(tapeNameBuf_, sizeof(tapeNameBuf_), "%s", ipc_.RemoteInfo().tapeName);
+            }
+            SetStatusBanner("Attached to PID " + std::to_string(startupPid_));
+            SyncFramesFromRemote();
+            return;
+        }
+        SetStatusBanner("Startup attach failed: " + ipc_.LastError(), true);
+    }
+
+    if (!startupTapePath_.empty()) {
+        LoadOfflineTapeByName(startupTapePath_.c_str());
+    } else if (!availableTapes_.empty()) {
+        // Pre-populate tape name with first available tape (prefer p2_nova if present)
+        const auto it = std::find(availableTapes_.begin(), availableTapes_.end(), std::string("p2_nova"));
+        const std::string& pick = (it != availableTapes_.end()) ? *it : availableTapes_.front();
+        std::snprintf(tapeNameBuf_, sizeof(tapeNameBuf_), "%s", pick.c_str());
+        LoadOfflineTapeByName(pick.c_str());
+    }
+}
+
+void TasStudioApp::Shutdown() {
+    ipc_.Disconnect();
+}
+
+void TasStudioApp::SetStatusBanner(const std::string& msg, bool isErr) {
+    statusMsg_   = msg;
+    statusIsErr_ = isErr;
+}
+
+void TasStudioApp::ScanLocalTapeList() {
+    availableTapes_.clear();
+    if (tasDir_.empty()) return;
+
+    const std::string pattern = JoinPath(tasDir_, "*.mtas");
+    WIN32_FIND_DATAA fd{};
+    HANDLE hFind = ::FindFirstFileA(pattern.c_str(), &fd);
+    if (hFind == INVALID_HANDLE_VALUE) return;
+    do {
+        if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0U) {
+            availableTapes_.push_back(StripMtasExt(fd.cFileName));
+        }
+    } while (::FindNextFileA(hFind, &fd));
+    ::FindClose(hFind);
+    std::sort(availableTapes_.begin(), availableTapes_.end());
+}
+
+bool TasStudioApp::LoadOfflineTapeByName(const char* nameOrPath) {
+    const std::string fullPath = ResolveMtasPath(tasDir_, nameOrPath);
+    if (fullPath.empty() || !FileExists(fullPath)) {
+        SetStatusBanner("Offline tape not found: " + fullPath, true);
+        return false;
+    }
+
+    tas::PagedFrameBuffer buf;
+    tas::TasTapeMeta meta{};
+    std::vector<tas::TasTapeMarker> mks;
+    std::string err;
+    if (!tas::LoadTapeMtas(fullPath.c_str(), buf, meta, mks, &err)) {
+        SetStatusBanner("Load failed: " + err, true);
+        return false;
+    }
+
+    const std::uint32_t n = buf.size();
+    frames_.resize(n);
+    for (std::uint32_t i = 0U; i < n; ++i) {
+        buf.tryGet(i, frames_[i]);
+    }
+    offlineMeta_ = std::move(meta);
+    markers_     = std::move(mks);
+    undoStack_.clear();
+    redoStack_.clear();
+    offlineDirty_ = false;
+    selStart_ = 0;
+    selEnd_   = 0;
+    lastEditedFrame_ = 0;
+
+    // Extract short name into tapeNameBuf_
+    std::string base = fullPath;
+    const std::size_t sep = base.find_last_of("\\/");
+    if (sep != std::string::npos) base = base.substr(sep + 1U);
+    base = StripMtasExt(base);
+    std::snprintf(tapeNameBuf_, sizeof(tapeNameBuf_), "%s", base.c_str());
+
+    char msg[192]{};
+    std::snprintf(msg, sizeof(msg), "Loaded offline '%s' (%u frames, %zu markers)",
+                  base.c_str(), static_cast<unsigned>(n), markers_.size());
+    SetStatusBanner(msg, false);
+    return true;
+}
+
+bool TasStudioApp::SaveOfflineTapeByName(const char* nameOrPath) {
+    const std::string fullPath = ResolveMtasPath(tasDir_, nameOrPath);
+    if (fullPath.empty()) {
+        SetStatusBanner("Empty tape name", true);
+        return false;
+    }
+
+    tas::PagedFrameBuffer buf;
+    buf.resize(static_cast<std::uint32_t>(frames_.size()));
+    for (std::uint32_t i = 0U; i < static_cast<std::uint32_t>(frames_.size()); ++i) {
+        buf.setFrame(i, frames_[i]);
+    }
+    offlineMeta_.totalFrames = buf.size();
+    std::string err;
+    if (!tas::SaveTapeMtas(fullPath.c_str(), buf, offlineMeta_, markers_, &err)) {
+        SetStatusBanner("Save failed: " + err, true);
+        return false;
+    }
+    offlineDirty_ = false;
+    ScanLocalTapeList();
+    char msg[192]{};
+    std::snprintf(msg, sizeof(msg), "Saved offline '%s' (%u frames)",
+                  fullPath.c_str(), static_cast<unsigned>(buf.size()));
+    SetStatusBanner(msg, false);
+    return true;
+}
+
+void TasStudioApp::PollConnectionAndShm() {
+    const std::uint64_t nowMs = ::GetTickCount64();
+    if (!ipc_.IsConnected()) {
+        hasShm_ = false;
+        if (autoConnect_ && (nowMs - lastReconnectMs_) >= 500ULL) {
+            lastReconnectMs_ = nowMs;
+            const std::uint32_t pid = (startupPid_ != 0U)
+                ? startupPid_
+                : StudioIpcClient::FindMhwProcessId();
+            if (pid != 0U) {
+                const char* suf = startupSuffix_.empty() ? nullptr : startupSuffix_.c_str();
+                if (ipc_.Connect(pid, suf)) {
+                    if (ipc_.RemoteInfo().tasDir[0] != '\0') {
+                        tasDir_ = ipc_.RemoteInfo().tasDir;
+                        ScanLocalTapeList();
+                    }
+                    if (ipc_.RemoteInfo().tapeName[0] != '\0') {
+                        std::snprintf(tapeNameBuf_, sizeof(tapeNameBuf_), "%s", ipc_.RemoteInfo().tapeName);
+                    }
+                    hasSyncedOnce_ = false;
+                    SetStatusBanner("Connected to MonsterHunterWorld.exe (PID " + std::to_string(pid) + ")");
+                }
+            }
+        }
+        return;
+    }
+
+    if (ipc_.PollShm(shm_)) {
+        hasShm_ = true;
+        if (!hasSyncedOnce_ || shm_.tapeEditGen != lastSyncedEditGen_ ||
+            (shm_.mode == 1U && shm_.totalFrames > frames_.size())) {
+            SyncFramesFromRemote();
+        }
+    } else {
+        hasShm_ = false;
+        SetStatusBanner(ipc_.LastError(), true);
+    }
+}
+
+void TasStudioApp::SyncFramesFromRemote() {
+    if (!ipc_.IsConnected()) return;
+
+    const std::uint32_t total = shm_.totalFrames;
+    std::vector<tas::TasFrame> pulled;
+    pulled.reserve(total);
+
+    constexpr std::uint32_t kChunk = 2048U;
+    std::uint32_t offset = 0U;
+    while (offset < total) {
+        const std::uint32_t want = std::min<std::uint32_t>(kChunk, total - offset);
+        std::vector<tas::TasFrame> batch;
+        if (!ipc_.GetFramesRange(offset, want, batch)) {
+            SetStatusBanner("Frame sync failed: " + ipc_.LastError(), true);
+            return;
+        }
+        if (batch.empty()) break;
+        pulled.insert(pulled.end(), batch.begin(), batch.end());
+        offset += static_cast<std::uint32_t>(batch.size());
+        if (batch.size() < want) break;
+    }
+
+    frames_ = std::move(pulled);
+    ipc_.GetMarkers(markers_);
+    lastSyncedEditGen_ = shm_.tapeEditGen;
+    hasSyncedOnce_     = true;
+    offlineDirty_      = false;
+
+    if (shm_.tapeName[0] != '\0') {
+        std::snprintf(tapeNameBuf_, sizeof(tapeNameBuf_), "%s", shm_.tapeName);
+    }
+    if (shm_.slowFactor >= 1U) {
+        slowFactorInput_ = static_cast<int>(shm_.slowFactor);
+    }
+    if (!frames_.empty()) {
+        const std::int32_t maxIdx = static_cast<std::int32_t>(frames_.size()) - 1;
+        selStart_ = std::clamp(selStart_, 0, maxIdx);
+        selEnd_   = std::clamp(selEnd_, selStart_, maxIdx);
+    } else {
+        selStart_ = 0;
+        selEnd_   = 0;
+    }
+}
+
+void TasStudioApp::RecomputeEdgesForRange(std::uint32_t firstFrame, std::uint32_t lastFrame) {
+    if (frames_.empty()) return;
+    const std::uint32_t maxIdx = static_cast<std::uint32_t>(frames_.size()) - 1U;
+    const std::uint32_t start  = std::min(firstFrame, maxIdx);
+    const std::uint32_t end    = std::min(lastFrame + 1U, maxIdx);
+    for (std::uint32_t i = start; i <= end; ++i) {
+        const std::uint32_t prevP0 = (i > 0U) ? frames_[i - 1U].pad[0].on : 0U;
+        const std::uint32_t prevP1 = (i > 0U) ? frames_[i - 1U].pad[1].on : 0U;
+        const std::uint16_t prevKb = (i > 0U) ? frames_[i - 1U].kbmHotbarOn : 0U;
+        frames_[i].pad[0].trg    = frames_[i].pad[0].on & ~prevP0;
+        frames_[i].pad[0].rel    = (~frames_[i].pad[0].on) & prevP0;
+        frames_[i].pad[1].trg    = frames_[i].pad[1].on & ~prevP1;
+        frames_[i].pad[1].rel    = (~frames_[i].pad[1].on) & prevP1;
+        frames_[i].kbmHotbarTrig = static_cast<std::uint16_t>(frames_[i].kbmHotbarOn & ~prevKb);
+        frames_[i].kbmHotbarRel  = static_cast<std::uint16_t>((~frames_[i].kbmHotbarOn) & prevKb);
+    }
+}
+
+void TasStudioApp::PushFramesRangeToRemote(std::uint32_t startFrame, std::uint32_t count) {
+    if (!ipc_.IsConnected() || count == 0U || startFrame >= frames_.size()) return;
+    const std::uint32_t clamped = std::min<std::uint32_t>(
+        count, static_cast<std::uint32_t>(frames_.size()) - startFrame);
+    constexpr std::uint32_t kBatch = 2048U;
+    std::uint32_t done = 0U;
+    std::string msg;
+    while (done < clamped) {
+        const std::uint32_t n = std::min<std::uint32_t>(kBatch, clamped - done);
+        if (!ipc_.SetFramesRange(startFrame + done, frames_.data() + startFrame + done, n, &msg)) {
+            SetStatusBanner("Remote SetFramesRange failed: " + (msg.empty() ? ipc_.LastError() : msg), true);
+            return;
+        }
+        done += n;
+    }
+    if (ipc_.PollShm(shm_)) {
+        lastSyncedEditGen_ = shm_.tapeEditGen;
+    }
+}
+
+void TasStudioApp::ApplyFrameEdit(std::uint32_t startFrame,
+                                  const std::vector<tas::TasFrame>& newFrames,
+                                  bool recordUndo) {
+    if (newFrames.empty() || startFrame >= frames_.size()) return;
+    const std::uint32_t count = std::min<std::uint32_t>(
+        static_cast<std::uint32_t>(newFrames.size()),
+        static_cast<std::uint32_t>(frames_.size()) - startFrame);
+
+    // Include one trailing frame in snapshot/push so recomputed rising/falling edges stay consistent
+    const std::uint32_t snapCount = std::min<std::uint32_t>(
+        count + 1U, static_cast<std::uint32_t>(frames_.size()) - startFrame);
+
+    UndoEntry entry{};
+    if (recordUndo) {
+        entry.kind       = UndoEntry::Kind::ReplaceRange;
+        entry.startFrame = startFrame;
+        entry.beforeFrames.assign(frames_.begin() + startFrame, frames_.begin() + startFrame + snapCount);
+    }
+
+    for (std::uint32_t i = 0U; i < count; ++i) {
+        frames_[startFrame + i] = newFrames[i];
+    }
+    RecomputeEdgesForRange(startFrame, startFrame + count - 1U);
+
+    if (recordUndo) {
+        entry.afterFrames.assign(frames_.begin() + startFrame, frames_.begin() + startFrame + snapCount);
+        undoStack_.push_back(std::move(entry));
+        if (undoStack_.size() > kMaxUndoEntries) undoStack_.pop_front();
+        redoStack_.clear();
+    }
+
+    lastEditedFrame_ = static_cast<std::int32_t>(startFrame + count - 1U);
+    offlineDirty_    = true;
+    PushFramesRangeToRemote(startFrame, snapCount);
+
+    char msg[128]{};
+    std::snprintf(msg, sizeof(msg), "Edited F%u..F%u (%u frame%s)",
+                  startFrame, startFrame + count - 1U, count, (count == 1U) ? "" : "s");
+    SetStatusBanner(msg, false);
+}
+
+void TasStudioApp::ApplyInsert(std::uint32_t atFrame,
+                               std::uint32_t count,
+                               const tas::TasFrame* srcOrNull,
+                               bool recordUndo) {
+    if (count == 0U || atFrame > frames_.size()) return;
+
+    std::vector<tas::TasFrame> toInsert(count);
+    if (srcOrNull) {
+        for (std::uint32_t i = 0U; i < count; ++i) toInsert[i] = srcOrNull[i];
+    }
+
+    if (ipc_.IsConnected()) {
+        std::string msg;
+        if (!ipc_.InsertFrames(atFrame, count, srcOrNull ? toInsert.data() : nullptr, &msg)) {
+            SetStatusBanner("Remote InsertFrames failed: " + (msg.empty() ? ipc_.LastError() : msg), true);
+            return;
+        }
+    }
+
+    frames_.insert(frames_.begin() + atFrame, toInsert.begin(), toInsert.end());
+    for (auto& mk : markers_) {
+        if (mk.frame >= atFrame) mk.frame += count;
+    }
+    RecomputeEdgesForRange(atFrame, atFrame + count - 1U);
+    if (ipc_.IsConnected()) {
+        PushFramesRangeToRemote(atFrame, std::min<std::uint32_t>(count + 1U, static_cast<std::uint32_t>(frames_.size()) - atFrame));
+    }
+
+    if (recordUndo) {
+        UndoEntry entry{};
+        entry.kind        = UndoEntry::Kind::Insert;
+        entry.startFrame  = atFrame;
+        entry.afterFrames = toInsert;
+        undoStack_.push_back(std::move(entry));
+        if (undoStack_.size() > kMaxUndoEntries) undoStack_.pop_front();
+        redoStack_.clear();
+    }
+
+    lastEditedFrame_ = static_cast<std::int32_t>(atFrame + count - 1U);
+    offlineDirty_    = true;
+    char msg[128]{};
+    std::snprintf(msg, sizeof(msg), "Inserted %u frame(s) at F%u (total=%zu)",
+                  count, atFrame, frames_.size());
+    SetStatusBanner(msg, false);
+}
+
+void TasStudioApp::ApplyDelete(std::uint32_t atFrame, std::uint32_t count, bool recordUndo) {
+    if (count == 0U || atFrame >= frames_.size()) return;
+    const std::uint32_t actual = std::min<std::uint32_t>(
+        count, static_cast<std::uint32_t>(frames_.size()) - atFrame);
+
+    std::vector<tas::TasFrame> removed(frames_.begin() + atFrame, frames_.begin() + atFrame + actual);
+
+    if (ipc_.IsConnected()) {
+        std::string msg;
+        if (!ipc_.DeleteFrames(atFrame, actual, &msg)) {
+            SetStatusBanner("Remote DeleteFrames failed: " + (msg.empty() ? ipc_.LastError() : msg), true);
+            return;
+        }
+    }
+
+    frames_.erase(frames_.begin() + atFrame, frames_.begin() + atFrame + actual);
+    const std::uint32_t delEnd = atFrame + actual;
+    markers_.erase(
+        std::remove_if(markers_.begin(), markers_.end(),
+                       [atFrame, delEnd](const tas::TasTapeMarker& m) {
+                           return m.frame >= atFrame && m.frame < delEnd;
+                       }),
+        markers_.end());
+    for (auto& m : markers_) {
+        if (m.frame >= delEnd) m.frame -= actual;
+    }
+    if (atFrame < frames_.size()) {
+        RecomputeEdgesForRange(atFrame, atFrame);
+        if (ipc_.IsConnected()) {
+            PushFramesRangeToRemote(atFrame, 1U);
+        }
+    } else if (ipc_.IsConnected() && ipc_.PollShm(shm_)) {
+        lastSyncedEditGen_ = shm_.tapeEditGen;
+    }
+
+    if (recordUndo) {
+        UndoEntry entry{};
+        entry.kind         = UndoEntry::Kind::Delete;
+        entry.startFrame   = atFrame;
+        entry.beforeFrames = std::move(removed);
+        undoStack_.push_back(std::move(entry));
+        if (undoStack_.size() > kMaxUndoEntries) undoStack_.pop_front();
+        redoStack_.clear();
+    }
+
+    if (!frames_.empty()) {
+        const std::int32_t maxIdx = static_cast<std::int32_t>(frames_.size()) - 1;
+        selStart_        = std::clamp(selStart_, 0, maxIdx);
+        selEnd_          = std::clamp(selEnd_, selStart_, maxIdx);
+        lastEditedFrame_ = std::clamp(static_cast<std::int32_t>(atFrame), 0, maxIdx);
+    } else {
+        selStart_ = selEnd_ = lastEditedFrame_ = 0;
+    }
+    offlineDirty_ = true;
+    char msg[128]{};
+    std::snprintf(msg, sizeof(msg), "Deleted %u frame(s) at F%u (total=%zu)",
+                  actual, atFrame, frames_.size());
+    SetStatusBanner(msg, false);
+}
+
+void TasStudioApp::ApplyTruncate(std::uint32_t newCount, bool recordUndo) {
+    if (newCount >= frames_.size()) return;
+    std::vector<tas::TasFrame> tail(frames_.begin() + newCount, frames_.end());
+
+    if (ipc_.IsConnected()) {
+        std::string msg;
+        if (!ipc_.TruncateFrames(newCount, &msg)) {
+            SetStatusBanner("Remote TruncateFrames failed: " + (msg.empty() ? ipc_.LastError() : msg), true);
+            return;
+        }
+        if (ipc_.PollShm(shm_)) lastSyncedEditGen_ = shm_.tapeEditGen;
+    }
+
+    frames_.resize(newCount);
+    markers_.erase(
+        std::remove_if(markers_.begin(), markers_.end(),
+                       [newCount](const tas::TasTapeMarker& m) { return m.frame > newCount; }),
+        markers_.end());
+
+    if (recordUndo) {
+        UndoEntry entry{};
+        entry.kind         = UndoEntry::Kind::Truncate;
+        entry.startFrame   = newCount;
+        entry.beforeFrames = std::move(tail);
+        undoStack_.push_back(std::move(entry));
+        if (undoStack_.size() > kMaxUndoEntries) undoStack_.pop_front();
+        redoStack_.clear();
+    }
+
+    if (!frames_.empty()) {
+        const std::int32_t maxIdx = static_cast<std::int32_t>(frames_.size()) - 1;
+        selStart_        = std::clamp(selStart_, 0, maxIdx);
+        selEnd_          = std::clamp(selEnd_, selStart_, maxIdx);
+        lastEditedFrame_ = maxIdx;
+    } else {
+        selStart_ = selEnd_ = lastEditedFrame_ = 0;
+    }
+    offlineDirty_ = true;
+    char msg[128]{};
+    std::snprintf(msg, sizeof(msg), "Truncated tape to %u frames", newCount);
+    SetStatusBanner(msg, false);
+}
+
+void TasStudioApp::PerformUndo() {
+    if (undoStack_.empty()) return;
+    UndoEntry e = std::move(undoStack_.back());
+    undoStack_.pop_back();
+
+    switch (e.kind) {
+        case UndoEntry::Kind::ReplaceRange:
+            ApplyFrameEdit(e.startFrame, e.beforeFrames, false);
+            break;
+        case UndoEntry::Kind::Insert:
+            ApplyDelete(e.startFrame, static_cast<std::uint32_t>(e.afterFrames.size()), false);
+            break;
+        case UndoEntry::Kind::Delete:
+        case UndoEntry::Kind::Truncate:
+            ApplyInsert(e.startFrame, static_cast<std::uint32_t>(e.beforeFrames.size()),
+                        e.beforeFrames.data(), false);
+            break;
+    }
+    redoStack_.push_back(std::move(e));
+    SetStatusBanner("Undo applied", false);
+}
+
+void TasStudioApp::PerformRedo() {
+    if (redoStack_.empty()) return;
+    UndoEntry e = std::move(redoStack_.back());
+    redoStack_.pop_back();
+
+    switch (e.kind) {
+        case UndoEntry::Kind::ReplaceRange:
+            ApplyFrameEdit(e.startFrame, e.afterFrames, false);
+            break;
+        case UndoEntry::Kind::Insert:
+            ApplyInsert(e.startFrame, static_cast<std::uint32_t>(e.afterFrames.size()),
+                        e.afterFrames.data(), false);
+            break;
+        case UndoEntry::Kind::Delete:
+            ApplyDelete(e.startFrame, static_cast<std::uint32_t>(e.beforeFrames.size()), false);
+            break;
+        case UndoEntry::Kind::Truncate:
+            ApplyTruncate(e.startFrame, false);
+            break;
+    }
+    undoStack_.push_back(std::move(e));
+    SetStatusBanner("Redo applied", false);
+}
+
+void TasStudioApp::HandleHotkeys() {
+    const ImGuiIO& io = ImGui::GetIO();
+    if (io.WantTextInput) return;
+
+    if (io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_Z, false)) {
+        PerformUndo();
+        return;
+    }
+    if (io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_Y, false)) {
+        PerformRedo();
+        return;
+    }
+    if (io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_S, false)) {
+        if (ipc_.IsConnected()) {
+            std::string msg;
+            const bool ok = ipc_.SaveTape(tapeNameBuf_, &msg);
+            SetStatusBanner(ok ? ("Saved: " + msg) : ("Save failed: " + ipc_.LastError()), !ok);
+        } else {
+            SaveOfflineTapeByName(tapeNameBuf_);
+        }
+        return;
+    }
+
+    if (!ipc_.IsConnected()) return;
+
+    if (ImGui::IsKeyPressed(ImGuiKey_Space, false)) {
+        const bool isPaused = hasShm_ && ((shm_.flags & tas::kShmFlagPaused) != 0U);
+        std::string msg;
+        const bool ok = isPaused ? ipc_.Resume(&msg) : ipc_.Pause(&msg);
+        SetStatusBanner(ok ? msg : ipc_.LastError(), !ok);
+    } else if (ImGui::IsKeyPressed(ImGuiKey_F, true)) {
+        std::string msg;
+        const bool ok = ipc_.StepFrames(1U, &msg);
+        SetStatusBanner(ok ? "+1F" : ipc_.LastError(), !ok);
+    } else if (ImGui::IsKeyPressed(ImGuiKey_G, true)) {
+        std::string msg;
+        const bool ok = ipc_.StepFrames(5U, &msg);
+        SetStatusBanner(ok ? "+5F" : ipc_.LastError(), !ok);
+    } else if (ImGui::IsKeyPressed(ImGuiKey_H, true)) {
+        std::string msg;
+        const bool ok = ipc_.StepFrames(10U, &msg);
+        SetStatusBanner(ok ? "+10F" : ipc_.LastError(), !ok);
+    }
+}
+
+void TasStudioApp::SetupDefaultDockLayout(unsigned int dockId) {
+    ImGui::DockBuilderRemoveNode(dockId);
+    ImGui::DockBuilderAddNode(dockId, ImGuiDockNodeFlags_DockSpace);
+    ImGui::DockBuilderSetNodeSize(dockId, ImGui::GetMainViewport()->WorkSize);
+
+    ImGuiID mainId = dockId;
+    ImGuiID leftId = 0U;
+    ImGuiID rightId = 0U;
+    ImGuiID bottomRightId = 0U;
+
+    ImGui::DockBuilderSplitNode(mainId, ImGuiDir_Left, 0.24f, &leftId, &mainId);
+    ImGui::DockBuilderSplitNode(mainId, ImGuiDir_Right, 0.30f, &rightId, &mainId);
+    ImGui::DockBuilderSplitNode(rightId, ImGuiDir_Down, 0.48f, &bottomRightId, &rightId);
+
+    ImGui::DockBuilderDockWindow("Telemetry (GS & Fatalis)", leftId);
+    ImGui::DockBuilderDockWindow("Frame Piano-Roll", mainId);
+    ImGui::DockBuilderDockWindow("Condition Step & Input Latch", rightId);
+    ImGui::DockBuilderDockWindow("RNG, Markers & Desync", bottomRightId);
+    ImGui::DockBuilderFinish(dockId);
+}
+
+void TasStudioApp::TickAndRender() {
+    PollConnectionAndShm();
+    HandleHotkeys();
+
+    const ImGuiViewport* vp = ImGui::GetMainViewport();
+    const float toolbarHeight = 76.0f;
+    const float statusHeight  = 26.0f;
+
+    // Top Transport Toolbar Window (fixed, non-docked)
+    ImGui::SetNextWindowPos(vp->WorkPos);
+    ImGui::SetNextWindowSize(ImVec2(vp->WorkSize.x, toolbarHeight));
+    const ImGuiWindowFlags topFlags =
+        ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove |
+        ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoDocking;
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(8.0f, 6.0f));
+    if (ImGui::Begin("##TopToolbar", nullptr, topFlags)) {
+        RenderMenuAndToolbar();
+    }
+    ImGui::End();
+    ImGui::PopStyleVar();
+
+    // Central Dockspace Host
+    ImGui::SetNextWindowPos(ImVec2(vp->WorkPos.x, vp->WorkPos.y + toolbarHeight));
+    ImGui::SetNextWindowSize(ImVec2(vp->WorkSize.x, std::max(100.0f, vp->WorkSize.y - toolbarHeight - statusHeight)));
+    const ImGuiWindowFlags hostFlags =
+        ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoResize |
+        ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoBringToFrontOnFocus | ImGuiWindowFlags_NoNavFocus |
+        ImGuiWindowFlags_NoDocking;
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 0.0f);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.0f, 0.0f));
+    if (ImGui::Begin("##DockspaceHost", nullptr, hostFlags)) {
+        const ImGuiID dockId = ImGui::GetID("MhwTasStudioDockSpace");
+        if (!dockInitialized_) {
+            dockInitialized_ = true;
+            if (ImGui::DockBuilderGetNode(dockId) == nullptr) {
+                SetupDefaultDockLayout(dockId);
+            }
+        }
+        ImGui::DockSpace(dockId, ImVec2(0.0f, 0.0f), ImGuiDockNodeFlags_None);
+    }
+    ImGui::End();
+    ImGui::PopStyleVar(3);
+
+    // 4 Dockable Workspace Panels
+    RenderTelemetryPanel();
+    RenderPianoRollPanel();
+    RenderStepAndLatchPanel();
+    RenderRngMarkersDesyncPanel();
+
+    // Bottom Status Bar
+    ImGui::SetNextWindowPos(ImVec2(vp->WorkPos.x, vp->WorkPos.y + vp->WorkSize.y - statusHeight));
+    ImGui::SetNextWindowSize(ImVec2(vp->WorkSize.x, statusHeight));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(8.0f, 4.0f));
+    if (ImGui::Begin("##BottomStatusBar", nullptr, topFlags)) {
+        const ImVec4 col = statusIsErr_
+            ? ImVec4(1.0f, 0.40f, 0.40f, 1.0f)
+            : ImVec4(0.75f, 0.92f, 0.78f, 1.0f);
+        ImGui::TextColored(col, "%s", statusMsg_.c_str());
+        ImGui::SameLine(ImGui::GetWindowWidth() - 390.0f);
+        ImGui::TextDisabled("Hotkeys: Space=Pause/Resume | F/G/H=+1/+5/+10F | Ctrl+Z/Y/S");
+    }
+    ImGui::End();
+    ImGui::PopStyleVar();
+}
+
+void TasStudioApp::RenderMenuAndToolbar() {
+    const bool conn   = ipc_.IsConnected();
+    const bool paused = conn && hasShm_ && ((shm_.flags & tas::kShmFlagPaused) != 0U);
+    const bool turbo  = conn && hasShm_ && ((shm_.flags & tas::kShmFlagTurbo) != 0U);
+    const bool dirty  = conn ? (hasShm_ && ((shm_.flags & tas::kShmFlagHasUnsavedRec) != 0U)) : offlineDirty_;
+
+    // ---- Row 1: Connection, Mode/Frame/Timer Badges, Tape Selector, Undo/Redo ----
+    if (conn) {
+        ImGui::TextColored(ImVec4(0.30f, 0.92f, 0.45f, 1.0f), "[LIVE PID %u]", ipc_.ConnectedPid());
+        ImGui::SameLine();
+        if (ImGui::SmallButton("Disconnect")) {
+            autoConnect_ = false;
+            ipc_.Disconnect();
+            SetStatusBanner("Disconnected (offline mode active)");
+        }
+    } else {
+        ImGui::TextColored(ImVec4(0.95f, 0.65f, 0.25f, 1.0f), "[OFFLINE]");
+        ImGui::SameLine();
+        ImGui::SetNextItemWidth(76.0f);
+        ImGui::InputInt("##Pid", &manualPidInput_, 0, 0);
+        ImGui::SameLine();
+        if (ImGui::SmallButton("Attach")) {
+            const std::uint32_t pid = (manualPidInput_ > 0)
+                ? static_cast<std::uint32_t>(manualPidInput_)
+                : StudioIpcClient::FindMhwProcessId();
+            if (pid != 0U && ipc_.Connect(pid)) {
+                autoConnect_   = true;
+                hasSyncedOnce_ = false;
+                if (ipc_.RemoteInfo().tasDir[0] != '\0') {
+                    tasDir_ = ipc_.RemoteInfo().tasDir;
+                    ScanLocalTapeList();
+                }
+                SetStatusBanner("Attached to PID " + std::to_string(pid));
+            } else {
+                SetStatusBanner(pid == 0U ? "MonsterHunterWorld.exe not found" : ipc_.LastError(), true);
+            }
+        }
+        ImGui::SameLine();
+        ImGui::Checkbox("Auto", &autoConnect_);
+    }
+
+    ImGui::SameLine();
+    ImGui::TextDisabled("|");
+    ImGui::SameLine();
+
+    if (conn && hasShm_) {
+        ImGui::TextColored(EngineModeColor(shm_.mode, paused), "%s%s",
+                           EngineModeLabel(shm_.mode), turbo ? " [TURBO]" : "");
+        ImGui::SameLine();
+        ImGui::Text("F %u / %u", shm_.curFrame, shm_.totalFrames);
+        ImGui::SameLine();
+        char qbuf[32]{};
+        FormatQuestTimer(shm_.telemetry.hasQuestTimer ? shm_.telemetry.questElapsedSec : -1.0, qbuf, sizeof(qbuf));
+        ImGui::TextColored(ImVec4(0.55f, 0.85f, 1.0f, 1.0f), "QT %s", qbuf);
+    } else {
+        ImGui::TextDisabled("Frames: %zu", frames_.size());
+    }
+
+    ImGui::SameLine();
+    ImGui::TextDisabled("|");
+    ImGui::SameLine();
+
+    ImGui::Text("Tape:");
+    ImGui::SameLine();
+    ImGui::SetNextItemWidth(135.0f);
+    ImGui::InputText("##TapeName", tapeNameBuf_, sizeof(tapeNameBuf_));
+    ImGui::SameLine();
+    if (ImGui::BeginCombo("##TapeList", "", ImGuiComboFlags_NoPreview | ImGuiComboFlags_PopupAlignLeft)) {
+        if (ImGui::Selectable("[Refresh Folder]")) ScanLocalTapeList();
+        ImGui::Separator();
+        for (const auto& t : availableTapes_) {
+            const bool sel = (t == tapeNameBuf_);
+            if (ImGui::Selectable(t.c_str(), sel)) {
+                std::snprintf(tapeNameBuf_, sizeof(tapeNameBuf_), "%s", t.c_str());
+            }
+        }
+        ImGui::EndCombo();
+    }
+    ImGui::SameLine();
+    if (ImGui::SmallButton("Load")) {
+        if (conn) {
+            std::string msg;
+            const bool ok = ipc_.LoadTape(tapeNameBuf_, &msg);
+            if (ok) {
+                hasSyncedOnce_ = false;
+                SyncFramesFromRemote();
+            }
+            SetStatusBanner(ok ? ("Loaded: " + msg) : ipc_.LastError(), !ok);
+        } else {
+            LoadOfflineTapeByName(tapeNameBuf_);
+        }
+    }
+    ImGui::SameLine();
+    if (dirty) ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.70f, 0.35f, 0.12f, 1.0f));
+    if (ImGui::SmallButton(dirty ? "Save*" : "Save")) {
+        if (conn) {
+            std::string msg;
+            const bool ok = ipc_.SaveTape(tapeNameBuf_, &msg);
+            SetStatusBanner(ok ? ("Saved: " + msg) : ipc_.LastError(), !ok);
+        } else {
+            SaveOfflineTapeByName(tapeNameBuf_);
+        }
+    }
+    if (dirty) ImGui::PopStyleColor();
+
+    ImGui::SameLine();
+    ImGui::BeginDisabled(undoStack_.empty());
+    if (ImGui::SmallButton("Undo")) PerformUndo();
+    ImGui::EndDisabled();
+    ImGui::SameLine();
+    ImGui::BeginDisabled(redoStack_.empty());
+    if (ImGui::SmallButton("Redo")) PerformRedo();
+    ImGui::EndDisabled();
+
+    ImGui::SameLine();
+    if (ImGui::SmallButton("Reset Layout")) {
+        dockInitialized_ = false;
+    }
+
+    // ---- Row 2: Live Transport + Re-run To F[K+off] + Slow-Mo + FF ----
+    ImGui::BeginDisabled(!conn);
+    if (ImGui::Button(paused ? "Resume" : "Pause")) {
+        std::string msg;
+        const bool ok = paused ? ipc_.Resume(&msg) : ipc_.Pause(&msg);
+        SetStatusBanner(ok ? msg : ipc_.LastError(), !ok);
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("+1F")) {
+        std::string msg;
+        const bool ok = ipc_.StepFrames(1U, &msg);
+        SetStatusBanner(ok ? "+1F" : ipc_.LastError(), !ok);
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("+5F")) {
+        std::string msg;
+        const bool ok = ipc_.StepFrames(5U, &msg);
+        SetStatusBanner(ok ? "+5F" : ipc_.LastError(), !ok);
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("+10F")) {
+        std::string msg;
+        const bool ok = ipc_.StepFrames(10U, &msg);
+        SetStatusBanner(ok ? "+10F" : ipc_.LastError(), !ok);
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("Stop")) {
+        std::string msg;
+        const bool ok = ipc_.Stop(&msg);
+        SetStatusBanner(ok ? msg : ipc_.LastError(), !ok);
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("Rec -r")) {
+        std::string msg;
+        const bool ok = ipc_.StartRecord(tapeNameBuf_, true, static_cast<std::uint32_t>(questIdInput_), &msg);
+        SetStatusBanner(ok ? msg : ipc_.LastError(), !ok);
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("Play -r")) {
+        std::string msg;
+        const bool ok = ipc_.StartPlay(tapeNameBuf_, true, static_cast<std::uint32_t>(questIdInput_), &msg);
+        SetStatusBanner(ok ? msg : ipc_.LastError(), !ok);
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("Restart F0")) {
+        std::string msg;
+        const bool ok = ipc_.RequestRestart(static_cast<std::uint32_t>(questIdInput_), 0U, &msg);
+        SetStatusBanner(ok ? msg : ipc_.LastError(), !ok);
+    }
+
+    ImGui::SameLine();
+    ImGui::TextDisabled("|");
+    ImGui::SameLine();
+
+    // Primary Authoring Loop button: Modify F[K] -> Re-run to F[K+off]
+    const std::uint32_t rerunBase   = static_cast<std::uint32_t>(std::max(0, lastEditedFrame_));
+    const std::uint32_t rerunTarget = rerunBase + static_cast<std::uint32_t>(std::max(0, rerunOffset_));
+    char rerunLbl[64]{};
+    std::snprintf(rerunLbl, sizeof(rerunLbl), "Re-run -> F%u", rerunTarget);
+    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.16f, 0.48f, 0.78f, 1.0f));
+    if (ImGui::Button(rerunLbl)) {
+        std::string msg;
+        const bool ok = ipc_.RerunTo(rerunTarget, rerunTurbo_, static_cast<std::uint32_t>(questIdInput_), &msg);
+        SetStatusBanner(ok ? msg : ipc_.LastError(), !ok);
+    }
+    ImGui::PopStyleColor();
+    if (ImGui::IsItemHovered()) {
+        ImGui::SetTooltip("Re-runs the in-memory edited tape from F0 and auto-pauses at F%u (K=%d + %dF) without overwriting disk .mtas",
+                          rerunTarget, lastEditedFrame_, rerunOffset_);
+    }
+    ImGui::SameLine();
+    ImGui::SetNextItemWidth(52.0f);
+    ImGui::InputInt("+F##RerunOff", &rerunOffset_, 0, 0);
+    if (rerunOffset_ < 0) rerunOffset_ = 0;
+    ImGui::SameLine();
+    ImGui::Checkbox("Turbo", &rerunTurbo_);
+
+    ImGui::SameLine();
+    ImGui::TextDisabled("|");
+    ImGui::SameLine();
+    ImGui::Text("Slow 1/");
+    ImGui::SameLine();
+    ImGui::SetNextItemWidth(42.0f);
+    if (ImGui::InputInt("##SlowN", &slowFactorInput_, 0, 0)) {
+        slowFactorInput_ = std::clamp(slowFactorInput_, 1, 16);
+    }
+    ImGui::SameLine();
+    if (ImGui::SmallButton("Set##Slow")) {
+        std::string msg;
+        const bool ok = ipc_.SetSlowMo(static_cast<std::uint32_t>(slowFactorInput_), &msg);
+        SetStatusBanner(ok ? msg : ipc_.LastError(), !ok);
+    }
+
+    ImGui::SameLine();
+    ImGui::SetNextItemWidth(62.0f);
+    ImGui::InputInt("##FfTgt", &ffTargetInput_, 0, 0);
+    if (ffTargetInput_ < 0) ffTargetInput_ = 0;
+    ImGui::SameLine();
+    if (ImGui::SmallButton(turbo ? "FF Off" : "FF To")) {
+        std::string msg;
+        const bool ok = turbo
+            ? ipc_.SetFastForward(false, false, 0U, nullptr, &msg)
+            : ipc_.SetFastForward(true, ffTargetInput_ > 0, static_cast<std::uint32_t>(ffTargetInput_), nullptr, &msg);
+        SetStatusBanner(ok ? msg : ipc_.LastError(), !ok);
+    }
+    ImGui::EndDisabled();
+}
+
+void TasStudioApp::RenderTelemetryPanel() {
+    if (!ImGui::Begin("Telemetry (GS & Fatalis)")) {
+        ImGui::End();
+        return;
+    }
+
+    if (!ipc_.IsConnected() || !hasShm_ || (shm_.flags & tas::kShmFlagHasTelemetry) == 0U) {
+        ImGui::TextDisabled("Connect to MonsterHunterWorld.exe with rng_tas.dll loaded to view live 60Hz telemetry.");
+        ImGui::Spacing();
+        ImGui::Text("Offline Tape Summary:");
+        ImGui::BulletText("Directory : %s", tasDir_.c_str());
+        ImGui::BulletText("Frames    : %zu (%.2fs @ 60Hz)", frames_.size(), static_cast<double>(frames_.size()) / 60.0);
+        ImGui::BulletText("Markers   : %zu", markers_.size());
+        ImGui::BulletText("Quest ID  : %u", offlineMeta_.questId);
+        ImGui::BulletText("Sweetspot : %s", offlineMeta_.rngSweetspotMode.c_str());
+        ImGui::End();
+        return;
+    }
+
+    const tas::TasTelemetrySnapshot& t = shm_.telemetry;
+
+    // ---- Greatsword & Player Section ----
+    if (ImGui::CollapsingHeader("Player & Greatsword (uWp00)", ImGuiTreeNodeFlags_DefaultOpen)) {
+        if (!t.hasPlayer) {
+            ImGui::TextDisabled("No active local player in scene.");
+        } else {
+            ImGui::Text("Action   : %d : %d  (t=%.3fs)", t.plActSet, t.plActId, static_cast<double>(t.plActTime));
+            ImGui::Text("Pos      : (%.2f, %.2f, %.2f)",
+                        static_cast<double>(t.plPos[0]), static_cast<double>(t.plPos[1]), static_cast<double>(t.plPos[2]));
+            if (t.hasCamera) {
+                ImGui::Text("Camera   : pitch=%.4f  yaw=%.4f",
+                            static_cast<double>(t.camPitch), static_cast<double>(t.camYaw));
+            }
+
+            // Charge Level & Overcharge Margin Bar
+            if (t.hasGsWeapon) {
+                const float ocRemF = (t.gsOverchargeTime > 0.0f && t.gsChargeTimer > 0.0f)
+                    ? (t.gsOverchargeTime - t.gsChargeTimer) * 60.0f
+                    : 0.0f;
+                const float frac = (t.gsOverchargeTime > 0.001f)
+                    ? std::clamp(t.gsChargeTimer / t.gsOverchargeTime, 0.0f, 1.0f)
+                    : 0.0f;
+                ImVec4 barCol(0.28f, 0.65f, 0.95f, 1.0f);
+                if (t.gsChargeLevel >= 3) {
+                    barCol = (ocRemF > 0.0f && ocRemF <= 8.0f)
+                        ? ImVec4(0.95f, 0.25f, 0.22f, 1.0f)
+                        : ImVec4(0.95f, 0.68f, 0.18f, 1.0f);
+                }
+                char chgTxt[96]{};
+                std::snprintf(chgTxt, sizeof(chgTxt), "%s Lv%d  %.3fs/%.3fs  (OC -%.1fF)",
+                              GsChargeTypeLabel(t.gsChargeType), t.gsChargeLevel,
+                              static_cast<double>(t.gsChargeTimer),
+                              static_cast<double>(t.gsOverchargeTime),
+                              static_cast<double>(ocRemF));
+                ImGui::PushStyleColor(ImGuiCol_PlotHistogram, barCol);
+                ImGui::ProgressBar(frac, ImVec2(-1.0f, 0.0f), chgTxt);
+                ImGui::PopStyleColor();
+
+                ImGui::Text("Aura:%d  TCS-Ex:%s  Sharp:%d",
+                            t.gsAuraLevel, t.gsTcsExFlag ? "ON" : "off", t.plSharpness);
+            }
+
+            // Cancel Window LED + Hitstop Badge
+            const bool cancelOn = (t.cancelOpen != 0U);
+            ImGui::TextColored(cancelOn ? ImVec4(0.25f, 0.95f, 0.45f, 1.0f) : ImVec4(0.55f, 0.58f, 0.62f, 1.0f),
+                               "Cancel Window: %s", cancelOn ? "OPEN" : "closed");
+            ImGui::SameLine();
+            const bool hsOn = (t.hitstopState >= 0 && t.hitstopRemainingFrames > 0.0f);
+            ImGui::TextColored(hsOn ? ImVec4(1.0f, 0.42f, 0.30f, 1.0f) : ImVec4(0.55f, 0.58f, 0.62f, 1.0f),
+                               "| Hitstop: %s (%.1fF)", HitstopStateLabel(t.hitstopState),
+                               static_cast<double>(t.hitstopRemainingFrames));
+
+            // Frostcraft Bar
+            char fcTxt[48]{};
+            std::snprintf(fcTxt, sizeof(fcTxt), "Frostcraft T%d (%.1f%%)", t.frostcraftTier, static_cast<double>(t.frostcraftGauge));
+            ImGui::PushStyleColor(ImGuiCol_PlotHistogram, ImVec4(0.35f, 0.80f, 0.98f, 1.0f));
+            ImGui::ProgressBar(std::clamp(t.frostcraftGauge / 100.0f, 0.0f, 1.0f), ImVec2(-1.0f, 0.0f), fcTxt);
+            ImGui::PopStyleColor();
+
+            // HP / Stamina / Armor Flags
+            ImGui::Text("HP: %.0f/%.0f  Stam: %.0f/%.0f",
+                        static_cast<double>(t.plCurHp), static_cast<double>(t.plMaxHp),
+                        static_cast<double>(t.plCurStamina), static_cast<double>(t.plMaxStamina));
+            ImGui::Text("Armor: %s%s%s%s",
+                        t.isInvuln ? "[INVULN] " : "",
+                        t.isHyperArmor ? "[HYPER] " : "",
+                        t.isSuperArmor ? "[SUPER] " : "",
+                        t.isTackle ? "[TACKLE] " : "");
+            if (!t.isInvuln && !t.isHyperArmor && !t.isSuperArmor && !t.isTackle) {
+                ImGui::SameLine();
+                ImGui::TextDisabled("none");
+            }
+        }
+    }
+
+    // ---- Fatalis uEm013 Section ----
+    if (ImGui::CollapsingHeader("Fatalis (uEm013)", ImGuiTreeNodeFlags_DefaultOpen)) {
+        if (!t.hasFatalis) {
+            ImGui::TextDisabled("Fatalis not currently loaded.");
+        } else {
+            const float hpFrac = (t.emMaxHp > 1.0f) ? std::clamp(t.emCurHp / t.emMaxHp, 0.0f, 1.0f) : 0.0f;
+            char hpTxt[96]{};
+            std::snprintf(hpTxt, sizeof(hpTxt), "HP %.0f / %.0f (%.1f%%)  P%d%s",
+                          static_cast<double>(t.emCurHp), static_cast<double>(t.emMaxHp),
+                          static_cast<double>(hpFrac * 100.0f),
+                          t.emPhase + 1, t.emFinalMode ? " [BLUE]" : "");
+            ImGui::PushStyleColor(ImGuiCol_PlotHistogram, ImVec4(0.85f, 0.25f, 0.28f, 1.0f));
+            ImGui::ProgressBar(hpFrac, ImVec2(-1.0f, 0.0f), hpTxt);
+            ImGui::PopStyleColor();
+
+            if (t.emP1ToP2HpPct > 0.0f) {
+                ImGui::TextDisabled("P1->P2 Nova Threshold: %.1f%% (%.0f HP)",
+                                    static_cast<double>(t.emP1ToP2HpPct * 100.0f),
+                                    static_cast<double>(t.emP1ToP2HpPct * t.emMaxHp));
+            }
+
+            // Head Break Progress
+            const float hbFrac = (t.emHeadBreakMaxHp > 1.0f)
+                ? std::clamp(t.emHeadBreakCurHp / t.emHeadBreakMaxHp, 0.0f, 1.0f) : 0.0f;
+            char hbTxt[80]{};
+            std::snprintf(hbTxt, sizeof(hbTxt), "Head Break #%d: %.0f / %.0f",
+                          t.emHeadBreakCount,
+                          static_cast<double>(t.emHeadBreakCurHp),
+                          static_cast<double>(t.emHeadBreakMaxHp));
+            ImGui::PushStyleColor(ImGuiCol_PlotHistogram, ImVec4(0.92f, 0.62f, 0.18f, 1.0f));
+            ImGui::ProgressBar(hbFrac, ImVec2(-1.0f, 0.0f), hbTxt);
+            ImGui::PopStyleColor();
+
+            // Head Flinch Progress
+            const float flFrac = (t.emHeadFlinchMaxHp > 1.0f)
+                ? std::clamp(t.emHeadFlinchCurHp / t.emHeadFlinchMaxHp, 0.0f, 1.0f) : 0.0f;
+            char flTxt[80]{};
+            std::snprintf(flTxt, sizeof(flTxt), "Head Flinch: %.0f / %.0f",
+                          static_cast<double>(t.emHeadFlinchCurHp),
+                          static_cast<double>(t.emHeadFlinchMaxHp));
+            ImGui::PushStyleColor(ImGuiCol_PlotHistogram, ImVec4(0.70f, 0.45f, 0.90f, 1.0f));
+            ImGui::ProgressBar(flFrac, ImVec2(-1.0f, 0.0f), flTxt);
+            ImGui::PopStyleColor();
+
+            ImGui::Text("Head Wound: %s (%.1fs)",
+                        t.emHeadTenderized ? "TENDERIZED" : "unwounded",
+                        static_cast<double>(t.emHeadTenderizeRemSec));
+            ImGui::Text("Em Action : %d:%d (t=%.2fs)  launch=%d",
+                        t.emActSet, t.emActId, static_cast<double>(t.emActTime), t.emLastLaunchAct);
+            if (t.hasHeadBone) {
+                ImGui::Text("Head Dist : 3D=%.1f  XZ=%.1f  dY=%.1f",
+                            static_cast<double>(t.distToHead3D),
+                            static_cast<double>(t.distToHeadXZ),
+                            static_cast<double>(t.headDeltaY));
+                ImGui::Text("Head Yaw  : %+.1f deg", static_cast<double>(t.headYawOffsetRad * kRadToDeg));
+            }
+        }
+    }
+
+    // ---- Engine Health Footer ----
+    if (ImGui::CollapsingHeader("Runtime Diagnostics", 0)) {
+        ImGui::Text("Hooks Mask : 0x%02X | Hook0 Health: %u", shm_.installedHookMask, static_cast<unsigned>(shm_.hook0Health));
+        ImGui::Text("ThreadNum  : %u | SimTicks: %llu", shm_.liveThreadNum, static_cast<unsigned long long>(shm_.simTickCounter));
+        ImGui::Text("FP Rec/Ref : %u / %u | Better-IN-Q: %s",
+                    shm_.recFpCount, shm_.refFpCount,
+                    (shm_.flags & tas::kShmFlagBiqConnected) ? "ON" : "off");
+        if ((shm_.flags & tas::kShmFlagExternalPauseWarn) != 0U) {
+            ImGui::TextColored(ImVec4(1.0f, 0.55f, 0.25f, 1.0f), "WARN: External pause mod detected!");
+        }
+    }
+
+    ImGui::End();
+}
+
+void TasStudioApp::RenderPianoRollPanel() {
+    if (!ImGui::Begin("Frame Piano-Roll")) {
+        ImGui::End();
+        return;
+    }
+
+    const std::int32_t total = static_cast<std::int32_t>(frames_.size());
+    if (total > 0) {
+        selStart_ = std::clamp(selStart_, 0, total - 1);
+        selEnd_   = std::clamp(selEnd_, selStart_, total - 1);
+    } else {
+        selStart_ = 0;
+        selEnd_   = 0;
+    }
+
+    // ---- Range Selection & Quick Batch Bar ----
+    ImGui::Text("Sel:");
+    ImGui::SameLine();
+    ImGui::SetNextItemWidth(68.0f);
+    ImGui::InputInt("##SelStart", &selStart_, 0, 0);
+    ImGui::SameLine();
+    ImGui::Text("..");
+    ImGui::SameLine();
+    ImGui::SetNextItemWidth(68.0f);
+    ImGui::InputInt("##SelEnd", &selEnd_, 0, 0);
+    if (total > 0) {
+        selStart_ = std::clamp(selStart_, 0, total - 1);
+        selEnd_   = std::clamp(selEnd_, selStart_, total - 1);
+    }
+
+    ImGui::SameLine();
+    ImGui::SetNextItemWidth(48.0f);
+    ImGui::InputInt("##InsN", &insertCountInput_, 0, 0);
+    insertCountInput_ = std::clamp(insertCountInput_, 1, 1024);
+    ImGui::SameLine();
+    if (ImGui::SmallButton("Insert")) {
+        const std::uint32_t at = (total > 0) ? static_cast<std::uint32_t>(selStart_) : 0U;
+        ApplyInsert(at, static_cast<std::uint32_t>(insertCountInput_), nullptr, true);
+    }
+    ImGui::SameLine();
+    ImGui::BeginDisabled(total == 0);
+    if (ImGui::SmallButton("Delete Sel")) {
+        const std::uint32_t cnt = static_cast<std::uint32_t>(selEnd_ - selStart_ + 1);
+        ApplyDelete(static_cast<std::uint32_t>(selStart_), cnt, true);
+    }
+    ImGui::SameLine();
+    if (ImGui::SmallButton("Truncate After Sel")) {
+        if (selEnd_ + 1 < total) {
+            ApplyTruncate(static_cast<std::uint32_t>(selEnd_ + 1), true);
+        }
+    }
+    ImGui::EndDisabled();
+
+    ImGui::SameLine();
+    ImGui::Checkbox("Follow Playhead", &followPlayhead_);
+    if (ipc_.IsConnected() && hasShm_) {
+        ImGui::SameLine();
+        if (ImGui::SmallButton("Jump Playhead")) {
+            scrollToFrameReq_  = true;
+            scrollTargetFrame_ = shm_.curFrame;
+        }
+    }
+
+    // ---- Range Analog / Camera Ramp Sub-bar (Collapsible) ----
+    if (ImGui::CollapsingHeader("Range Batch Edit (Buttons / Sticks / CAM(N-1)->Act(N) Ramp)", 0)) {
+        ImGui::BeginDisabled(total == 0);
+        ImGui::Text("Fill Range [%d..%d] Buttons:", selStart_, selEnd_);
+        for (const auto& col : kPianoPadCols) {
+            ImGui::SameLine();
+            char btnSet[32]{};
+            std::snprintf(btnSet, sizeof(btnSet), "+%s##rset", col.label);
+            if (ImGui::SmallButton(btnSet)) {
+                const std::uint32_t cnt = static_cast<std::uint32_t>(selEnd_ - selStart_ + 1);
+                std::vector<tas::TasFrame> patch(frames_.begin() + selStart_, frames_.begin() + selEnd_ + 1);
+                for (auto& fr : patch) ApplyPadBitChangeToFrame(fr, col.padBit, col.cmdBit, true);
+                ApplyFrameEdit(static_cast<std::uint32_t>(selStart_), patch, true);
+            }
+            ImGui::SameLine();
+            char btnClr[32]{};
+            std::snprintf(btnClr, sizeof(btnClr), "-%s##rclr", col.label);
+            if (ImGui::SmallButton(btnClr)) {
+                std::vector<tas::TasFrame> patch(frames_.begin() + selStart_, frames_.begin() + selEnd_ + 1);
+                for (auto& fr : patch) ApplyPadBitChangeToFrame(fr, col.padBit, col.cmdBit, false);
+                ApplyFrameEdit(static_cast<std::uint32_t>(selStart_), patch, true);
+            }
+        }
+
+        // Stick fill
+        ImGui::SetNextItemWidth(72.0f); ImGui::DragFloat("Lx", &editLx_, 0.02f, -1.0f, 1.0f, "%.2f");
+        ImGui::SameLine();
+        ImGui::SetNextItemWidth(72.0f); ImGui::DragFloat("Ly", &editLy_, 0.02f, -1.0f, 1.0f, "%.2f");
+        ImGui::SameLine();
+        if (ImGui::SmallButton("Apply L-Stick")) {
+            std::vector<tas::TasFrame> patch(frames_.begin() + selStart_, frames_.begin() + selEnd_ + 1);
+            const float mag = ComputeStickMag(editLx_, editLy_);
+            for (auto& fr : patch) {
+                fr.pad[0].lx = editLx_; fr.pad[0].ly = editLy_; fr.pad[0].lMag = mag;
+                fr.pad[1].lx = editLx_; fr.pad[1].ly = editLy_; fr.pad[1].lMag = mag;
+                fr.cmdLx     = editLx_; fr.cmdLy     = editLy_;
+                fr.flags    |= static_cast<std::uint8_t>(tas::kTasFrameFlagHasPad0 | tas::kTasFrameFlagHasPad1 | tas::kTasFrameFlagHasCmdCtrl);
+            }
+            ApplyFrameEdit(static_cast<std::uint32_t>(selStart_), patch, true);
+        }
+        ImGui::SameLine();
+        ImGui::SetNextItemWidth(72.0f); ImGui::DragFloat("Rx", &editRx_, 0.02f, -1.0f, 1.0f, "%.2f");
+        ImGui::SameLine();
+        ImGui::SetNextItemWidth(72.0f); ImGui::DragFloat("Ry", &editRy_, 0.02f, -1.0f, 1.0f, "%.2f");
+        ImGui::SameLine();
+        if (ImGui::SmallButton("Apply R-Stick")) {
+            std::vector<tas::TasFrame> patch(frames_.begin() + selStart_, frames_.begin() + selEnd_ + 1);
+            const float mag = ComputeStickMag(editRx_, editRy_);
+            for (auto& fr : patch) {
+                fr.pad[0].rx = editRx_; fr.pad[0].ry = editRy_; fr.pad[0].rMag = mag;
+                fr.pad[1].rx = editRx_; fr.pad[1].ry = editRy_; fr.pad[1].rMag = mag;
+                fr.cmdRx     = editRx_; fr.cmdRy     = editRy_;
+                fr.flags    |= static_cast<std::uint8_t>(tas::kTasFrameFlagHasPad0 | tas::kTasFrameFlagHasPad1 | tas::kTasFrameFlagHasCmdCtrl);
+            }
+            ApplyFrameEdit(static_cast<std::uint32_t>(selStart_), patch, true);
+        }
+
+        // Camera Ramp (explicitly reminding CAM(N-1) -> Act(N) 1-frame lead)
+        ImGui::SetNextItemWidth(76.0f); ImGui::DragFloat("Pitch0", &editCamPitch0_, 0.01f, -1.55f, 1.55f, "%.4f");
+        ImGui::SameLine();
+        ImGui::SetNextItemWidth(76.0f); ImGui::DragFloat("Yaw0",   &editCamYaw0_,   0.01f, -3.1416f, 3.1416f, "%.4f");
+        ImGui::SameLine();
+        ImGui::SetNextItemWidth(76.0f); ImGui::DragFloat("Pitch1", &editCamPitch1_, 0.01f, -1.55f, 1.55f, "%.4f");
+        ImGui::SameLine();
+        ImGui::SetNextItemWidth(76.0f); ImGui::DragFloat("Yaw1",   &editCamYaw1_,   0.01f, -3.1416f, 3.1416f, "%.4f");
+        ImGui::SameLine();
+        if (ImGui::SmallButton("Ramp CAM")) {
+            std::vector<tas::TasFrame> patch(frames_.begin() + selStart_, frames_.begin() + selEnd_ + 1);
+            const std::size_t n = patch.size();
+            for (std::size_t i = 0U; i < n; ++i) {
+                const float t = (n > 1U) ? (static_cast<float>(i) / static_cast<float>(n - 1U)) : 1.0f;
+                patch[i].hasCamOverride = 1U;
+                patch[i].flags         |= tas::kTasFrameFlagHasCam;
+                patch[i].camPitch       = editCamPitch0_ + (editCamPitch1_ - editCamPitch0_) * t;
+                patch[i].camYaw         = editCamYaw0_   + (editCamYaw1_   - editCamYaw0_)   * t;
+            }
+            ApplyFrameEdit(static_cast<std::uint32_t>(selStart_), patch, true);
+        }
+        ImGui::SameLine();
+        if (ImGui::SmallButton("Clear CAM")) {
+            std::vector<tas::TasFrame> patch(frames_.begin() + selStart_, frames_.begin() + selEnd_ + 1);
+            for (auto& fr : patch) {
+                fr.hasCamOverride = 0U;
+                fr.flags         &= static_cast<std::uint8_t>(~tas::kTasFrameFlagHasCam);
+            }
+            ApplyFrameEdit(static_cast<std::uint32_t>(selStart_), patch, true);
+        }
+        ImGui::SameLine();
+        if (ipc_.IsConnected() && hasShm_ && shm_.telemetry.hasCamera && ImGui::SmallButton("Pick Live CAM")) {
+            editCamPitch0_ = editCamPitch1_ = shm_.telemetry.camPitch;
+            editCamYaw0_   = editCamYaw1_   = shm_.telemetry.camYaw;
+        }
+        ImGui::TextDisabled("Note: uMhCamera updates AFTER player input — write CAM on F(N-1) to aim an attack on F(N).");
+        ImGui::EndDisabled();
+    }
+
+    ImGui::Separator();
+
+    // ---- Virtualized Piano-Roll Table (14 Columns, ImGuiListClipper) ----
+    const ImGuiTableFlags tblFlags =
+        ImGuiTableFlags_ScrollY | ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerV |
+        ImGuiTableFlags_BordersOuter | ImGuiTableFlags_SizingFixedFit | ImGuiTableFlags_Resizable;
+
+    if (ImGui::BeginTable("##PianoRollTable", 14, tblFlags, ImVec2(0.0f, 0.0f))) {
+        ImGui::TableSetupScrollFreeze(1, 1);
+        ImGui::TableSetupColumn("Frame",   ImGuiTableColumnFlags_WidthFixed, 76.0f);
+        for (const auto& col : kPianoPadCols) {
+            ImGui::TableSetupColumn(col.label, ImGuiTableColumnFlags_WidthFixed, 28.0f);
+        }
+        ImGui::TableSetupColumn("L-Stick", ImGuiTableColumnFlags_WidthFixed, 96.0f);
+        ImGui::TableSetupColumn("R-Stick", ImGuiTableColumnFlags_WidthFixed, 96.0f);
+        ImGui::TableSetupColumn("CAM (p,y)", ImGuiTableColumnFlags_WidthFixed, 128.0f);
+        ImGui::TableSetupColumn("Hotbar",  ImGuiTableColumnFlags_WidthFixed, 70.0f);
+        ImGui::TableSetupColumn("KBM/M",   ImGuiTableColumnFlags_WidthStretch);
+        ImGui::TableHeadersRow();
+
+        const bool hasLive = ipc_.IsConnected() && hasShm_;
+        const std::uint32_t playhead = hasLive ? shm_.curFrame : 0xFFFFFFFFU;
+        const bool hasDiv = hasLive && ((shm_.flags & tas::kShmFlagHasDivergence) != 0U);
+        const std::uint32_t divFrame = hasDiv ? shm_.firstDivergence.frame : 0xFFFFFFFFU;
+
+        // Auto-scroll to requested frame or live playhead
+        const float rowH = ImGui::GetTextLineHeightWithSpacing() + 4.0f;
+        if (scrollToFrameReq_ && total > 0) {
+            const float targetY = static_cast<float>(std::min<std::uint32_t>(scrollTargetFrame_, static_cast<std::uint32_t>(total - 1))) * rowH;
+            ImGui::SetScrollY(std::max(0.0f, targetY - ImGui::GetWindowHeight() * 0.35f));
+            scrollToFrameReq_ = false;
+        } else if (followPlayhead_ && hasLive && total > 0 && (shm_.mode == 1U || shm_.mode == 2U)) {
+            const float curY = static_cast<float>(std::min<std::uint32_t>(playhead, static_cast<std::uint32_t>(total - 1))) * rowH;
+            const float viewTop = ImGui::GetScrollY();
+            const float viewH   = ImGui::GetWindowHeight();
+            if (curY < viewTop || curY > viewTop + viewH - rowH * 3.0f) {
+                ImGui::SetScrollY(std::max(0.0f, curY - viewH * 0.5f));
+            }
+        }
+
+        ImGuiListClipper clipper;
+        clipper.Begin(total, rowH);
+        while (clipper.Step()) {
+            for (int row = clipper.DisplayStart; row < clipper.DisplayEnd; ++row) {
+                const std::uint32_t idx = static_cast<std::uint32_t>(row);
+                const tas::TasFrame& fr = frames_[idx];
+
+                ImGui::TableNextRow(ImGuiTableRowFlags_None, rowH);
+                ImGui::PushID(row);
+
+                // Row highlight priority: Desync > Playhead > Selection > Marker
+                const bool isPlayhead = (idx == playhead);
+                const bool isDesync   = (idx == divFrame);
+                const bool isSelected = (row >= selStart_ && row <= selEnd_);
+                const char* markerLbl = nullptr;
+                for (const auto& mk : markers_) {
+                    if (mk.frame == idx) {
+                        markerLbl = mk.name.c_str();
+                        break;
+                    }
+                }
+
+                if (isDesync) {
+                    ImGui::TableSetBgColor(ImGuiTableBgTarget_RowBg1, IM_COL32(150, 35, 35, 160));
+                } else if (isPlayhead) {
+                    ImGui::TableSetBgColor(ImGuiTableBgTarget_RowBg1, IM_COL32(30, 125, 165, 145));
+                } else if (isSelected) {
+                    ImGui::TableSetBgColor(ImGuiTableBgTarget_RowBg1, IM_COL32(70, 95, 130, 110));
+                } else if (markerLbl) {
+                    ImGui::TableSetBgColor(ImGuiTableBgTarget_RowBg1, IM_COL32(120, 95, 25, 90));
+                }
+
+                // Col 0: Frame # + click to select (Shift-click extends range)
+                ImGui::TableSetColumnIndex(0);
+                char flbl[48]{};
+                if (markerLbl) {
+                    std::snprintf(flbl, sizeof(flbl), "%sF%u*", isPlayhead ? ">" : "", idx);
+                } else {
+                    std::snprintf(flbl, sizeof(flbl), "%sF%u", isPlayhead ? ">" : "", idx);
+                }
+                if (ImGui::Selectable(flbl, isSelected, ImGuiSelectableFlags_AllowOverlap, ImVec2(68.0f, 0.0f))) {
+                    if (ImGui::GetIO().KeyShift) {
+                        if (row < selStart_) selStart_ = row;
+                        else                 selEnd_   = row;
+                    } else {
+                        selStart_ = row;
+                        selEnd_   = row;
+                    }
+                    markerFrameInput_ = row;
+                }
+                if (markerLbl && ImGui::IsItemHovered()) {
+                    ImGui::SetTooltip("Marker: %s @ F%u", markerLbl, idx);
+                }
+
+                // Cols 1..8: Clickable gamepad buttons
+                for (int b = 0; b < 8; ++b) {
+                    ImGui::TableSetColumnIndex(1 + b);
+                    const auto& col = kPianoPadCols[b];
+                    bool pressed = ((fr.pad[0].on & col.padBit) != 0U);
+                    ImGui::PushID(b);
+                    if (pressed) {
+                        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.24f, 0.68f, 0.42f, 1.0f));
+                    } else {
+                        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.18f, 0.20f, 0.24f, 0.70f));
+                    }
+                    if (ImGui::SmallButton(pressed ? col.label : ".")) {
+                        tas::TasFrame edited = fr;
+                        ApplyPadBitChangeToFrame(edited, col.padBit, col.cmdBit, !pressed);
+                        std::vector<tas::TasFrame> single{ edited };
+                        ApplyFrameEdit(idx, single, true);
+                    }
+                    ImGui::PopStyleColor();
+                    ImGui::PopID();
+                }
+
+                // Col 9: L-Stick
+                ImGui::TableSetColumnIndex(9);
+                if (std::fabs(fr.pad[0].lx) > 1e-4f || std::fabs(fr.pad[0].ly) > 1e-4f) {
+                    ImGui::Text("%+.2f,%+.2f", static_cast<double>(fr.pad[0].lx), static_cast<double>(fr.pad[0].ly));
+                } else {
+                    ImGui::TextDisabled("-");
+                }
+
+                // Col 10: R-Stick
+                ImGui::TableSetColumnIndex(10);
+                if (std::fabs(fr.pad[0].rx) > 1e-4f || std::fabs(fr.pad[0].ry) > 1e-4f) {
+                    ImGui::Text("%+.2f,%+.2f", static_cast<double>(fr.pad[0].rx), static_cast<double>(fr.pad[0].ry));
+                } else {
+                    ImGui::TextDisabled("-");
+                }
+
+                // Col 11: CAM
+                ImGui::TableSetColumnIndex(11);
+                if (fr.hasCamOverride) {
+                    ImGui::TextColored(ImVec4(0.55f, 0.85f, 1.0f, 1.0f), "%.3f,%.3f",
+                                       static_cast<double>(fr.camPitch), static_cast<double>(fr.camYaw));
+                } else {
+                    ImGui::TextDisabled("-");
+                }
+
+                // Col 12: Hotbar
+                ImGui::TableSetColumnIndex(12);
+                char hbBuf[48]{};
+                FormatHotbarSummary(fr.kbmHotbarOn, hbBuf, sizeof(hbBuf));
+                if (hbBuf[0] == '-') ImGui::TextDisabled("-");
+                else                 ImGui::TextColored(ImVec4(0.95f, 0.80f, 0.35f, 1.0f), "%s", hbBuf);
+
+                // Col 13: KBM/Mouse/Marker summary
+                ImGui::TableSetColumnIndex(13);
+                const bool hasKbFull = tas::TasKbmStatePlAny(fr.kbm) || tas::TasKbmStateUiAny(fr.kbm);
+                const bool hasMs     = tas::TasMouseStatePlAny(fr.mouse) || tas::TasMouseStateUiAny(fr.mouse);
+                if (markerLbl) {
+                    ImGui::TextColored(ImVec4(0.98f, 0.82f, 0.25f, 1.0f), "[%s]%s%s",
+                                       markerLbl, hasKbFull ? " KB" : "", hasMs ? " M" : "");
+                } else if (hasKbFull || hasMs) {
+                    ImGui::TextDisabled("%s%s%s",
+                                        hasKbFull ? "KB " : "",
+                                        hasMs ? "MS " : "",
+                                        fr.activeDevice ? "(KBM)" : "");
+                } else {
+                    ImGui::TextDisabled("-");
+                }
+
+                ImGui::PopID();
+            }
+        }
+        ImGui::EndTable();
+    }
+
+    ImGui::End();
+}
+
+void TasStudioApp::RenderStepAndLatchPanel() {
+    if (!ImGui::Begin("Condition Step & Input Latch")) {
+        ImGui::End();
+        return;
+    }
+
+    const bool conn = ipc_.IsConnected();
+
+    // ---- Section 1: Condition-Gated Stepping (11 Zero-Hook Predicates) ----
+    if (ImGui::CollapsingHeader("Condition-Gated Stepping (0-Overshoot)", ImGuiTreeNodeFlags_DefaultOpen)) {
+        ImGui::BeginDisabled(!conn);
+        ImGui::SetNextItemWidth(70.0f);
+        ImGui::InputInt("MaxF##CondMax", &condMaxFrames_, 0, 0);
+        condMaxFrames_ = std::clamp(condMaxFrames_, 1, 36000);
+        ImGui::SameLine();
+        ImGui::SetNextItemWidth(52.0f);
+        ImGui::InputInt("OC-F##CondOc", &condOverchargeF_, 0, 0);
+        condOverchargeF_ = std::clamp(condOverchargeF_, 0, 120);
+        ImGui::SameLine();
+        ImGui::SetNextItemWidth(64.0f);
+        ImGui::InputInt("ActID##CondAct", &condActIdInput_, 0, 0);
+        if (condActIdInput_ < 0) condActIdInput_ = 0;
+
+        auto fireCond = [&](tas::TasCondStepKind kind, std::uint32_t param) {
+            tas::TasCondStepSpec spec{};
+            spec.kind      = kind;
+            spec.param     = param;
+            spec.maxFrames = static_cast<std::uint32_t>(condMaxFrames_);
+            std::string msg;
+            const bool ok = ipc_.StepUntil(spec, &msg);
+            SetStatusBanner(ok ? ("StepUntil armed: " + tas::FormatCondStepSpec(spec)) : ipc_.LastError(), !ok);
+        };
+
+        if (ImGui::Button("GS Lv1")) fireCond(tas::TasCondStepKind::GsChargeLevel, 1U);
+        ImGui::SameLine();
+        if (ImGui::Button("GS Lv2")) fireCond(tas::TasCondStepKind::GsChargeLevel, 2U);
+        ImGui::SameLine();
+        if (ImGui::Button("GS Lv3")) fireCond(tas::TasCondStepKind::GsChargeLevel, 3U);
+        ImGui::SameLine();
+        if (ImGui::Button("Overcharge -NF")) {
+            fireCond(tas::TasCondStepKind::GsOverchargeMargin, static_cast<std::uint32_t>(condOverchargeF_));
+        }
+
+        if (ImGui::Button("Cancel Open")) fireCond(tas::TasCondStepKind::CancelWindowOpen, 0U);
+        ImGui::SameLine();
+        if (ImGui::Button("Player Idle")) fireCond(tas::TasCondStepKind::PlayerIdle, 0U);
+        ImGui::SameLine();
+        if (ImGui::Button("PlAct Change/ID")) {
+            fireCond(tas::TasCondStepKind::PlayerActionChange, static_cast<std::uint32_t>(condActIdInput_));
+        }
+
+        if (ImGui::Button("Hitstop Enter")) fireCond(tas::TasCondStepKind::HitstopEnter, 0U);
+        ImGui::SameLine();
+        if (ImGui::Button("Hitstop Exit")) fireCond(tas::TasCondStepKind::HitstopExit, 0U);
+
+        if (ImGui::Button("EmAct Change/ID")) {
+            fireCond(tas::TasCondStepKind::EmActionChange, static_cast<std::uint32_t>(condActIdInput_));
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Head Flinch")) fireCond(tas::TasCondStepKind::EmHeadFlinch, 0U);
+        ImGui::SameLine();
+        if (ImGui::Button("Head Break")) fireCond(tas::TasCondStepKind::EmHeadBreak, 0U);
+        ImGui::SameLine();
+        if (ImGui::Button("Phase Change")) fireCond(tas::TasCondStepKind::EmPhaseChange, 0U);
+
+        const bool active = hasShm_ && ((shm_.flags & tas::kShmFlagCondStepActive) != 0U);
+        if (active) {
+            ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.80f, 0.22f, 0.22f, 1.0f));
+            if (ImGui::Button("Cancel Active StepUntil")) {
+                std::string msg;
+                const bool ok = ipc_.CancelStepUntil(&msg);
+                SetStatusBanner(ok ? msg : ipc_.LastError(), !ok);
+            }
+            ImGui::PopStyleColor();
+            ImGui::SameLine();
+            ImGui::TextColored(ImVec4(0.45f, 0.85f, 1.0f, 1.0f), "Running %s (%u / %uF)",
+                               tas::CondStepKindName(static_cast<tas::TasCondStepKind>(shm_.condStepKind)),
+                               shm_.condStepElapsedFrames, shm_.condStepMaxFrames);
+        }
+        if (hasShm_ && shm_.lastCondStepReason[0] != '\0') {
+            const bool timedOut = (shm_.flags & tas::kShmFlagCondStepTimedOut) != 0U;
+            ImGui::TextWrapped("%s: %s", timedOut ? "Last (TIMEOUT)" : "Last", shm_.lastCondStepReason);
+        }
+        ImGui::EndDisabled();
+    }
+
+    ImGui::Separator();
+
+    // ---- Section 2: Pause Input Latch ----
+    if (ImGui::CollapsingHeader("Pause Input Latch (Hold & 1F Pulse)", ImGuiTreeNodeFlags_DefaultOpen)) {
+        if (hasShm_ && shm_.latch.armed) {
+            ImGui::TextColored(ImVec4(0.35f, 0.92f, 0.55f, 1.0f),
+                               "Remote Latch ARMED (Hold=0x%X Pulse=0x%X Hotbar=0x%03X/0x%03X)",
+                               shm_.latch.holdPadButtons, shm_.latch.pulsePadButtons,
+                               shm_.latch.holdHotbar, shm_.latch.pulseHotbar);
+        } else {
+            ImGui::TextDisabled("Remote Latch: inactive");
+        }
+
+        if (ImGui::BeginTable("##LatchPadGrid", 4, ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_SizingStretchSame)) {
+            for (int i = 0; i < 16; ++i) {
+                if ((i % 4) == 0) ImGui::TableNextRow();
+                ImGui::TableSetColumnIndex(i % 4);
+                const auto& def = kLatchPadDefs[i];
+                ImGui::PushID(i);
+                const bool h = (uiLatch_.holdPadButtons & def.padBit) != 0U;
+                const bool p = (uiLatch_.pulsePadButtons & def.padBit) != 0U;
+                ImGui::Text("%s", def.label);
+                ImGui::SameLine();
+                if (h) ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.20f, 0.65f, 0.35f, 1.0f));
+                if (ImGui::SmallButton("H")) {
+                    if (h) uiLatch_.holdPadButtons &= ~def.padBit;
+                    else   uiLatch_.holdPadButtons |= def.padBit;
+                }
+                if (h) ImGui::PopStyleColor();
+                ImGui::SameLine();
+                if (p) ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.82f, 0.52f, 0.16f, 1.0f));
+                if (ImGui::SmallButton("P")) {
+                    if (p) uiLatch_.pulsePadButtons &= ~def.padBit;
+                    else   uiLatch_.pulsePadButtons |= def.padBit;
+                }
+                if (p) ImGui::PopStyleColor();
+                ImGui::PopID();
+            }
+            ImGui::EndTable();
+        }
+
+        // Hotbar 1F Pulse buttons (F1..F4, K1..K8)
+        ImGui::Text("Hotbar 1F Pulse:");
+        for (int i = 0; i < 4; ++i) {
+            ImGui::SameLine();
+            const std::uint16_t bit = static_cast<std::uint16_t>(1U << i);
+            const bool on = (uiLatch_.pulseHotbar & bit) != 0U;
+            char lbl[16]{};
+            std::snprintf(lbl, sizeof(lbl), "F%d##lhb", i + 1);
+            if (on) ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.82f, 0.52f, 0.16f, 1.0f));
+            if (ImGui::SmallButton(lbl)) uiLatch_.pulseHotbar ^= bit;
+            if (on) ImGui::PopStyleColor();
+        }
+        for (int i = 0; i < 8; ++i) {
+            if (i > 0) ImGui::SameLine();
+            const std::uint16_t bit = static_cast<std::uint16_t>(1U << (4 + i));
+            const bool on = (uiLatch_.pulseHotbar & bit) != 0U;
+            char lbl[16]{};
+            std::snprintf(lbl, sizeof(lbl), "K%d##lhb", i + 1);
+            if (on) ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.82f, 0.52f, 0.16f, 1.0f));
+            if (ImGui::SmallButton(lbl)) uiLatch_.pulseHotbar ^= bit;
+            if (on) ImGui::PopStyleColor();
+        }
+
+        // Analog Stick & Camera Overrides
+        bool useStick = (uiLatch_.hasStick != 0U);
+        if (ImGui::Checkbox("Override Sticks", &useStick)) uiLatch_.hasStick = useStick ? 1U : 0U;
+        if (useStick) {
+            ImGui::SetNextItemWidth(76.0f); ImGui::DragFloat("Lx##l", &uiLatch_.lx, 0.02f, -1.0f, 1.0f);
+            ImGui::SameLine();
+            ImGui::SetNextItemWidth(76.0f); ImGui::DragFloat("Ly##l", &uiLatch_.ly, 0.02f, -1.0f, 1.0f);
+            ImGui::SameLine();
+            ImGui::SetNextItemWidth(76.0f); ImGui::DragFloat("Rx##l", &uiLatch_.rx, 0.02f, -1.0f, 1.0f);
+            ImGui::SameLine();
+            ImGui::SetNextItemWidth(76.0f); ImGui::DragFloat("Ry##l", &uiLatch_.ry, 0.02f, -1.0f, 1.0f);
+        }
+
+        bool useCam = (uiLatch_.hasCam != 0U);
+        if (ImGui::Checkbox("Override Camera", &useCam)) uiLatch_.hasCam = useCam ? 1U : 0U;
+        if (useCam) {
+            ImGui::SetNextItemWidth(92.0f); ImGui::DragFloat("Pitch##l", &uiLatch_.camPitch, 0.01f, -1.55f, 1.55f, "%.4f");
+            ImGui::SameLine();
+            ImGui::SetNextItemWidth(92.0f); ImGui::DragFloat("Yaw##l",   &uiLatch_.camYaw,   0.01f, -3.1416f, 3.1416f, "%.4f");
+            if (conn && hasShm_ && shm_.telemetry.hasCamera) {
+                ImGui::SameLine();
+                if (ImGui::SmallButton("From Live")) {
+                    uiLatch_.camPitch = shm_.telemetry.camPitch;
+                    uiLatch_.camYaw   = shm_.telemetry.camYaw;
+                }
+            }
+        }
+
+        ImGui::BeginDisabled(!conn);
+        if (ImGui::Button("Apply Latch")) {
+            uiLatch_.armed = 1U;
+            uiLatch_.lt    = ((uiLatch_.holdPadButtons | uiLatch_.pulsePadButtons) & tas::kPadBitLT) ? 1.0f : 0.0f;
+            uiLatch_.rt    = ((uiLatch_.holdPadButtons | uiLatch_.pulsePadButtons) & tas::kPadBitRT) ? 1.0f : 0.0f;
+            std::string msg;
+            const bool ok = ipc_.SetLatch(uiLatch_, &msg);
+            SetStatusBanner(ok ? "Latch applied" : ipc_.LastError(), !ok);
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Clear Latch")) {
+            uiLatch_ = tas::TasShmLatchPod{};
+            std::string msg;
+            const bool ok = ipc_.ClearLatch(&msg);
+            SetStatusBanner(ok ? "Latch cleared" : ipc_.LastError(), !ok);
+        }
+        ImGui::EndDisabled();
+    }
+
+    ImGui::End();
+}
+
+void TasStudioApp::RenderRngMarkersDesyncPanel() {
+    if (!ImGui::Begin("RNG, Markers & Desync")) {
+        ImGui::End();
+        return;
+    }
+
+    const bool conn = ipc_.IsConnected();
+
+    if (ImGui::BeginTabBar("##RightBottomTabs")) {
+        // ---- Tab 1: RNG (MIRA / THK / Crit / Sweetspot) ----
+        if (ImGui::BeginTabItem("RNG & Sweetspot")) {
+            if (conn && hasShm_) {
+                ImGui::Text("RNG Mode   : %s | Seed: 0x%016llX",
+                            RngModeLabel(shm_.rngMode),
+                            static_cast<unsigned long long>(shm_.masterSeed));
+                ImGui::Text("THK Preset : %s (seq=%u)",
+                            shm_.thkPreset[0] ? shm_.thkPreset : "(none)",
+                            static_cast<unsigned>(shm_.telemetry.thkSeq));
+                ImGui::Text("Crit Mode  : %s  rate=%s (seq=%u)",
+                            shm_.critMode[0] ? shm_.critMode : "vanilla",
+                            shm_.critRate[0] ? shm_.critRate : "auto",
+                            static_cast<unsigned>(shm_.telemetry.critSeq));
+                ImGui::Text("Sweetspot  : %s  (mixed=%llu sweet=%llu norm=%llu cur=%llu)",
+                            shm_.sweetspotMode[0] ? shm_.sweetspotMode : "vanilla",
+                            static_cast<unsigned long long>(shm_.sweetspotStats.mixedTieBreaks),
+                            static_cast<unsigned long long>(shm_.sweetspotStats.sweetWins),
+                            static_cast<unsigned long long>(shm_.sweetspotStats.normalWins),
+                            static_cast<unsigned long long>(shm_.sweetspotStats.seqCursor));
+            } else {
+                ImGui::Text("Offline Tape [rng] Metadata:");
+                ImGui::BulletText("Seed      : 0x%016llX", static_cast<unsigned long long>(offlineMeta_.rngMasterSeed));
+                ImGui::BulletText("THK Preset: %s", offlineMeta_.rngThkPreset.empty() ? "(none)" : offlineMeta_.rngThkPreset.c_str());
+                ImGui::BulletText("Crit      : %s (rate=%s)",
+                                  offlineMeta_.rngCritMode.empty() ? "vanilla" : offlineMeta_.rngCritMode.c_str(),
+                                  offlineMeta_.rngCritRate.c_str());
+                ImGui::BulletText("Sweetspot : %s", offlineMeta_.rngSweetspotMode.c_str());
+            }
+
+            ImGui::Separator();
+            ImGui::Text("Sweetspot Control (刃中运):");
+            ImGui::BeginDisabled(!conn);
+            if (ImGui::SmallButton("Vanilla")) {
+                std::string m;
+                const bool ok = ipc_.SetSweetspot("vanilla", &m);
+                SetStatusBanner(ok ? m : ipc_.LastError(), !ok);
+            }
+            ImGui::SameLine();
+            if (ImGui::SmallButton("Always (1.03x)")) {
+                std::string m;
+                const bool ok = ipc_.SetSweetspot("always", &m);
+                SetStatusBanner(ok ? m : ipc_.LastError(), !ok);
+            }
+            ImGui::SameLine();
+            if (ImGui::SmallButton("Never (1.00x)")) {
+                std::string m;
+                const bool ok = ipc_.SetSweetspot("never", &m);
+                SetStatusBanner(ok ? m : ipc_.LastError(), !ok);
+            }
+
+            ImGui::SetNextItemWidth(110.0f);
+            ImGui::InputText("##SwSeq", swspSeqBuf_, sizeof(swspSeqBuf_));
+            ImGui::SameLine();
+            const char* endOpts[] = { "loop", "hold", "vanilla" };
+            ImGui::SetNextItemWidth(76.0f);
+            ImGui::Combo("##SwEnd", &swspSeqEndIdx_, endOpts, 3);
+            ImGui::SameLine();
+            if (ImGui::SmallButton("Set Seq")) {
+                char spec[128]{};
+                std::snprintf(spec, sizeof(spec), "seq %s %s", swspSeqBuf_, endOpts[std::clamp(swspSeqEndIdx_, 0, 2)]);
+                std::string m;
+                const bool ok = ipc_.SetSweetspot(spec, &m);
+                SetStatusBanner(ok ? m : ipc_.LastError(), !ok);
+            }
+
+            ImGui::SetNextItemWidth(90.0f);
+            ImGui::SliderInt("##SwRate", &swspRatePct_, 0, 100, "%d%%");
+            ImGui::SameLine();
+            if (ImGui::SmallButton("Set Rate")) {
+                char spec[32]{};
+                std::snprintf(spec, sizeof(spec), "rate %d", swspRatePct_);
+                std::string m;
+                const bool ok = ipc_.SetSweetspot(spec, &m);
+                SetStatusBanner(ok ? m : ipc_.LastError(), !ok);
+            }
+
+            ImGui::Separator();
+            ImGui::Text("THK / Crit / Raw MIRA Command:");
+            ImGui::SetNextItemWidth(160.0f);
+            ImGui::InputText("##ThkPreset", thkPresetBuf_, sizeof(thkPresetBuf_));
+            ImGui::SameLine();
+            if (ImGui::SmallButton("Load THK")) {
+                char cmd[128]{};
+                std::snprintf(cmd, sizeof(cmd), "thk load %s", thkPresetBuf_);
+                std::string m;
+                const bool ok = ipc_.ExecMiraCmd(cmd, &m);
+                SetStatusBanner(ok ? ("Executed: $rng " + std::string(cmd)) : ipc_.LastError(), !ok);
+            }
+
+            ImGui::SetNextItemWidth(160.0f);
+            ImGui::InputText("##CritCmd", critCmdBuf_, sizeof(critCmdBuf_));
+            ImGui::SameLine();
+            if (ImGui::SmallButton("Apply Crit")) {
+                char cmd[192]{};
+                std::snprintf(cmd, sizeof(cmd), "crit %s", critCmdBuf_);
+                std::string m;
+                const bool ok = ipc_.ExecMiraCmd(cmd, &m);
+                SetStatusBanner(ok ? ("Executed: $rng " + std::string(cmd)) : ipc_.LastError(), !ok);
+            }
+
+            ImGui::SetNextItemWidth(-64.0f);
+            ImGui::InputTextWithHint("##MiraRaw", "e.g. tas status / crit always / thk off", miraCmdBuf_, sizeof(miraCmdBuf_));
+            ImGui::SameLine();
+            if (ImGui::SmallButton("Run $rng") && miraCmdBuf_[0] != '\0') {
+                std::string m;
+                const bool ok = ipc_.ExecMiraCmd(miraCmdBuf_, &m);
+                SetStatusBanner(ok ? ("Ran: $rng " + std::string(miraCmdBuf_)) : ipc_.LastError(), !ok);
+            }
+            ImGui::EndDisabled();
+            ImGui::EndTabItem();
+        }
+
+        // ---- Tab 2: Markers ----
+        if (ImGui::BeginTabItem("Markers")) {
+            ImGui::SetNextItemWidth(68.0f);
+            ImGui::InputInt("F##MkF", &markerFrameInput_, 0, 0);
+            if (markerFrameInput_ < 0) markerFrameInput_ = 0;
+            ImGui::SameLine();
+            ImGui::SetNextItemWidth(120.0f);
+            ImGui::InputText("##MkName", markerNameBuf_, sizeof(markerNameBuf_));
+            ImGui::SameLine();
+            if (ImGui::SmallButton("Add/Set") && markerNameBuf_[0] != '\0') {
+                if (conn) {
+                    std::string m;
+                    const bool ok = ipc_.SetMarker(static_cast<std::uint32_t>(markerFrameInput_), markerNameBuf_, &m);
+                    if (ok) ipc_.GetMarkers(markers_);
+                    SetStatusBanner(ok ? m : ipc_.LastError(), !ok);
+                } else {
+                    bool updated = false;
+                    for (auto& mk : markers_) {
+                        if (mk.name == markerNameBuf_) {
+                            mk.frame = static_cast<std::uint32_t>(markerFrameInput_);
+                            updated  = true;
+                            break;
+                        }
+                    }
+                    if (!updated) {
+                        markers_.push_back(tas::TasTapeMarker{ static_cast<std::uint32_t>(markerFrameInput_), markerNameBuf_ });
+                    }
+                    std::sort(markers_.begin(), markers_.end(),
+                              [](const tas::TasTapeMarker& a, const tas::TasTapeMarker& b) { return a.frame < b.frame; });
+                    offlineDirty_ = true;
+                }
+            }
+
+            if (ImGui::BeginTable("##MarkersTbl", 3, ImGuiTableFlags_ScrollY | ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerH)) {
+                ImGui::TableSetupColumn("Frame", ImGuiTableColumnFlags_WidthFixed, 68.0f);
+                ImGui::TableSetupColumn("Name",  ImGuiTableColumnFlags_WidthStretch);
+                ImGui::TableSetupColumn("Act",   ImGuiTableColumnFlags_WidthFixed, 108.0f);
+                ImGui::TableHeadersRow();
+
+                std::string pendingDelete;
+                for (std::size_t i = 0U; i < markers_.size(); ++i) {
+                    const auto& mk = markers_[i];
+                    ImGui::TableNextRow();
+                    ImGui::PushID(static_cast<int>(i));
+                    ImGui::TableSetColumnIndex(0);
+                    ImGui::Text("F%u", mk.frame);
+                    ImGui::TableSetColumnIndex(1);
+                    if (ImGui::Selectable(mk.name.c_str())) {
+                        scrollToFrameReq_  = true;
+                        scrollTargetFrame_ = mk.frame;
+                        selStart_ = selEnd_ = static_cast<std::int32_t>(mk.frame);
+                    }
+                    ImGui::TableSetColumnIndex(2);
+                    ImGui::BeginDisabled(!conn);
+                    if (ImGui::SmallButton("FF")) {
+                        std::string m;
+                        const bool ok = ipc_.SetFastForward(true, true, mk.frame, mk.name.c_str(), &m);
+                        SetStatusBanner(ok ? ("FF -> " + mk.name) : ipc_.LastError(), !ok);
+                    }
+                    ImGui::EndDisabled();
+                    ImGui::SameLine();
+                    if (ImGui::SmallButton("Del")) {
+                        pendingDelete = mk.name;
+                    }
+                    ImGui::PopID();
+                }
+                ImGui::EndTable();
+
+                if (!pendingDelete.empty()) {
+                    if (conn) {
+                        std::string m;
+                        const bool ok = ipc_.DeleteMarker(pendingDelete.c_str(), &m);
+                        if (ok) ipc_.GetMarkers(markers_);
+                        SetStatusBanner(ok ? m : ipc_.LastError(), !ok);
+                    } else {
+                        markers_.erase(
+                            std::remove_if(markers_.begin(), markers_.end(),
+                                           [&](const tas::TasTapeMarker& x) { return x.name == pendingDelete; }),
+                            markers_.end());
+                        offlineDirty_ = true;
+                    }
+                }
+            }
+            ImGui::EndTabItem();
+        }
+
+        // ---- Tab 3: Desync Diagnostics & Live FP Ring ----
+        if (ImGui::BeginTabItem("Desync & FP Ring")) {
+            const bool hasDiv = conn && hasShm_ && ((shm_.flags & tas::kShmFlagHasDivergence) != 0U);
+            if (hasDiv) {
+                const auto& d = shm_.firstDivergence;
+                ImGui::TextColored(ImVec4(1.0f, 0.35f, 0.35f, 1.0f),
+                                   "DESYNC @ F%u [%s] mask=0x%X",
+                                   d.frame, DesyncCauseLabel(d.cause), d.diffMask);
+                ImGui::SameLine();
+                if (ImGui::SmallButton("Jump")) {
+                    scrollToFrameReq_  = true;
+                    scrollTargetFrame_ = d.frame;
+                    selStart_ = selEnd_ = static_cast<std::int32_t>(d.frame);
+                }
+                if (d.message[0] != '\0') ImGui::TextWrapped("%s", d.message);
+                ImGui::Text("Exp: plAct=%u:%u emHp=%.1f emAct=%u thk=%u crit=%u hash=0x%08X",
+                            static_cast<unsigned>(d.expected.plActSet), static_cast<unsigned>(d.expected.plActId),
+                            static_cast<double>(d.expected.emCurHp), static_cast<unsigned>(d.expected.emActId),
+                            static_cast<unsigned>(d.expected.thkSeq), static_cast<unsigned>(d.expected.critSeq),
+                            d.expected.stateHash32);
+                ImGui::Text("Act: plAct=%u:%u emHp=%.1f emAct=%u thk=%u crit=%u hash=0x%08X",
+                            static_cast<unsigned>(d.actual.plActSet), static_cast<unsigned>(d.actual.plActId),
+                            static_cast<double>(d.actual.emCurHp), static_cast<unsigned>(d.actual.emActId),
+                            static_cast<unsigned>(d.actual.thkSeq), static_cast<unsigned>(d.actual.critSeq),
+                            d.actual.stateHash32);
+            } else {
+                ImGui::TextColored(ImVec4(0.35f, 0.90f, 0.45f, 1.0f), "0 Desyncs Detected");
+            }
+
+            ImGui::Separator();
+            if (conn && hasShm_ && shm_.fpRingWriteCount > 0ULL) {
+                const std::uint64_t cnt = std::min<std::uint64_t>(shm_.fpRingWriteCount, 32ULL);
+                if (ImGui::BeginTable("##FpRingTbl", 5, ImGuiTableFlags_ScrollY | ImGuiTableFlags_RowBg)) {
+                    ImGui::TableSetupColumn("F",      ImGuiTableColumnFlags_WidthFixed, 56.0f);
+                    ImGui::TableSetupColumn("PlAct",  ImGuiTableColumnFlags_WidthFixed, 64.0f);
+                    ImGui::TableSetupColumn("EmHP",   ImGuiTableColumnFlags_WidthFixed, 68.0f);
+                    ImGui::TableSetupColumn("EmAct",  ImGuiTableColumnFlags_WidthFixed, 54.0f);
+                    ImGui::TableSetupColumn("Hash32", ImGuiTableColumnFlags_WidthStretch);
+                    ImGui::TableHeadersRow();
+
+                    for (std::uint64_t k = 0ULL; k < cnt; ++k) {
+                        const std::uint64_t idx = shm_.fpRingWriteCount - 1ULL - k;
+                        const auto& fp = shm_.fpRing[idx % tas::kTasShmFpRingSz];
+                        ImGui::TableNextRow();
+                        ImGui::TableSetColumnIndex(0); ImGui::Text("F%u", fp.frame);
+                        ImGui::TableSetColumnIndex(1); ImGui::Text("%u:%u", static_cast<unsigned>(fp.plActSet), static_cast<unsigned>(fp.plActId));
+                        ImGui::TableSetColumnIndex(2); ImGui::Text("%.0f", static_cast<double>(fp.emCurHp));
+                        ImGui::TableSetColumnIndex(3); ImGui::Text("%u", static_cast<unsigned>(fp.emActId));
+                        ImGui::TableSetColumnIndex(4); ImGui::Text("0x%08X", fp.stateHash32);
+                    }
+                    ImGui::EndTable();
+                }
+            } else {
+                ImGui::TextDisabled("Live fingerprint ring empty.");
+            }
+            ImGui::EndTabItem();
+        }
+
+        ImGui::EndTabBar();
+    }
+
+    ImGui::End();
+}
+
+} // namespace studio

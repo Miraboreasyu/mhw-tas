@@ -1,0 +1,503 @@
+// ============================================================================
+//  MHW:I 15.23 Standalone TAS — Dual-Channel IPC Server Implementation
+//  Strictly `KERNEL32.dll` only (CreateFileMappingA / CreateNamedPipeA /
+//  Overlapped ReadFile / WriteFile / CreateEventW / CreateThread).
+// ============================================================================
+#include "tas_ipc.h"
+
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+
+#include <cstdio>
+#include <cstring>
+
+namespace tas {
+
+namespace {
+
+inline void CloseHandleSafe(void*& h) noexcept {
+    if (h != nullptr && h != INVALID_HANDLE_VALUE) {
+        ::CloseHandle(static_cast<HANDLE>(h));
+    }
+    h = nullptr;
+}
+
+} // namespace
+
+bool TasIpcServer::Start(std::uint32_t pid,
+                         TasIpcDispatchFn dispatchFn,
+                         void* userCtx,
+                         const char* suffixOrNull) noexcept {
+    if (running_.load(std::memory_order_acquire)) return true;
+    if (!dispatchFn) return false;
+
+    dispatchFn_ = dispatchFn;
+    userCtx_    = userCtx;
+    stopRequested_.store(false, std::memory_order_release);
+
+    char shmBuf[128]{};
+    char pipeBuf[128]{};
+    if (suffixOrNull && suffixOrNull[0] != '\0') {
+        std::snprintf(shmBuf,  sizeof(shmBuf),  "Local\\MHW_TAS_SHM_%u_%s",  pid, suffixOrNull);
+        std::snprintf(pipeBuf, sizeof(pipeBuf), "\\\\.\\pipe\\mhw_tas_ctrl_%u_%s", pid, suffixOrNull);
+    } else {
+        std::snprintf(shmBuf,  sizeof(shmBuf),  "Local\\MHW_TAS_SHM_%u",  pid);
+        std::snprintf(pipeBuf, sizeof(pipeBuf), "\\\\.\\pipe\\mhw_tas_ctrl_%u", pid);
+    }
+    shmName_  = shmBuf;
+    pipeName_ = pipeBuf;
+
+    // 1. Create 64 KB Seqlock Shared Memory
+    HANDLE hMap = ::CreateFileMappingA(
+        INVALID_HANDLE_VALUE,
+        nullptr,
+        PAGE_READWRITE,
+        0U,
+        static_cast<DWORD>(kTasShmSize),
+        shmName_.c_str());
+    if (!hMap) {
+        return false;
+    }
+
+    void* view = ::MapViewOfFile(hMap, FILE_MAP_ALL_ACCESS, 0U, 0U, kTasShmSize);
+    if (!view) {
+        ::CloseHandle(hMap);
+        return false;
+    }
+
+    std::memset(view, 0, kTasShmSize);
+    auto* layout = static_cast<TasShmLayout*>(view);
+    layout->magic    = kTasShmMagic;
+    layout->version  = kTasShmVersion;
+    layout->bodySize = static_cast<std::uint32_t>(sizeof(TasShmBody));
+    layout->seq      = 0ULL;
+    localShmSeq_     = 0ULL;
+
+    shmHandle_ = hMap;
+    shmView_   = layout;
+
+    // 2. Create manual-reset stop event
+    HANDLE hStop = ::CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!hStop) {
+        Stop();
+        return false;
+    }
+    stopEvent_ = hStop;
+
+    // 3. Start background overlapped Named Pipe listener thread
+    running_.store(true, std::memory_order_release);
+    HANDLE hThr = ::CreateThread(nullptr, 0U, &TasIpcServer::PipeThreadEntry, this, 0U, nullptr);
+    if (!hThr) {
+        running_.store(false, std::memory_order_release);
+        Stop();
+        return false;
+    }
+    pipeThread_ = hThr;
+    return true;
+}
+
+void TasIpcServer::Stop() noexcept {
+    stopRequested_.store(true, std::memory_order_release);
+    if (stopEvent_) {
+        ::SetEvent(static_cast<HANDLE>(stopEvent_));
+    }
+
+    // Abort any RPC currently waiting on main thread so pipe thread unblocks immediately
+    {
+        std::lock_guard<std::mutex> lk(rpcMx_);
+        while (!rpcQueue_.empty()) {
+            PendingRpc* p = rpcQueue_.front();
+            rpcQueue_.pop_front();
+            if (p) {
+                p->aborted = true;
+                if (p->doneEvent) {
+                    ::SetEvent(static_cast<HANDLE>(p->doneEvent));
+                }
+            }
+        }
+    }
+
+    if (pipeThread_) {
+        HANDLE hThr = static_cast<HANDLE>(pipeThread_);
+        if (::WaitForSingleObject(hThr, 2000U) == WAIT_TIMEOUT) {
+            // Wake once more if needed
+            if (stopEvent_) ::SetEvent(static_cast<HANDLE>(stopEvent_));
+            ::WaitForSingleObject(hThr, 1000U);
+        }
+        ::CloseHandle(hThr);
+        pipeThread_ = nullptr;
+    }
+
+    running_.store(false, std::memory_order_release);
+
+    if (shmView_) {
+        // Mark magic 0 cleanly on unload so external Studio sees disconnect immediately
+        auto* seqAtom = reinterpret_cast<volatile LONG64*>(&shmView_->seq);
+        ::InterlockedExchange64(seqAtom, static_cast<LONG64>(localShmSeq_ + 1ULL));
+        shmView_->magic = 0U;
+        ::InterlockedExchange64(seqAtom, static_cast<LONG64>(localShmSeq_ + 2ULL));
+        ::UnmapViewOfFile(shmView_);
+        shmView_ = nullptr;
+    }
+    CloseHandleSafe(shmHandle_);
+    CloseHandleSafe(stopEvent_);
+    dispatchFn_ = nullptr;
+    userCtx_    = nullptr;
+}
+
+void TasIpcServer::PublishShm(const TasShmBody& body) noexcept {
+    TasShmLayout* layout = shmView_;
+    if (!layout || stopRequested_.load(std::memory_order_acquire)) return;
+
+    auto* seqAtom = reinterpret_cast<volatile LONG64*>(&layout->seq);
+    const std::uint64_t oddSeq  = localShmSeq_ + 1ULL;
+    const std::uint64_t evenSeq = localShmSeq_ + 2ULL;
+
+    ::InterlockedExchange64(seqAtom, static_cast<LONG64>(oddSeq));
+    std::memcpy(&layout->body, &body, sizeof(TasShmBody));
+    ::InterlockedExchange64(seqAtom, static_cast<LONG64>(evenSeq));
+    localShmSeq_ = evenSeq;
+}
+
+bool TasIpcServer::ReadShmSeqlock(const TasShmLayout* shm,
+                                  TasShmBody& outBody,
+                                  std::uint32_t maxRetries) noexcept {
+    if (!shm) return false;
+    // Aligned 64-bit loads are natively atomic on x64 and strictly read-only (safe on FILE_MAP_READ views;
+    // NEVER use InterlockedCompareExchange64 on a read-only mapping because LOCK CMPXCHG writes!).
+    const auto* seqPtr = reinterpret_cast<const volatile std::uint64_t*>(&shm->seq);
+    const std::uint32_t tries = (maxRetries == 0U) ? 1U : maxRetries;
+
+    for (std::uint32_t attempt = 0U; attempt < tries; ++attempt) {
+        const std::uint64_t s1 = *seqPtr;
+        std::atomic_thread_fence(std::memory_order_acquire);
+        if ((s1 & 1ULL) != 0ULL) {
+            ::SwitchToThread();
+            continue;
+        }
+        if (shm->magic != kTasShmMagic || shm->version != kTasShmVersion ||
+            shm->bodySize != sizeof(TasShmBody)) {
+            return false;
+        }
+        std::memcpy(&outBody, &shm->body, sizeof(TasShmBody));
+        std::atomic_thread_fence(std::memory_order_acquire);
+        const std::uint64_t s2 = *seqPtr;
+        if (s1 == s2) {
+            return true;
+        }
+    }
+    return false;
+}
+
+std::uint32_t TasIpcServer::PumpMainThreadRpc() noexcept {
+    if (!dispatchFn_) return 0U;
+
+    std::uint32_t processed = 0U;
+    for (;;) {
+        PendingRpc* req = nullptr;
+        {
+            std::lock_guard<std::mutex> lk(rpcMx_);
+            if (rpcQueue_.empty()) break;
+            req = rpcQueue_.front();
+            rpcQueue_.pop_front();
+        }
+        if (!req) continue;
+        try {
+            dispatchFn_(req->inv, userCtx_);
+        } catch (...) {
+            req->inv.respHeader.status = static_cast<std::int32_t>(TasIpcStatus::InternalError);
+            std::snprintf(req->inv.respHeader.message, sizeof(req->inv.respHeader.message),
+                          "Unhandled C++ exception in RPC dispatch");
+        }
+        if (req->doneEvent) {
+            ::SetEvent(static_cast<HANDLE>(req->doneEvent));
+        }
+        ++processed;
+        if (processed >= 64U) break; // Bound per-tick latency
+    }
+    return processed;
+}
+
+unsigned long __stdcall TasIpcServer::PipeThreadEntry(void* param) noexcept {
+    auto* self = static_cast<TasIpcServer*>(param);
+    if (self) self->PipeThreadLoop();
+    return 0U;
+}
+
+bool TasIpcServer::ReadExactOverlapped(void* hPipeVoid, void* dst, std::size_t bytes) noexcept {
+    HANDLE hPipe = static_cast<HANDLE>(hPipeVoid);
+    auto* out = static_cast<std::uint8_t*>(dst);
+    std::size_t done = 0U;
+
+    HANDLE hIoEv = ::CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!hIoEv) return false;
+
+    bool ok = true;
+    while (done < bytes) {
+        if (stopRequested_.load(std::memory_order_acquire)) {
+            ok = false;
+            break;
+        }
+        ::ResetEvent(hIoEv);
+        OVERLAPPED ov{};
+        ov.hEvent = hIoEv;
+        const DWORD chunk = static_cast<DWORD>((bytes - done > 65536U) ? 65536U : (bytes - done));
+        DWORD got = 0U;
+        const BOOL r = ::ReadFile(hPipe, out + done, chunk, &got, &ov);
+        if (!r) {
+            const DWORD err = ::GetLastError();
+            if (err != ERROR_IO_PENDING) {
+                ok = false;
+                break;
+            }
+            HANDLE waits[2] = { hIoEv, static_cast<HANDLE>(stopEvent_) };
+            const DWORD w = ::WaitForMultipleObjects(2U, waits, FALSE, INFINITE);
+            if (w != WAIT_OBJECT_0) {
+                ::CancelIoEx(hPipe, &ov);
+                ::GetOverlappedResult(hPipe, &ov, &got, TRUE);
+                ok = false;
+                break;
+            }
+            if (!::GetOverlappedResult(hPipe, &ov, &got, FALSE)) {
+                ok = false;
+                break;
+            }
+        }
+        if (got == 0U) {
+            ok = false;
+            break;
+        }
+        done += got;
+    }
+
+    ::CloseHandle(hIoEv);
+    return ok;
+}
+
+bool TasIpcServer::WriteExactOverlapped(void* hPipeVoid, const void* src, std::size_t bytes) noexcept {
+    HANDLE hPipe = static_cast<HANDLE>(hPipeVoid);
+    const auto* in = static_cast<const std::uint8_t*>(src);
+    std::size_t done = 0U;
+
+    HANDLE hIoEv = ::CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!hIoEv) return false;
+
+    bool ok = true;
+    while (done < bytes) {
+        if (stopRequested_.load(std::memory_order_acquire)) {
+            ok = false;
+            break;
+        }
+        ::ResetEvent(hIoEv);
+        OVERLAPPED ov{};
+        ov.hEvent = hIoEv;
+        const DWORD chunk = static_cast<DWORD>((bytes - done > 65536U) ? 65536U : (bytes - done));
+        DWORD sent = 0U;
+        const BOOL r = ::WriteFile(hPipe, in + done, chunk, &sent, &ov);
+        if (!r) {
+            const DWORD err = ::GetLastError();
+            if (err != ERROR_IO_PENDING) {
+                ok = false;
+                break;
+            }
+            HANDLE waits[2] = { hIoEv, static_cast<HANDLE>(stopEvent_) };
+            const DWORD w = ::WaitForMultipleObjects(2U, waits, FALSE, 5000U);
+            if (w != WAIT_OBJECT_0) {
+                ::CancelIoEx(hPipe, &ov);
+                ::GetOverlappedResult(hPipe, &ov, &sent, TRUE);
+                ok = false;
+                break;
+            }
+            if (!::GetOverlappedResult(hPipe, &ov, &sent, FALSE)) {
+                ok = false;
+                break;
+            }
+        }
+        if (sent == 0U) {
+            ok = false;
+            break;
+        }
+        done += sent;
+    }
+
+    ::CloseHandle(hIoEv);
+    return ok;
+}
+
+bool TasIpcServer::SubmitRpcToMainThread(TasIpcRpcInvocation& inv, std::uint32_t timeoutMs) noexcept {
+    HANDLE hDone = ::CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!hDone) {
+        inv.respHeader.status = static_cast<std::int32_t>(TasIpcStatus::InternalError);
+        std::snprintf(inv.respHeader.message, sizeof(inv.respHeader.message), "CreateEvent failed");
+        return false;
+    }
+
+    PendingRpc req{};
+    req.inv       = std::move(inv);
+    req.doneEvent = hDone;
+    req.aborted   = false;
+
+    {
+        std::lock_guard<std::mutex> lk(rpcMx_);
+        if (stopRequested_.load(std::memory_order_acquire)) {
+            inv = std::move(req.inv);
+            ::CloseHandle(hDone);
+            inv.respHeader.status = static_cast<std::int32_t>(TasIpcStatus::NotInitialized);
+            std::snprintf(inv.respHeader.message, sizeof(inv.respHeader.message), "IPC server shutting down");
+            return false;
+        }
+        rpcQueue_.push_back(&req);
+    }
+
+    HANDLE waits[2] = { hDone, static_cast<HANDLE>(stopEvent_) };
+    const DWORD w = ::WaitForMultipleObjects(2U, waits, FALSE, timeoutMs);
+    if (w != WAIT_OBJECT_0) {
+        // Safely unlink if still queued; if already popped by main thread, wait briefly for it to finish
+        bool wasQueued = false;
+        {
+            std::lock_guard<std::mutex> lk(rpcMx_);
+            for (auto it = rpcQueue_.begin(); it != rpcQueue_.end(); ++it) {
+                if (*it == &req) {
+                    rpcQueue_.erase(it);
+                    wasQueued = true;
+                    break;
+                }
+            }
+        }
+        if (!wasQueued) {
+            // Main thread already popped `&req` and is executing dispatchFn_; wait for signal before destroying stack `req`
+            ::WaitForSingleObject(hDone, 5000U);
+            inv = std::move(req.inv);
+            ::CloseHandle(hDone);
+            return !req.aborted;
+        }
+        inv = std::move(req.inv);
+        ::CloseHandle(hDone);
+        inv.respHeader.status = static_cast<std::int32_t>(
+            (w == WAIT_TIMEOUT) ? TasIpcStatus::Timeout : TasIpcStatus::NotInitialized);
+        std::snprintf(inv.respHeader.message, sizeof(inv.respHeader.message),
+                      (w == WAIT_TIMEOUT) ? "Main thread RPC timeout" : "IPC server stopped");
+        return false;
+    }
+
+    inv = std::move(req.inv);
+    ::CloseHandle(hDone);
+    if (req.aborted) {
+        inv.respHeader.status = static_cast<std::int32_t>(TasIpcStatus::NotInitialized);
+        std::snprintf(inv.respHeader.message, sizeof(inv.respHeader.message), "IPC server stopped");
+        return false;
+    }
+    return true;
+}
+
+bool TasIpcServer::ServeSingleClient(void* hPipeVoid) noexcept {
+    while (!stopRequested_.load(std::memory_order_acquire)) {
+        TasIpcMsgHeader hdr{};
+        if (!ReadExactOverlapped(hPipeVoid, &hdr, sizeof(hdr))) {
+            return false;
+        }
+        if (hdr.magic != kTasIpcMagic || hdr.version != kTasIpcVersion ||
+            hdr.payloadSize > kTasIpcMaxPayload) {
+            return false;
+        }
+
+        TasIpcRpcInvocation inv{};
+        inv.op    = static_cast<TasIpcOp>(hdr.op);
+        inv.reqId = hdr.reqId;
+        if (hdr.payloadSize > 0U) {
+            try {
+                inv.reqPayload.resize(hdr.payloadSize);
+            } catch (...) {
+                return false;
+            }
+            if (!ReadExactOverlapped(hPipeVoid, inv.reqPayload.data(), hdr.payloadSize)) {
+                return false;
+            }
+        }
+
+        if (inv.op == TasIpcOp::Ping) {
+            inv.respHeader.status = static_cast<std::int32_t>(TasIpcStatus::Ok);
+            std::snprintf(inv.respHeader.message, sizeof(inv.respHeader.message), "pong");
+        } else {
+            (void)SubmitRpcToMainThread(inv, 5000U);
+        }
+
+        inv.respHeader.dataSize = static_cast<std::uint32_t>(inv.respData.size());
+        TasIpcMsgHeader replyHdr{};
+        replyHdr.magic       = kTasIpcMagic;
+        replyHdr.version     = kTasIpcVersion;
+        replyHdr.op          = static_cast<std::uint16_t>(TasIpcOp::Response);
+        replyHdr.reqId       = inv.reqId;
+        replyHdr.payloadSize = static_cast<std::uint32_t>(sizeof(TasIpcRespHeader) + inv.respData.size());
+
+        if (!WriteExactOverlapped(hPipeVoid, &replyHdr, sizeof(replyHdr))) {
+            return false;
+        }
+        if (!WriteExactOverlapped(hPipeVoid, &inv.respHeader, sizeof(TasIpcRespHeader))) {
+            return false;
+        }
+        if (!inv.respData.empty()) {
+            if (!WriteExactOverlapped(hPipeVoid, inv.respData.data(), inv.respData.size())) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+void TasIpcServer::PipeThreadLoop() noexcept {
+    HANDLE hConnEv = ::CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!hConnEv) return;
+
+    while (!stopRequested_.load(std::memory_order_acquire)) {
+        HANDLE hPipe = ::CreateNamedPipeA(
+            pipeName_.c_str(),
+            PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
+            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+            1U,
+            65536U,
+            65536U,
+            0U,
+            nullptr);
+        if (hPipe == INVALID_HANDLE_VALUE) {
+            if (::WaitForSingleObject(static_cast<HANDLE>(stopEvent_), 100U) == WAIT_OBJECT_0) {
+                break;
+            }
+            continue;
+        }
+
+        ::ResetEvent(hConnEv);
+        OVERLAPPED ov{};
+        ov.hEvent = hConnEv;
+        bool connected = false;
+        if (::ConnectNamedPipe(hPipe, &ov)) {
+            connected = true;
+        } else {
+            const DWORD err = ::GetLastError();
+            if (err == ERROR_PIPE_CONNECTED) {
+                connected = true;
+            } else if (err == ERROR_IO_PENDING) {
+                HANDLE waits[2] = { hConnEv, static_cast<HANDLE>(stopEvent_) };
+                const DWORD w = ::WaitForMultipleObjects(2U, waits, FALSE, INFINITE);
+                if (w == WAIT_OBJECT_0) {
+                    DWORD dummy = 0U;
+                    connected = (::GetOverlappedResult(hPipe, &ov, &dummy, FALSE) != FALSE);
+                } else {
+                    ::CancelIoEx(hPipe, &ov);
+                    DWORD dummy = 0U;
+                    ::GetOverlappedResult(hPipe, &ov, &dummy, TRUE);
+                }
+            }
+        }
+
+        if (connected && !stopRequested_.load(std::memory_order_acquire)) {
+            (void)ServeSingleClient(hPipe);
+            ::DisconnectNamedPipe(hPipe);
+        }
+        ::CloseHandle(hPipe);
+    }
+
+    ::CloseHandle(hConnEv);
+}
+
+} // namespace tas
