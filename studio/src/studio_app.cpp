@@ -37,7 +37,10 @@ constexpr PadColDef kPianoPadCols[] = {
     { "RB", tas::kPadBitRB, tas::kCmdBitDash  },
     { "LT", tas::kPadBitLT, tas::kCmdBitAim   },
     { "RT", tas::kPadBitRT, tas::kCmdBitSpec  },
+    { "L3", tas::kPadBitL3, tas::kCmdBitL3    },
+    { "R3", tas::kPadBitR3, tas::kCmdBitR3    },
 };
+constexpr int kPianoPadColCount = static_cast<int>(sizeof(kPianoPadCols) / sizeof(kPianoPadCols[0]));
 
 struct ExtraPadBitDef {
     const char*   label;
@@ -1377,12 +1380,12 @@ void TasStudioApp::RenderPianoRollPanel() {
     if (ImGui::CollapsingHeader("Range Batch Edit (Buttons / Sticks / CAM(N-1)->Act(N) Ramp)", 0)) {
         ImGui::BeginDisabled(total == 0);
         ImGui::Text("Fill Range [%d..%d] Buttons:", selStart_, selEnd_);
-        for (const auto& col : kPianoPadCols) {
-            ImGui::SameLine();
+        for (int ci = 0; ci < kPianoPadColCount; ++ci) {
+            const auto& col = kPianoPadCols[ci];
+            if (ci != 0 && ci != 5) ImGui::SameLine();
             char btnSet[32]{};
             std::snprintf(btnSet, sizeof(btnSet), "+%s##rset", col.label);
             if (ImGui::SmallButton(btnSet)) {
-                const std::uint32_t cnt = static_cast<std::uint32_t>(selEnd_ - selStart_ + 1);
                 std::vector<tas::TasFrame> patch(frames_.begin() + selStart_, frames_.begin() + selEnd_ + 1);
                 for (auto& fr : patch) ApplyPadBitChangeToFrame(fr, col.padBit, col.cmdBit, true);
                 ApplyFrameEdit(static_cast<std::uint32_t>(selStart_), patch, true);
@@ -1471,12 +1474,13 @@ void TasStudioApp::RenderPianoRollPanel() {
 
     ImGui::Separator();
 
-    // ---- Virtualized Piano-Roll Table (14 Columns, ImGuiListClipper) ----
+    // ---- Virtualized Piano-Roll Table (16 Columns, ImGuiListClipper) ----
     const ImGuiTableFlags tblFlags =
         ImGuiTableFlags_ScrollY | ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerV |
         ImGuiTableFlags_BordersOuter | ImGuiTableFlags_SizingFixedFit | ImGuiTableFlags_Resizable;
 
-    if (ImGui::BeginTable("##PianoRollTable", 14, tblFlags, ImVec2(0.0f, 0.0f))) {
+    constexpr int kColTotal = 1 + kPianoPadColCount + 5;
+    if (ImGui::BeginTable("##PianoRollTable16", kColTotal, tblFlags, ImVec2(0.0f, 0.0f))) {
         ImGui::TableSetupScrollFreeze(1, 1);
         ImGui::TableSetupColumn("Frame",   ImGuiTableColumnFlags_WidthFixed, 76.0f);
         for (const auto& col : kPianoPadCols) {
@@ -1486,7 +1490,7 @@ void TasStudioApp::RenderPianoRollPanel() {
         ImGui::TableSetupColumn("R-Stick", ImGuiTableColumnFlags_WidthFixed, 96.0f);
         ImGui::TableSetupColumn("CAM (p,y)", ImGuiTableColumnFlags_WidthFixed, 128.0f);
         ImGui::TableSetupColumn("Hotbar",  ImGuiTableColumnFlags_WidthFixed, 70.0f);
-        ImGui::TableSetupColumn("KBM/M",   ImGuiTableColumnFlags_WidthStretch);
+        ImGui::TableSetupColumn("Extra/KBM", ImGuiTableColumnFlags_WidthStretch);
         ImGui::TableHeadersRow();
 
         const bool hasLive = ipc_.IsConnected() && hasShm_;
@@ -1563,11 +1567,12 @@ void TasStudioApp::RenderPianoRollPanel() {
                     ImGui::SetTooltip("Marker: %s @ F%u", markerLbl, idx);
                 }
 
-                // Cols 1..8: Clickable gamepad buttons
-                for (int b = 0; b < 8; ++b) {
+                // Cols 1..10: Clickable gamepad buttons (Y B A X LB RB LT RT L3 R3)
+                const std::uint32_t padUnion = fr.pad[0].on | fr.pad[1].on;
+                for (int b = 0; b < kPianoPadColCount; ++b) {
                     ImGui::TableSetColumnIndex(1 + b);
                     const auto& col = kPianoPadCols[b];
-                    bool pressed = ((fr.pad[0].on & col.padBit) != 0U);
+                    bool pressed = ((padUnion & col.padBit) != 0U);
                     ImGui::PushID(b);
                     if (pressed) {
                         ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.24f, 0.68f, 0.42f, 1.0f));
@@ -1584,24 +1589,24 @@ void TasStudioApp::RenderPianoRollPanel() {
                     ImGui::PopID();
                 }
 
-                // Col 9: L-Stick
-                ImGui::TableSetColumnIndex(9);
+                // Col 11: L-Stick
+                ImGui::TableSetColumnIndex(1 + kPianoPadColCount);
                 if (std::fabs(fr.pad[0].lx) > 1e-4f || std::fabs(fr.pad[0].ly) > 1e-4f) {
                     ImGui::Text("%+.2f,%+.2f", static_cast<double>(fr.pad[0].lx), static_cast<double>(fr.pad[0].ly));
                 } else {
                     ImGui::TextDisabled("-");
                 }
 
-                // Col 10: R-Stick
-                ImGui::TableSetColumnIndex(10);
+                // Col 12: R-Stick
+                ImGui::TableSetColumnIndex(2 + kPianoPadColCount);
                 if (std::fabs(fr.pad[0].rx) > 1e-4f || std::fabs(fr.pad[0].ry) > 1e-4f) {
                     ImGui::Text("%+.2f,%+.2f", static_cast<double>(fr.pad[0].rx), static_cast<double>(fr.pad[0].ry));
                 } else {
                     ImGui::TextDisabled("-");
                 }
 
-                // Col 11: CAM
-                ImGui::TableSetColumnIndex(11);
+                // Col 13: CAM
+                ImGui::TableSetColumnIndex(3 + kPianoPadColCount);
                 if (fr.hasCamOverride) {
                     ImGui::TextColored(ImVec4(0.55f, 0.85f, 1.0f, 1.0f), "%.3f,%.3f",
                                        static_cast<double>(fr.camPitch), static_cast<double>(fr.camYaw));
@@ -1609,25 +1614,32 @@ void TasStudioApp::RenderPianoRollPanel() {
                     ImGui::TextDisabled("-");
                 }
 
-                // Col 12: Hotbar
-                ImGui::TableSetColumnIndex(12);
+                // Col 14: Hotbar
+                ImGui::TableSetColumnIndex(4 + kPianoPadColCount);
                 char hbBuf[48]{};
                 FormatHotbarSummary(fr.kbmHotbarOn, hbBuf, sizeof(hbBuf));
                 if (hbBuf[0] == '-') ImGui::TextDisabled("-");
                 else                 ImGui::TextColored(ImVec4(0.95f, 0.80f, 0.35f, 1.0f), "%s", hbBuf);
 
-                // Col 13: KBM/Mouse/Marker summary
-                ImGui::TableSetColumnIndex(13);
+                // Col 15: Extra Pad (D-Pad/Start/Back) + KBM/Mouse/Marker summary
+                ImGui::TableSetColumnIndex(5 + kPianoPadColCount);
+                std::string extraTxt;
+                if ((padUnion & tas::kPadBitDU)    != 0U) extraTxt += "DU ";
+                if ((padUnion & tas::kPadBitDR)    != 0U) extraTxt += "DR ";
+                if ((padUnion & tas::kPadBitDD)    != 0U) extraTxt += "DD ";
+                if ((padUnion & tas::kPadBitDL)    != 0U) extraTxt += "DL ";
+                if ((padUnion & tas::kPadBitStart) != 0U) extraTxt += "ST ";
+                if ((padUnion & tas::kPadBitBack)  != 0U) extraTxt += "BK ";
                 const bool hasKbFull = tas::TasKbmStatePlAny(fr.kbm) || tas::TasKbmStateUiAny(fr.kbm);
                 const bool hasMs     = tas::TasMouseStatePlAny(fr.mouse) || tas::TasMouseStateUiAny(fr.mouse);
+                if (hasKbFull) extraTxt += "KB ";
+                if (hasMs)     extraTxt += "MS ";
+                if (fr.activeDevice) extraTxt += "(KBM)";
                 if (markerLbl) {
                     ImGui::TextColored(ImVec4(0.98f, 0.82f, 0.25f, 1.0f), "[%s]%s%s",
-                                       markerLbl, hasKbFull ? " KB" : "", hasMs ? " M" : "");
-                } else if (hasKbFull || hasMs) {
-                    ImGui::TextDisabled("%s%s%s",
-                                        hasKbFull ? "KB " : "",
-                                        hasMs ? "MS " : "",
-                                        fr.activeDevice ? "(KBM)" : "");
+                                       markerLbl, extraTxt.empty() ? "" : " ", extraTxt.c_str());
+                } else if (!extraTxt.empty()) {
+                    ImGui::Text("%s", extraTxt.c_str());
                 } else {
                     ImGui::TextDisabled("-");
                 }
