@@ -424,12 +424,8 @@ bool InjectPadChannelsSEH(std::uintptr_t exeBase,
                           float holdSec[2][32]) noexcept {
     if (!IsUserPtr(sMhPad)) return false;
     __try {
-        // Neutralize unfocused-window lockout while preserving real game/cutscene locks (+0xE78/+0xE88)
-        auto* pLockA = reinterpret_cast<volatile std::uint32_t*>(sMhPad + addr::kOffSMhPadLockMaskA);
-        auto* pLockB = reinterpret_cast<volatile std::uint32_t*>(sMhPad + addr::kOffSMhPadLockMaskB);
-        if (*pLockA == 0xFFFFFFFFU) *pLockA = 0U;
-        if (*pLockB == 0xFFFFFFFFU) *pLockB = 0U;
-
+        // Note: unfocused/overlay 0xFFFFFFFF lockout on +0xE58/+0xE68 is cleared post-orig in
+        // OnSMhPadMove before the !inActiveSimTick_ early return (covering active, idle & WaitingControl ticks).
         const std::uintptr_t bases[2] = { sMhPad + addr::kOffSMhPadGame, sMhPad + addr::kOffSMhPadUi };
         for (int ch = 0; ch < 2; ++ch) {
             const std::uintptr_t p  = bases[ch];
@@ -1456,6 +1452,22 @@ bool ParseIniBoolVal(const std::string& val, bool defaultVal) noexcept {
     return defaultVal;
 }
 
+bool ReadGuiOverlayBlockSEH(std::uintptr_t exeBase,
+                            std::uintptr_t exeEnd,
+                            std::uint8_t&  outBlocked) noexcept {
+    outBlocked = 0U;
+    if (!exeBase || (exeBase + addr::kRvaSMhGuiPtr + 8U) > exeEnd) return false;
+    __try {
+        const std::uintptr_t gui = *reinterpret_cast<const std::uintptr_t*>(exeBase + addr::kRvaSMhGuiPtr);
+        if (!IsUserPtr(gui)) return false;
+        outBlocked = *reinterpret_cast<const std::uint8_t*>(gui + addr::kOffMhGuiOverlayBlock);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        outBlocked = 0U;
+        return false;
+    }
+}
+
 bool CheckSkippableQuestCutsceneSEH(std::uintptr_t exeBase,
                                     std::uintptr_t exeEnd,
                                     std::uintptr_t mhMain,
@@ -1675,6 +1687,22 @@ bool TasEngine::ShouldBlockLiveInputDuringRestart(EngineMode curMode) const noex
         return true;
     }
     return false;
+}
+
+void TasEngine::CheckAndWarnNativeChatOpenOnMainThread() noexcept {
+    if (warnedNativeChatOpen_) return;
+    std::uint8_t blocked = 0U;
+    if (ReadGuiOverlayBlockSEH(exeBase_, exeEnd_, blocked) && blocked != 0U) {
+        warnedNativeChatOpen_ = true;
+        static constexpr const char* kWarnMsg =
+            u8"[tas] Warning: MHW native chat is open (sMhGUI+0x146CA=1) — close chat to avoid CG-skip/input desync.";
+        if (host_ && host_->Log) {
+            host_->Log(selfId_, "%s", kWarnMsg);
+        }
+        if (host_ && host_->ChatPrintAsync) {
+            host_->ChatPrintAsync(kWarnMsg);
+        }
+    }
 }
 
 bool TasEngine::CheckCanEnableFastForward(EngineMode curM, bool asyncChat) const noexcept {
@@ -2212,6 +2240,7 @@ bool TasEngine::Init(const MhwRngHostApi* host, MhwRngPluginId selfId) noexcept 
     autoVerifyReadySinceMs_        = 0ULL;
     autoVerifyExitOnComplete_      = false;
     autoVerifyAutoSkipCgOverride_  = false;
+    warnedNativeChatOpen_          = false;
     autoVerifyJob_                 = AutoVerifyJobConfig{};
     autoVerifyWarmupQuestId_       = addr::kQuestIdFatalis;
     autoVerifyWarmupTrials_        = 2U;
@@ -2899,6 +2928,7 @@ void TasEngine::RestoreAllEngineOverrides(std::uintptr_t mhMain) noexcept {
     slowCadenceTick_         = 0ULL;
     virtualClockAnchored_    = false;
     externalPauseWarned_.store(false, std::memory_order_release);
+    warnedNativeChatOpen_    = false;
 }
 
 void TasEngine::AutoSaveRecordedTapeOnMainThread(const char* reasonTag) noexcept {
@@ -3662,6 +3692,7 @@ void TasEngine::ProcessPendingActionOnMainThread(std::uintptr_t mhMain) noexcept
             hasUnsavedRecording_.store(false, std::memory_order_release);
             curFrame_.store(0U, std::memory_order_release);
             virtualClockAnchored_ = false;
+            warnedNativeChatOpen_ = false;
             mode_.store(static_cast<std::uint8_t>(EngineMode::Recording), std::memory_order_release);
             if (host_ && host_->Log) {
                 host_->Log(selfId_, "[tas] Main-thread StartRec active (tape='%s', rng=%s)",
@@ -3718,6 +3749,7 @@ void TasEngine::ProcessPendingActionOnMainThread(std::uintptr_t mhMain) noexcept
             ResetInputPlaybackTrackers();
             curFrame_.store(0U, std::memory_order_release);
             virtualClockAnchored_ = false;
+            warnedNativeChatOpen_ = false;
             if (cmd.argBool) {
                 hasFfTarget_.store(cmd.argBool2, std::memory_order_release);
                 ffTargetFrame_.store(cmd.argBool2 ? cmd.argU32 : 0U, std::memory_order_release);
@@ -4176,6 +4208,7 @@ void TasEngine::StartVerify10OnMainThread(std::uintptr_t mhMain,
     pausedFromPlaying_.store(false, std::memory_order_release);
     slowFactor_.store(1U, std::memory_order_release);
     slowCadenceTick_          = 0ULL;
+    warnedNativeChatOpen_     = false;
     verify10HasRef_           = false;
     verify10HasRefArena_      = false;
     verify10RefArenaFrame_    = 0xFFFFFFFFU;
@@ -4289,6 +4322,7 @@ void TasEngine::BeginRestartSequence(std::uint32_t questId, PostRestartAction po
     sawLoadingAfterLeave_   = false;
     sawLoadingFallToZero_   = false;
     prevCmdAllowed_         = false;
+    warnedNativeChatOpen_   = false;
 }
 
 void TasEngine::PollRestartWorldState(bool& outInQuest,
@@ -4641,6 +4675,9 @@ void TasEngine::StepRestartStateMachine(std::uintptr_t mhMain) noexcept {
     }
 
     if (curStage == RestartStage::WaitingControl) {
+        // Defensive 1-shot warning if MHW native chat (`sMhGUI+0x146CA`) is open during WaitingControl (#199/#200)
+        CheckAndWarnNativeChatOpenOnMainThread();
+
         if (isLoading) {
             sawLoadingAfterLeave_ = true;
         } else if (sawLoadingAfterLeave_) {
@@ -5081,6 +5118,12 @@ void TasEngine::OnMainUpdateTiming(std::uintptr_t mhMain) noexcept {
         }
     }
 
+    // 5b. Defensive 1-shot warning if MHW native chat (`sMhGUI+0x146CA`) is open during active Playing/Verify10 (#199/#200)
+    if (curMode == EngineMode::Playing ||
+        (curMode == EngineMode::Verify10 && GetRestartStage() == RestartStage::None)) {
+        CheckAndWarnNativeChatOpenOnMainThread();
+    }
+
     // 6. Slow-Mo exact-60Hz 1/N cadence (NEVER scales mDeltaTime!)
     const bool isPausedNow = paused_.load(std::memory_order_acquire);
     const bool isTurboNow  = turboActive_.load(std::memory_order_acquire);
@@ -5262,6 +5305,17 @@ void TasEngine::OnSMhPadMove(std::uintptr_t sMhPad) noexcept {
     }
 
     orig(sMhPad);
+
+    // Strip MIRA `~` console / Steam Overlay / Alt-Tab `0xFFFFFFFF` pad lockout IMMEDIATELY post-orig
+    // and BEFORE `!inActiveSimTick_` so it NEVER poisons next tick's `+0xE78/+0xE88` during WaitingControl,
+    // Playing, Verify10, Paused, or Slow-Mo idle ticks (while preserving single-bit game/cutscene locks and
+    // leaving Idle / Recording untouched so `~` console still mutes live input while typing) (#199/#200).
+    if (curMode == EngineMode::Playing ||
+        curMode == EngineMode::Verify10 ||
+        curMode == EngineMode::Paused ||
+        ShouldBlockLiveInputDuringRestart(curMode)) {
+        ClearUnfocusedPadLockoutSEH(sMhPad);
+    }
 
     if (!inActiveSimTick_.load(std::memory_order_acquire)) return;
     const std::uint64_t tick = simTickCounter_.load(std::memory_order_relaxed);

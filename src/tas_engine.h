@@ -274,6 +274,7 @@ private:
     bool ShouldUseTurboForVerifyTrial(std::uint32_t trialZeroBased) const noexcept;
     bool CheckCanEnableFastForward(EngineMode curM, bool asyncChat) const noexcept;
     bool ShouldBlockLiveInputDuringRestart(EngineMode curMode) const noexcept;
+    void CheckAndWarnNativeChatOpenOnMainThread() noexcept;
     std::string BuildTapeBasePath(const char* nameOrNull) const;
 
     enum class RestartStage : std::uint8_t {
@@ -514,6 +515,7 @@ private:
     bool                        watchdogStaticWarned_  = false;
     bool                        autoVerifyExitOnComplete_     = false;
     bool                        autoVerifyAutoSkipCgOverride_ = false;
+    bool                        warnedNativeChatOpen_         = false;
 };
 
 } // namespace tas
