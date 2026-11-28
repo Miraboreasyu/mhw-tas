@@ -3,6 +3,7 @@
 // ============================================================================
 #include "studio_app.h"
 #include "tas_addresses.h"
+#include "tas_telemetry.h"
 
 #include "imgui.h"
 #include "imgui_internal.h"
@@ -227,6 +228,57 @@ std::string SanitizeMarkerNameStudio(const char* raw) {
     return clean;
 }
 
+std::string SanitizeBranchNameStudio(const char* raw) {
+    std::string out;
+    if (!raw) return out;
+    for (const char* p = raw; *p != '\0' && out.size() < 60U; ++p) {
+        const char c = *p;
+        const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                        (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.';
+        if (ok) out.push_back(c);
+    }
+    if (out.empty() || out == "." || out == ".." || out.find("..") != std::string::npos) {
+        return std::string();
+    }
+    return StripMtasExt(out);
+}
+
+int DecodeFpHeadBreaks(std::uint32_t fpFlags) noexcept {
+    return static_cast<int>((fpFlags & tas::kFpFlagEmHeadBreakMask) >> tas::kFpFlagEmHeadBreakShift);
+}
+
+int DecodeFpPhase(std::uint32_t fpFlags) noexcept {
+    return static_cast<int>((fpFlags & tas::kFpFlagEmPhaseMask) >> tas::kFpFlagEmPhaseShift);
+}
+
+void FocusProcessWindow(std::uint32_t targetPid) noexcept {
+    if (targetPid == 0U) return;
+    struct EnumCtx {
+        DWORD pid;
+        HWND  hwnd;
+    } ctx{ static_cast<DWORD>(targetPid), nullptr };
+    ::EnumWindows(
+        [](HWND hwnd, LPARAM lParam) -> BOOL {
+            auto* c = reinterpret_cast<EnumCtx*>(lParam);
+            if (!::IsWindowVisible(hwnd)) return TRUE;
+            if (::GetWindow(hwnd, GW_OWNER) != nullptr) return TRUE;
+            DWORD wpid = 0U;
+            ::GetWindowThreadProcessId(hwnd, &wpid);
+            if (wpid == c->pid) {
+                c->hwnd = hwnd;
+                return FALSE;
+            }
+            return TRUE;
+        },
+        reinterpret_cast<LPARAM>(&ctx));
+    if (ctx.hwnd) {
+        if (::IsIconic(ctx.hwnd)) {
+            ::ShowWindow(ctx.hwnd, SW_RESTORE);
+        }
+        ::SetForegroundWindow(ctx.hwnd);
+    }
+}
+
 void FormatHotbarSummary(std::uint16_t mask, char* buf, std::size_t cap) noexcept {
     if (!buf || cap == 0U) return;
     if ((mask & tas::kHotbarAllMask) == 0U) {
@@ -382,6 +434,49 @@ void TasStudioApp::ScanLocalTapeList() {
     } while (::FindNextFileA(hFind, &fd));
     ::FindClose(hFind);
     std::sort(availableTapes_.begin(), availableTapes_.end());
+    branchesDirty_ = true;
+}
+
+void TasStudioApp::RefreshBranches() {
+    ScanLocalTapeList();
+    branches_.clear();
+    branches_.reserve(availableTapes_.size());
+    for (const std::string& name : availableTapes_) {
+        BranchSummary bs{};
+        bs.name = name;
+        const std::string mtasPath = JoinPath(tasDir_, name + ".mtas");
+        const std::string fpPath   = JoinPath(tasDir_, name + ".fp.bin");
+
+        tas::TasTapeMeta meta{};
+        std::vector<tas::TasTapeMarker> mks;
+        if (tas::LoadTapeMtasHeaderOnly(mtasPath.c_str(), meta, mks, nullptr)) {
+            bs.totalFrames   = meta.totalFrames;
+            bs.rerecords     = meta.rerecords;
+            bs.branchTag     = meta.branch;
+            bs.parentBranch  = meta.parentBranch;
+            bs.thkPreset     = meta.rngThkPreset;
+            bs.critMode      = meta.rngCritMode.empty() ? "vanilla" : meta.rngCritMode;
+            bs.sweetspotMode = meta.rngSweetspotMode.empty() ? "vanilla" : meta.rngSweetspotMode;
+            bs.markers       = std::move(mks);
+        }
+
+        if (FileExists(fpPath)) {
+            if (tas::LoadFingerprintsBin(fpPath.c_str(), bs.fps, nullptr) && !bs.fps.empty()) {
+                bs.hasFp = true;
+                const auto& lastFp = bs.fps.back();
+                bs.finalHasEm     = (lastFp.flags & tas::kFpFlagHasEm013) != 0U;
+                bs.finalEmHp      = lastFp.emCurHp;
+                bs.finalHeadBrkHp = lastFp.emHeadBreakHp;
+                bs.finalHeadBrks  = DecodeFpHeadBreaks(lastFp.flags);
+                bs.finalPhase     = DecodeFpPhase(lastFp.flags);
+                if (bs.totalFrames == 0U) {
+                    bs.totalFrames = static_cast<std::uint32_t>(bs.fps.size());
+                }
+            }
+        }
+        branches_.push_back(std::move(bs));
+    }
+    branchesDirty_ = false;
 }
 
 bool TasStudioApp::LoadOfflineTapeByName(const char* nameOrPath) {
@@ -499,7 +594,16 @@ void TasStudioApp::PollConnectionAndShm() {
                 SyncRecordingTailFromRemote(shm_.totalFrames);
             }
         } else if (shm_.tapeEditGen != lastSyncedEditGen_) {
-            SyncFramesFromRemote(/*clearUndo=*/false);
+            const bool pausedRecTail =
+                (shm_.mode == 3U) &&
+                ((shm_.flags & tas::kShmFlagPausedFromRec) != 0U) &&
+                (shm_.totalFrames > frames_.size()) &&
+                ((shm_.totalFrames - frames_.size()) <= 64U);
+            if (pausedRecTail) {
+                SyncRecordingTailFromRemote(shm_.totalFrames);
+            } else {
+                SyncFramesFromRemote(/*clearUndo=*/true);
+            }
         }
     } else if (!ipc_.IsConnected()) {
         hasShm_ = false;
@@ -941,6 +1045,7 @@ void TasStudioApp::HandleHotkeys() {
         if (ipc_.IsConnected()) {
             std::string msg;
             const bool ok = ipc_.SaveTape(tapeNameBuf_, &msg);
+            if (ok) branchesDirty_ = true;
             SetStatusBanner(ok ? ("Saved: " + msg) : ("Save failed: " + ipc_.LastError()), !ok);
         } else {
             SaveOfflineTapeByName(tapeNameBuf_);
@@ -1103,8 +1208,20 @@ void TasStudioApp::RenderMenuAndToolbar() {
     ImGui::SameLine();
 
     if (conn && hasShm_) {
-        ImGui::TextColored(EngineModeColor(shm_.mode, paused), "%s%s",
-                           EngineModeLabel(shm_.mode), turbo ? " [TURBO]" : "");
+        const bool pausedRec  = paused && ((shm_.flags & tas::kShmFlagPausedFromRec) != 0U);
+        const bool pausedPlay = paused && ((shm_.flags & tas::kShmFlagPausedFromPlay) != 0U);
+        const char* modeTxt   = EngineModeLabel(shm_.mode);
+        ImVec4 modeCol        = EngineModeColor(shm_.mode, paused);
+        if (shm_.mode == 3U) {
+            if (pausedRec) {
+                modeTxt = "PAUSED [REC]";
+                modeCol = ImVec4(1.0f, 0.45f, 0.30f, 1.0f);
+            } else if (pausedPlay) {
+                modeTxt = "PAUSED [PLAY]";
+                modeCol = ImVec4(0.95f, 0.72f, 0.20f, 1.0f);
+            }
+        }
+        ImGui::TextColored(modeCol, "%s%s", modeTxt, turbo ? " [TURBO]" : "");
         ImGui::SameLine();
         ImGui::Text("F %u / %u", shm_.curFrame, shm_.totalFrames);
         ImGui::SameLine();
@@ -1155,6 +1272,7 @@ void TasStudioApp::RenderMenuAndToolbar() {
         if (conn) {
             std::string msg;
             const bool ok = ipc_.SaveTape(tapeNameBuf_, &msg);
+            if (ok) branchesDirty_ = true;
             SetStatusBanner(ok ? ("Saved: " + msg) : ipc_.LastError(), !ok);
         } else {
             SaveOfflineTapeByName(tapeNameBuf_);
@@ -1225,6 +1343,51 @@ void TasStudioApp::RenderMenuAndToolbar() {
         const bool ok = ipc_.RequestRestart(static_cast<std::uint32_t>(questIdInput_), 0U, &msg);
         SetStatusBanner(ok ? msg : ipc_.LastError(), !ok);
     }
+
+    // Take Over & Splice Recording (Read+Write classic TAS continuation from current frame)
+    const bool canTakeOver = conn && hasShm_ && (shm_.mode == 2U || shm_.mode == 3U);
+    ImGui::SameLine();
+    ImGui::BeginDisabled(!canTakeOver);
+    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.76f, 0.24f, 0.20f, 1.0f));
+    if (ImGui::Button("Take Over")) {
+        std::string msg;
+        const bool ok = ipc_.TakeOverRecord(/*startPaused=*/false,
+                                            static_cast<std::uint32_t>(slowFactorInput_), &msg);
+        if (ok) {
+            undoStack_.clear();
+            redoStack_.clear();
+            FocusProcessWindow(ipc_.ConnectedPid());
+        }
+        SetStatusBanner(ok ? ("TakeOver LIVE REC @ F" + std::to_string(shm_.curFrame) +
+                              " (Slow 1/" + std::to_string(slowFactorInput_) + ")")
+                           : ipc_.LastError(), !ok);
+    }
+    ImGui::PopStyleColor();
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+        ImGui::SetTooltip("Truncate tail after F%u, enter live Recording at Slow 1/%d, increment rerecords & focus MHW (never auto-overwrites disk .mtas on Stop)",
+                          hasShm_ ? shm_.curFrame : 0U, slowFactorInput_);
+    }
+    ImGui::SameLine();
+    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.74f, 0.44f, 0.14f, 1.0f));
+    if (ImGui::Button("Splice [P]")) {
+        std::string msg;
+        const bool ok = ipc_.TakeOverRecord(/*startPaused=*/true,
+                                            static_cast<std::uint32_t>(slowFactorInput_), &msg);
+        if (ok) {
+            undoStack_.clear();
+            redoStack_.clear();
+        }
+        SetStatusBanner(ok ? ("Splice PAUSED [REC] @ F" + std::to_string(shm_.curFrame) +
+                              " (step/latch to record)")
+                           : ipc_.LastError(), !ok);
+    }
+    ImGui::PopStyleColor();
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+        ImGui::SetTooltip("Truncate tail after F%u and stay in PAUSED [REC] for frame-by-frame / Input Latch authoring",
+                          hasShm_ ? shm_.curFrame : 0U);
+    }
+    ImGui::EndDisabled();
+
     ImGui::SameLine();
     ImGui::Text("Q");
     ImGui::SameLine();
@@ -1320,7 +1483,7 @@ void TasStudioApp::RenderTelemetryPanel() {
             ImGui::Text("Pos      : (%.2f, %.2f, %.2f)",
                         static_cast<double>(t.plPos[0]), static_cast<double>(t.plPos[1]), static_cast<double>(t.plPos[2]));
             if (t.hasCamera) {
-                ImGui::Text("Camera   : pitch=%.4f  yaw=%.4f",
+                ImGui::Text("Camera   : pitch=%.2f deg  yaw=%.2f deg",
                             static_cast<double>(t.camPitch), static_cast<double>(t.camYaw));
             }
 
@@ -1444,6 +1607,12 @@ void TasStudioApp::RenderTelemetryPanel() {
                             static_cast<double>(t.distToHeadXZ),
                             static_cast<double>(t.headDeltaY));
                 ImGui::Text("Head Yaw  : %+.1f deg", static_cast<double>(t.headYawOffsetRad * kRadToDeg));
+                float aimP = 0.0f, aimY = 0.0f;
+                if (tas::ComputeFatalisHeadAimAnglesDeg(t, headAimYawOffDeg_, headAimYawOnly_, aimP, aimY)) {
+                    ImGui::TextColored(ImVec4(0.45f, 0.88f, 1.0f, 1.0f),
+                                       "Aim->Head : p=%+.2f deg  y=%+.2f deg",
+                                       static_cast<double>(aimP), static_cast<double>(aimY));
+                }
             }
         }
     }
@@ -1591,14 +1760,14 @@ void TasStudioApp::RenderPianoRollPanel() {
             ApplyFrameEdit(static_cast<std::uint32_t>(selStart_), patch, true, true);
         }
 
-        // Camera Ramp (explicitly reminding CAM(N-1) -> Act(N) 1-frame lead)
-        ImGui::SetNextItemWidth(76.0f); ImGui::DragFloat("Pitch0", &editCamPitch0_, 0.01f, -1.55f, 1.55f, "%.4f");
+        // Camera Ramp (degrees; shortest-arc yaw wrap across +/-180 deg; CAM(N-1) -> Act(N) 1-frame lead)
+        ImGui::SetNextItemWidth(78.0f); ImGui::DragFloat("Pitch0", &editCamPitch0_, 0.25f, -80.0f, 80.0f, "%.2f");
         ImGui::SameLine();
-        ImGui::SetNextItemWidth(76.0f); ImGui::DragFloat("Yaw0",   &editCamYaw0_,   0.01f, -3.1416f, 3.1416f, "%.4f");
+        ImGui::SetNextItemWidth(84.0f); ImGui::DragFloat("Yaw0",   &editCamYaw0_,   0.50f, -180.0f, 180.0f, "%.2f");
         ImGui::SameLine();
-        ImGui::SetNextItemWidth(76.0f); ImGui::DragFloat("Pitch1", &editCamPitch1_, 0.01f, -1.55f, 1.55f, "%.4f");
+        ImGui::SetNextItemWidth(78.0f); ImGui::DragFloat("Pitch1", &editCamPitch1_, 0.25f, -80.0f, 80.0f, "%.2f");
         ImGui::SameLine();
-        ImGui::SetNextItemWidth(76.0f); ImGui::DragFloat("Yaw1",   &editCamYaw1_,   0.01f, -3.1416f, 3.1416f, "%.4f");
+        ImGui::SetNextItemWidth(84.0f); ImGui::DragFloat("Yaw1",   &editCamYaw1_,   0.50f, -180.0f, 180.0f, "%.2f");
         ImGui::SameLine();
         if (ImGui::SmallButton("Ramp CAM")) {
             std::vector<tas::TasFrame> patch(frames_.begin() + selStart_, frames_.begin() + selEnd_ + 1);
@@ -1608,7 +1777,7 @@ void TasStudioApp::RenderPianoRollPanel() {
                 patch[i].hasCamOverride = 1U;
                 patch[i].flags         |= tas::kTasFrameFlagHasCam;
                 patch[i].camPitch       = editCamPitch0_ + (editCamPitch1_ - editCamPitch0_) * t;
-                patch[i].camYaw         = editCamYaw0_   + (editCamYaw1_   - editCamYaw0_)   * t;
+                patch[i].camYaw         = tas::LerpAngleDegShortest(editCamYaw0_, editCamYaw1_, t);
             }
             ApplyFrameEdit(static_cast<std::uint32_t>(selStart_), patch, true, /*recomputeEdges=*/false);
         }
@@ -1626,7 +1795,81 @@ void TasStudioApp::RenderPianoRollPanel() {
             editCamPitch0_ = editCamPitch1_ = shm_.telemetry.camPitch;
             editCamYaw0_   = editCamYaw1_   = shm_.telemetry.camYaw;
         }
-        ImGui::TextDisabled("Note: uMhCamera updates AFTER player input — write CAM on F(N-1) to aim an attack on F(N).");
+
+        // One-Click Auto-Aim Fatalis Head (CAM(N-1) -> Act(N))
+        float headAimP = 0.0f, headAimY = 0.0f;
+        const bool hasHeadAim = ipc_.IsConnected() && hasShm_ &&
+            ((shm_.flags & tas::kShmFlagHasTelemetry) != 0U) &&
+            tas::ComputeFatalisHeadAimAnglesDeg(shm_.telemetry, headAimYawOffDeg_, headAimYawOnly_, headAimP, headAimY);
+        ImGui::SetNextItemWidth(76.0f);
+        ImGui::DragFloat("YawOff", &headAimYawOffDeg_, 0.25f, -45.0f, 45.0f, "%+.1f");
+        ImGui::SameLine();
+        ImGui::Checkbox("Yaw Only##ha", &headAimYawOnly_);
+        ImGui::SameLine();
+        ImGui::BeginDisabled(!hasHeadAim);
+        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.16f, 0.54f, 0.62f, 1.0f));
+        const std::uint32_t leadFrame = (hasShm_ && shm_.curFrame > 0U) ? (shm_.curFrame - 1U) : 0U;
+        char aimLeadLbl[48]{};
+        std::snprintf(aimLeadLbl, sizeof(aimLeadLbl), "Aim Head -> F%u (N-1)", leadFrame);
+        if (ImGui::SmallButton(aimLeadLbl)) {
+            editCamPitch0_ = editCamPitch1_ = headAimP;
+            editCamYaw0_   = editCamYaw1_   = headAimY;
+            if (leadFrame < frames_.size()) {
+                tas::TasFrame edited    = frames_[leadFrame];
+                edited.hasCamOverride   = 1U;
+                edited.flags           |= tas::kTasFrameFlagHasCam;
+                edited.camPitch         = headAimP;
+                edited.camYaw           = headAimY;
+                std::vector<tas::TasFrame> single{ edited };
+                if (ApplyFrameEdit(leadFrame, single, true, /*recomputeEdges=*/false)) {
+                    char msg[128]{};
+                    std::snprintf(msg, sizeof(msg), "Aimed F%u (CAM N-1) -> Fatalis Head (p=%.2f, y=%.2f deg)",
+                                  leadFrame, static_cast<double>(headAimP), static_cast<double>(headAimY));
+                    SetStatusBanner(msg, false);
+                }
+            } else {
+                SetStatusBanner("Lead frame F(cur-1) is beyond tape end; use Aim Head -> Latch or Sel.", true);
+            }
+        }
+        ImGui::PopStyleColor();
+        ImGui::SameLine();
+        if (ImGui::SmallButton("Aim Head -> Sel")) {
+            editCamPitch0_ = editCamPitch1_ = headAimP;
+            editCamYaw0_   = editCamYaw1_   = headAimY;
+            std::vector<tas::TasFrame> patch(frames_.begin() + selStart_, frames_.begin() + selEnd_ + 1);
+            for (auto& fr : patch) {
+                fr.hasCamOverride = 1U;
+                fr.flags         |= tas::kTasFrameFlagHasCam;
+                fr.camPitch       = headAimP;
+                fr.camYaw         = headAimY;
+            }
+            if (ApplyFrameEdit(static_cast<std::uint32_t>(selStart_), patch, true, /*recomputeEdges=*/false)) {
+                char msg[128]{};
+                std::snprintf(msg, sizeof(msg), "Aimed F%d..F%d -> Fatalis Head (p=%.2f, y=%.2f deg)",
+                              selStart_, selEnd_, static_cast<double>(headAimP), static_cast<double>(headAimY));
+                SetStatusBanner(msg, false);
+            }
+        }
+        ImGui::SameLine();
+        if (ImGui::SmallButton("Aim Head -> Latch")) {
+            uiLatch_.hasCam   = 1U;
+            uiLatch_.camPitch = headAimP;
+            uiLatch_.camYaw   = headAimY;
+            uiLatch_.armed    = 1U;
+            std::string m;
+            const bool ok = ipc_.SetLatch(uiLatch_, &m);
+            char msg[128]{};
+            std::snprintf(msg, sizeof(msg), "Latched CAM -> Fatalis Head (p=%.2f, y=%.2f deg)",
+                          static_cast<double>(headAimP), static_cast<double>(headAimY));
+            SetStatusBanner(ok ? std::string(msg) : ipc_.LastError(), !ok);
+        }
+        ImGui::EndDisabled();
+        if (hasHeadAim) {
+            ImGui::SameLine();
+            ImGui::TextColored(ImVec4(0.45f, 0.88f, 1.0f, 1.0f), "(p=%+.2f, y=%+.2f deg)",
+                               static_cast<double>(headAimP), static_cast<double>(headAimY));
+        }
+        ImGui::TextDisabled("Note: uMhCamera updates AFTER player input — write CAM on F(N-1) to aim an attack on F(N) (angles in degrees).");
         ImGui::EndDisabled();
     }
 
@@ -1763,10 +2006,10 @@ void TasStudioApp::RenderPianoRollPanel() {
                     ImGui::TextDisabled("-");
                 }
 
-                // Col 13: CAM
+                // Col 13: CAM (degrees)
                 ImGui::TableSetColumnIndex(3 + kPianoPadColCount);
                 if (fr.hasCamOverride) {
-                    ImGui::TextColored(ImVec4(0.55f, 0.85f, 1.0f, 1.0f), "%.3f,%.3f",
+                    ImGui::TextColored(ImVec4(0.55f, 0.85f, 1.0f, 1.0f), "%.2f,%.2f",
                                        static_cast<double>(fr.camPitch), static_cast<double>(fr.camYaw));
                 } else {
                     ImGui::TextDisabled("-");
@@ -1975,16 +2218,25 @@ void TasStudioApp::RenderStepAndLatchPanel() {
         }
 
         bool useCam = (uiLatch_.hasCam != 0U);
-        if (ImGui::Checkbox("Override Camera", &useCam)) uiLatch_.hasCam = useCam ? 1U : 0U;
+        if (ImGui::Checkbox("Override Camera (deg)", &useCam)) uiLatch_.hasCam = useCam ? 1U : 0U;
         if (useCam) {
-            ImGui::SetNextItemWidth(92.0f); ImGui::DragFloat("Pitch##l", &uiLatch_.camPitch, 0.01f, -1.55f, 1.55f, "%.4f");
+            ImGui::SetNextItemWidth(86.0f); ImGui::DragFloat("Pitch##l", &uiLatch_.camPitch, 0.25f, -80.0f, 80.0f, "%.2f");
             ImGui::SameLine();
-            ImGui::SetNextItemWidth(92.0f); ImGui::DragFloat("Yaw##l",   &uiLatch_.camYaw,   0.01f, -3.1416f, 3.1416f, "%.4f");
+            ImGui::SetNextItemWidth(90.0f); ImGui::DragFloat("Yaw##l",   &uiLatch_.camYaw,   0.50f, -180.0f, 180.0f, "%.2f");
             if (conn && hasShm_ && shm_.telemetry.hasCamera) {
                 ImGui::SameLine();
                 if (ImGui::SmallButton("From Live")) {
                     uiLatch_.camPitch = shm_.telemetry.camPitch;
                     uiLatch_.camYaw   = shm_.telemetry.camYaw;
+                }
+            }
+            float lAimP = 0.0f, lAimY = 0.0f;
+            if (conn && hasShm_ &&
+                tas::ComputeFatalisHeadAimAnglesDeg(shm_.telemetry, headAimYawOffDeg_, headAimYawOnly_, lAimP, lAimY)) {
+                ImGui::SameLine();
+                if (ImGui::SmallButton("Aim Head##l")) {
+                    uiLatch_.camPitch = lAimP;
+                    uiLatch_.camYaw   = lAimY;
                 }
             }
         }
@@ -2296,6 +2548,289 @@ void TasStudioApp::RenderRngMarkersDesyncPanel() {
                 }
             } else {
                 ImGui::TextDisabled("Live fingerprint ring empty.");
+            }
+            ImGui::EndTabItem();
+        }
+
+        // ---- Tab 4: Branches & Milestone Comparison ----
+        if (ImGui::BeginTabItem("Branches")) {
+            if (branchesDirty_) {
+                RefreshBranches();
+            }
+
+            ImGui::SetNextItemWidth(140.0f);
+            ImGui::InputTextWithHint("##ForkName", "branch name", forkNameBuf_, sizeof(forkNameBuf_));
+            ImGui::SameLine();
+            if (ImGui::SmallButton("Fork / Save")) {
+                const std::string clean = SanitizeBranchNameStudio(forkNameBuf_);
+                if (clean.empty()) {
+                    SetStatusBanner("Invalid branch name (use letters/digits/_/- only)", true);
+                } else if (conn) {
+                    std::string m;
+                    const bool ok = ipc_.SaveTape(clean.c_str(), &m);
+                    if (ok) {
+                        std::snprintf(tapeNameBuf_, sizeof(tapeNameBuf_), "%s", clean.c_str());
+                        RefreshBranches();
+                    }
+                    SetStatusBanner(ok ? ("Forked branch '" + clean + "'") : ipc_.LastError(), !ok);
+                } else {
+                    offlineMeta_.parentBranch = tapeNameBuf_;
+                    offlineMeta_.branch       = clean;
+                    if (SaveOfflineTapeByName(clean.c_str())) {
+                        std::snprintf(tapeNameBuf_, sizeof(tapeNameBuf_), "%s", clean.c_str());
+                        RefreshBranches();
+                    }
+                }
+            }
+            ImGui::SameLine();
+            if (ImGui::SmallButton("Refresh")) {
+                confirmDeleteBranch_.clear();
+                RefreshBranches();
+            }
+
+            // Locate active tape summary (if saved on disk) for delta columns
+            const BranchSummary* activeSummary = nullptr;
+            for (const auto& b : branches_) {
+                if (b.name == tapeNameBuf_) {
+                    activeSummary = &b;
+                    break;
+                }
+            }
+            const std::uint32_t activeFrames = static_cast<std::uint32_t>(frames_.size());
+
+            const float cmpBoxHeight = compareBranchName_.empty() ? 0.0f : 155.0f;
+            const float tblHeight    = std::max(80.0f, ImGui::GetContentRegionAvail().y - cmpBoxHeight - 6.0f);
+            if (ImGui::BeginTable("##BranchesTbl", 6,
+                                  ImGuiTableFlags_ScrollY | ImGuiTableFlags_RowBg |
+                                  ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_SizingFixedFit,
+                                  ImVec2(0.0f, tblHeight))) {
+                ImGui::TableSetupScrollFreeze(0, 1);
+                ImGui::TableSetupColumn("Branch",     ImGuiTableColumnFlags_WidthStretch);
+                ImGui::TableSetupColumn("Frames (d)", ImGuiTableColumnFlags_WidthFixed, 92.0f);
+                ImGui::TableSetupColumn("Rerec",      ImGuiTableColumnFlags_WidthFixed, 44.0f);
+                ImGui::TableSetupColumn("End EmHP",   ImGuiTableColumnFlags_WidthFixed, 94.0f);
+                ImGui::TableSetupColumn("HB",         ImGuiTableColumnFlags_WidthFixed, 30.0f);
+                ImGui::TableSetupColumn("Actions",    ImGuiTableColumnFlags_WidthFixed, 118.0f);
+                ImGui::TableHeadersRow();
+
+                std::string pendingLoad;
+                std::string pendingDelete;
+                for (std::size_t i = 0U; i < branches_.size(); ++i) {
+                    const auto& b = branches_[i];
+                    const bool isActive = (b.name == tapeNameBuf_);
+                    const bool isCmp    = (b.name == compareBranchName_);
+
+                    ImGui::TableNextRow();
+                    ImGui::PushID(static_cast<int>(i));
+                    if (isActive) {
+                        ImGui::TableSetBgColor(ImGuiTableBgTarget_RowBg1, IM_COL32(32, 95, 62, 115));
+                    } else if (isCmp) {
+                        ImGui::TableSetBgColor(ImGuiTableBgTarget_RowBg1, IM_COL32(42, 78, 128, 115));
+                    }
+
+                    // Col 0: Name
+                    ImGui::TableSetColumnIndex(0);
+                    ImGui::Text("%s%s", isActive ? "* " : "", b.name.c_str());
+                    if (ImGui::IsItemHovered()) {
+                        ImGui::SetTooltip("Tape: %s\nFrames: %u (%.2fs)\nRerecords: %u\nTHK: %s | Crit: %s | Swsp: %s\nMarkers: %zu | .fp.bin: %s",
+                                          b.name.c_str(), b.totalFrames, static_cast<double>(b.totalFrames) / 60.0,
+                                          b.rerecords,
+                                          b.thkPreset.empty() ? "(none)" : b.thkPreset.c_str(),
+                                          b.critMode.c_str(), b.sweetspotMode.c_str(),
+                                          b.markers.size(), b.hasFp ? "YES" : "none");
+                    }
+
+                    // Col 1: Frames & delta vs active
+                    ImGui::TableSetColumnIndex(1);
+                    if (isActive || activeFrames == 0U) {
+                        ImGui::Text("%u", b.totalFrames);
+                    } else {
+                        const std::int64_t df = static_cast<std::int64_t>(b.totalFrames) - static_cast<std::int64_t>(activeFrames);
+                        ImGui::Text("%u (%+lld)", b.totalFrames, static_cast<long long>(df));
+                    }
+
+                    // Col 2: Rerecords
+                    ImGui::TableSetColumnIndex(2);
+                    ImGui::Text("%u", b.rerecords);
+
+                    // Col 3: Final Fatalis HP & delta vs active
+                    ImGui::TableSetColumnIndex(3);
+                    if (b.hasFp && b.finalHasEm) {
+                        if (!isActive && activeSummary && activeSummary->hasFp && activeSummary->finalHasEm) {
+                            const float dHp = b.finalEmHp - activeSummary->finalEmHp;
+                            const ImVec4 col = (dHp < -1.0f) ? ImVec4(0.35f, 0.92f, 0.48f, 1.0f)
+                                             : (dHp >  1.0f) ? ImVec4(0.95f, 0.45f, 0.35f, 1.0f)
+                                                             : ImVec4(0.85f, 0.85f, 0.85f, 1.0f);
+                            ImGui::TextColored(col, "%.0f (%+.0f)",
+                                               static_cast<double>(b.finalEmHp), static_cast<double>(dHp));
+                        } else {
+                            ImGui::Text("%.0f", static_cast<double>(b.finalEmHp));
+                        }
+                    } else {
+                        ImGui::TextDisabled("-");
+                    }
+
+                    // Col 4: Final Head Breaks
+                    ImGui::TableSetColumnIndex(4);
+                    if (b.hasFp && b.finalHasEm) {
+                        ImGui::Text("%d", b.finalHeadBrks);
+                    } else {
+                        ImGui::TextDisabled("-");
+                    }
+
+                    // Col 5: Load / Cmp / Del
+                    ImGui::TableSetColumnIndex(5);
+                    if (ImGui::SmallButton("Load")) {
+                        pendingLoad = b.name;
+                    }
+                    ImGui::SameLine();
+                    if (isCmp) ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.20f, 0.52f, 0.82f, 1.0f));
+                    if (ImGui::SmallButton("Cmp")) {
+                        compareBranchName_ = isCmp ? std::string() : b.name;
+                        if (!compareBranchName_.empty() && branchCmpFrame_ <= 0) {
+                            const std::uint32_t endF = b.fps.empty() ? 0U : static_cast<std::uint32_t>(b.fps.size() - 1U);
+                            branchCmpFrame_ = static_cast<int>(hasShm_ ? shm_.curFrame : endF);
+                        }
+                    }
+                    if (isCmp) ImGui::PopStyleColor();
+                    ImGui::SameLine();
+                    ImGui::BeginDisabled(isActive);
+                    const bool armedDel = (confirmDeleteBranch_ == b.name);
+                    if (armedDel) ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.82f, 0.20f, 0.20f, 1.0f));
+                    if (ImGui::SmallButton(armedDel ? "Sure?" : "Del")) {
+                        if (armedDel) {
+                            pendingDelete = b.name;
+                            confirmDeleteBranch_.clear();
+                        } else {
+                            confirmDeleteBranch_ = b.name;
+                        }
+                    }
+                    if (armedDel) ImGui::PopStyleColor();
+                    ImGui::EndDisabled();
+                    ImGui::PopID();
+                }
+                ImGui::EndTable();
+
+                if (!pendingLoad.empty()) {
+                    confirmDeleteBranch_.clear();
+                    std::snprintf(tapeNameBuf_, sizeof(tapeNameBuf_), "%s", pendingLoad.c_str());
+                    if (conn) {
+                        std::string m;
+                        const bool ok = ipc_.LoadTape(pendingLoad.c_str(), &m);
+                        if (ok) {
+                            hasSyncedOnce_ = false;
+                            SyncFramesFromRemote(/*clearUndo=*/true, ipc_.LastRespTotalFrames());
+                        }
+                        SetStatusBanner(ok ? ("Loaded branch '" + pendingLoad + "'") : ipc_.LastError(), !ok);
+                    } else {
+                        LoadOfflineTapeByName(pendingLoad.c_str());
+                    }
+                }
+                if (!pendingDelete.empty()) {
+                    const std::string mtasDel = JoinPath(tasDir_, pendingDelete + ".mtas");
+                    const std::string fpDel   = JoinPath(tasDir_, pendingDelete + ".fp.bin");
+                    const bool okDel = (::DeleteFileA(mtasDel.c_str()) != 0);
+                    if (FileExists(fpDel)) (void)::DeleteFileA(fpDel.c_str());
+                    if (compareBranchName_ == pendingDelete) compareBranchName_.clear();
+                    RefreshBranches();
+                    SetStatusBanner(okDel ? ("Deleted branch '" + pendingDelete + "'")
+                                          : ("Failed to delete '" + pendingDelete + "'"), !okDel);
+                }
+            }
+
+            // ---- Side-by-Side Frame / Marker Comparison Box ----
+            if (!compareBranchName_.empty()) {
+                const BranchSummary* cmpB = nullptr;
+                for (const auto& b : branches_) {
+                    if (b.name == compareBranchName_) { cmpB = &b; break; }
+                }
+                ImGui::Separator();
+                if (cmpB) {
+                    ImGui::TextColored(ImVec4(0.55f, 0.85f, 1.0f, 1.0f),
+                                       "Compare: [%s] vs [%s]", tapeNameBuf_, cmpB->name.c_str());
+                    ImGui::SameLine();
+                    ImGui::SetNextItemWidth(68.0f);
+                    ImGui::InputInt("F##CmpF", &branchCmpFrame_, 0, 0);
+                    if (branchCmpFrame_ < 0) branchCmpFrame_ = 0;
+                    if (conn && hasShm_) {
+                        ImGui::SameLine();
+                        if (ImGui::SmallButton("Cur")) {
+                            branchCmpFrame_ = static_cast<int>(shm_.curFrame);
+                        }
+                    }
+                    ImGui::SameLine();
+                    if (ImGui::SmallButton("End")) {
+                        std::size_t aN = activeSummary ? activeSummary->fps.size() : 0U;
+                        std::size_t bN = cmpB->fps.size();
+                        std::size_t pick = (aN > 0U && bN > 0U) ? std::min(aN, bN) : std::max(aN, bN);
+                        branchCmpFrame_ = (pick > 0U) ? static_cast<int>(pick - 1U) : 0;
+                    }
+                    if (!markers_.empty()) {
+                        ImGui::SameLine();
+                        ImGui::SetNextItemWidth(88.0f);
+                        if (ImGui::BeginCombo("##CmpMk", "Marker")) {
+                            for (const auto& mk : markers_) {
+                                char lbl[80]{};
+                                std::snprintf(lbl, sizeof(lbl), "F%u %s", mk.frame, mk.name.c_str());
+                                if (ImGui::Selectable(lbl)) {
+                                    branchCmpFrame_ = static_cast<int>(mk.frame);
+                                }
+                            }
+                            ImGui::EndCombo();
+                        }
+                    }
+
+                    const std::uint32_t cf = static_cast<std::uint32_t>(branchCmpFrame_);
+                    const tas::TasDesyncFingerprint* fpA = nullptr;
+                    tas::TasDesyncFingerprint liveFpA{};
+                    if (activeSummary && cf < activeSummary->fps.size()) {
+                        fpA = &activeSummary->fps[cf];
+                    } else if (conn && hasShm_ && shm_.fpRingWriteCount > 0ULL) {
+                        const std::uint64_t avail = std::min<std::uint64_t>(shm_.fpRingWriteCount, tas::kTasShmFpRingSz);
+                        for (std::uint64_t k = 0ULL; k < avail; ++k) {
+                            const auto& rfp = shm_.fpRing[(shm_.fpRingWriteCount - 1ULL - k) % tas::kTasShmFpRingSz];
+                            if (rfp.frame == cf) {
+                                liveFpA = rfp;
+                                fpA     = &liveFpA;
+                                break;
+                            }
+                        }
+                    }
+                    const tas::TasDesyncFingerprint* fpB = (cf < cmpB->fps.size()) ? &cmpB->fps[cf] : nullptr;
+
+                    if (fpA && fpB) {
+                        const float dHp = fpB->emCurHp - fpA->emCurHp;
+                        const float dx  = fpB->plPos[0] - fpA->plPos[0];
+                        const float dy  = fpB->plPos[1] - fpA->plPos[1];
+                        const float dz  = fpB->plPos[2] - fpA->plPos[2];
+                        const float pDist = std::sqrt(dx * dx + dy * dy + dz * dz);
+                        ImGui::Text("EmHP  : A=%.0f  B=%.0f  (B-A=%+.0f) | Phase A=P%d B=P%d",
+                                    static_cast<double>(fpA->emCurHp), static_cast<double>(fpB->emCurHp),
+                                    static_cast<double>(dHp),
+                                    DecodeFpPhase(fpA->flags) + 1, DecodeFpPhase(fpB->flags) + 1);
+                        ImGui::Text("HdBrk : A=#%d(%.0f)  B=#%d(%.0f) | Sharp A=%u B=%u",
+                                    DecodeFpHeadBreaks(fpA->flags), static_cast<double>(fpA->emHeadBreakHp),
+                                    DecodeFpHeadBreaks(fpB->flags), static_cast<double>(fpB->emHeadBreakHp),
+                                    static_cast<unsigned>(fpA->plSharpness), static_cast<unsigned>(fpB->plSharpness));
+                        ImGui::Text("Acts  : Pl A=%u:%u B=%u:%u | Em A=%u B=%u | PlDist=%.1f",
+                                    static_cast<unsigned>(fpA->plActSet), static_cast<unsigned>(fpA->plActId),
+                                    static_cast<unsigned>(fpB->plActSet), static_cast<unsigned>(fpB->plActId),
+                                    static_cast<unsigned>(fpA->emActId), static_cast<unsigned>(fpB->emActId),
+                                    static_cast<double>(pDist));
+                        const bool exact = (fpA->stateHash32 == fpB->stateHash32);
+                        ImGui::TextColored(exact ? ImVec4(0.35f, 0.92f, 0.45f, 1.0f) : ImVec4(0.95f, 0.72f, 0.25f, 1.0f),
+                                           "RNG/H : thk=%u/%u crit=%u/%u | Hash A=0x%08X B=0x%08X (%s)",
+                                           static_cast<unsigned>(fpA->thkSeq), static_cast<unsigned>(fpB->thkSeq),
+                                           static_cast<unsigned>(fpA->critSeq), static_cast<unsigned>(fpB->critSeq),
+                                           fpA->stateHash32, fpB->stateHash32,
+                                           exact ? "EXACT" : "DIFF");
+                    } else {
+                        ImGui::TextDisabled("F%u fingerprint missing (A:%s, B:%s) — save after full play/rec to generate .fp.bin.",
+                                            cf, fpA ? "ok" : "N/A", fpB ? "ok" : "N/A");
+                    }
+                } else {
+                    compareBranchName_.clear();
+                }
             }
             ImGui::EndTabItem();
         }

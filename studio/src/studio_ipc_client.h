@@ -63,6 +63,7 @@ public:
     bool RerunTo(std::uint32_t targetFrame, bool useTurbo, std::uint32_t questId, std::string* outMsg = nullptr);
     bool StepUntil(const tas::TasCondStepSpec& spec, std::string* outMsg = nullptr);
     bool CancelStepUntil(std::string* outMsg = nullptr);
+    bool TakeOverRecord(bool startPaused, std::uint32_t slowFactor, std::string* outMsg = nullptr);
     bool SetLatch(const tas::TasShmLatchPod& pod, std::string* outMsg = nullptr);
     bool ClearLatch(std::string* outMsg = nullptr);
     bool SaveTape(const char* tapeName, std::string* outMsg = nullptr);

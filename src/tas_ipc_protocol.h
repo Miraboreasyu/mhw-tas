@@ -157,9 +157,10 @@ enum class TasIpcOp : std::uint16_t {
     RequestRestart  = 18,
     RerunTo         = 19,
 
-    // Condition-Gated Stepping
+    // Condition-Gated Stepping & TakeOver Splice
     StepUntil       = 20,
     CancelStepUntil = 21,
+    TakeOverRecord  = 22,
 
     // Input Latch
     SetLatch        = 30,
@@ -265,6 +266,13 @@ struct TasIpcRerunToReq {
     std::uint8_t  useTurbo; // 1 = Turbo Tier-1 fast-forward, 0 = 1x
     std::uint8_t  pad[3];
 };
+
+struct TasIpcTakeOverReq {
+    std::uint32_t slowFactor;  // 0 = keep current slowFactor, 1..60 = set exact 1/N slow-mo
+    std::uint8_t  startPaused; // 1 = enter PAUSED [REC] (step/latch), 0 = live Recording
+    std::uint8_t  pad[3];
+};
+static_assert(sizeof(TasIpcTakeOverReq) == 8, "TasIpcTakeOverReq must be 8 bytes");
 
 struct TasIpcTapeNameReq {
     char tapeName[64];

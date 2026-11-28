@@ -2451,6 +2451,8 @@ bool TasEngine::Init(const MhwRngHostApi* host, MhwRngPluginId selfId) noexcept 
     inActiveSimTick_.store(false, std::memory_order_release);
     hasActiveInjectFrame_.store(false, std::memory_order_release);
     hasUnsavedRecording_.store(false, std::memory_order_release);
+    hasUnsavedEdits_.store(false, std::memory_order_release);
+    splicedRecording_ = false;
     restartInProgress_.store(false, std::memory_order_release);
     paused_.store(false, std::memory_order_release);
     pausedFromRecording_.store(false, std::memory_order_release);
@@ -4029,6 +4031,7 @@ bool TasEngine::SaveTapeOnMainThread(const std::string& cleanNameOrEmpty) noexce
 
         hasUnsavedRecording_.store(false, std::memory_order_release);
         hasUnsavedEdits_.store(false, std::memory_order_release);
+        splicedRecording_ = false;
         shmDirty_.store(true, std::memory_order_release);
         // Only overwrite `.fp.bin` when recorded fingerprints cover the full tape (never truncate on partial RerunTo!)
         if (!recFingerprints_.empty() && recFingerprints_.size() == frames_.size()) {
@@ -4089,6 +4092,7 @@ bool TasEngine::LoadTapeOnMainThread(const std::string& cleanName, std::string* 
 
         hasUnsavedRecording_.store(false, std::memory_order_release);
         hasUnsavedEdits_.store(false, std::memory_order_release);
+        splicedRecording_ = false;
         rngProfileCapturedAtF0_ = true; // Preserve loaded tape's [rng] metadata across re-saves
         refFingerprints_.clear();
         refSnaps_.clear();
@@ -4503,7 +4507,11 @@ void TasEngine::FinalizePreviousActiveSimTick() noexcept {
         frameCount_.store(newSz, std::memory_order_release);
         curFrame_.store(newSz, std::memory_order_release);
         tapeEditGen_.fetch_add(1ULL, std::memory_order_release);
-        hasUnsavedRecording_.store(true, std::memory_order_release);
+        if (splicedRecording_) {
+            hasUnsavedEdits_.store(true, std::memory_order_release);
+        } else {
+            hasUnsavedRecording_.store(true, std::memory_order_release);
+        }
 
         TasDesyncFingerprint fp{};
         TasTelemetrySnapshot snap{};
@@ -4832,6 +4840,8 @@ void TasEngine::ProcessPendingActionOnMainThread(std::uintptr_t mhMain) noexcept
             recSnaps_.clear();
             hasPrevPlaySnap_      = false;
             hasUnsavedRecording_.store(false, std::memory_order_release);
+            hasUnsavedEdits_.store(false, std::memory_order_release);
+            splicedRecording_     = false;
             curFrame_.store(0U, std::memory_order_release);
             virtualClockAnchored_ = false;
             warnedNativeChatOpen_ = false;
@@ -5214,6 +5224,108 @@ void TasEngine::ProcessPendingActionOnMainThread(std::uintptr_t mhMain) noexcept
             }
             break;
         }
+        case PendingCmdKind::TakeOverRecord: {
+            CancelCondStepInternal();
+            clearManualAutoVerify();
+            const EngineMode curM = static_cast<EngineMode>(mode_.load(std::memory_order_acquire));
+            if ((curM != EngineMode::Paused && curM != EngineMode::Playing) ||
+                GetRestartStage() != RestartStage::None ||
+                verify10Active_.load(std::memory_order_acquire)) {
+                if (host_ && host_->ChatPrintAsync) {
+                    host_->ChatPrintAsync("[tas] TakeOver & Record requires PAUSED or PLAYING mode.");
+                }
+                break;
+            }
+
+            const std::uint32_t curF    = curFrame_.load(std::memory_order_acquire);
+            const std::uint32_t spliceF = (curF < frames_.size()) ? curF : frames_.size();
+            const std::uint32_t origLen = frames_.size();
+            const bool startPaused      = cmd.argBool;
+            const std::uint32_t reqSlow = cmd.argU32;
+
+            (void)frames_.truncate(spliceF);
+            frameCount_.store(spliceF, std::memory_order_release);
+            curFrame_.store(spliceF, std::memory_order_release);
+
+            std::string activeName;
+            std::uint32_t newRerec = 0U;
+            {
+                std::lock_guard<std::mutex> lk(stateMx_);
+                tapeMarkers_.erase(
+                    std::remove_if(tapeMarkers_.begin(), tapeMarkers_.end(),
+                                   [spliceF](const TasTapeMarker& m) { return m.frame > spliceF; }),
+                    tapeMarkers_.end());
+                ++tapeMeta_.rerecords;
+                newRerec         = tapeMeta_.rerecords;
+                activeName       = tapeName_;
+                firstDivergence_ = TasFingerprintDiff{};
+                hasFirstDivergence_.store(false, std::memory_order_release);
+            }
+
+            if (recFingerprints_.size() > spliceF) {
+                recFingerprints_.resize(spliceF);
+            }
+            recFpCount_.store(static_cast<std::uint32_t>(recFingerprints_.size()), std::memory_order_release);
+            if (recSnaps_.size() > spliceF) {
+                recSnaps_.resize(spliceF);
+            }
+            hasPrevPlaySnap_ = false;
+
+            // Preserve prefix RNG/UI profile & prevent Stop from auto-overwriting disk .mtas
+            rngProfileCapturedAtF0_ = true;
+            splicedRecording_       = true;
+            hasUnsavedRecording_.store(false, std::memory_order_release);
+            hasUnsavedEdits_.store(true, std::memory_order_release);
+
+            EnsureSingleThreadEnabled(mhMain);
+            EnsureRngTakeoverEnabled(false);
+            ApplyTurboState(mhMain, false);
+            hasFfTarget_.store(false, std::memory_order_release);
+            ffTargetFrame_.store(0U, std::memory_order_release);
+            pendingAutoPause_ = false;
+            hasActiveInjectFrame_.store(false, std::memory_order_release);
+            latchReleasePending_.store(false, std::memory_order_release);
+
+            if (reqSlow >= 1U) {
+                const std::uint32_t clampedSlow = (reqSlow > 60U) ? 60U : reqSlow;
+                slowFactor_.store(clampedSlow, std::memory_order_release);
+                slowCadenceTick_ = 0ULL;
+            }
+
+            if (startPaused) {
+                paused_.store(true, std::memory_order_release);
+                pausedFromRecording_.store(true, std::memory_order_release);
+                pausedFromPlaying_.store(false, std::memory_order_release);
+                ApplyPauseRegisters(mhMain, true, 0);
+                mode_.store(static_cast<std::uint8_t>(EngineMode::Paused), std::memory_order_release);
+            } else {
+                ClearLatch();
+                paused_.store(false, std::memory_order_release);
+                pausedFromRecording_.store(false, std::memory_order_release);
+                pausedFromPlaying_.store(false, std::memory_order_release);
+                ApplyPauseRegisters(mhMain, false, 0);
+                mode_.store(static_cast<std::uint8_t>(EngineMode::Recording), std::memory_order_release);
+            }
+
+            tapeEditGen_.fetch_add(1ULL, std::memory_order_release);
+            shmDirty_.store(true, std::memory_order_release);
+            if (host_ && host_->Log) {
+                host_->Log(selfId_,
+                           "[tas] TakeOver & Record @ F%u (was %uF, tape='%s', rerec=%u, mode=%s, slow=1/%u, prefixFp=%zu)",
+                           spliceF, origLen, activeName.c_str(), newRerec,
+                           startPaused ? "PAUSED[REC]" : "REC",
+                           slowFactor_.load(std::memory_order_acquire),
+                           recFingerprints_.size());
+            }
+            if (host_ && host_->ChatPrintfAsync) {
+                host_->ChatPrintfAsync(
+                    "[tas] TakeOver & Record @ F%u (truncated %u->%uF, rerec=%u, %s, Slow=1/%u; Save/Fork manually).",
+                    spliceF, origLen, spliceF, newRerec,
+                    startPaused ? "PAUSED [REC]" : "LIVE REC",
+                    slowFactor_.load(std::memory_order_acquire));
+            }
+            break;
+        }
         default:
             break;
     }
@@ -5329,6 +5441,8 @@ void TasEngine::ExecuteFrame0SyncBarrier(std::uintptr_t mhMain) noexcept {
             frames_.clear();
             frameCount_.store(0U, std::memory_order_release);
             hasUnsavedRecording_.store(false, std::memory_order_release);
+            hasUnsavedEdits_.store(false, std::memory_order_release);
+            splicedRecording_ = false;
             SaveUserShortcutPageIfNeeded();
             SnapshotInitialUiStateIntoMeta();
             SnapshotLiveRngProfileIntoMeta(/*isFrame0Latch=*/true);
@@ -7635,6 +7749,28 @@ bool TasEngine::RerunTo(std::uint32_t targetFrame, bool useTurbo, std::uint32_t 
     return true;
 }
 
+bool TasEngine::TakeOverRecord(bool startPaused, std::uint32_t slowFactor) {
+    if (!IsInitialized()) {
+        if (host_ && host_->ChatPrint) host_->ChatPrint("[tas] TakeOver failed: TAS engine not initialized.");
+        return false;
+    }
+    const EngineMode curM = static_cast<EngineMode>(mode_.load(std::memory_order_acquire));
+    if ((curM != EngineMode::Paused && curM != EngineMode::Playing) ||
+        GetRestartStage() != RestartStage::None ||
+        verify10Active_.load(std::memory_order_acquire)) {
+        if (host_ && host_->ChatPrint) {
+            host_->ChatPrint("[tas] TakeOver & Record requires PAUSED or PLAYING mode.");
+        }
+        return false;
+    }
+    PendingCmd cmd{};
+    cmd.kind    = PendingCmdKind::TakeOverRecord;
+    cmd.argBool = startPaused;
+    cmd.argU32  = slowFactor;
+    EnqueuePendingCmd(cmd);
+    return true;
+}
+
 bool TasEngine::IsHotEditAllowedLocked(std::string* outErr) const {
     const EngineMode curM = static_cast<EngineMode>(mode_.load(std::memory_order_acquire));
     if ((curM != EngineMode::Idle && curM != EngineMode::Paused) ||
@@ -8156,6 +8292,15 @@ void TasEngine::DispatchIpcRpcOnMainThread(TasIpcRpcInvocation& inv) noexcept {
         case TasIpcOp::CancelStepUntil:
             setResp(CancelStepUntil() ? TasIpcStatus::Ok : TasIpcStatus::BusyOrInvalid, "stepuntil cancelled");
             break;
+        case TasIpcOp::TakeOverRecord: {
+            TasIpcTakeOverReq req{};
+            if (!readPod(&req, sizeof(req))) { setResp(TasIpcStatus::BadRequest, "bad TakeOverRecord payload"); break; }
+            const bool ok = TakeOverRecord(req.startPaused != 0U, req.slowFactor);
+            setResp(ok ? TasIpcStatus::Ok : TasIpcStatus::BusyOrInvalid,
+                    ok ? (req.startPaused ? "takeover (paused rec) queued" : "takeover (live rec) queued")
+                       : "takeover requires PAUSED or PLAYING mode");
+            break;
+        }
         case TasIpcOp::SetLatch: {
             TasShmLatchPod pod{};
             if (!readPod(&pod, sizeof(pod))) { setResp(TasIpcStatus::BadRequest, "bad SetLatch payload"); break; }

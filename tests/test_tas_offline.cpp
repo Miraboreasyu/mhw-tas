@@ -9712,6 +9712,279 @@ bool Test_Phase1CodeReviewRegressions() {
     return true;
 }
 
+// ---- Test 36: Option 1 (Phase 2A) — TakeOverRecord Splice (PAUSED [REC] & LIVE REC),
+//               Disk Non-Overwrite Guarantee, LoadTapeMtasHeaderOnly, & Exact uMhCamera Head-Aim Math ----
+bool Test_Option1_TakeOverSpliceHeadAimAndHeaderOnly() {
+    // 1. Exact uMhCamera forward & inverse math against live MHW 15.23 ground truth (`desync_last.txt`):
+    //    cam = (pitch=+7.0000 deg, yaw=+136.1942 deg) <-> fwd = (+0.687057, -0.121869, -0.716310)
+    {
+        float fwd[3]{};
+        tas::ComputeCameraForwardFromDeg(7.0000f, 136.1942f, fwd);
+        EXPECT(std::fabs(fwd[0] -  0.687057f) < 1e-4f &&
+               std::fabs(fwd[1] - -0.121869f) < 1e-4f &&
+               std::fabs(fwd[2] - -0.716310f) < 1e-4f,
+               "Test 36(1): ComputeCameraForwardFromDeg mismatch: (%.6f, %.6f, %.6f)",
+               static_cast<double>(fwd[0]), static_cast<double>(fwd[1]), static_cast<double>(fwd[2]));
+
+        const float origin[3] = { 123.4f, 456.7f, -890.1f };
+        const float target[3] = {
+            origin[0] + fwd[0] * 500.0f,
+            origin[1] + fwd[1] * 500.0f,
+            origin[2] + fwd[2] * 500.0f
+        };
+        float pDeg = 0.0f, yDeg = 0.0f;
+        EXPECT(tas::ComputeAimAnglesDeg(origin, target, 0.0f, pDeg, yDeg),
+               "Test 36(1): ComputeAimAnglesDeg returned false");
+        EXPECT(std::fabs(pDeg - 7.0000f) < 1e-3f && std::fabs(yDeg - 136.1942f) < 1e-3f,
+               "Test 36(1): Inverse aim mismatch: p=%.4f y=%.4f",
+               static_cast<double>(pDeg), static_cast<double>(yDeg));
+
+        // Fatalis head aim helper with yawOnly & yawOffset wrapping across +/-180 deg
+        tas::TasTelemetrySnapshot snap{};
+        snap.hasPlayer = 1U; snap.hasFatalis = 1U; snap.hasHeadBone = 1U; snap.hasCamera = 1U;
+        snap.plPos[0] = 0.0f; snap.plPos[1] = 0.0f; snap.plPos[2] = 0.0f;
+        snap.camEyePos[1] = 160.0f;
+        snap.camPitch = 12.5f;
+        snap.emHeadPos[0] = 10.0f; snap.emHeadPos[1] = 160.0f; snap.emHeadPos[2] = -1000.0f; // near +179.4 deg
+        float hp = 0.0f, hy = 0.0f;
+        EXPECT(tas::ComputeFatalisHeadAimAnglesDeg(snap, 10.0f, true, hp, hy),
+               "Test 36(1): ComputeFatalisHeadAimAnglesDeg failed");
+        EXPECT(std::fabs(hp - 12.5f) < 1e-4f && hy < -165.0f && hy > -175.0f,
+               "Test 36(1): yawOnly / wrap mismatch: p=%.2f y=%.2f",
+               static_cast<double>(hp), static_cast<double>(hy));
+
+        // Shortest-arc yaw interpolation across +/-180 deg boundary
+        const float midPos = tas::LerpAngleDegShortest(170.0f, -170.0f, 0.5f);
+        const float midNeg = tas::LerpAngleDegShortest(-175.0f, 175.0f, 0.5f);
+        EXPECT(std::fabs(std::fabs(midPos) - 180.0f) < 1e-3f &&
+               std::fabs(std::fabs(midNeg) - 180.0f) < 1e-3f,
+               "Test 36(1): LerpAngleDegShortest wrap failed (midPos=%.2f midNeg=%.2f)",
+               static_cast<double>(midPos), static_cast<double>(midNeg));
+    }
+
+    // 2. End-to-end TakeOverRecord (PAUSED [REC] + Latch step + LIVE REC + Stop does NOT overwrite disk .mtas)
+    //    plus IPC `StudioIpcClient::TakeOverRecord` & `LoadTapeMtasHeaderOnly`!
+    {
+        constexpr std::size_t kFakeImageSize = 0x05200000U;
+        auto* fakeExe = static_cast<std::uint8_t*>(
+            ::VirtualAlloc(nullptr, kFakeImageSize, MEM_RESERVE, PAGE_NOACCESS));
+        EXPECT(fakeExe != nullptr, "Test 36(2): VirtualAlloc reserve failed");
+        const auto exeBase = reinterpret_cast<std::uintptr_t>(fakeExe);
+        const auto exeEnd  = exeBase + kFakeImageSize;
+
+        struct SynthStub { std::size_t epilogueLen; std::uint8_t epilogue[8]; };
+        const SynthStub kStubs[tas::addr::kHookCount] = {
+            { 1U, { 0xC3 } }, { 6U, { 0x41, 0x5F, 0x41, 0x5E, 0x5D, 0xC3 } },
+            { 1U, { 0xC3 } }, { 1U, { 0xC3 } },
+            { 4U, { 0x41, 0x5F, 0x5D, 0xC3 } }, { 3U, { 0x5F, 0x5D, 0xC3 } },
+            { 8U, { 0x48, 0x83, 0xC4, 0x28, 0x41, 0x5F, 0x5B, 0xC3 } }, { 3U, { 0x5B, 0x5D, 0xC3 } }
+        };
+        for (std::size_t i = 0U; i < tas::addr::kHookCount; ++i) {
+            const tas::HookSpec& sp = tas::addr::kHookSpecs[i];
+            const std::uintptr_t site = exeBase + sp.rva;
+            EXPECT(::VirtualAlloc(reinterpret_cast<void*>(site & ~0xFFFULL), 4096U, MEM_COMMIT, PAGE_EXECUTE_READWRITE) != nullptr,
+                   "Test 36(2): commit hook page %zu failed", i);
+            std::memcpy(reinterpret_cast<void*>(site), sp.prologue, sp.patchLen);
+            if (i == 0U) {
+                auto* tail = reinterpret_cast<std::uint8_t*>(site + sp.patchLen);
+                tail[0] = 0xFFU; tail[1] = 0x25U; std::memset(tail + 2U, 0, 4U);
+                const std::uint64_t bodyAddr = reinterpret_cast<std::uintptr_t>(&FakeMainUpdateTimingBody15);
+                std::memcpy(tail + 6U, &bodyAddr, 8U);
+            } else {
+                std::memcpy(reinterpret_cast<void*>(site + sp.patchLen), kStubs[i].epilogue, kStubs[i].epilogueLen);
+            }
+            ::FlushInstructionCache(::GetCurrentProcess(), reinterpret_cast<void*>(site), 32U);
+        }
+
+        const std::uint32_t sPages[] = { 0x0500C000U, 0x0500E000U, 0x05013000U, 0x05123000U, 0x051C4000U, 0x051C5000U };
+        for (std::uint32_t pg : sPages) {
+            EXPECT(::VirtualAlloc(reinterpret_cast<void*>(exeBase + pg), 4096U, MEM_COMMIT, PAGE_READWRITE) != nullptr,
+                   "Test 36(2): commit singleton page 0x%X failed", pg);
+        }
+
+        std::vector<std::uint8_t> mhMainBuf(0xB1000U, 0U), padBuf(0x2000U, 0U),
+                                  plBuf(0x15000U, 0U), sPlBuf(0x200U, 0U), sQuestBuf(0x14000U, 0U);
+        const auto mhMainPtr = reinterpret_cast<std::uintptr_t>(mhMainBuf.data());
+        const auto padPtr    = reinterpret_cast<std::uintptr_t>(padBuf.data());
+        const auto plPtr     = reinterpret_cast<std::uintptr_t>(plBuf.data());
+        const auto sPlPtr    = reinterpret_cast<std::uintptr_t>(sPlBuf.data());
+        const auto sQuestPtr = reinterpret_cast<std::uintptr_t>(sQuestBuf.data());
+
+        *reinterpret_cast<std::uintptr_t*>(exeBase + tas::addr::kRvaSMhMainPtr) = mhMainPtr;
+        *reinterpret_cast<std::uintptr_t*>(exeBase + tas::addr::kRvaSMhPadPtr)  = padPtr;
+        *reinterpret_cast<std::uintptr_t*>(exeBase + tas::addr::kRvaSPlayerPtr) = sPlPtr;
+        *reinterpret_cast<std::uintptr_t*>(exeBase + tas::addr::kRvaSQuestPtr)  = sQuestPtr;
+        *reinterpret_cast<std::uint32_t*>(mhMainPtr + tas::addr::kOffMainRequestThreadNum) = 6U;
+        *reinterpret_cast<float*>(mhMainPtr + tas::addr::kOffMainFpsLimit)                 = 60.0f;
+        *reinterpret_cast<std::uint8_t*>(plPtr + tas::addr::kOffUnitAliveFlags)        = 0x0EU;
+        *reinterpret_cast<std::uint8_t*>(plPtr + tas::addr::kOffPlMainFlags)           = 0x01U;
+        *reinterpret_cast<std::uint32_t*>(sPlPtr + tas::addr::kOffSPlayerGlobalCnt)    = 1U;
+        *reinterpret_cast<std::uintptr_t*>(sPlPtr + tas::addr::kOffSPlayerGlobalArr)   = plPtr;
+        *reinterpret_cast<std::uint32_t*>(sQuestPtr + 0x0038U) = 2U;
+        *reinterpret_cast<std::uint32_t*>(sQuestPtr + 0x004CU) = 66845U;
+
+        MhwRngHostApi fakeHost{};
+        fakeHost.apiVersion      = kMhwRngApiVersion;
+        fakeHost.structSize      = sizeof(MhwRngHostApi);
+        fakeHost.exeBase         = exeBase;
+        fakeHost.exeEnd          = exeEnd;
+        fakeHost.GetSubPluginDir = &Fake_GetSubPluginDir;
+        fakeHost.Log             = &Fake_Log;
+        fakeHost.ChatPrint       = &Fake_ChatPrint;
+        fakeHost.ChatPrintf      = &Fake_ChatPrintf;
+        fakeHost.ChatPrintAsync  = &Fake_ChatPrintAsync;
+        fakeHost.ChatPrintfAsync = &Fake_ChatPrintfAsync;
+        fakeHost.SetEngineMode   = &Fake_SetEngineMode;
+        fakeHost.GetEngineMode   = &Fake_GetEngineMode;
+        fakeHost.ResetEpoch      = &Fake_ResetEpoch;
+        fakeHost.GetMasterSeed   = &Fake_GetMasterSeed;
+        fakeHost.ExecuteCommand  = &Fake_ExecuteCommand;
+
+        auto& eng = tas::TasEngine::Instance();
+        EXPECT(eng.Init(&fakeHost, 1U), "Test 36(2): Init failed");
+
+        using TickFn = void(__fastcall*)(std::uintptr_t);
+        const auto callMain = reinterpret_cast<TickFn>(exeBase + tas::addr::kRvaMainUpdateTiming);
+        const auto callPad  = reinterpret_cast<TickFn>(exeBase + tas::addr::kRvaSMhPadMove);
+
+        // Build 5-frame baseline tape ("ut36_orig") with 3 markers (`m0@F0`, `m2@F2`, `m4@F4`) and save to disk
+        tas::TasFrame five[5]{};
+        const std::uint32_t bits[5] = { tas::kPadBitY, tas::kPadBitB, tas::kPadBitA, tas::kPadBitX, tas::kPadBitLB };
+        for (int i = 0; i < 5; ++i) {
+            five[i].pad[0].on = bits[i];
+            five[i].pad[1].on = bits[i];
+            five[i].flags     = static_cast<std::uint8_t>(tas::kTasFrameFlagHasPad0 | tas::kTasFrameFlagHasPad1);
+        }
+        EXPECT(eng.EditSetFramesRange(0U, five, 5U), "Test 36(2): seed 5 frames failed");
+        EXPECT(eng.AddOrUpdateMarker(0U, "m0"), "Test 36(2): add m0 failed");
+        EXPECT(eng.AddOrUpdateMarker(2U, "m2"), "Test 36(2): add m2 failed");
+        EXPECT(eng.AddOrUpdateMarker(4U, "m4"), "Test 36(2): add m4 failed");
+        EXPECT(eng.SaveTape("ut36_orig"), "Test 36(2): SaveTape failed");
+        callMain(mhMainPtr);
+
+        // Verify fast LoadTapeMtasHeaderOnly reads metadata & markers accurately without decoding frames
+        const std::string origPath = eng.GetTasDirectory() + "\\ut36_orig.mtas";
+        tas::TasTapeMeta hdrMeta{};
+        std::vector<tas::TasTapeMarker> hdrMks;
+        EXPECT(tas::LoadTapeMtasHeaderOnly(origPath.c_str(), hdrMeta, hdrMks),
+               "Test 36(2): LoadTapeMtasHeaderOnly failed");
+        EXPECT(hdrMeta.totalFrames == 5U && hdrMeta.rerecords == 0U && hdrMks.size() == 3U,
+               "Test 36(2): HeaderOnly mismatch (frames=%u rerec=%u mks=%zu)",
+               hdrMeta.totalFrames, hdrMeta.rerecords, hdrMks.size());
+
+        // Start playback and advance 3 frames (`F0, F1, F2` -> `curFrame == 3`), then Pause
+        EXPECT(eng.StartPlay("ut36_orig", false), "Test 36(2): StartPlay failed");
+        for (int f = 0; f < 3; ++f) {
+            callMain(mhMainPtr);
+            callPad(padPtr);
+        }
+        EXPECT(eng.Pause(), "Test 36(2): Pause failed");
+        callMain(mhMainPtr); // Finalizes F2 & applies Pause -> curFrame == 3
+        EXPECT(eng.GetStatusSnapshot().mode == tas::EngineMode::Paused && eng.CurrentFrame() == 3U,
+               "Test 36(2): expected PAUSED @ F3 (cur=%u)", eng.CurrentFrame());
+
+        // Pump IPC client in background thread to invoke `TakeOverRecord` (PAUSED [REC], Slow 1/4)
+        const std::uint32_t pid = static_cast<std::uint32_t>(::GetCurrentProcessId());
+        std::atomic<bool> cliDone{ false };
+        int cliFail = 0;
+        std::string cliErr;
+        std::thread cliThr([&]() {
+            struct Guard { std::atomic<bool>& f; ~Guard() { f.store(true, std::memory_order_release); } } g{ cliDone };
+            studio::StudioIpcClient cli;
+            if (!cli.Connect(pid)) { cliFail = 1; cliErr = cli.LastError(); return; }
+            std::string msg;
+            if (!cli.TakeOverRecord(/*startPaused=*/true, /*slowFactor=*/4U, &msg)) {
+                cliFail = 2; cliErr = cli.LastError(); return;
+            }
+            ::Sleep(30U);
+            tas::TasShmBody shm{};
+            if (!cli.PollShm(shm)) { cliFail = 3; cliErr = "PollShm failed"; return; }
+            if (shm.mode != static_cast<std::uint8_t>(tas::EngineMode::Paused) ||
+                (shm.flags & tas::kShmFlagPausedFromRec) == 0U ||
+                (shm.flags & tas::kShmFlagPausedFromPlay) != 0U ||
+                (shm.flags & tas::kShmFlagHasUnsavedRec) == 0U ||
+                shm.totalFrames != 3U || shm.curFrame != 3U || shm.slowFactor != 4U) {
+                cliFail = 4; cliErr = "SHM state after TakeOver(paused) mismatch"; return;
+            }
+            cli.Disconnect();
+        });
+
+        const std::uint64_t t0 = ::GetTickCount64();
+        while (!cliDone.load(std::memory_order_acquire) && (::GetTickCount64() - t0) < 4000ULL) {
+            callMain(mhMainPtr);
+            ::Sleep(2U);
+        }
+        cliThr.join();
+        EXPECT(cliFail == 0, "Test 36(2): IPC TakeOverRecord failed at step %d (%s)", cliFail, cliErr.c_str());
+
+        // Markers > 3 (`m4`) must be truncated while `m0` and `m2` survive
+        const auto mksAfter = eng.GetMarkersSnapshot();
+        EXPECT(mksAfter.size() == 2U && mksAfter[0].name == "m0" && mksAfter[1].name == "m2",
+               "Test 36(2): marker truncation mismatch (size=%zu)", mksAfter.size());
+
+        // Record 1 frame via Latch (`RB`) in PAUSED [REC] -> totalFrames becomes 4
+        eng.SetLatchButtons(tas::kPadBitRB, true);
+        EXPECT(eng.StepFrames(1U), "Test 36(2): StepFrames(1) in PAUSED [REC] failed");
+        callMain(mhMainPtr); callPad(padPtr); // Active F3 step
+        callMain(mhMainPtr);                  // Finalize F3 -> frames_.size() == 4
+        std::vector<tas::TasFrame> sliced;
+        EXPECT(eng.EditGetFramesRange(0U, 4U, sliced) && sliced.size() == 4U &&
+               (sliced[3].pad[0].on & tas::kPadBitRB) != 0U,
+               "Test 36(2): PAUSED [REC] latch step did not append F3=RB (sz=%zu)", sliced.size());
+
+        // Switch to LIVE Recording via TakeOverRecord(startPaused=false, slowFactor=1) & capture F4
+        EXPECT(eng.TakeOverRecord(/*startPaused=*/false, /*slowFactor=*/1U),
+               "Test 36(2): live TakeOverRecord failed");
+        callMain(mhMainPtr); // Transitions to Recording @ F4 and runs live F4
+        callMain(mhMainPtr); // Finalizes F4 -> frames_.size() == 5
+        EXPECT(eng.GetStatusSnapshot().mode == tas::EngineMode::Recording && eng.CurrentFrame() == 5U,
+               "Test 36(2): expected live Recording @ F5 (cur=%u)", eng.CurrentFrame());
+
+        // Save fork to `ut36_fork`, then verify `rerecords == 2` in header!
+        EXPECT(eng.SaveTape("ut36_fork"), "Test 36(2): SaveTape ut36_fork failed");
+        callMain(mhMainPtr);
+        tas::TasTapeMeta forkMeta{};
+        std::vector<tas::TasTapeMarker> forkMks;
+        const std::string forkPath = eng.GetTasDirectory() + "\\ut36_fork.mtas";
+        EXPECT(tas::LoadTapeMtasHeaderOnly(forkPath.c_str(), forkMeta, forkMks) &&
+               forkMeta.rerecords == 2U && forkMks.size() == 2U,
+               "Test 36(2): fork header rerecords/markers mismatch (rerec=%u mks=%zu)",
+               forkMeta.rerecords, forkMks.size());
+
+        // Re-splice & Stop WITHOUT saving -> disk `ut36_fork.mtas` MUST NOT be overwritten!
+        EXPECT(eng.Pause(), "Test 36(2): Pause before re-splice failed");
+        callMain(mhMainPtr);
+        EXPECT(eng.TakeOverRecord(/*startPaused=*/false, /*slowFactor=*/1U), "Test 36(2): re-splice failed");
+        callMain(mhMainPtr); // Truncates & records
+        EXPECT(eng.Stop(), "Test 36(2): Stop failed");
+        callMain(mhMainPtr);
+
+        tas::TasTapeMeta forkMetaAfterStop{};
+        std::vector<tas::TasTapeMarker> forkMksAfterStop;
+        EXPECT(tas::LoadTapeMtasHeaderOnly(forkPath.c_str(), forkMetaAfterStop, forkMksAfterStop) &&
+               forkMetaAfterStop.rerecords == 2U,
+               "Test 36(2): Stop silently overwrote spliced branch on disk (rerec=%u)!",
+               forkMetaAfterStop.rerecords);
+
+        // Verify original `ut36_orig.mtas` remained untouched on disk (still 5 frames, 3 markers, 0 rerecords)
+        tas::TasTapeMeta origAfter{};
+        std::vector<tas::TasTapeMarker> origMksAfter;
+        EXPECT(tas::LoadTapeMtasHeaderOnly(origPath.c_str(), origAfter, origMksAfter) &&
+               origAfter.totalFrames == 5U && origAfter.rerecords == 0U && origMksAfter.size() == 3U,
+               "Test 36(2): original tape on disk was mutated!");
+
+        eng.Shutdown();
+        ::DeleteFileA(origPath.c_str());
+        ::DeleteFileA((eng.GetTasDirectory() + "\\ut36_orig.fp.bin").c_str());
+        ::DeleteFileA(forkPath.c_str());
+        ::DeleteFileA((eng.GetTasDirectory() + "\\ut36_fork.fp.bin").c_str());
+        ::VirtualFree(fakeExe, 0U, MEM_RELEASE);
+    }
+
+    std::printf("[PASS] Option 1 (TakeOverRecord splice, non-overwrite guarantee, HeaderOnly & exact Head-Aim math) verified!\n");
+    return true;
+}
+
 } // namespace
 
 int main() {
@@ -9752,11 +10025,12 @@ int main() {
     ok &= Test_IpcShmAndNamedPipeRoundTrip();
     ok &= Test_StudioIpcClientFullRoundTrip();
     ok &= Test_Phase1CodeReviewRegressions();
+    ok &= Test_Option1_TakeOverSpliceHeadAimAndHeaderOnly();
 
     if (!ok || g_failed > 0) {
         std::printf("=== FAILED (%d failures) ===\n", g_failed);
         return 1;
     }
-    std::printf("=== ALL 35 OFFLINE TEST SUITES PASSED ===\n");
+    std::printf("=== ALL 36 OFFLINE TEST SUITES PASSED ===\n");
     return 0;
 }

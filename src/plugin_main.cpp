@@ -189,7 +189,7 @@ void PrintHelp(const MhwRngHostApi* host) {
     if (en) {
         host->ChatPrint("[tas] Commands ($rng tas <cmd>):");
         host->ChatPrint("  status | probe | config [auto_skip_cg on|off] | help");
-        host->ChatPrint("  record [-r] [name] | play [-r] [name] | stop");
+        host->ChatPrint("  record [-r] [name] | play [-r] [name] | takeover [slowN|paused] | stop");
         host->ChatPrint("  pause | resume | step [N] | stepuntil <cond> [arg] [maxF] | ff [-r <name>] [frame|marker|off] | slow <N>");
         host->ChatPrint("  restart [questId] [pause|rec|play] | rerun <frame> [1x|turbo] [questId] | verify [N] [name] [--ff|--ff-all]");
         host->ChatPrint("  marker [list|add <name> [frame]|del <name>]");
@@ -201,7 +201,7 @@ void PrintHelp(const MhwRngHostApi* host) {
     } else {
         host->ChatPrint(u8"[tas] 指令列表 ($rng tas <指令>):");
         host->ChatPrint(u8"  status (状态) | probe (Phase0探测) | config [auto_skip_cg on|off] | help (帮助)");
-        host->ChatPrint(u8"  record [-r] [名] | play [-r] [名] | stop (停止)");
+        host->ChatPrint(u8"  record [-r] [名] | play [-r] [名] | takeover [慢放N|paused] (接管续录) | stop (停止)");
         host->ChatPrint(u8"  pause | resume | step [N] | stepuntil <条件> [参数] [最大帧] | ff [-r <录像名>] [目标帧|标记|off] | slow <N>");
         host->ChatPrint(u8"  restart [任务ID] [pause|rec|play] | rerun <目标帧> [1x|turbo] [任务ID] | verify [次数] [名] [--ff|--ff-all]");
         host->ChatPrint(u8"  marker [list|add <名> [帧]|del <名>]");
@@ -772,6 +772,36 @@ void __fastcall Cmd_Tas(int argc, const char* const* argv, const char* /*rawArgS
         return;
     }
 
+    if (StrIEq(sub, "takeover") || StrIEq(sub, "splice") || StrIEq(sub, "rw")) {
+        bool startPaused = false;
+        std::uint32_t slowFactor = 0U;
+        for (int i = 1; i < argc; ++i) {
+            if (StrIEq(argv[i], "paused") || StrIEq(argv[i], "pause") || StrIEq(argv[i], "-p")) {
+                startPaused = true;
+            } else {
+                const char* s = argv[i];
+                if ((s[0] == 's' || s[0] == 'S') && (s[1] == 'l' || s[1] == 'L') &&
+                    (s[2] == 'o' || s[2] == 'O') && (s[3] == 'w' || s[3] == 'W')) {
+                    s += 4;
+                }
+                std::uint32_t parsed = 0U;
+                if (ParseU32(s, parsed) && parsed >= 1U && parsed <= 60U) {
+                    slowFactor = parsed;
+                } else {
+                    ChatPrintfSafe(host, "[tas] Usage: $rng tas takeover [paused] [1..60|slowN]");
+                    return;
+                }
+            }
+        }
+        if (eng.TakeOverRecord(startPaused, slowFactor)) {
+            ChatPrintfSafe(host, "[tas] TakeOver & Record queued (%s%s)...",
+                           startPaused ? "PAUSED [REC]" : "LIVE REC",
+                           (slowFactor >= 1U) ? ", custom slow-mo" : "");
+            WarnIfHook0Stalled(host, eng, "takeover");
+        }
+        return;
+    }
+
     if (StrIEq(sub, "marker") || StrIEq(sub, "mk")) {
         if (argc < 2 || StrIEq(argv[1], "list") || StrIEq(argv[1], "ls")) {
             const auto mks = eng.GetMarkersSnapshot();
@@ -983,7 +1013,7 @@ void __fastcall Complete_Tas(const char* /*subcmd*/,
     if (!addCand) return;
     if (argc <= 0) {
         static constexpr const char* kTop[] = {
-            "status", "record", "stop", "play", "ff", "slow", "pause", "resume",
+            "status", "record", "takeover", "stop", "play", "ff", "slow", "pause", "resume",
             "step", "stepuntil", "rerun", "marker", "restart", "verify", "verify10",
             "sweetspot", "config", "probe", "latch", "save", "load", "help"
         };
@@ -1010,6 +1040,9 @@ void __fastcall Complete_Tas(const char* /*subcmd*/,
         } else if (StrIEq(argv[0], "marker") || StrIEq(argv[0], "mk")) {
             static constexpr const char* kMk[] = { "list", "add", "del" };
             for (const char* c : kMk) addCand(c, sinkCtx);
+        } else if (StrIEq(argv[0], "takeover") || StrIEq(argv[0], "splice")) {
+            static constexpr const char* kTo[] = { "paused", "1", "2", "4", "5" };
+            for (const char* c : kTo) addCand(c, sinkCtx);
         } else if (StrIEq(argv[0], "slow")) {
             static constexpr const char* kSlow[] = { "1", "2", "4", "5", "10" };
             for (const char* c : kSlow) addCand(c, sinkCtx);
@@ -1127,7 +1160,7 @@ MHW_RNG_PLUGIN_EXPORT bool __cdecl MhwRngPlugin_Init(const MhwRngHostApi* host, 
     MhwRng_RegisterSubcommandBi(
         host, selfId,
         "tas",
-        "tas <status|record|play|stop|pause|resume|step|stepuntil|rerun|ff|slow|restart|marker|verify|verify10|sweetspot|config|probe|latch|save|load|help>",
+        "tas <status|record|play|takeover|stop|pause|resume|step|stepuntil|rerun|ff|slow|restart|marker|verify|verify10|sweetspot|config|probe|latch|save|load|help>",
         u8"确定性 TAS 控制（录制/回放/帧进/刃中运/快捷栏锁存/BetterINQ Frame-0 重开/自动跳CG/verify）",
         "Deterministic TAS control (record/play/step/sweetspot/latch/BetterINQ Frame-0 restart/auto-skip CG/verify)",
         &Cmd_Tas, nullptr);

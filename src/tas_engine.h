@@ -166,6 +166,7 @@ public:
     bool StepUntil(const TasCondStepSpec& spec);
     bool CancelStepUntil();
     bool RerunTo(std::uint32_t targetFrame, bool useTurbo = true, std::uint32_t questId = addr::kQuestIdFatalis);
+    bool TakeOverRecord(bool startPaused = false, std::uint32_t slowFactor = 0U);
 
     // Marker & Hot-Edit API (main thread / paused or idle)
     std::vector<TasTapeMarker> GetMarkersSnapshot() const;
@@ -381,7 +382,8 @@ private:
         LoadTape        = 12,
         StepUntil       = 13,
         CancelStepUntil = 14,
-        RerunTo         = 15
+        RerunTo         = 15,
+        TakeOverRecord  = 16
     };
 
     struct PendingCmd {
@@ -606,6 +608,7 @@ private:
     bool                        verify10RefFpDiffFound_       = false;
     bool                        verify10RequireRefFp_         = false;
     bool                        warnedNativeChatOpen_         = false;
+    bool                        splicedRecording_             = false;
 
     // Generic weapon sweetspot controller state (strictly leaf mutex; lock-free fast-path atomic)
     mutable std::mutex          sweetspotMx_;

@@ -18,8 +18,8 @@ Standalone MIRA v3.5 deterministic TAS runtime plugin and external Dear ImGui fr
   - Bundles active THK presets verbatim inside `.mtas` (`[thk_preset_body]` with `| ` line prefixes) alongside `thk_custom_cmd`, `crit_mode`/`crit_rate`, and `sweetspot_mode` for single-file cross-machine reproducibility.
 - **Dual-Channel IPC + External TAS Studio (`mhw_tas_studio.exe`)**:
   - Read channel: 64 KB Seqlock shared memory (`Local\MHW_TAS_SHM_<pid>`) publishing live 60 Hz GS/Fatalis telemetry, status, latch, sweetspot stats, first divergence, and a 256-slot 64 B fingerprint ring.
-  - Write channel: overlapped length-prefixed binary Named Pipe RPC (`\\.\pipe\mhw_tas_ctrl_<pid>`, 26 opcodes) strictly dispatched on the game main thread (`KERNEL32.dll`-only, zero new runtime DLL imports).
-  - External standalone C++ Dear ImGui (`v1.91.9b-docking`, MIT, vendored under `studio\third_party\imgui\`) + Win32/DirectX 11 editor supporting live attach, offline `.mtas` editing, virtualized Piano-Roll frame editing with Undo/Redo, camera ramp interpolation (`CAM(N-1)->Act(N)`), 11-predicate Condition-Gated Stepping, Pause Input Latch, and one-click `Modify F[K] -> Re-run to F[K+off]` in-memory testing.
+  - Write channel: overlapped length-prefixed binary Named Pipe RPC (`\\.\pipe\mhw_tas_ctrl_<pid>`, 27 opcodes) strictly dispatched on the game main thread (`KERNEL32.dll`-only, zero new runtime DLL imports).
+  - External standalone C++ Dear ImGui (`v1.91.9b-docking`, MIT, vendored under `studio\third_party\imgui\`) + Win32/DirectX 11 editor supporting live attach, offline `.mtas` editing, virtualized Piano-Roll frame editing (`Y/B/A/X/LB/RB/LT/RT/L3/R3` + Undo/Redo), degree-accurate camera ramp interpolation (shortest-arc across `±180°`), one-click Auto-Aim Fatalis Head (`CAM(N-1)->Act(N)`), 11-predicate Condition-Gated Stepping, Pause Input Latch, seamless `Take Over` / `Splice [P]` recording continuation, `Branches` fork & side-by-side milestone comparison, and one-click `Modify F[K] -> Re-run to F[K+off]` in-memory testing.
 - **Zero Hook Pollution**: no DirectX/`Present`, `WndProc`, `WH_KEYBOARD`, `MtRandom`, or `HitDispatch` hooks in `rng_tas.dll`.
 - **Minimal Runtime Binary Surface**: `rng_tas.dll` exports only `MhwRngPlugin_GetInfo`, `MhwRngPlugin_Init`, and `MhwRngPlugin_Shutdown`; imports only `KERNEL32.dll`.
 
@@ -45,7 +45,7 @@ build.bat --deploy
 :: Build standalone external editor build\mhw_tas_studio.exe
 studio\build_studio.bat
 
-:: Run all 35 offline & IPC verification suites
+:: Run all 36 offline & IPC verification suites
 :: (set MHW_TEXT_BIN to an unpacked 15.23 .text dump for Test 1 prologue verification)
 run_tests.bat
 ```
@@ -74,7 +74,8 @@ Studio hotkeys (when not typing in a text field): `Space` (Pause/Resume), `F`/`G
 | `config [auto_skip_cg on\|off]` | Query or persist `mhw_tas.ini` settings |
 | `record [-r] [name]` | Start recording immediately or after a Frame-0 Better-IN-Q restart (`-r`) |
 | `play [-r] [name]` | Play loaded/named `.mtas` tape immediately or after Frame-0 restart (`-r`) |
-| `stop` | Auto-save unsaved recording, restore engine/THK/Crit/sweetspot overrides, and return to `IDLE` |
+| `takeover [paused] [1..60\|slowN]` | Truncate tail after current frame and continue recording (`LIVE REC` or `PAUSED [REC]`, optional `1/N` Slow-Mo), incrementing `rerecords` without auto-overwriting disk `.mtas` on `stop` |
+| `stop` | Auto-save unsaved fresh recording (never clobbers spliced/edited tapes), restore engine/THK/Crit/sweetspot overrides, and return to `IDLE` |
 | `pause` / `resume` / `step [N]` | Freeze `sMain`, resume, or advance exact `+N` simulation frames |
 | `stepuntil <cond> [param] [maxF] \| off \| stop` | Zero-hook 0-overshoot condition-gated stepping (`charge`, `overcharge`, `cancel`, `plact`, `idle`, `hitstop`, `hitstop_end`, `emact`, `flinch`, `headbreak`, `phase`) |
 | `rerun <frame> [1x\|turbo] [questId]` | Re-run the in-memory (edited) tape from Frame 0 and auto-pause at `<frame>` without overwriting disk `.mtas` |

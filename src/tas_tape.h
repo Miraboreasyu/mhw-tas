@@ -97,6 +97,12 @@ bool LoadTapeMtas(const char* path,
                   std::vector<TasTapeMarker>& outMarkers,
                   std::string* outErr = nullptr);
 
+// Fast metadata + markers loader: stops immediately at `[inputs]` without decoding frame lines.
+bool LoadTapeMtasHeaderOnly(const char* path,
+                            TasTapeMeta& outMeta,
+                            std::vector<TasTapeMarker>& outMarkers,
+                            std::string* outErr = nullptr);
+
 // ---- `.fp.bin` 64-Byte Fingerprint Sidecar I/O & Batch Diff ----
 
 constexpr std::uint32_t kFpBinMagic   = 0x5046544DU; // 'MTFP'

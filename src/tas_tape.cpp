@@ -1149,11 +1149,14 @@ bool SerializeTapeMtas(const PagedFrameBuffer& frames,
     return true;
 }
 
-bool ParseTapeMtas(const std::string& text,
-                   PagedFrameBuffer& outFrames,
-                   TasTapeMeta& outMeta,
-                   std::vector<TasTapeMarker>& outMarkers,
-                   std::string* outErr) {
+namespace {
+
+bool ParseTapeMtasImpl(const std::string& text,
+                       PagedFrameBuffer* outFrames,
+                       TasTapeMeta& outMeta,
+                       std::vector<TasTapeMarker>& outMarkers,
+                       bool headerOnly,
+                       std::string* outErr) {
     // Parse transactionally into temporary containers; commit to outputs ONLY on full success.
     PagedFrameBuffer tmpFrames;
     TasTapeMeta tmpMeta{};
@@ -1214,7 +1217,10 @@ bool ParseTapeMtas(const std::string& text,
             else if (name == "rng")             sec = Section::Rng;
             else if (name == "thk_preset_body") sec = Section::ThkPresetBody;
             else if (name == "markers")         sec = Section::Markers;
-            else if (name == "inputs")          sec = Section::Inputs;
+            else if (name == "inputs") {
+                if (headerOnly) break;
+                sec = Section::Inputs;
+            }
             else                                sec = Section::None;
             continue;
         }
@@ -1516,11 +1522,25 @@ bool ParseTapeMtas(const std::string& text,
         tmpMeta.rngSweetspotMode = "vanilla";
     }
 
-    tmpMeta.totalFrames = tmpFrames.size();
-    outFrames.swap(tmpFrames);
+    if (!headerOnly) {
+        tmpMeta.totalFrames = tmpFrames.size();
+        if (outFrames) {
+            outFrames->swap(tmpFrames);
+        }
+    }
     outMeta    = std::move(tmpMeta);
     outMarkers = std::move(tmpMarkers);
     return true;
+}
+
+} // namespace
+
+bool ParseTapeMtas(const std::string& text,
+                   PagedFrameBuffer& outFrames,
+                   TasTapeMeta& outMeta,
+                   std::vector<TasTapeMarker>& outMarkers,
+                   std::string* outErr) {
+    return ParseTapeMtasImpl(text, &outFrames, outMeta, outMarkers, false, outErr);
 }
 
 bool SaveTapeMtas(const char* path,
@@ -1541,6 +1561,36 @@ bool LoadTapeMtas(const char* path,
     std::string text;
     if (!ReadFileAll(path, text, outErr, kMaxMtasFileBytes)) return false;
     return ParseTapeMtas(text, outFrames, outMeta, outMarkers, outErr);
+}
+
+bool LoadTapeMtasHeaderOnly(const char* path,
+                            TasTapeMeta& outMeta,
+                            std::vector<TasTapeMarker>& outMarkers,
+                            std::string* outErr) {
+    if (!path || path[0] == '\0') {
+        if (outErr) *outErr = "Empty path";
+        return false;
+    }
+    HANDLE h = ::CreateFileA(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                             nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) {
+        if (outErr) *outErr = "Failed to open file for header read";
+        return false;
+    }
+    // Read in small chunks until `[inputs]` is seen (cap at 512 KB for header + markers + THK body)
+    constexpr std::size_t kMaxHeaderBytes = 512U * 1024U;
+    std::string text;
+    text.reserve(16384U);
+    char buf[8192];
+    DWORD got = 0U;
+    while (text.size() < kMaxHeaderBytes && ::ReadFile(h, buf, sizeof(buf), &got, nullptr) && got > 0U) {
+        text.append(buf, got);
+        if (text.find("[inputs]") != std::string::npos || text.find("[INPUTS]") != std::string::npos) {
+            break;
+        }
+    }
+    ::CloseHandle(h);
+    return ParseTapeMtasImpl(text, nullptr, outMeta, outMarkers, true, outErr);
 }
 
 bool SaveFingerprintsBin(const char* path,

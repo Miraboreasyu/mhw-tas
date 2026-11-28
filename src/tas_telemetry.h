@@ -5,6 +5,7 @@
 // ============================================================================
 #include "tas_types.h"
 
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 
@@ -103,5 +104,82 @@ bool DumpPhase0ProbeSEH(std::uintptr_t exeBase,
                         std::uintptr_t exeEnd,
                         char* outBuf,
                         std::size_t outCap) noexcept;
+
+// ============================================================================
+//  Exact MHW:I 15.23 `uMhCamera` (`0x141FA37E0` / `0x1404DA5A0`) Angle Math
+//  - `camPitch` (`+0x998`) and `camYaw` (`+0x99C`) are in DEGREES:
+//      fwd.x =  cos(pitch) * sin(yaw)
+//      fwd.y = -sin(pitch)           (positive pitch looks DOWN)
+//      fwd.z =  cos(pitch) * cos(yaw)
+// ============================================================================
+
+inline float NormalizeAngleDeg180(float deg) noexcept {
+    if (!std::isfinite(deg)) return 0.0f;
+    float a = std::fmod(deg + 180.0f, 360.0f);
+    if (a < 0.0f) a += 360.0f;
+    return a - 180.0f;
+}
+
+inline float LerpAngleDegShortest(float startDeg, float endDeg, float t) noexcept {
+    const float delta = NormalizeAngleDeg180(endDeg - startDeg);
+    return NormalizeAngleDeg180(startDeg + delta * t);
+}
+
+inline void ComputeCameraForwardFromDeg(float pitchDeg, float yawDeg, float outFwd[3]) noexcept {
+    constexpr float kDegToRadLocal = 0.017453292519943295f;
+    const float pr = pitchDeg * kDegToRadLocal;
+    const float yr = yawDeg   * kDegToRadLocal;
+    const float cp = std::cos(pr);
+    outFwd[0] =  cp * std::sin(yr);
+    outFwd[1] = -std::sin(pr);
+    outFwd[2] =  cp * std::cos(yr);
+}
+
+inline bool ComputeAimAnglesDeg(const float originPos[3],
+                                const float targetPos[3],
+                                float yawOffsetDeg,
+                                float& outPitchDeg,
+                                float& outYawDeg,
+                                float pitchMinDeg = -55.0f,
+                                float pitchMaxDeg = 65.0f) noexcept {
+    constexpr float kRadToDegLocal = 57.29577951308232f;
+    const float dx = targetPos[0] - originPos[0];
+    const float dy = targetPos[1] - originPos[1];
+    const float dz = targetPos[2] - originPos[2];
+    const float horiz = std::hypot(dx, dz);
+    if (!std::isfinite(horiz) || !std::isfinite(dy) ||
+        (horiz < 1e-4f && std::fabs(dy) < 1e-4f)) {
+        return false;
+    }
+    const float rawYaw = (horiz >= 1e-4f) ? (std::atan2(dx, dz) * kRadToDegLocal) : 0.0f;
+    float rawPitch = std::atan2(-dy, horiz) * kRadToDegLocal;
+    if (rawPitch < pitchMinDeg) rawPitch = pitchMinDeg;
+    if (rawPitch > pitchMaxDeg) rawPitch = pitchMaxDeg;
+    outYawDeg   = NormalizeAngleDeg180(rawYaw + yawOffsetDeg);
+    outPitchDeg = rawPitch;
+    return std::isfinite(outPitchDeg) && std::isfinite(outYawDeg);
+}
+
+inline bool ComputeFatalisHeadAimAnglesDeg(const TasTelemetrySnapshot& t,
+                                           float yawOffsetDeg,
+                                           bool yawOnly,
+                                           float& outPitchDeg,
+                                           float& outYawDeg) noexcept {
+    if (!t.hasPlayer || !t.hasFatalis || !t.hasHeadBone) return false;
+    // Use hunter XZ (`plPos`) for zero-parallax Greatsword swing alignment, and camera eye Y for vertical framing.
+    const float origin[3] = {
+        t.plPos[0],
+        t.hasCamera ? t.camEyePos[1] : (t.plPos[1] + 160.0f),
+        t.plPos[2]
+    };
+    float pitch = 0.0f;
+    float yaw   = 0.0f;
+    if (!ComputeAimAnglesDeg(origin, t.emHeadPos, yawOffsetDeg, pitch, yaw)) {
+        return false;
+    }
+    outYawDeg   = yaw;
+    outPitchDeg = yawOnly ? (t.hasCamera ? t.camPitch : 0.0f) : pitch;
+    return true;
+}
 
 } // namespace tas

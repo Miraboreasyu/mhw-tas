@@ -39,11 +39,31 @@ private:
         std::vector<tas::TasTapeMarker> removedMarkers;
     };
 
+    struct BranchSummary {
+        std::string                            name;
+        std::uint32_t                          totalFrames    = 0U;
+        std::uint32_t                          rerecords      = 0U;
+        std::string                            branchTag;
+        std::string                            parentBranch;
+        std::string                            thkPreset;
+        std::string                            critMode;
+        std::string                            sweetspotMode;
+        std::vector<tas::TasTapeMarker>        markers;
+        bool                                   hasFp          = false;
+        std::vector<tas::TasDesyncFingerprint> fps;
+        float                                  finalEmHp      = 0.0f;
+        float                                  finalHeadBrkHp = 0.0f;
+        int                                    finalHeadBrks  = 0;
+        int                                    finalPhase     = 0;
+        bool                                   finalHasEm     = false;
+    };
+
     void DetectDefaultTasDir();
     void PollConnectionAndShm();
     void SyncFramesFromRemote(bool clearUndo = false, std::uint32_t overrideTotal = 0xFFFFFFFFU);
     void SyncRecordingTailFromRemote(std::uint32_t remoteTotal);
     void ScanLocalTapeList();
+    void RefreshBranches();
     bool LoadOfflineTapeByName(const char* nameOrPath);
     bool SaveOfflineTapeByName(const char* nameOrPath);
     void HandleHotkeys();
@@ -121,6 +141,16 @@ private:
     float                      editCamYaw0_        = 0.0f;
     float                      editCamPitch1_      = 0.0f;
     float                      editCamYaw1_        = 0.0f;
+    float                      headAimYawOffDeg_   = 0.0f;
+    bool                       headAimYawOnly_     = false;
+
+    // Branches & Milestone Comparison state
+    std::vector<BranchSummary> branches_;
+    char                       forkNameBuf_[64]    = "p2_nova_b2";
+    std::string                compareBranchName_;
+    std::string                confirmDeleteBranch_;
+    int                        branchCmpFrame_     = 0;
+    bool                       branchesDirty_      = true;
 
     // Condition-gated stepping inputs
     int                        condMaxFrames_      = 600;

@@ -500,6 +500,16 @@ bool StudioIpcClient::CancelStepUntil(std::string* outMsg) {
     return ok;
 }
 
+bool StudioIpcClient::TakeOverRecord(bool startPaused, std::uint32_t slowFactor, std::string* outMsg) {
+    tas::TasIpcTakeOverReq req{};
+    req.slowFactor  = slowFactor;
+    req.startPaused = startPaused ? 1U : 0U;
+    tas::TasIpcRespHeader resp{};
+    const bool ok = CallRpc(tas::TasIpcOp::TakeOverRecord, &req, sizeof(req), resp);
+    if (outMsg) *outMsg = resp.message;
+    return ok;
+}
+
 bool StudioIpcClient::SetLatch(const tas::TasShmLatchPod& pod, std::string* outMsg) {
     tas::TasIpcRespHeader resp{};
     const bool ok = CallRpc(tas::TasIpcOp::SetLatch, &pod, sizeof(pod), resp);
