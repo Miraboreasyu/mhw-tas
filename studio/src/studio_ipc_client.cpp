@@ -139,7 +139,9 @@ bool StudioIpcClient::Connect(std::uint32_t pid, const char* suffixOrNull) {
 }
 
 void StudioIpcClient::Disconnect() noexcept {
-    connected_ = false;
+    connected_      = false;
+    autoRecEnabled_ = false;
+    autoRecActive_  = false;
     if (pipeHandle_ && pipeHandle_ != INVALID_HANDLE_VALUE) {
         ::CloseHandle(static_cast<HANDLE>(pipeHandle_));
     }
@@ -240,7 +242,12 @@ bool StudioIpcClient::PollShm(tas::TasShmBody& outBody) noexcept {
     }
 
     // Transient seqlock contention: stay connected and keep last snapshot
-    return (st == ShmReadStatus::Ok);
+    if (st == ShmReadStatus::Ok) {
+        autoRecEnabled_ = IsAutoRecEnabled(outBody);
+        autoRecActive_  = IsAutoRecActive(outBody);
+        return true;
+    }
+    return false;
 }
 
 bool StudioIpcClient::WriteExact(const void* src, std::size_t bytes, std::uint32_t timeoutMs) noexcept {
@@ -493,6 +500,16 @@ bool StudioIpcClient::SetFfMode(std::uint8_t mode, std::uint16_t previewMs, std:
     req.previewMs = static_cast<std::uint32_t>(previewMs);
     tas::TasIpcRespHeader resp{};
     const bool ok = CallRpc(tas::TasIpcOp::SetFfMode, &req, sizeof(req), resp);
+    if (outMsg) *outMsg = resp.message;
+    return ok;
+}
+
+bool StudioIpcClient::SetAutoRec(bool enabled, std::string* outMsg) {
+    tas::TasIpcSetAutoRecReq req{};
+    req.enabled  = enabled ? 1U : 0U;
+    req.reserved = 0U;
+    tas::TasIpcRespHeader resp{};
+    const bool ok = CallRpc(tas::TasIpcOp::SetAutoRec, &req, sizeof(req), resp);
     if (outMsg) *outMsg = resp.message;
     return ok;
 }

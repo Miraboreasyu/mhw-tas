@@ -54,7 +54,9 @@ enum TasShmFlags : std::uint32_t {
     kShmFlagCondStepTriggered  = 1U << 13,
     kShmFlagCondStepTimedOut   = 1U << 14,
     kShmFlagExternalPauseWarn  = 1U << 15,
-    kShmFlagRenderSkipActive   = 1U << 16
+    kShmFlagRenderSkipActive   = 1U << 16,
+    kShmFlagAutoRecEnabled     = 1U << 17,
+    kShmFlagAutoRecActive      = 1U << 18
 };
 
 // Pure POD mirror of `TasLatchState` with explicit layout (no `bool` ABI drift)
@@ -195,6 +197,7 @@ enum class TasIpcOp : std::uint16_t {
     AbortRecord     = 24,
     RebaselineFp    = 25,
     SetFfMode       = 26,
+    SetAutoRec      = 27,
 
     // Input Latch
     SetLatch        = 30,
@@ -354,6 +357,12 @@ struct TasIpcSetFfModeReq {
     std::uint32_t previewMs;   // 0 = keep current, else clamped to [16, 1000]
 };
 static_assert(sizeof(TasIpcSetFfModeReq) == 8, "TasIpcSetFfModeReq must be 8 bytes");
+
+struct TasIpcSetAutoRecReq {
+    std::uint32_t enabled;     // 0 = disable Auto-Record, non-zero = enable Auto-Record
+    std::uint32_t reserved;    // Must be 0
+};
+static_assert(sizeof(TasIpcSetAutoRecReq) == 8, "TasIpcSetAutoRecReq must be 8 bytes");
 
 struct TasIpcTapeNameReq {
     char tapeName[64];

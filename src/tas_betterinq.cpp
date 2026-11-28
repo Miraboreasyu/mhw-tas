@@ -246,6 +246,63 @@ bool BetterInqClient::RequestQueueSet(std::int32_t setId,
     return true;
 }
 
+bool BetterInqClient::SupportsApplyLoadout() const noexcept {
+    std::lock_guard<std::mutex> lk(m_mx);
+    return m_connected && m_session != 0ULL && m_api.RequestApplyLoadout != nullptr;
+}
+
+bool BetterInqClient::SupportsPouchRefill() const noexcept {
+    std::lock_guard<std::mutex> lk(m_mx);
+    return m_connected && m_session != 0ULL && m_api.RequestPouchRefill != nullptr;
+}
+
+bool BetterInqClient::RequestApplyLoadout(const BetterINQ_LoadoutParams& params,
+                                          std::uint64_t* outReqId,
+                                          std::int32_t* outApiErr) noexcept {
+    if (outReqId) *outReqId = 0ULL;
+    if (outApiErr) *outApiErr = BETTERINQ_ERR_NOT_FOUND;
+
+    std::lock_guard<std::mutex> lk(m_mx);
+    if (!EnsureConnectedLocked() || !m_api.RequestApplyLoadout) {
+        if (outApiErr) *outApiErr = m_connected ? BETTERINQ_ERR_BAD_VERSION : m_lastAcquireErr;
+        return false;
+    }
+
+    BetterINQ_LoadoutParams copy = params;
+    copy.structSize = sizeof(BetterINQ_LoadoutParams);
+    std::uint64_t reqId = 0ULL;
+    const std::int32_t res = m_api.RequestApplyLoadout(m_session, &copy, &reqId);
+    if (outApiErr) *outApiErr = res;
+    if (res != BETTERINQ_OK) {
+        if (IsSessionRevokedError(res)) ClearSessionLocal();
+        return false;
+    }
+    if (outReqId) *outReqId = reqId;
+    return true;
+}
+
+bool BetterInqClient::RequestPouchRefill(std::uint64_t* outReqId,
+                                         std::int32_t* outApiErr) noexcept {
+    if (outReqId) *outReqId = 0ULL;
+    if (outApiErr) *outApiErr = BETTERINQ_ERR_NOT_FOUND;
+
+    std::lock_guard<std::mutex> lk(m_mx);
+    if (!EnsureConnectedLocked() || !m_api.RequestPouchRefill) {
+        if (outApiErr) *outApiErr = m_connected ? BETTERINQ_ERR_BAD_VERSION : m_lastAcquireErr;
+        return false;
+    }
+
+    std::uint64_t reqId = 0ULL;
+    const std::int32_t res = m_api.RequestPouchRefill(m_session, &reqId);
+    if (outApiErr) *outApiErr = res;
+    if (res != BETTERINQ_OK) {
+        if (IsSessionRevokedError(res)) ClearSessionLocal();
+        return false;
+    }
+    if (outReqId) *outReqId = reqId;
+    return true;
+}
+
 BetterINQ_RestartParams BetterInqClient::BuildRestartParams(std::int32_t questId,
                                                             std::int32_t setId,
                                                             std::int32_t reset,

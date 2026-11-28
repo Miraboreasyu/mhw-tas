@@ -134,6 +134,7 @@ constexpr std::uint32_t kRvaSMhMainPtr                 = 0x051C4148U; // sMhMain
 constexpr std::uint32_t kRvaSMhRenderPtr               = 0x051C4480U; // sMhRender*
 constexpr std::uint32_t kRvaSMhPadPtr                  = 0x051C4558U; // sMhPad*
 constexpr std::uint32_t kRvaSMhGuiPtr                  = 0x051C4640U; // sMhGUI::Instance
+constexpr std::uint32_t kRvaSNetworkPtr                = 0x051C46B8U; // sNetwork* (verified @ 0x141B02733, 0x141B0296E)
 constexpr std::uint32_t kRvaSMhUnitPtr                 = 0x051238C8U; // sMhUnit*
 constexpr std::uint32_t kRvaSMousePtr                  = 0x051C5370U; // sMouse*
 constexpr std::uint32_t kRvaSMhKeyboardPtr             = 0x051C53B0U; // sMhKeyboard* (sKeyboard*)
@@ -442,10 +443,38 @@ constexpr std::size_t kOffSUserDataArenaShortcutPage   = 0x17CA8U; // uint32_t a
 constexpr std::uint32_t kQuestIdFatalis                = 66845U;
 constexpr std::uint32_t kMonsterIdFatalis              = 0x65U;   // 101
 
-// sQuest (`*(uintptr_t*)(exeBase + kRvaSQuestPtr)` @ 0x14500ED30) — Quest state & 60Hz timer (#203)
-constexpr std::size_t kOffQuestState                   = 0x0038U; // uint32_t (2 = active quest)
+// sQuest (`*(uintptr_t*)(exeBase + kRvaSQuestPtr)` @ 0x14500ED30) — Quest state, outcome & 60Hz timer (#203)
+// Verified against 0x141B6A770 (enterQuest), 0x141B66EA0 (ExitQuest), 0x141B6F540/640 (Clear),
+// 0x141B705B0/670 (Fail), 0x141B71570 (Abandon), 0x141B703D0 (ReturnFromQuest), 0x141B6FFB0 (online sync).
+constexpr std::size_t kOffQuestState                   = 0x0038U; // uint32_t (1=Hub, 2=Active, 3=NetSync, 4=EndCountdown)
 constexpr std::size_t kOffQuestId                      = 0x004CU; // uint32_t (e.g. 66845 = Fatalis)
-constexpr std::size_t kOffQuestCategory                = 0x0054U; // uint32_t (>= 2 = quest/expedition)
+constexpr std::size_t kOffQuestCategory                = 0x0054U; // uint32_t (0=None, 1=Accepted, 2=Active, 3=Clear, 5=Fail, 6=Abandon, 7=Return)
+constexpr std::size_t kOffQuestEndResult               = 0x0058U; // uint32_t (0=None, 4=Clear, 5=Fail, 6=Abandon, 7=Return)
+constexpr std::uint32_t kQuestStateHub                 = 1U;
+constexpr std::uint32_t kQuestStateActive              = 2U;
+constexpr std::uint32_t kQuestStateEndCountdown        = 4U;
+constexpr std::uint32_t kQuestStatusActive             = 2U;
+constexpr std::uint32_t kQuestStatusClear              = 3U;
+constexpr std::uint32_t kQuestStatusFail               = 5U;
+constexpr std::uint32_t kQuestStatusAbandon            = 6U;
+constexpr std::uint32_t kQuestStatusReturn             = 7U;
+constexpr std::uint32_t kQuestEndResultClear           = 4U;
+constexpr std::uint32_t kQuestEndResultFail            = 5U;
+constexpr std::uint32_t kQuestEndResultAbandon         = 6U;
+constexpr std::uint32_t kQuestEndResultReturn          = 7U;
+
+// sNetwork / nNetwork::SessionDatabase (`*(uintptr_t*)(exeBase + kRvaSNetworkPtr)` @ 0x1451C46B8)
+// Verified against sMhNetwork::isOnlineSession (0x141B02720), isSessionHost (0x141B02960),
+// SessionDatabase::setSelfData (0x1424BCE00), setMemberData (0x1424BCB00), deleteMemberData (0x1424BC830).
+// NOTE: +0x258 is Session 0 (4-player Quest Session); +0x260 is Session 1 (16-player Hub Lobby).
+// Checking ONLY Session 0 (+0x258) guarantees Solo-in-Online-Session-Hub is NEVER misclassified as multiplayer!
+constexpr std::size_t kOffNetworkQuestSession          = 0x0258U; // Session 0 wrapper* (4P Quest Session)
+constexpr std::size_t kOffNetworkLobbySession          = 0x0260U; // Session 1 wrapper* (16P Hub Lobby)
+constexpr std::size_t kOffSessionWrapperDb             = 0x0010U; // nNetwork::SessionDatabase*
+constexpr std::size_t kOffSessionDbMemberCount         = 0x6574U; // uint32_t active members in this session
+constexpr std::size_t kOffSessionDbHostIdx             = 0xBFE8U; // uint32_t session host member slot index
+constexpr std::size_t kOffSessionDbSelfIdx             = 0xBFECU; // uint32_t local player member slot index
+constexpr std::size_t kOffSessionDbOnlineFlags         = 0xBFF0U; // uint8_t bit 0 = online session active
 constexpr std::size_t kOffQuestTimeLimitMin            = 0x0078U; // uint32_t (e.g. 30 min -> 108,000 ticks @ 60Hz)
 constexpr std::size_t kOffQuestIsUnlimited             = 0xAE3BU; // uint8_t  (0 = timed, != 0 = expedition/unlimited)
 constexpr std::size_t kOffQuestRemainTicks             = 0x13180U; // int32_t  mRemainTicks (60Hz countdown, HUD & clear time)
@@ -468,11 +497,58 @@ constexpr std::size_t kJointStride                     = 0x00C0U;
 constexpr std::size_t kOffJointWorldPos                = 0x0050U; // float[3]
 constexpr std::size_t kOffModelPrimaryColl             = 0x06A8U; // cpObjCollision*
 
-constexpr std::size_t kOffActionCtrlBase               = 0x61C8U; // cActionController[0]
-constexpr std::size_t kOffActCtrlTableBase             = 0x0068U; // mActionSetTable[set].mActions (+set*16)
-constexpr std::size_t kOffActCtrlCurSet                = 0x00ACU; // int32_t
-constexpr std::size_t kOffActCtrlCurId                 = 0x00B0U; // int32_t
-constexpr std::size_t kOffActionBaseTime               = 0x0008U; // float mActionTime
+constexpr std::size_t   kOffActionCtrlBase             = 0x61C8U; // cActionController[0] (uCharacterModel::ctor 0x141BFBC8C)
+constexpr std::size_t   kActionCtrlStride              = 0x06B0U; // sizeof(cActionController)
+constexpr std::uint32_t kActionCtrlCount               = 2U;      // 2 embedded controllers (uEnemy::updateActionControllers 0x141C037D0)
+constexpr std::uint32_t kActCtrlSetCount               = 4U;      // sets 0..3 (cActionController::initializeAction 0x140269C43)
+constexpr std::size_t   kActCtrlSetEntryStride         = 0x0010U; // { cActionBase** mActions (+0x68), uint32_t mCount (+0x70) }
+constexpr std::size_t   kOffActCtrlTableBase           = 0x0068U; // mActionSetTable[set].mActions (+set*16)
+constexpr std::size_t   kOffActCtrlTableCount          = 0x0070U; // mActionSetTable[set].mCount (+set*16)
+constexpr std::uint32_t kActCtrlMaxActionsPerSet       = 1024U;   // sanity bound
+constexpr std::size_t   kOffActCtrlCurSet              = 0x00ACU; // int32_t
+constexpr std::size_t   kOffActCtrlCurId               = 0x00B0U; // int32_t
+constexpr std::size_t   kOffActionBaseTime             = 0x0008U; // float mActionTime
+
+// Persistent 4-way blend-walk action leak across quests on reused uPlayer (#114):
+// `nHmAction::cActWpOnSlingerAimWalk` (ctor 0x14177FAE0, onEnter 0x141782FD0, onUpdate 0x141785B10)
+// and `nHmAction::cActBlendWalk4` (ctor 0x14177F310) are placement-constructed ONCE in `uPlayer`'s
+// `cActionController` arena and NEVER re-constructed across quests; `onEnter` forgets to reset
+// `+0x60` (`mPrevBlendWeight`), `+0x64` (`mStartBlendWeight`), and `+0x90` (`mPrevSector`).
+constexpr std::uint32_t kRvaCEaseValueVft              = 0x02F10440U; // cEaseValue::vft @ 0x142F10440
+constexpr std::size_t   kOffBlendWalkStarted           = 0x005CU;     // uint8_t (ctor 0)
+constexpr std::size_t   kOffBlendWalkPrevWeight        = 0x0060U;     // float mPrevBlendWeight (ctor 0.0f)
+constexpr std::size_t   kOffBlendWalkStartWeight       = 0x0064U;     // float mStartBlendWeight (ctor 0.0f)
+constexpr std::size_t   kOffBlendWalkEaseVft           = 0x0068U;     // uintptr_t cEaseValue::vft guard (NEVER WRITE!)
+constexpr std::size_t   kOffBlendWalkEaseCur           = 0x0078U;     // float[5] cur/start/tgt/elap/dur (ctor 0.0f)
+constexpr std::size_t   kOffBlendWalkEaseDone          = 0x008CU;     // uint8_t (ctor 0)
+constexpr std::size_t   kOffBlendWalkPrevSector        = 0x0090U;     // int32_t mPrevSector (ctor 0)
+
+// Verified 15.23 vtable RVAs for ALL 14-weapon `cActWpOnSlingerAimWalk` & `cActBlendWalk4` subclasses (23 total)
+constexpr std::uint32_t kPersistentBlendWalkVftRvas[] = {
+    0x03368E50U, // nHmAction::cActBlendWalk4::vft
+    0x03369958U, // nHmAction::cActWpOnSlingerAimWalk::vft
+    0x03379F70U, // nHmAction::Wp00::cActWpOnSlingerAimWalk::vft
+    0x0337CFE0U, // nHmAction::Wp01::cGuardWalk::vft
+    0x0337E028U, // nHmAction::Wp01::cActWpOnSlingerAimWalk::vft
+    0x033827E8U, // nHmAction::Wp02::cActWpOnSlingerAimWalk::vft
+    0x03385620U, // nHmAction::Wp03::cActWpOnSlingerAimWalk::vft
+    0x03389BD8U, // nHmAction::Wp04::cActWpOnSlingerAimWalk::vft
+    0x0338D068U, // nHmAction::Wp05::cActWpOnSlingerAimWalk::vft
+    0x03390B18U, // nHmAction::Wp06::cGuardWalk::vft
+    0x033913A8U, // nHmAction::Wp06::cActWpOnSlingerAimWalk::vft
+    0x03393EA0U, // nHmAction::Wp07::cGuardWalk::vft
+    0x03394C80U, // nHmAction::Wp07::cActWpOnSlingerAimWalk::vft
+    0x03398E88U, // nHmAction::Wp08::cActWpOnSlingerAimWalk::vft
+    0x0339DFA0U, // nHmAction::Wp09::cGuardWalk::vft
+    0x0339ECA0U, // nHmAction::Wp09::cActWpOnSlingerAimWalk::vft
+    0x033A2A58U, // nHmAction::Wp10::cActWpOnSlingerAimWalk::vft
+    0x033A4C18U, // nHmAction::Wp11::cAimWalk::vft
+    0x033A5D98U, // nHmAction::Wp11::cActWpOnSlingerAimWalk::vft
+    0x033A7CC8U, // nHmAction::Wp12::cAimWalk::vft
+    0x033A9258U, // nHmAction::Wp12::cActWpOnSlingerAimWalk::vft
+    0x033AA0C0U, // nHmAction::Wp13::cAimWalk::vft
+    0x033AA880U  // nHmAction::Wp13::cActWpOnSlingerAimWalk::vft
+};
 
 // sPlayer / uPlayer
 constexpr std::size_t kOffSPlayerLegacyLocal           = 0x0080U; // sPlayerLegacy -> uPlayer*

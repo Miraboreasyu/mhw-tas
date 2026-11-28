@@ -53,6 +53,18 @@ public:
                          std::uint64_t* outReqId = nullptr,
                          std::int32_t* outApiErr = nullptr) noexcept;
 
+    // Enqueues an async partial loadout apply (`BetterINQ_ApiV1::RequestApplyLoadout`, e.g. equip=0 item-only refill).
+    bool RequestApplyLoadout(const BetterINQ_LoadoutParams& params,
+                             std::uint64_t* outReqId = nullptr,
+                             std::int32_t* outApiErr = nullptr) noexcept;
+
+    // Enqueues an async active-set item pouch refill (`BetterINQ_ApiV1::RequestPouchRefill`, ignores RefillHotkey=0).
+    bool RequestPouchRefill(std::uint64_t* outReqId = nullptr,
+                            std::int32_t* outApiErr = nullptr) noexcept;
+
+    bool SupportsApplyLoadout() const noexcept;
+    bool SupportsPouchRefill() const noexcept;
+
     // Enqueues an async quest restart via `BetterINQ_ApiV1::RequestRestart`.
     // IMPORTANT: Caller (`tas_engine`) MUST unfreeze `sMain` & disarm input overrides BEFORE calling this!
     // Pass `kSetIdInherit` (-2) to omit `OVERRIDE_SET`, `kSetIdNone` (-1, default) to explicitly override

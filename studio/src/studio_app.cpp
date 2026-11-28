@@ -166,14 +166,153 @@ std::string StripMtasExt(const std::string& name) {
     return name;
 }
 
+enum class AutoTapeTag : std::uint8_t {
+    Manual = 0,
+    Clear  = 1,
+    Fail   = 2,
+    Reset  = 3,
+    Leave  = 4,
+    Stop   = 5,
+    Other  = 6
+};
+
+bool IsAutoTapeName(const std::string& name) noexcept {
+    if (name.size() <= 5U) return false;
+    const auto toLow = [](char c) noexcept -> char {
+        return (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
+    };
+    return toLow(name[0]) == 'a' && toLow(name[1]) == 'u' &&
+           toLow(name[2]) == 't' && toLow(name[3]) == 'o' &&
+           (name[4] == '/' || name[4] == '\\');
+}
+
+std::string StripAutoPrefix(const std::string& name) {
+    return IsAutoTapeName(name) ? name.substr(5U) : name;
+}
+
+AutoTapeTag ClassifyAutoTapeTag(const std::string& name) noexcept {
+    if (!IsAutoTapeName(name)) return AutoTapeTag::Manual;
+    std::string low = StripAutoPrefix(name);
+    for (char& c : low) {
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+    }
+    if (low.find("_clear_") != std::string::npos || (low.size() >= 6U && low.compare(low.size() - 6U, 6U, "_clear") == 0)) {
+        return AutoTapeTag::Clear;
+    }
+    if (low.find("_fail_") != std::string::npos || (low.size() >= 5U && low.compare(low.size() - 5U, 5U, "_fail") == 0)) {
+        return AutoTapeTag::Fail;
+    }
+    if (low.find("_reset_") != std::string::npos || (low.size() >= 6U && low.compare(low.size() - 6U, 6U, "_reset") == 0)) {
+        return AutoTapeTag::Reset;
+    }
+    if (low.find("_leave_") != std::string::npos || (low.size() >= 6U && low.compare(low.size() - 6U, 6U, "_leave") == 0)) {
+        return AutoTapeTag::Leave;
+    }
+    if (low.find("_stop_") != std::string::npos || (low.size() >= 5U && low.compare(low.size() - 5U, 5U, "_stop") == 0)) {
+        return AutoTapeTag::Stop;
+    }
+    return AutoTapeTag::Other;
+}
+
+const char* AutoTapeTagLabel(AutoTapeTag tag) noexcept {
+    switch (tag) {
+        case AutoTapeTag::Clear: return "[CLEAR]";
+        case AutoTapeTag::Fail:  return "[FAIL]";
+        case AutoTapeTag::Reset: return "[RESET]";
+        case AutoTapeTag::Leave: return "[LEAVE]";
+        case AutoTapeTag::Stop:  return "[STOP]";
+        case AutoTapeTag::Other: return "[AUTO]";
+        default:                 return "";
+    }
+}
+
+ImVec4 AutoTapeTagColor(AutoTapeTag tag) noexcept {
+    switch (tag) {
+        case AutoTapeTag::Clear: return ImVec4(0.30f, 0.94f, 0.46f, 1.0f);
+        case AutoTapeTag::Fail:  return ImVec4(0.95f, 0.38f, 0.35f, 1.0f);
+        case AutoTapeTag::Reset: return ImVec4(0.95f, 0.72f, 0.28f, 1.0f);
+        case AutoTapeTag::Leave: return ImVec4(0.58f, 0.78f, 0.96f, 1.0f);
+        case AutoTapeTag::Stop:  return ImVec4(0.76f, 0.72f, 0.86f, 1.0f);
+        case AutoTapeTag::Other: return ImVec4(0.55f, 0.86f, 0.88f, 1.0f);
+        default:                 return ImVec4(0.90f, 0.90f, 0.90f, 1.0f);
+    }
+}
+
+std::string SanitizeTapeStemStudio(const char* raw, std::size_t maxLen = 60U) {
+    std::string out;
+    if (!raw || raw[0] == '\0') return out;
+    const std::string stripped = StripMtasExt(std::string(raw));
+    for (const char c : stripped) {
+        if (out.size() >= maxLen) break;
+        const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                        (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.';
+        if (ok) out.push_back(c);
+    }
+    out = StripMtasExt(out);
+    if (out.empty() || out == "." || out == ".." || out.find("..") != std::string::npos) {
+        return std::string();
+    }
+    return out;
+}
+
+// Preserves safe virtual `auto/<cleanStem>` prefix (no traversal/nested subdirs) or returns clean manual stem.
+std::string SanitizeTapeNameStudio(const char* raw) {
+    if (!raw || raw[0] == '\0') return std::string();
+    std::string s(raw);
+    if (IsAutoTapeName(s)) {
+        const std::string tail = StripAutoPrefix(s);
+        if (tail.find('/') != std::string::npos || tail.find('\\') != std::string::npos ||
+            tail.find(':') != std::string::npos || tail.find("..") != std::string::npos) {
+            return std::string();
+        }
+        const std::string stem = SanitizeTapeStemStudio(tail.c_str(), 58U);
+        return stem.empty() ? std::string() : ("auto/" + stem);
+    }
+    return SanitizeTapeStemStudio(raw, 60U);
+}
+
 std::string ResolveMtasPath(const std::string& tasDir, const char* nameOrPath) {
     if (!nameOrPath || nameOrPath[0] == '\0') return std::string();
     std::string s(nameOrPath);
+    if (IsAutoTapeName(s)) {
+        const std::string clean = SanitizeTapeNameStudio(s.c_str());
+        if (clean.empty()) return std::string();
+        return JoinPath(JoinPath(tasDir, "auto"), StripAutoPrefix(clean) + ".mtas");
+    }
     if (s.find('\\') != std::string::npos || s.find('/') != std::string::npos || s.find(':') != std::string::npos) {
         return s;
     }
     std::string base = StripMtasExt(s);
     return JoinPath(tasDir, base + ".mtas");
+}
+
+std::string ResolveFpPath(const std::string& tasDir, const char* nameOrPath) {
+    if (!nameOrPath || nameOrPath[0] == '\0') return std::string();
+    std::string s(nameOrPath);
+    if (IsAutoTapeName(s)) {
+        const std::string clean = SanitizeTapeNameStudio(s.c_str());
+        if (clean.empty()) return std::string();
+        return JoinPath(JoinPath(tasDir, "auto"), StripAutoPrefix(clean) + ".fp.bin");
+    }
+    if (s.find('\\') != std::string::npos || s.find('/') != std::string::npos || s.find(':') != std::string::npos) {
+        return StripMtasExt(s) + ".fp.bin";
+    }
+    std::string base = StripMtasExt(s);
+    return JoinPath(tasDir, base + ".fp.bin");
+}
+
+void DrawStatusPill(const char* label, ImU32 fillCol, ImU32 borderCol, ImU32 textCol, float uiScale) {
+    const ImVec2 p0    = ImGui::GetCursorScreenPos();
+    const ImVec2 txtSz = ImGui::CalcTextSize(label);
+    const float padBx  = 5.0f * uiScale;
+    const float padBy  = 1.0f * uiScale;
+    const ImVec2 rectMin(p0.x, p0.y - padBy);
+    const ImVec2 rectMax(p0.x + txtSz.x + 2.0f * padBx, p0.y + txtSz.y + padBy);
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    dl->AddRectFilled(rectMin, rectMax, fillCol, 3.0f * uiScale);
+    dl->AddRect(rectMin, rectMax, borderCol, 3.0f * uiScale, 0, 1.0f);
+    ImGui::Dummy(ImVec2(txtSz.x + 2.0f * padBx, txtSz.y));
+    dl->AddText(ImVec2(p0.x + padBx, p0.y), textCol, label);
 }
 
 float ComputeStickMag(float x, float y) noexcept {
@@ -233,18 +372,12 @@ std::string SanitizeMarkerNameStudio(const char* raw) {
 }
 
 std::string SanitizeBranchNameStudio(const char* raw) {
-    std::string out;
-    if (!raw) return out;
-    for (const char* p = raw; *p != '\0' && out.size() < 60U; ++p) {
-        const char c = *p;
-        const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
-                        (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.';
-        if (ok) out.push_back(c);
+    if (!raw || raw[0] == '\0') return std::string();
+    std::string s(raw);
+    if (IsAutoTapeName(s)) {
+        s = StripAutoPrefix(s);
     }
-    if (out.empty() || out == "." || out == ".." || out.find("..") != std::string::npos) {
-        return std::string();
-    }
-    return StripMtasExt(out);
+    return SanitizeTapeStemStudio(s.c_str(), 60U);
 }
 
 bool ParseBackupStemStudio(const std::string& stem,
@@ -307,10 +440,11 @@ std::string SuggestCopyTapeNameStudio(const std::string& tasDir, const std::stri
 
 bool BackupExistingTapeOfflineStudio(const std::string& tasDir, const std::string& cleanName) {
     if (tasDir.empty() || cleanName.empty()) return false;
-    const std::string mtasPath = JoinPath(tasDir, cleanName + ".mtas");
-    const std::string fpPath   = JoinPath(tasDir, cleanName + ".fp.bin");
+    const std::string mtasPath = ResolveMtasPath(tasDir, cleanName.c_str());
+    const std::string fpPath   = ResolveFpPath(tasDir, cleanName.c_str());
+    if (mtasPath.empty()) return false;
     const bool hasMtas = FileExists(mtasPath);
-    const bool hasFp   = FileExists(fpPath);
+    const bool hasFp   = !fpPath.empty() && FileExists(fpPath);
     if (!hasMtas && !hasFp) return false;
 
     const std::string bkDir = JoinPath(tasDir, "backups");
@@ -323,7 +457,10 @@ bool BackupExistingTapeOfflineStudio(const std::string& tasDir, const std::strin
                   static_cast<unsigned>(st.wYear), static_cast<unsigned>(st.wMonth),
                   static_cast<unsigned>(st.wDay), static_cast<unsigned>(st.wHour),
                   static_cast<unsigned>(st.wMinute), static_cast<unsigned>(st.wSecond));
-    std::string bkStem = cleanName + "_" + tsBuf;
+    const std::string bkPrefix = IsAutoTapeName(cleanName)
+        ? ("auto_" + StripAutoPrefix(cleanName))
+        : cleanName;
+    std::string bkStem = bkPrefix + "_" + tsBuf;
     for (int s = 1; s <= 99; ++s) {
         if (!FileExists(JoinPath(bkDir, bkStem + ".mtas")) &&
             !FileExists(JoinPath(bkDir, bkStem + ".fp.bin"))) {
@@ -331,7 +468,7 @@ bool BackupExistingTapeOfflineStudio(const std::string& tasDir, const std::strin
         }
         char sb[16]{};
         std::snprintf(sb, sizeof(sb), "_%02d", s);
-        bkStem = cleanName + "_" + tsBuf + sb;
+        bkStem = bkPrefix + "_" + tsBuf + sb;
     }
     bool ok = false;
     if (hasMtas && ::CopyFileA(mtasPath.c_str(), JoinPath(bkDir, bkStem + ".mtas").c_str(), FALSE) != 0) ok = true;
@@ -499,9 +636,16 @@ void TasStudioApp::Init() {
     if (!startupTapePath_.empty()) {
         LoadOfflineTapeByName(startupTapePath_.c_str());
     } else if (!availableTapes_.empty()) {
-        // Pre-populate tape name with first available tape (prefer p2_nova if present)
+        // Pre-populate tape name with first available manual tape (prefer p2_nova if present)
         const auto it = std::find(availableTapes_.begin(), availableTapes_.end(), std::string("p2_nova"));
-        const std::string& pick = (it != availableTapes_.end()) ? *it : availableTapes_.front();
+        std::string pick;
+        if (it != availableTapes_.end()) {
+            pick = *it;
+        } else {
+            const auto firstManual = std::find_if(availableTapes_.begin(), availableTapes_.end(),
+                                                  [](const std::string& n) { return !IsAutoTapeName(n); });
+            pick = (firstManual != availableTapes_.end()) ? *firstManual : availableTapes_.front();
+        }
         std::snprintf(tapeNameBuf_, sizeof(tapeNameBuf_), "%s", pick.c_str());
         LoadOfflineTapeByName(pick.c_str());
     }
@@ -520,17 +664,47 @@ void TasStudioApp::ScanLocalTapeList() {
     availableTapes_.clear();
     if (tasDir_.empty()) return;
 
-    const std::string pattern = JoinPath(tasDir_, "*.mtas");
-    WIN32_FIND_DATAA fd{};
-    HANDLE hFind = ::FindFirstFileA(pattern.c_str(), &fd);
-    if (hFind == INVALID_HANDLE_VALUE) return;
-    do {
-        if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0U) {
-            availableTapes_.push_back(StripMtasExt(fd.cFileName));
+    std::vector<std::string> manualTapes;
+    {
+        const std::string pattern = JoinPath(tasDir_, "*.mtas");
+        WIN32_FIND_DATAA fd{};
+        HANDLE hFind = ::FindFirstFileA(pattern.c_str(), &fd);
+        if (hFind != INVALID_HANDLE_VALUE) {
+            do {
+                if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0U) {
+                    manualTapes.push_back(StripMtasExt(fd.cFileName));
+                }
+            } while (::FindNextFileA(hFind, &fd));
+            ::FindClose(hFind);
         }
-    } while (::FindNextFileA(hFind, &fd));
-    ::FindClose(hFind);
-    std::sort(availableTapes_.begin(), availableTapes_.end());
+        std::sort(manualTapes.begin(), manualTapes.end());
+    }
+
+    std::vector<std::string> autoTapes;
+    const std::string autoDir = JoinPath(tasDir_, "auto");
+    if (DirectoryExists(autoDir)) {
+        const std::string pattern = JoinPath(autoDir, "*.mtas");
+        WIN32_FIND_DATAA fd{};
+        HANDLE hFind = ::FindFirstFileA(pattern.c_str(), &fd);
+        if (hFind != INVALID_HANDLE_VALUE) {
+            do {
+                if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0U) {
+                    const std::string cleanStem = SanitizeTapeStemStudio(fd.cFileName, 58U);
+                    if (!cleanStem.empty()) {
+                        autoTapes.push_back("auto/" + cleanStem);
+                    }
+                }
+            } while (::FindNextFileA(hFind, &fd));
+            ::FindClose(hFind);
+        }
+        // Newest auto-recorded runs first (descending timestamp order)
+        std::sort(autoTapes.begin(), autoTapes.end(),
+                  [](const std::string& a, const std::string& b) { return a > b; });
+    }
+
+    availableTapes_.reserve(manualTapes.size() + autoTapes.size());
+    availableTapes_.insert(availableTapes_.end(), manualTapes.begin(), manualTapes.end());
+    availableTapes_.insert(availableTapes_.end(), autoTapes.begin(), autoTapes.end());
     branchesDirty_ = true;
 }
 
@@ -540,29 +714,33 @@ void TasStudioApp::RefreshBranches() {
     branches_.reserve(availableTapes_.size());
     for (const std::string& name : availableTapes_) {
         BranchSummary bs{};
-        bs.name = name;
-        const std::string mtasPath = JoinPath(tasDir_, name + ".mtas");
-        const std::string fpPath   = JoinPath(tasDir_, name + ".fp.bin");
+        bs.name    = name;
+        bs.isAuto  = IsAutoTapeName(name);
+        bs.autoTag = static_cast<std::uint8_t>(ClassifyAutoTapeTag(name));
+        const std::string mtasPath = ResolveMtasPath(tasDir_, name.c_str());
+        const std::string fpPath   = ResolveFpPath(tasDir_, name.c_str());
 
         tas::TasTapeMeta meta{};
         std::vector<tas::TasTapeMarker> mks;
-        if (tas::LoadTapeMtasHeaderOnly(mtasPath.c_str(), meta, mks, nullptr)) {
-            bs.totalFrames   = meta.totalFrames;
-            bs.rerecords     = meta.rerecords;
-            bs.tapeFps       = (meta.fps >= 30.0f && meta.fps <= 240.0f) ? meta.fps : 60.0f;
-            bs.branchTag     = meta.branch;
-            bs.parentBranch  = meta.parentBranch;
-            bs.thkPreset     = meta.rngThkPreset;
-            bs.critMode      = meta.rngCritMode.empty() ? "vanilla" : meta.rngCritMode;
-            bs.sweetspotMode = meta.rngSweetspotMode.empty() ? "vanilla" : meta.rngSweetspotMode;
-            bs.biqSetId      = meta.biqSetId;
-            bs.biqSetName    = meta.biqSetName;
-            bs.biqEquip      = meta.biqEquip;
-            bs.biqItemStore  = meta.biqItemStore;
-            bs.markers       = std::move(mks);
+        if (!mtasPath.empty() && tas::LoadTapeMtasHeaderOnly(mtasPath.c_str(), meta, mks, nullptr)) {
+            bs.totalFrames      = meta.totalFrames;
+            bs.rerecords        = meta.rerecords;
+            bs.tapeFps          = (meta.fps >= 30.0f && meta.fps <= 240.0f) ? meta.fps : 60.0f;
+            bs.rngMasterSeed    = meta.rngMasterSeed;
+            bs.hasRngMasterSeed = meta.hasRngMasterSeed;
+            bs.branchTag        = meta.branch;
+            bs.parentBranch     = meta.parentBranch;
+            bs.thkPreset        = meta.rngThkPreset;
+            bs.critMode         = meta.rngCritMode.empty() ? "vanilla" : meta.rngCritMode;
+            bs.sweetspotMode    = meta.rngSweetspotMode.empty() ? "vanilla" : meta.rngSweetspotMode;
+            bs.biqSetId         = meta.biqSetId;
+            bs.biqSetName       = meta.biqSetName;
+            bs.biqEquip         = meta.biqEquip;
+            bs.biqItemStore     = meta.biqItemStore;
+            bs.markers          = std::move(mks);
         }
 
-        if (FileExists(fpPath)) {
+        if (!fpPath.empty() && FileExists(fpPath)) {
             if (tas::LoadFingerprintsBin(fpPath.c_str(), bs.fps, nullptr) && !bs.fps.empty()) {
                 bs.hasFp = true;
                 const auto& lastFp = bs.fps.back();
@@ -655,6 +833,10 @@ bool TasStudioApp::RestoreBackupEntry(const BackupEntry& bk) {
             hasSyncedOnce_ = false;
             SyncFramesFromRemote(/*clearUndo=*/true, ipc_.LastRespTotalFrames());
             RefreshSelectedTapeRngHeader(/*force=*/true);
+            if (hasCachedTapeRng_ && cachedTapeRngMeta_.questId > 0U) {
+                questIdInput_      = static_cast<int>(cachedTapeRngMeta_.questId);
+                questIdUserEdited_ = false;
+            }
         }
     } else {
         LoadOfflineTapeByName(bk.origTapeName.c_str());
@@ -725,7 +907,8 @@ bool TasStudioApp::LoadOfflineTapeByName(const char* nameOrPath) {
     offlineMeta_ = std::move(meta);
     markers_     = std::move(mks);
     if (offlineMeta_.questId > 0U) {
-        questIdInput_ = static_cast<int>(offlineMeta_.questId);
+        questIdInput_      = static_cast<int>(offlineMeta_.questId);
+        questIdUserEdited_ = false;
     }
     undoStack_.clear();
     redoStack_.clear();
@@ -736,16 +919,35 @@ bool TasStudioApp::LoadOfflineTapeByName(const char* nameOrPath) {
     biqUserPicked_   = false;
     EvaluateBiqAutoMatch(/*forceResetSelection=*/true);
 
-    // Extract short name into tapeNameBuf_
-    std::string base = fullPath;
-    const std::size_t sep = base.find_last_of("\\/");
-    if (sep != std::string::npos) base = base.substr(sep + 1U);
-    base = StripMtasExt(base);
-    std::snprintf(tapeNameBuf_, sizeof(tapeNameBuf_), "%s", base.c_str());
+    // Extract logical name into tapeNameBuf_ (preserving `auto/<stem>` for auto-recorded tapes)
+    std::string displayName;
+    if (nameOrPath && IsAutoTapeName(std::string(nameOrPath))) {
+        displayName = SanitizeTapeNameStudio(nameOrPath);
+    }
+    if (displayName.empty()) {
+        std::string base = fullPath;
+        const std::size_t sep = base.find_last_of("\\/");
+        std::string parentDir = (sep != std::string::npos) ? base.substr(0U, sep) : std::string();
+        if (sep != std::string::npos) base = base.substr(sep + 1U);
+        base = StripMtasExt(base);
+        const std::string autoDir = JoinPath(tasDir_, "auto");
+        if (!parentDir.empty() && !autoDir.empty() && ::_stricmp(parentDir.c_str(), autoDir.c_str()) == 0) {
+            displayName = "auto/" + base;
+        } else {
+            displayName = base;
+        }
+    }
+    std::snprintf(tapeNameBuf_, sizeof(tapeNameBuf_), "%s", displayName.c_str());
+    if (IsAutoTapeName(displayName)) {
+        const std::string manualStem = SanitizeBranchNameStudio(displayName.c_str());
+        if (!manualStem.empty()) {
+            std::snprintf(forkNameBuf_, sizeof(forkNameBuf_), "%s", manualStem.c_str());
+        }
+    }
 
     char msg[192]{};
     std::snprintf(msg, sizeof(msg), "Loaded offline '%s' (%u frames, %zu markers)",
-                  base.c_str(), static_cast<unsigned>(n), markers_.size());
+                  displayName.c_str(), static_cast<unsigned>(n), markers_.size());
     SetStatusBanner(msg, false);
     return true;
 }
@@ -753,8 +955,11 @@ bool TasStudioApp::LoadOfflineTapeByName(const char* nameOrPath) {
 bool TasStudioApp::SaveOfflineTapeByName(const char* nameOrPath) {
     const std::string fullPath = ResolveMtasPath(tasDir_, nameOrPath);
     if (fullPath.empty()) {
-        SetStatusBanner("Empty tape name", true);
+        SetStatusBanner("Empty or invalid tape name", true);
         return false;
+    }
+    if (nameOrPath && IsAutoTapeName(std::string(nameOrPath)) && !tasDir_.empty()) {
+        ::CreateDirectoryA(JoinPath(tasDir_, "auto").c_str(), nullptr);
     }
 
     tas::PagedFrameBuffer buf;
@@ -763,10 +968,12 @@ bool TasStudioApp::SaveOfflineTapeByName(const char* nameOrPath) {
         buf.setFrame(i, frames_[i]);
     }
     offlineMeta_.totalFrames = buf.size();
-    const std::string cleanBackupName = SanitizeBranchNameStudio(
-        (fullPath.find_last_of("\\/") != std::string::npos)
-            ? fullPath.substr(fullPath.find_last_of("\\/") + 1U).c_str()
-            : fullPath.c_str());
+    const std::string cleanBackupName = (nameOrPath && IsAutoTapeName(std::string(nameOrPath)))
+        ? SanitizeTapeNameStudio(nameOrPath)
+        : SanitizeBranchNameStudio(
+              (fullPath.find_last_of("\\/") != std::string::npos)
+                  ? fullPath.substr(fullPath.find_last_of("\\/") + 1U).c_str()
+                  : fullPath.c_str());
     if (!cleanBackupName.empty()) {
         (void)BackupExistingTapeOfflineStudio(tasDir_, cleanBackupName);
     }
@@ -843,6 +1050,20 @@ void TasStudioApp::EvaluateBiqAutoMatch(bool forceResetSelection) {
             }
         }
     }
+
+    // Auto-sync `Q` box from selected Better-IN-Q set's quest when user hasn't manually edited `Q`
+    // and no loaded tape with an explicit questId is active.
+    const bool hasLoadedTapeQuest = conn
+        ? (!frames_.empty() && hasCachedTapeRng_ && cachedTapeRngMeta_.questId > 0U)
+        : (!frames_.empty() && offlineMeta_.questId > 0U);
+    if (!questIdUserEdited_ && !hasLoadedTapeQuest && selectedBiqSetId_ > 0) {
+        for (const auto& s : biqSets_) {
+            if (s.id == selectedBiqSetId_ && s.quest > 0) {
+                questIdInput_ = static_cast<int>(s.quest);
+                break;
+            }
+        }
+    }
 }
 
 void TasStudioApp::RefreshBetterInqSets(bool forceAutoMatch) {
@@ -881,10 +1102,11 @@ void TasStudioApp::PollConnectionAndShm() {
                     if (ipc_.RemoteInfo().tapeName[0] != '\0') {
                         std::snprintf(tapeNameBuf_, sizeof(tapeNameBuf_), "%s", ipc_.RemoteInfo().tapeName);
                     }
-                    hasSyncedOnce_     = false;
-                    biqSetsLoadedOnce_ = false;
-                    biqUserPicked_     = false;
-                    lastTapeBiqSigId_  = -999;
+                    hasSyncedOnce_          = false;
+                    biqSetsLoadedOnce_      = false;
+                    biqUserPicked_          = false;
+                    lastTapeBiqSigId_       = -999;
+                    lastLiveBiqActiveSetId_ = -999;
                     lastTapeBiqSigName_.clear();
                     SetStatusBanner("Connected to MonsterHunterWorld.exe (PID " + std::to_string(pid) + ")");
                 }
@@ -895,7 +1117,16 @@ void TasStudioApp::PollConnectionAndShm() {
 
     if (ipc_.PollShm(shm_)) {
         hasShm_ = true;
-        const bool isRec = (shm_.mode == 1U);
+        const bool isRec          = (shm_.mode == 1U);
+        const bool curAutoRecAct  = StudioIpcClient::IsAutoRecActive(shm_);
+        const bool autoRecReset   = hasSyncedOnce_ && lastAutoRecActive_ && curAutoRecAct &&
+                                    isRec && (shm_.totalFrames < frames_.size());
+        if ((lastAutoRecActive_ && !curAutoRecAct) || autoRecReset) {
+            // An AutoRec run just finished or reset and saved to `tas\auto\` -> refresh list immediately
+            ScanLocalTapeList();
+        }
+        lastAutoRecActive_ = curAutoRecAct;
+
         if (!hasSyncedOnce_) {
             SyncFramesFromRemote(/*clearUndo=*/true);
             RefreshBetterInqSets(/*forceAutoMatch=*/true);
@@ -927,14 +1158,22 @@ void TasStudioApp::PollConnectionAndShm() {
 
         const std::string curTapeBiqName(shm_.tapeBiqSetName);
         if (shm_.tapeBiqSetId != lastTapeBiqSigId_ || curTapeBiqName != lastTapeBiqSigName_) {
-            lastTapeBiqSigId_   = shm_.tapeBiqSetId;
-            lastTapeBiqSigName_ = curTapeBiqName;
-            biqUserPicked_      = false;
+            lastTapeBiqSigId_       = shm_.tapeBiqSetId;
+            lastTapeBiqSigName_     = curTapeBiqName;
+            lastLiveBiqActiveSetId_ = shm_.biqActiveSetId;
+            biqUserPicked_          = false;
             EvaluateBiqAutoMatch(/*forceResetSelection=*/true);
+        } else if (biqOnline && shm_.biqActiveSetId != lastLiveBiqActiveSetId_) {
+            lastLiveBiqActiveSetId_ = shm_.biqActiveSetId;
+            if (!biqUserPicked_ && shm_.tapeBiqSetId <= 0) {
+                EvaluateBiqAutoMatch(/*forceResetSelection=*/false);
+            }
         }
     } else if (!ipc_.IsConnected()) {
-        hasShm_            = false;
-        biqSetsLoadedOnce_ = false;
+        hasShm_                 = false;
+        biqSetsLoadedOnce_      = false;
+        lastAutoRecActive_      = false;
+        lastLiveBiqActiveSetId_ = -999;
         SetStatusBanner(ipc_.LastError(), true);
     }
 }
@@ -995,6 +1234,10 @@ void TasStudioApp::SyncFramesFromRemote(bool clearUndo, std::uint32_t overrideTo
 
     if (!remoteName.empty()) {
         std::snprintf(tapeNameBuf_, sizeof(tapeNameBuf_), "%s", remoteName.c_str());
+    }
+    RefreshSelectedTapeRngHeader(/*force=*/false);
+    if (!frames_.empty() && hasCachedTapeRng_ && cachedTapeRngMeta_.questId > 0U && !questIdUserEdited_) {
+        questIdInput_ = static_cast<int>(cachedTapeRngMeta_.questId);
     }
     if (shm_.slowFactor >= 1U) {
         slowFactorInput_ = static_cast<int>(shm_.slowFactor);
@@ -1513,6 +1756,9 @@ void TasStudioApp::RenderMenuAndToolbar() {
     const bool conn             = ipc_.IsConnected();
     const bool paused           = conn && hasShm_ && ((shm_.flags & tas::kShmFlagPaused) != 0U);
     const bool turbo            = conn && hasShm_ && ((shm_.flags & tas::kShmFlagTurbo) != 0U);
+    const bool autoRecEnabled   = conn && hasShm_ && StudioIpcClient::IsAutoRecEnabled(shm_);
+    const bool autoRecActive    = conn && hasShm_ && StudioIpcClient::IsAutoRecActive(shm_);
+    const bool autoRecSuspended = autoRecEnabled && !autoRecActive && (shm_.mode != 0U);
     const bool renderSkipActive = conn && hasShm_ &&
         ((shm_.renderSkipActive != 0U) || ((shm_.flags & tas::kShmFlagRenderSkipActive) != 0U));
     const std::uint8_t activeFfMode = (conn && hasShm_)
@@ -1587,7 +1833,9 @@ void TasStudioApp::RenderMenuAndToolbar() {
         ImGui::Checkbox("Auto", &autoConnect_);
     }
 
-    sameLineOrWrap((renderSkipActive || turbo) ? (300.0f * uiScale) : (240.0f * uiScale));
+    sameLineOrWrap(autoRecSuspended ? (365.0f * uiScale)
+                                    : ((renderSkipActive || turbo || autoRecEnabled || autoRecActive) ? (330.0f * uiScale)
+                                                                                                      : (240.0f * uiScale)));
 
     if (conn && hasShm_) {
         const bool pausedRec  = paused && ((shm_.flags & tas::kShmFlagPausedFromRec) != 0U);
@@ -1604,23 +1852,49 @@ void TasStudioApp::RenderMenuAndToolbar() {
             }
         }
         ImGui::TextColored(modeCol, "%s%s", modeTxt, turbo ? " [TURBO]" : "");
+        if (autoRecActive) {
+            ImGui::SameLine(0.0f, 6.0f * uiScale);
+            DrawStatusPill("AUTO-REC",
+                           IM_COL32(154, 28, 28, 245),
+                           IM_COL32(255, 118, 72, 255),
+                           IM_COL32(255, 244, 236, 255),
+                           uiScale);
+            if (ImGui::IsItemHovered()) {
+                ImGui::SetTooltip("Auto-Record ACTIVE: recording hunt with a fresh random MasterSeed.\n"
+                                  "Auto-saves to tas\\auto\\ on reset or quest leave (clears kept forever, resets keep 20).");
+            }
+        } else if (autoRecSuspended) {
+            ImGui::SameLine(0.0f, 6.0f * uiScale);
+            DrawStatusPill("AUTO:PAUSED",
+                           IM_COL32(62, 66, 74, 235),
+                           IM_COL32(142, 148, 160, 220),
+                           IM_COL32(198, 204, 214, 255),
+                           uiScale);
+            if (ImGui::IsItemHovered()) {
+                ImGui::SetTooltip("Manual mode active — AutoRec is suspended until Stop/IDLE (manual Rec saves to manual tape, NOT tas/auto/)");
+            }
+        } else if (autoRecEnabled) {
+            ImGui::SameLine(0.0f, 6.0f * uiScale);
+            DrawStatusPill("AUTO",
+                           IM_COL32(118, 76, 14, 240),
+                           IM_COL32(250, 192, 58, 255),
+                           IM_COL32(255, 238, 178, 255),
+                           uiScale);
+            if (ImGui::IsItemHovered()) {
+                ImGui::SetTooltip("Auto-Record ARMED: waiting in Hub / for next quest or BetterINQ reset.\n"
+                                  "Fresh random seed every quest/reset; auto-saves to tas\\auto\\ (clears kept forever, resets keep 20).");
+            }
+        }
         if (renderSkipActive) {
             ImGui::SameLine(0.0f, 6.0f * uiScale);
-            const ImVec2 p0 = ImGui::GetCursorScreenPos();
-            const char* skipLbl = "SKIP";
-            const ImVec2 txtSz = ImGui::CalcTextSize(skipLbl);
-            const float padBx = 5.0f * uiScale;
-            const float padBy = 1.0f * uiScale;
-            const ImVec2 rectMin(p0.x, p0.y - padBy);
-            const ImVec2 rectMax(p0.x + txtSz.x + 2.0f * padBx, p0.y + txtSz.y + padBy);
-            ImDrawList* dl = ImGui::GetWindowDrawList();
-            dl->AddRectFilled(rectMin, rectMax, IM_COL32(14, 92, 104, 240), 3.0f * uiScale);
-            dl->AddRect(rectMin, rectMax, IM_COL32(46, 242, 235, 255), 3.0f * uiScale, 0, 1.0f);
-            ImGui::Dummy(ImVec2(txtSz.x + 2.0f * padBx, txtSz.y));
-            dl->AddText(ImVec2(p0.x + padBx, p0.y), IM_COL32(195, 255, 252, 255), skipLbl);
+            DrawStatusPill("SKIP",
+                           IM_COL32(14, 92, 104, 240),
+                           IM_COL32(46, 242, 235, 255),
+                           IM_COL32(195, 255, 252, 255),
+                           uiScale);
             if (ImGui::IsItemHovered()) {
                 ImGui::SetTooltip("Turbo Tier-2 Render-Skip ACTIVE (preview every %ums).\n"
-                                  "Simulation runs full-speed while GPU Draw/Present is skipped between previews.",
+                                  "Simulation runs full-speed while 3D scene rendering is skipped between previews.",
                                   static_cast<unsigned>(activePreviewMs));
             }
         }
@@ -1666,13 +1940,82 @@ void TasStudioApp::RenderMenuAndToolbar() {
     ImGui::InputText("##TapeName", tapeNameBuf_, sizeof(tapeNameBuf_));
     ImGui::SameLine();
     if (ImGui::BeginCombo("##TapeList", "", ImGuiComboFlags_NoPreview | ImGuiComboFlags_PopupAlignLeft)) {
-        if (ImGui::Selectable("[Refresh Folder]")) ScanLocalTapeList();
-        ImGui::Separator();
+        std::size_t manualCnt = 0U;
+        std::size_t autoCnt   = 0U;
         for (const auto& t : availableTapes_) {
-            const bool sel = (t == tapeNameBuf_);
-            if (ImGui::Selectable(t.c_str(), sel)) {
-                std::snprintf(tapeNameBuf_, sizeof(tapeNameBuf_), "%s", t.c_str());
+            if (IsAutoTapeName(t)) ++autoCnt;
+            else ++manualCnt;
+        }
+
+        auto drawFilterBtn = [&](const char* lbl, int mode) {
+            const bool active = (tapeListFilter_ == mode);
+            if (active) ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.22f, 0.48f, 0.74f, 1.0f));
+            if (ImGui::SmallButton(lbl)) {
+                tapeListFilter_ = mode;
             }
+            if (active) ImGui::PopStyleColor();
+        };
+        char allLbl[32]{}, manLbl[32]{}, autoLbl[32]{};
+        std::snprintf(allLbl,  sizeof(allLbl),  "All (%zu)##TfAll",  availableTapes_.size());
+        std::snprintf(manLbl,  sizeof(manLbl),  "Manual (%zu)##TfMan", manualCnt);
+        std::snprintf(autoLbl, sizeof(autoLbl), "Auto (%zu)##TfAuto",  autoCnt);
+        drawFilterBtn(allLbl,  0); ImGui::SameLine();
+        drawFilterBtn(manLbl,  1); ImGui::SameLine();
+        drawFilterBtn(autoLbl, 2); ImGui::SameLine();
+        if (ImGui::SmallButton("Refresh##TfRef")) ScanLocalTapeList();
+
+        ImGui::Separator();
+
+        const bool showManual = (tapeListFilter_ == 0 || tapeListFilter_ == 1);
+        const bool showAuto   = (tapeListFilter_ == 0 || tapeListFilter_ == 2);
+
+        if (showManual) {
+            if (tapeListFilter_ == 0 && manualCnt > 0U && autoCnt > 0U) {
+                ImGui::TextDisabled("-- Manual (%zu) --", manualCnt);
+            }
+            for (const auto& t : availableTapes_) {
+                if (IsAutoTapeName(t)) continue;
+                const bool sel = (t == tapeNameBuf_);
+                if (ImGui::Selectable(t.c_str(), sel)) {
+                    std::snprintf(tapeNameBuf_, sizeof(tapeNameBuf_), "%s", t.c_str());
+                }
+            }
+            if (manualCnt == 0U && tapeListFilter_ == 1) {
+                ImGui::TextDisabled("(no manual tapes)");
+            }
+        }
+
+        if (showAuto) {
+            if (tapeListFilter_ == 0 && manualCnt > 0U && autoCnt > 0U) {
+                ImGui::Separator();
+                ImGui::TextDisabled("-- Auto (tas/auto/, %zu) --", autoCnt);
+            }
+            for (const auto& t : availableTapes_) {
+                if (!IsAutoTapeName(t)) continue;
+                const bool sel = (t == tapeNameBuf_);
+                const AutoTapeTag tag = ClassifyAutoTapeTag(t);
+                const std::string stem = StripAutoPrefix(t);
+                char itemLbl[128]{};
+                std::snprintf(itemLbl, sizeof(itemLbl), "%s %s##%s",
+                              AutoTapeTagLabel(tag), stem.c_str(), t.c_str());
+                ImGui::PushStyleColor(ImGuiCol_Text, AutoTapeTagColor(tag));
+                const bool picked = ImGui::Selectable(itemLbl, sel);
+                ImGui::PopStyleColor();
+                if (picked) {
+                    std::snprintf(tapeNameBuf_, sizeof(tapeNameBuf_), "%s", t.c_str());
+                    const std::string manualStem = SanitizeBranchNameStudio(t.c_str());
+                    if (!manualStem.empty()) {
+                        std::snprintf(forkNameBuf_, sizeof(forkNameBuf_), "%s", manualStem.c_str());
+                    }
+                }
+            }
+            if (autoCnt == 0U && tapeListFilter_ == 2) {
+                ImGui::TextDisabled("(no auto-recorded tapes in tas/auto/ yet)");
+            }
+        }
+
+        if (availableTapes_.empty() && tapeListFilter_ == 0) {
+            ImGui::TextDisabled("(no .mtas tapes found)");
         }
         ImGui::EndCombo();
     }
@@ -1685,6 +2028,16 @@ void TasStudioApp::RenderMenuAndToolbar() {
                 hasSyncedOnce_ = false;
                 SyncFramesFromRemote(/*clearUndo=*/true, ipc_.LastRespTotalFrames());
                 RefreshSelectedTapeRngHeader(/*force=*/true);
+                if (hasCachedTapeRng_ && cachedTapeRngMeta_.questId > 0U) {
+                    questIdInput_      = static_cast<int>(cachedTapeRngMeta_.questId);
+                    questIdUserEdited_ = false;
+                }
+                if (IsAutoTapeName(std::string(tapeNameBuf_))) {
+                    const std::string manualStem = SanitizeBranchNameStudio(tapeNameBuf_);
+                    if (!manualStem.empty()) {
+                        std::snprintf(forkNameBuf_, sizeof(forkNameBuf_), "%s", manualStem.c_str());
+                    }
+                }
             }
             SetStatusBanner(ok ? ("Loaded: " + msg) : ipc_.LastError(), !ok);
         } else {
@@ -1814,9 +2167,16 @@ void TasStudioApp::RenderMenuAndToolbar() {
     }
     ImGui::PopStyleColor();
     if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
-        ImGui::SetTooltip("Restart into Q%d and start Recording @ F0.\n"
-                          "Safety guardrail: if '%s.mtas' already exists, prompts to record as a new copy first (and auto-backs up before any overwrite).",
-                          questIdInput_, tapeNameBuf_);
+        if (autoRecEnabled) {
+            ImGui::SetTooltip("Restart into Q%d and start Manual Recording @ F0.\n"
+                              "Safety guardrail: if '%s.mtas' already exists, prompts to record as a new copy first (and auto-backs up before any overwrite).\n\n"
+                              "Note: Manual Record overrides AutoRec. For AutoRec (fresh random seed + tas/auto/), stay IDLE and depart via Quest Board or BetterINQ hotkey.",
+                              questIdInput_, tapeNameBuf_);
+        } else {
+            ImGui::SetTooltip("Restart into Q%d and start Recording @ F0.\n"
+                              "Safety guardrail: if '%s.mtas' already exists, prompts to record as a new copy first (and auto-backs up before any overwrite).",
+                              questIdInput_, tapeNameBuf_);
+        }
     }
     ImGui::EndDisabled();
 
@@ -1840,8 +2200,14 @@ void TasStudioApp::RenderMenuAndToolbar() {
     }
     ImGui::PopStyleColor();
     if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
-        ImGui::SetTooltip("Truncate tail after F%u, enter live Recording at Slow 1/%d, increment rerecords & focus MHW (never auto-overwrites disk .mtas on Stop)",
-                          hasShm_ ? shm_.curFrame : 0U, slowFactorInput_);
+        if (autoRecEnabled) {
+            ImGui::SetTooltip("Truncate tail after F%u, enter live Recording at Slow 1/%d, increment rerecords & focus MHW (never auto-overwrites disk .mtas on Stop)\n\n"
+                              "Note: Manual Record overrides AutoRec. For AutoRec (fresh random seed + tas/auto/), stay IDLE and depart via Quest Board or BetterINQ hotkey.",
+                              hasShm_ ? shm_.curFrame : 0U, slowFactorInput_);
+        } else {
+            ImGui::SetTooltip("Truncate tail after F%u, enter live Recording at Slow 1/%d, increment rerecords & focus MHW (never auto-overwrites disk .mtas on Stop)",
+                              hasShm_ ? shm_.curFrame : 0U, slowFactorInput_);
+        }
     }
     ImGui::SameLine();
     ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.74f, 0.44f, 0.14f, 1.0f));
@@ -1868,8 +2234,14 @@ void TasStudioApp::RenderMenuAndToolbar() {
     ImGui::Text("Q");
     ImGui::SameLine();
     ImGui::SetNextItemWidth(58.0f * uiScale);
-    ImGui::InputInt("##QuestId", &questIdInput_, 0, 0);
+    if (ImGui::InputInt("##QuestId", &questIdInput_, 0, 0)) {
+        questIdUserEdited_ = true;
+    }
     if (questIdInput_ < 1) questIdInput_ = static_cast<int>(tas::addr::kQuestIdFatalis);
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+        ImGui::SetTooltip("Target Quest ID for Play -r / Rec -r / Restart F0 / Re-run.\n"
+                          "Auto-syncs from selected Better-IN-Q set or loaded tape; edit manually to override.");
+    }
 
     // Deterministic Target FPS Selector (60 / 90 GS Fatalis / 120 / 30 / 144 / 165 / 240)
     ImGui::EndDisabled(); // allow FPS change both online (Idle/Paused) and offline!
@@ -2070,6 +2442,42 @@ void TasStudioApp::RenderMenuAndToolbar() {
                               static_cast<unsigned>(tas::kTasFfPreviewMaxMs));
         }
     }
+
+    // Compact Auto-Record Mode Toggle (fresh random seed per hunt/reset, auto-save to tas\auto\)
+    {
+        const char* autoRecLbl = autoRecEnabled ? "AutoRec:ON" : "AutoRec";
+        const float autoRecW   = ImGui::CalcTextSize("AutoRec:ON").x + ImGui::GetStyle().FramePadding.x * 2.0f + 10.0f * uiScale;
+        sameLineOrWrap(autoRecW);
+        if (autoRecActive) {
+            ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.80f, 0.20f, 0.18f, 1.0f));
+            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.90f, 0.28f, 0.24f, 1.0f));
+        } else if (autoRecSuspended) {
+            ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.32f, 0.35f, 0.40f, 1.0f));
+            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.42f, 0.45f, 0.50f, 1.0f));
+        } else if (autoRecEnabled) {
+            ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.76f, 0.48f, 0.12f, 1.0f));
+            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.86f, 0.58f, 0.18f, 1.0f));
+        }
+        if (ImGui::SmallButton(autoRecLbl)) {
+            std::string msg;
+            const bool nextState = !autoRecEnabled;
+            const bool ok = ipc_.SetAutoRec(nextState, &msg);
+            SetStatusBanner(ok ? (msg.empty() ? (nextState ? "AutoRec ON" : "AutoRec OFF") : msg)
+                               : ipc_.LastError(), !ok);
+        }
+        if (autoRecActive || autoRecEnabled) {
+            ImGui::PopStyleColor(2);
+        }
+        if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+            ImGui::SetTooltip("Auto-Record (solo quests only): fresh random seed every quest/reset,\n"
+                              "auto-saves to tas\\auto\\ on reset or quest leave (clears kept forever, resets keep 20;\n"
+                              "manual Play/Rec/Verify always take priority).\n"
+                              "Status: %s",
+                              autoRecActive ? "ACTIVE (recording hunt)"
+                                            : (autoRecSuspended ? "PAUSED (manual mode active — Stop to IDLE to resume)"
+                                                                : (autoRecEnabled ? "ARMED (waiting for quest/reset)" : "OFF")));
+        }
+    }
     ImGui::EndDisabled();
 
     // ---- Row 3: Better-IN-Q Loadout Picker (Pre-Record & Cross-User Tape Selector) ----
@@ -2101,8 +2509,13 @@ void TasStudioApp::RenderMenuAndToolbar() {
     }
     char previewBuf[224]{};
     if (selEntry) {
-        std::snprintf(previewBuf, sizeof(previewBuf), "#%d %s [Eq:%d Item:#%d]",
-                      selEntry->id, selEntry->name, selEntry->equip, selEntry->itemStore);
+        if (selEntry->quest > 0) {
+            std::snprintf(previewBuf, sizeof(previewBuf), "#%d %s [Q:%d Eq:%d Item:#%d]",
+                          selEntry->id, selEntry->name, selEntry->quest, selEntry->equip, selEntry->itemStore);
+        } else {
+            std::snprintf(previewBuf, sizeof(previewBuf), "#%d %s [Eq:%d Item:#%d]",
+                          selEntry->id, selEntry->name, selEntry->equip, selEntry->itemStore);
+        }
     } else if (selectedBiqSetId_ > 0) {
         std::snprintf(previewBuf, sizeof(previewBuf), "#%d (not in local list)", selectedBiqSetId_);
     } else {
@@ -2121,21 +2534,27 @@ void TasStudioApp::RenderMenuAndToolbar() {
         if (!biqSets_.empty()) {
             ImGui::Separator();
             for (const auto& s : biqSets_) {
+                char qTag[24]{};
+                if (s.quest > 0) std::snprintf(qTag, sizeof(qTag), "Q:%d ", s.quest);
                 char itemLbl[288]{};
                 if (s.foodName[0] != '\0') {
-                    std::snprintf(itemLbl, sizeof(itemLbl), "#%d %s  (Eq:%d Item:#%d Food:%s)##biq_%d",
-                                  s.id, s.name, s.equip, s.itemStore, s.foodName, s.id);
+                    std::snprintf(itemLbl, sizeof(itemLbl), "#%d %s  (%sEq:%d Item:#%d Food:%s)##biq_%d",
+                                  s.id, s.name, qTag, s.equip, s.itemStore, s.foodName, s.id);
                 } else if (s.food >= 0) {
-                    std::snprintf(itemLbl, sizeof(itemLbl), "#%d %s  (Eq:%d Item:#%d Food:%d)##biq_%d",
-                                  s.id, s.name, s.equip, s.itemStore, s.food, s.id);
+                    std::snprintf(itemLbl, sizeof(itemLbl), "#%d %s  (%sEq:%d Item:#%d Food:%d)##biq_%d",
+                                  s.id, s.name, qTag, s.equip, s.itemStore, s.food, s.id);
                 } else {
-                    std::snprintf(itemLbl, sizeof(itemLbl), "#%d %s  (Eq:%d Item:#%d)##biq_%d",
-                                  s.id, s.name, s.equip, s.itemStore, s.id);
+                    std::snprintf(itemLbl, sizeof(itemLbl), "#%d %s  (%sEq:%d Item:#%d)##biq_%d",
+                                  s.id, s.name, qTag, s.equip, s.itemStore, s.id);
                 }
                 const bool isSel = (selectedBiqSetId_ == s.id);
                 if (ImGui::Selectable(itemLbl, isSel)) {
                     selectedBiqSetId_ = s.id;
                     biqUserPicked_    = true;
+                    if (s.quest > 0) {
+                        questIdInput_      = static_cast<int>(s.quest);
+                        questIdUserEdited_ = false;
+                    }
                 }
                 if (isSel) ImGui::SetItemDefaultFocus();
             }
@@ -2741,6 +3160,13 @@ void TasStudioApp::RenderTelemetryPanel() {
                     diagSkipActive ? "ACTIVE" : "idle",
                     static_cast<double>(diagSimFps),
                     static_cast<double>(diagMul));
+        const bool diagAutoEn   = StudioIpcClient::IsAutoRecEnabled(shm_);
+        const bool diagAutoAct  = StudioIpcClient::IsAutoRecActive(shm_);
+        const bool diagAutoSusp = diagAutoEn && !diagAutoAct && (shm_.mode != 0U);
+        ImGui::Text("AutoRec    : %s",
+                    diagAutoAct ? "ON (ACTIVE)"
+                                : (diagAutoSusp ? "ON (paused by manual mode)"
+                                                : (diagAutoEn ? "ON (armed)" : "off")));
         ImGui::Text("FP Rec/Ref : %u / %u | Better-IN-Q: %s",
                     shm_.recFpCount, shm_.refFpCount,
                     (shm_.flags & tas::kShmFlagBiqConnected) ? "ON" : "off");
@@ -3538,7 +3964,8 @@ void TasStudioApp::RefreshSelectedTapeRngHeader(bool force) {
     cachedTapeRngMeta_ = tas::TasTapeMeta{};
     if (name.empty() || tasDir_.empty()) return;
 
-    const std::string path = tasDir_ + "\\" + name + ".mtas";
+    const std::string path = ResolveMtasPath(tasDir_, name.c_str());
+    if (path.empty()) return;
     tas::TasTapeMeta meta{};
     std::vector<tas::TasTapeMarker> mks;
     if (tas::LoadTapeMtasHeaderOnly(path.c_str(), meta, mks, nullptr)) {
@@ -3957,6 +4384,35 @@ void TasStudioApp::RenderRngMarkersDesyncPanel() {
                 openBackupsModal_ = true;
             }
 
+            // Compact All / Manual / Auto filter bar for Tape & Branch Browser
+            {
+                std::size_t bManualCnt = 0U;
+                std::size_t bAutoCnt   = 0U;
+                for (const auto& b : branches_) {
+                    if (b.isAuto) ++bAutoCnt;
+                    else ++bManualCnt;
+                }
+                auto drawBrFilter = [&](const char* lbl, int mode) {
+                    const bool active = (tapeListFilter_ == mode);
+                    if (active) ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.22f, 0.48f, 0.74f, 1.0f));
+                    if (ImGui::SmallButton(lbl)) {
+                        tapeListFilter_ = mode;
+                    }
+                    if (active) ImGui::PopStyleColor();
+                };
+                char bAllLbl[32]{}, bManLbl[32]{}, bAutoLbl[32]{};
+                std::snprintf(bAllLbl,  sizeof(bAllLbl),  "All (%zu)##BrAll",    branches_.size());
+                std::snprintf(bManLbl,  sizeof(bManLbl),  "Manual (%zu)##BrMan", bManualCnt);
+                std::snprintf(bAutoLbl, sizeof(bAutoLbl), "Auto (%zu)##BrAuto",  bAutoCnt);
+                drawBrFilter(bAllLbl,  0); ImGui::SameLine();
+                drawBrFilter(bManLbl,  1); ImGui::SameLine();
+                drawBrFilter(bAutoLbl, 2);
+                if (bAutoCnt > 0U) {
+                    ImGui::SameLine();
+                    ImGui::TextDisabled("(Load auto run -> Fork/Save promotes to manual)");
+                }
+            }
+
             // Locate active tape summary (if saved on disk) for delta columns
             const BranchSummary* activeSummary = nullptr;
             for (const auto& b : branches_) {
@@ -3974,18 +4430,20 @@ void TasStudioApp::RenderRngMarkersDesyncPanel() {
                                   ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_SizingFixedFit,
                                   ImVec2(0.0f, tblHeight))) {
                 ImGui::TableSetupScrollFreeze(0, 1);
-                ImGui::TableSetupColumn("Branch",     ImGuiTableColumnFlags_WidthStretch);
-                ImGui::TableSetupColumn("Frames (d)", ImGuiTableColumnFlags_WidthFixed, 92.0f);
-                ImGui::TableSetupColumn("Rerec",      ImGuiTableColumnFlags_WidthFixed, 44.0f);
-                ImGui::TableSetupColumn("End EmHP",   ImGuiTableColumnFlags_WidthFixed, 94.0f);
-                ImGui::TableSetupColumn("HB",         ImGuiTableColumnFlags_WidthFixed, 30.0f);
-                ImGui::TableSetupColumn("Actions",    ImGuiTableColumnFlags_WidthFixed, 118.0f);
+                ImGui::TableSetupColumn("Tape / Branch", ImGuiTableColumnFlags_WidthStretch);
+                ImGui::TableSetupColumn("Frames (d)",    ImGuiTableColumnFlags_WidthFixed, 92.0f);
+                ImGui::TableSetupColumn("Rerec",         ImGuiTableColumnFlags_WidthFixed, 44.0f);
+                ImGui::TableSetupColumn("End EmHP",      ImGuiTableColumnFlags_WidthFixed, 94.0f);
+                ImGui::TableSetupColumn("HB",            ImGuiTableColumnFlags_WidthFixed, 30.0f);
+                ImGui::TableSetupColumn("Actions",       ImGuiTableColumnFlags_WidthFixed, 118.0f);
                 ImGui::TableHeadersRow();
 
                 std::string pendingLoad;
                 std::string pendingDelete;
                 for (std::size_t i = 0U; i < branches_.size(); ++i) {
                     const auto& b = branches_[i];
+                    if (tapeListFilter_ == 1 && b.isAuto) continue;
+                    if (tapeListFilter_ == 2 && !b.isAuto) continue;
                     const bool isActive = (b.name == tapeNameBuf_);
                     const bool isCmp    = (b.name == compareBranchName_);
 
@@ -3997,9 +4455,16 @@ void TasStudioApp::RenderRngMarkersDesyncPanel() {
                         ImGui::TableSetBgColor(ImGuiTableBgTarget_RowBg1, IM_COL32(42, 78, 128, 115));
                     }
 
-                    // Col 0: Name
+                    // Col 0: Name (with vivid [CLEAR]/[RESET]/[FAIL]/[LEAVE] badge for auto/ runs)
                     ImGui::TableSetColumnIndex(0);
-                    ImGui::Text("%s%s", isActive ? "* " : "", b.name.c_str());
+                    if (b.isAuto) {
+                        const AutoTapeTag tag = static_cast<AutoTapeTag>(b.autoTag);
+                        const std::string stem = StripAutoPrefix(b.name);
+                        ImGui::TextColored(AutoTapeTagColor(tag), "%s%s %s",
+                                           isActive ? "* " : "", AutoTapeTagLabel(tag), stem.c_str());
+                    } else {
+                        ImGui::Text("%s%s", isActive ? "* " : "", b.name.c_str());
+                    }
                     if (ImGui::IsItemHovered()) {
                         char biqTip[160]{};
                         if (b.biqSetId > 0) {
@@ -4008,10 +4473,17 @@ void TasStudioApp::RenderRngMarkersDesyncPanel() {
                         } else {
                             std::snprintf(biqTip, sizeof(biqTip), "(none)");
                         }
+                        char seedTip[48]{};
+                        if (b.hasRngMasterSeed) {
+                            std::snprintf(seedTip, sizeof(seedTip), "0x%016llX", static_cast<unsigned long long>(b.rngMasterSeed));
+                        } else {
+                            std::snprintf(seedTip, sizeof(seedTip), "(none)");
+                        }
                         const double bFps = (b.tapeFps >= 30.0f && b.tapeFps <= 240.0f) ? static_cast<double>(b.tapeFps) : 60.0;
-                        ImGui::SetTooltip("Tape: %s\nFrames: %u (%.2fs @ %.0f FPS)\nRerecords: %u\nLoadout: %s\nTHK: %s | Crit: %s | Swsp: %s\nMarkers: %zu | .fp.bin: %s",
-                                          b.name.c_str(), b.totalFrames, static_cast<double>(b.totalFrames) / bFps, bFps,
-                                          b.rerecords, biqTip,
+                        ImGui::SetTooltip("Tape: %s (%s)\nFrames: %u (%.2fs @ %.0f FPS)\nRerecords: %u | Seed: %s\nLoadout: %s\nTHK: %s | Crit: %s | Swsp: %s\nMarkers: %zu | .fp.bin: %s",
+                                          b.name.c_str(), b.isAuto ? "Auto-Recorded" : "Manual",
+                                          b.totalFrames, static_cast<double>(b.totalFrames) / bFps, bFps,
+                                          b.rerecords, seedTip, biqTip,
                                           b.thkPreset.empty() ? "(none)" : b.thkPreset.c_str(),
                                           b.critMode.c_str(), b.sweetspotMode.c_str(),
                                           b.markers.size(), b.hasFp ? "YES" : "none");
@@ -4091,26 +4563,37 @@ void TasStudioApp::RenderRngMarkersDesyncPanel() {
                 if (!pendingLoad.empty()) {
                     confirmDeleteBranch_.clear();
                     std::snprintf(tapeNameBuf_, sizeof(tapeNameBuf_), "%s", pendingLoad.c_str());
+                    if (IsAutoTapeName(pendingLoad)) {
+                        const std::string manualStem = SanitizeBranchNameStudio(pendingLoad.c_str());
+                        if (!manualStem.empty()) {
+                            std::snprintf(forkNameBuf_, sizeof(forkNameBuf_), "%s", manualStem.c_str());
+                        }
+                    }
                     if (conn) {
                         std::string m;
                         const bool ok = ipc_.LoadTape(pendingLoad.c_str(), &m);
                         if (ok) {
                             hasSyncedOnce_ = false;
                             SyncFramesFromRemote(/*clearUndo=*/true, ipc_.LastRespTotalFrames());
+                            RefreshSelectedTapeRngHeader(/*force=*/true);
+                            if (hasCachedTapeRng_ && cachedTapeRngMeta_.questId > 0U) {
+                                questIdInput_      = static_cast<int>(cachedTapeRngMeta_.questId);
+                                questIdUserEdited_ = false;
+                            }
                         }
-                        SetStatusBanner(ok ? ("Loaded branch '" + pendingLoad + "'") : ipc_.LastError(), !ok);
+                        SetStatusBanner(ok ? ("Loaded tape '" + pendingLoad + "'") : ipc_.LastError(), !ok);
                     } else {
                         LoadOfflineTapeByName(pendingLoad.c_str());
                     }
                 }
                 if (!pendingDelete.empty()) {
-                    const std::string mtasDel = JoinPath(tasDir_, pendingDelete + ".mtas");
-                    const std::string fpDel   = JoinPath(tasDir_, pendingDelete + ".fp.bin");
-                    const bool okDel = (::DeleteFileA(mtasDel.c_str()) != 0);
-                    if (FileExists(fpDel)) (void)::DeleteFileA(fpDel.c_str());
+                    const std::string mtasDel = ResolveMtasPath(tasDir_, pendingDelete.c_str());
+                    const std::string fpDel   = ResolveFpPath(tasDir_, pendingDelete.c_str());
+                    const bool okDel = !mtasDel.empty() && (::DeleteFileA(mtasDel.c_str()) != 0);
+                    if (!fpDel.empty() && FileExists(fpDel)) (void)::DeleteFileA(fpDel.c_str());
                     if (compareBranchName_ == pendingDelete) compareBranchName_.clear();
                     RefreshBranches();
-                    SetStatusBanner(okDel ? ("Deleted branch '" + pendingDelete + "'")
+                    SetStatusBanner(okDel ? ("Deleted tape '" + pendingDelete + "'")
                                           : ("Failed to delete '" + pendingDelete + "'"), !okDel);
                 }
             }

@@ -35,6 +35,14 @@ public:
     const tas::TasIpcInfoData& RemoteInfo() const noexcept { return remoteInfo_; }
     std::uint64_t LastRespEditGen() const noexcept { return lastRespEditGen_; }
     std::uint32_t LastRespTotalFrames() const noexcept { return lastRespTotalFrames_; }
+    bool AutoRecEnabled() const noexcept { return autoRecEnabled_; }
+    bool AutoRecActive() const noexcept { return autoRecActive_; }
+    static bool IsAutoRecEnabled(const tas::TasShmBody& shm) noexcept {
+        return (shm.flags & tas::kShmFlagAutoRecEnabled) != 0U;
+    }
+    static bool IsAutoRecActive(const tas::TasShmBody& shm) noexcept {
+        return (shm.flags & tas::kShmFlagAutoRecActive) != 0U;
+    }
 
     // Non-blocking lock-free Seqlock SHM read (call every UI frame).
     // Returns true on a fresh consistent snapshot; returns false on transient contention
@@ -63,6 +71,7 @@ public:
                    std::string* outMsg = nullptr, std::int32_t biqSetId = tas::kBiqSetAuto);
     bool SetFastForward(bool enable, bool hasTarget, std::uint32_t targetFrame, const char* markerOrNull, std::string* outMsg = nullptr);
     bool SetFfMode(std::uint8_t mode, std::uint16_t previewMs, std::string* outMsg = nullptr);
+    bool SetAutoRec(bool enabled, std::string* outMsg = nullptr);
     bool SetSlowMo(std::uint32_t factor, std::string* outMsg = nullptr);
     bool RequestRestart(std::uint32_t questId, std::uint8_t postAction,
                         std::string* outMsg = nullptr, std::int32_t biqSetId = tas::kBiqSetAuto);
@@ -97,6 +106,8 @@ private:
     bool ReadExact(void* dst, std::size_t bytes, std::uint32_t timeoutMs = 6000U) noexcept;
 
     bool                connected_           = false;
+    bool                autoRecEnabled_      = false;
+    bool                autoRecActive_       = false;
     std::uint32_t       pid_                 = 0U;
     std::uint32_t       nextReqId_           = 1U;
     std::uint64_t       lastRespEditGen_     = 0ULL;

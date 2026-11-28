@@ -131,6 +131,10 @@ struct TasStatusSnapshot {
     std::string          tapeBiqFoodName;
     bool                 autoSkipCg           = true;
     bool                 autoVerifyArmed      = false;
+    bool                 autoRecEnabled       = false;
+    bool                 autoRecActive        = false;
+    std::uint32_t        autoRecMaxResets     = 20U;
+    std::string          lastAutoSavedTape;
     float                targetFps            = 60.0f;
     float                tapeFps              = 60.0f;
     TasLatchState        latch{};
@@ -274,6 +278,19 @@ public:
     bool GetAutoSkipCg() const noexcept { return autoSkipCg_.load(std::memory_order_acquire); }
     bool SetAutoSkipCg(bool enable);
 
+    // Auto-Record Mode (`tas/auto/`, solo-only, fresh random seed per quest/reset)
+    static constexpr std::uint32_t kDefaultAutoRecMaxResets = 20U;
+    static constexpr std::uint32_t kMinAutoRecMaxResets     = 1U;
+    static constexpr std::uint32_t kMaxAutoRecMaxResets     = 500U;
+    bool          GetAutoRecEnabled() const noexcept { return autoRecEnabled_.load(std::memory_order_acquire); }
+    bool          IsAutoRecActive() const noexcept { return autoRecActiveAtomic_.load(std::memory_order_acquire); }
+    std::uint32_t GetAutoRecMaxResets() const noexcept { return autoRecMaxResets_.load(std::memory_order_acquire); }
+    bool          SetAutoRec(bool enable, std::string* outMsg = nullptr);
+    bool          SetAutoRecMaxResets(std::uint32_t maxResets);
+    bool          IsMultiplayerQuestLive() const noexcept;
+    static std::vector<std::string> ListTapeNames(const std::string& tasDir);
+    std::vector<std::string>        ListTapeNames() const { return ListTapeNames(tasDir_); }
+
     // Generic Weapon Sweetspot ("刃中运") Controller (`$rng tas sweetspot ...`)
     bool SetSweetspotMode(const char* rawSpec, std::string* outAppliedSpec = nullptr, std::string* outErr = nullptr);
     void ResetSweetspotStats();
@@ -287,7 +304,63 @@ public:
     void SetCustomProcessExitForTest(ProcessExitCallback cb, void* userCtx = nullptr) noexcept;
     void SetHubLoadoutSettleMsForTest(std::uint64_t ms) noexcept { hubLoadoutSettleMs_ = ms; }
     void SetExtBiqHubIdleMsForTest(std::uint64_t ms) noexcept { extBiqHubIdleMs_ = ms; }
+    void SetQuestMismatchGraceMsForTest(std::uint64_t ms) noexcept { questMismatchGraceMs_ = ms; }
     std::int32_t GetLastAppliedBiqSetIdForTest() const noexcept { return lastAppliedBiqSetId_; }
+
+    // Pure testable state-machine helpers (#89: AutoRec watchdog & WaitingControl quest-ID guard)
+    enum class AutoRecWatchdogTrigger : std::uint8_t {
+        None         = 0,
+        BiqHubDepart = 1,
+        QuestEnter   = 2
+    };
+    struct AutoRecWatchdogInput {
+        bool          prevInQuest              = false;
+        bool          inQuest                  = false;
+        bool          suppressedUntilNextQuest = false;
+        bool          questEnded               = false; // True on Clear/Fail countdown or Reward/Settlement screen (#114)
+        bool          hasBiqStatus             = false;
+        std::uint32_t biqStage                 = 0U; // 1=Hub, 2=Quest, 4/5=Result/Reward
+        std::int32_t  prevBiqRestartStage      = -1;
+        std::int32_t  biqRestartStage          = 0;
+        std::uint32_t prevWorldEnterSeq        = 0U;
+        std::uint32_t worldEnterSeq            = 0U;
+    };
+    static AutoRecWatchdogTrigger ShouldTriggerAutoRecWatchdog(const AutoRecWatchdogInput& in) noexcept;
+
+    static bool ShouldAbortWaitingControlOnEndedQuest(PostRestartAction postAction,
+                                                      bool inQuest,
+                                                      bool isLoading,
+                                                      bool sawLoadingAfterLeave,
+                                                      bool questEnded) noexcept;
+
+    static std::uint32_t ResetPlayerPersistentBlendWalkActionsForTest(std::uintptr_t exeBase,
+                                                                      std::uintptr_t uPlayer) noexcept;
+
+    enum class WaitingControlQuestAction : std::uint8_t {
+        Matched       = 0,
+        AdoptQuestId  = 1,
+        WaitMismatch  = 2,
+        AbortMismatch = 3
+    };
+    struct WaitingControlQuestInput {
+        PostRestartAction postAction        = PostRestartAction::Pause;
+        bool              autoRecActive     = false;
+        bool              inQuest           = false;
+        bool              inVillage         = false;
+        bool              isSolidLoading    = false;
+        bool              sawRestartLeave   = false;
+        bool              preRestartInQuest = false;
+        bool              biqRestartActive  = false;
+        std::uint32_t     enteredQuestId    = 0U;
+        std::uint32_t     expectedQuestId   = 0U;
+        std::uint32_t     tapeQuestId       = 0U;
+        std::uint64_t     mismatchElapsedMs = 0ULL;
+        std::uint64_t     mismatchGraceMs   = 1500ULL;
+    };
+    static WaitingControlQuestAction EvaluateWaitingControlQuestMatch(const WaitingControlQuestInput& in) noexcept;
+    static std::uint64_t ComputeWaitingLeaveStallLimitMs(bool restartExternalBiq,
+                                                         bool preRestartInQuest,
+                                                         bool sawRestartActive) noexcept;
 
     static const char* ModeName(EngineMode m) noexcept;
     static const char* RngModeName(std::uint32_t mode) noexcept;
@@ -346,6 +419,11 @@ private:
     void SnapshotBetterInqIntoTapeMetaOnMainThread(std::int32_t preferredSetId) noexcept;
     void PollRestartWorldState(bool& outInQuest, std::uint32_t& outQuestId, std::uintptr_t& outCurPl) const noexcept;
     void CheckExternalBetterInqRestartDuringRecord(std::uintptr_t mhMain) noexcept;
+    void StepRecordingLifecycleOnMainThread(std::uintptr_t mhMain) noexcept;
+    void StepAutoRecWatchdogOnMainThread(std::uintptr_t mhMain) noexcept;
+    void NotifyManualRecordOverridesAutoRecOnMainThread(const std::string& tapeName) const noexcept;
+    bool SaveAutoRecTapeOnMainThread(const char* defaultTag) noexcept;
+    void FlushActiveAutoRecOnMainThread(const char* tag, bool saveFrames) noexcept;
     void StepRestartStateMachine(std::uintptr_t mhMain) noexcept;
     void AbortRestartOnMainThread(std::uintptr_t mhMain, const char* abortStatusTag, const char* reasonDetail) noexcept;
     void ExecuteFrame0SyncBarrier(std::uintptr_t mhMain) noexcept;
@@ -392,7 +470,7 @@ private:
     void ResetInputPlaybackTrackers() noexcept;
     void BuildLatchFrame(TasFrame& outFrame) noexcept;
     void DisarmLatchPulsesAfterTick() noexcept;
-    void AutoSaveRecordedTapeOnMainThread(const char* reasonTag) noexcept;
+    void AutoSaveRecordedTapeOnMainThread(const char* reasonTag, bool forceSave = false) noexcept;
     bool SaveTapeOnMainThread(const std::string& cleanNameOrEmpty) noexcept;
     bool LoadTapeOnMainThread(const std::string& cleanName, std::string* outErr = nullptr) noexcept;
     bool RebaselineFpOnMainThread(std::string* outMsg = nullptr, std::string* outErr = nullptr) noexcept;
@@ -441,6 +519,10 @@ private:
     void CancelCondStepInternal() noexcept;
     void EvaluateCondStepAfterTick(const TasTelemetrySnapshot& curSnap, EngineMode curMode) noexcept;
     bool IsHotEditAllowedLocked(std::string* outErr) const;
+    void SetKernelAutoReseedSuppressed(bool suppressed) noexcept;
+    bool RollRandomMasterSeedIfAutoReseedEnabledOnMainThread(const char* reasonTag) noexcept;
+    bool RollAutoRecRandomSeedOnMainThread(const char* reasonTag) noexcept;
+    bool CheckMultiplayerQuestNow(bool inQuest, std::uint32_t* outMembers = nullptr, bool* outIsGuest = nullptr) const noexcept;
 
     enum class PendingCmdKind : std::uint8_t {
         None            = 0,
@@ -461,7 +543,8 @@ private:
         RerunTo         = 15,
         TakeOverRecord  = 16,
         AbortRecord     = 17,
-        RebaselineFp    = 18
+        RebaselineFp    = 18,
+        SetAutoRec      = 19
     };
 
     struct PendingCmd {
@@ -521,6 +604,9 @@ private:
     std::atomic<bool>          hasUnsavedEdits_{ false };
     std::atomic<bool>          restartInProgress_{ false };
     std::atomic<bool>          autoSkipCg_{ true };
+    std::atomic<bool>          autoRecEnabled_{ false };
+    std::atomic<bool>          autoRecActiveAtomic_{ false };
+    std::atomic<std::uint32_t> autoRecMaxResets_{ kDefaultAutoRecMaxResets };
     std::atomic<bool>          paused_{ false };
     std::atomic<bool>          pausedFromRecording_{ false };
     std::atomic<bool>          pausedFromPlaying_{ false };
@@ -673,6 +759,8 @@ private:
     bool                        hasSavedThreadNum_             = false;
     bool                        hasSavedActiveThreadNum_       = false;
     bool                        hasSavedRngMode_               = false;
+    bool                        kernelAutoReseedSuppressed_    = false;
+    bool                        restartRecAutoReseedRolled_    = false;
     bool                        hasSavedTurboSettings_         = false;
     bool                        hasSavedUserShortcutPage_      = false;
     bool                        hasSavedUserArenaShortcutPage_ = false;
@@ -702,6 +790,20 @@ private:
     bool                        verify10RequireRefFp_         = false;
     bool                        warnedNativeChatOpen_         = false;
     bool                        splicedRecording_             = false;
+
+    // Auto-Record & Unified Quest-Completion Auto-Save state (main-thread owned; lastAutoSavedTape_ under stateMx_)
+    bool                        autoRecActive_                    = false;
+    bool                        autoRecSuppressedUntilNextQuest_  = false;
+    bool                        autoRecMultiWarned_               = false;
+    bool                        autoRecWatcherInit_               = false;
+    bool                        autoRecPrevInQuest_               = false;
+    std::int32_t                autoRecPrevBiqRestartStage_       = -1;
+    std::uint32_t               autoRecPrevWorldEnterSeq_         = 0U;
+    std::uint32_t               autoRecQuestId_                   = 0U;
+    bool                        recSawInQuest_                    = false;
+    bool                        recSawClear_                      = false;
+    bool                        recSawFail_                       = false;
+    std::string                 lastAutoSavedTape_;
 
     // Generic weapon sweetspot controller state (strictly leaf mutex; lock-free fast-path atomic)
     mutable std::mutex          sweetspotMx_;
@@ -736,20 +838,27 @@ private:
     std::uint64_t               shmFpRingWriteCount_    = 0ULL;
 
     // Better-IN-Q loadout switching state (main-thread owned)
-    static constexpr std::uint64_t kDefaultHubLoadoutSettleMs = 600ULL;
-    static constexpr std::uint64_t kDefaultExtBiqHubIdleMs    = 2500ULL;
-    static constexpr std::int32_t  kBiqResolveError           = -99;
-    std::int32_t                restartRequestedBiqSetId_ = kBiqSetAuto;
-    std::int32_t                restartResolvedBiqSetId_  = kBiqSetSkip;
+    static constexpr std::uint64_t kDefaultHubLoadoutSettleMs  = 600ULL;
+    static constexpr std::uint64_t kDefaultExtBiqHubIdleMs     = 2500ULL;
+    static constexpr std::uint64_t kDefaultQuestMismatchGraceMs = 1500ULL;
+    static constexpr std::int32_t  kBiqResolveError            = -99;
+    std::int32_t                restartRequestedBiqSetId_   = kBiqSetAuto;
+    std::int32_t                restartResolvedBiqSetId_    = kBiqSetSkip;
     std::string                 restartResolvedBiqSetName_;
-    bool                        restartLoadoutPrepared_   = false;
-    bool                        restartExternalBiq_       = false;
+    bool                        restartLoadoutPrepared_     = false;
+    bool                        restartHubPouchRefillOnly_  = false;
+    std::int32_t                restartHubRefillItemStore_  = 0;
+    std::int32_t                restartHubRefillFood_       = 0;
+    bool                        restartHubRefillLinkRadial_ = false;
+    bool                        restartExternalBiq_         = false;
     bool                        sawHubReturnLeave_        = false;
     std::int32_t                prevRecBiqRestartStage_   = -1;
     std::uint64_t               hubLoadoutSettleStartMs_  = 0ULL;
     std::uint64_t               hubLoadoutSettleMs_       = kDefaultHubLoadoutSettleMs;
     std::uint64_t               extBiqHubIdleSinceMs_     = 0ULL;
     std::uint64_t               extBiqHubIdleMs_          = kDefaultExtBiqHubIdleMs;
+    std::uint64_t               questMismatchSinceMs_     = 0ULL;
+    std::uint64_t               questMismatchGraceMs_     = kDefaultQuestMismatchGraceMs;
     std::int32_t                lastAppliedBiqSetId_      = -1;
     BetterINQ_Status            cachedShmBiqStatus_{};
     std::uint64_t               lastShmBiqPollMs_         = 0ULL;

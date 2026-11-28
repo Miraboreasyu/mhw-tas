@@ -1575,6 +1575,82 @@ bool ResetPlayerPendulumSEH(std::uintptr_t uPlayer) noexcept {
     }
 }
 
+bool IsPersistentBlendWalkVft(std::uintptr_t exeBase, std::uintptr_t vft) noexcept {
+    if (!exeBase || !vft) return false;
+    for (std::uint32_t rva : addr::kPersistentBlendWalkVftRvas) {
+        if (vft == (exeBase + static_cast<std::uintptr_t>(rva))) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool ResetPlayerPersistentBlendWalkActionsSEH(std::uintptr_t exeBase,
+                                              std::uintptr_t uPlayer,
+                                              std::uint32_t* outResetCount = nullptr) noexcept {
+    if (outResetCount) *outResetCount = 0U;
+    if (!exeBase || !IsUserPtr(uPlayer)) return false;
+    __try {
+        const std::uintptr_t expectedEaseVft = exeBase + static_cast<std::uintptr_t>(addr::kRvaCEaseValueVft);
+        std::uint32_t resetCnt = 0U;
+        for (std::uint32_t ctrlIdx = 0U; ctrlIdx < addr::kActionCtrlCount; ++ctrlIdx) {
+            const std::uintptr_t ctrl = uPlayer + addr::kOffActionCtrlBase +
+                                        static_cast<std::size_t>(ctrlIdx) * addr::kActionCtrlStride;
+            const std::int32_t curSet = *reinterpret_cast<const std::int32_t*>(ctrl + addr::kOffActCtrlCurSet);
+            const std::int32_t curId  = *reinterpret_cast<const std::int32_t*>(ctrl + addr::kOffActCtrlCurId);
+
+            for (std::uint32_t setIdx = 0U; setIdx < addr::kActCtrlSetCount; ++setIdx) {
+                const std::size_t setOff = static_cast<std::size_t>(setIdx) * addr::kActCtrlSetEntryStride;
+                const std::uintptr_t arrPtr = *reinterpret_cast<const std::uintptr_t*>(
+                    ctrl + addr::kOffActCtrlTableBase + setOff);
+                const std::uint32_t cnt = *reinterpret_cast<const std::uint32_t*>(
+                    ctrl + addr::kOffActCtrlTableCount + setOff);
+                if (!IsUserPtr(arrPtr) || cnt == 0U || cnt > addr::kActCtrlMaxActionsPerSet) {
+                    continue;
+                }
+
+                for (std::uint32_t id = 0U; id < cnt; ++id) {
+                    // Never mutate the currently active action on Frame-0.
+                    if (static_cast<std::int32_t>(setIdx) == curSet &&
+                        static_cast<std::int32_t>(id) == curId) {
+                        continue;
+                    }
+                    const std::uintptr_t act = *reinterpret_cast<const std::uintptr_t*>(
+                        arrPtr + static_cast<std::size_t>(id) * sizeof(std::uintptr_t));
+                    if (!IsUserPtr(act)) continue;
+
+                    // Double-guard: verified 15.23 vtable AND embedded `cEaseValue::vft` at +0x68.
+                    const std::uintptr_t vft = *reinterpret_cast<const std::uintptr_t*>(act);
+                    if (!IsPersistentBlendWalkVft(exeBase, vft)) continue;
+                    const std::uintptr_t easeVft = *reinterpret_cast<const std::uintptr_t*>(
+                        act + addr::kOffBlendWalkEaseVft);
+                    if (easeVft != expectedEaseVft) continue;
+
+                    // Exact ctor-zeroed blend state (`cActBlendWalk4::ctor 0x14177F310` &
+                    // `cActWpOnSlingerAimWalk::ctor 0x14177FAE0`); NEVER touch +0x00 vft,
+                    // +0x08..+0x5B config/motion IDs, +0x68 cEaseValue vft, or +0x70 curve fn!
+                    *reinterpret_cast<volatile std::uint8_t*>(act + addr::kOffBlendWalkStarted)     = 0U;
+                    *reinterpret_cast<volatile float*>(act + addr::kOffBlendWalkPrevWeight)         = 0.0f;
+                    *reinterpret_cast<volatile float*>(act + addr::kOffBlendWalkStartWeight)        = 0.0f;
+                    auto* pEase = reinterpret_cast<volatile float*>(act + addr::kOffBlendWalkEaseCur);
+                    pEase[0] = 0.0f;
+                    pEase[1] = 0.0f;
+                    pEase[2] = 0.0f;
+                    pEase[3] = 0.0f;
+                    pEase[4] = 0.0f;
+                    *reinterpret_cast<volatile std::uint8_t*>(act + addr::kOffBlendWalkEaseDone)    = 0U;
+                    *reinterpret_cast<volatile std::int32_t*>(act + addr::kOffBlendWalkPrevSector)  = 0;
+                    ++resetCnt;
+                }
+            }
+        }
+        if (outResetCount) *outResetCount = resetCnt;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
 void FlushCmdCtrlAndCameraSEH(std::uintptr_t exeBase,
                               std::uintptr_t uPlayer,
                               std::uintptr_t cmdCtrl,
@@ -1593,7 +1669,8 @@ void FlushCmdCtrlAndCameraSEH(std::uintptr_t exeBase,
                               bool* outPlLookAtCtrlReset        = nullptr,
                               bool* outUbaReset                 = nullptr,
                               std::uint32_t* outUbaJoints       = nullptr,
-                              bool* outPendulumReset            = nullptr) noexcept {
+                              bool* outPendulumReset            = nullptr,
+                              std::uint32_t* outActBlendReset   = nullptr) noexcept {
     bool wpReset = false;
     bool spReset = false;
     bool dtReset = false;
@@ -1608,6 +1685,7 @@ void FlushCmdCtrlAndCameraSEH(std::uintptr_t exeBase,
     bool ubaReset = false;
     std::uint32_t ubaJoints = 0U;
     bool pendReset = false;
+    std::uint32_t actBlendReset = 0U;
     __try {
         SuppressLiveMouseAndKbCamSEH(exeBase, true);
         if (IsUserPtr(uPlayer)) {
@@ -1639,7 +1717,8 @@ void FlushCmdCtrlAndCameraSEH(std::uintptr_t exeBase,
     // 50-frame camera dt ring, horizontal shoulder-lead IIR, player emoteId (#176/#183),
     // camera smooth/eye transition lerp anchors + world/proximity offsets (#228/#229),
     // cached inactive lazy attack collision nodes across QuickReset (#268/#269),
-    // and persistent skeleton constraint IIR / look-at / pendulum state across QuickReset!
+    // persistent skeleton constraint IIR / look-at / pendulum state, and persistent
+    // 14-weapon 4-way blend-walk action objects across quests on reused `uPlayer` (#114)!
     wpReset         = ResetHumanControllerWallProbeSEH(uPlayer);
     spReset         = ResetCameraAutoFramingSpringSEH(camUnit);
     dtReset         = ResetCameraDtRingSEH(camUnit, dtSec);
@@ -1652,6 +1731,7 @@ void FlushCmdCtrlAndCameraSEH(std::uintptr_t exeBase,
     plcReset        = ResetPlayerLookAtCtrlSEH(uPlayer);
     ubaReset        = ResetPlayerUpperBodyAdjustSEH(uPlayer, &ubaJoints);
     pendReset       = ResetPlayerPendulumSEH(uPlayer);
+    (void)ResetPlayerPersistentBlendWalkActionsSEH(exeBase, uPlayer, &actBlendReset);
     if (outWallProbeReset)    *outWallProbeReset    = wpReset;
     if (outCamSpringReset)    *outCamSpringReset    = spReset;
     if (outCamDtRingReset)    *outCamDtRingReset    = dtReset;
@@ -1666,6 +1746,7 @@ void FlushCmdCtrlAndCameraSEH(std::uintptr_t exeBase,
     if (outUbaReset)          *outUbaReset          = ubaReset;
     if (outUbaJoints)         *outUbaJoints         = ubaJoints;
     if (outPendulumReset)     *outPendulumReset     = pendReset;
+    if (outActBlendReset)     *outActBlendReset     = actBlendReset;
 }
 
 void ApplyCameraPreOrigSEH(std::uintptr_t exeBase, std::uintptr_t camUnit, const TasFrame& frame) noexcept {
@@ -1854,6 +1935,200 @@ bool WriteKbActiveDeviceSEH(std::uintptr_t exeBase, std::uintptr_t exeEnd, std::
     }
 }
 
+bool ReadQuestOutcomeSEH(std::uintptr_t exeBase,
+                         std::uintptr_t exeEnd,
+                         std::uint32_t& outState,
+                         std::uint32_t& outStatus,
+                         std::uint32_t& outEndResult,
+                         std::uint32_t& outQuestId) noexcept {
+    outState     = 0U;
+    outStatus    = 0U;
+    outEndResult = 0U;
+    outQuestId   = 0U;
+    if (!exeBase || (exeBase + addr::kRvaSQuestPtr + 8U) > exeEnd) return false;
+    __try {
+        const std::uintptr_t sq = *reinterpret_cast<const std::uintptr_t*>(exeBase + addr::kRvaSQuestPtr);
+        if (!IsUserPtr(sq)) return false;
+        outState     = *reinterpret_cast<const std::uint32_t*>(sq + addr::kOffQuestState);
+        outQuestId   = *reinterpret_cast<const std::uint32_t*>(sq + addr::kOffQuestId);
+        outStatus    = *reinterpret_cast<const std::uint32_t*>(sq + addr::kOffQuestCategory);
+        outEndResult = *reinterpret_cast<const std::uint32_t*>(sq + addr::kOffQuestEndResult);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+bool IsQuestClearOutcome(std::uint32_t qState, std::uint32_t qStatus, std::uint32_t qEndResult) noexcept {
+    if (qState == addr::kQuestStateEndCountdown &&
+        (qEndResult == addr::kQuestEndResultClear || qStatus == addr::kQuestStatusClear)) {
+        return true;
+    }
+    return ((qState - 2U) <= 10U) && (qStatus == addr::kQuestStatusClear);
+}
+
+bool IsQuestFailOutcome(std::uint32_t qState, std::uint32_t qStatus, std::uint32_t qEndResult) noexcept {
+    if (qState == addr::kQuestStateEndCountdown &&
+        (qEndResult == addr::kQuestEndResultFail || qStatus == addr::kQuestStatusFail)) {
+        return true;
+    }
+    return ((qState - 2U) <= 10U) && (qStatus == addr::kQuestStatusFail);
+}
+
+// Shared post-quest Clear/Fail/Reward/Settlement detector (#114/#126/#127):
+// `sQuest+0x38` in `4..12` covers EndCountdown (4), post-countdown transition (5), and
+// Reward/Settlement screen (7) while explicitly excluding Expedition / Guiding Lands (`0x0D` = 13)!
+bool ReadQuestEndedStateSEH(std::uintptr_t exeBase,
+                            std::uintptr_t exeEnd,
+                            bool gotBiSt,
+                            const BetterINQ_Status& biSt,
+                            std::uint32_t* outQState = nullptr,
+                            std::uint32_t* outQStatus = nullptr,
+                            std::uint32_t* outQEndResult = nullptr,
+                            std::uint32_t* outQRawId = nullptr) noexcept {
+    std::uint32_t qState     = 0U;
+    std::uint32_t qStatus    = 0U;
+    std::uint32_t qEndResult = 0U;
+    std::uint32_t qRawId     = 0U;
+    const bool hasQuestMem = ReadQuestOutcomeSEH(exeBase, exeEnd, qState, qStatus, qEndResult, qRawId);
+    if (outQState)     *outQState     = qState;
+    if (outQStatus)    *outQStatus    = qStatus;
+    if (outQEndResult) *outQEndResult = qEndResult;
+    if (outQRawId)     *outQRawId     = qRawId;
+    const bool nativeEnded = hasQuestMem &&
+                             ((qState >= addr::kQuestStateEndCountdown && qState <= 12U) ||
+                              IsQuestClearOutcome(qState, qStatus, qEndResult) ||
+                              IsQuestFailOutcome(qState, qStatus, qEndResult));
+    const bool biqEnded = gotBiSt && (biSt.stage == 4U || biSt.stage == 5U);
+    return nativeEnded || biqEnded;
+}
+
+bool ReadIsVillageSEH(std::uintptr_t exeBase, std::uintptr_t exeEnd, bool& outIsVillage) noexcept {
+    outIsVillage = false;
+    if (!exeBase || (exeBase + addr::kRvaSMhAreaPtr + 8U) > exeEnd) return false;
+    __try {
+        const std::uintptr_t area = *reinterpret_cast<const std::uintptr_t*>(exeBase + addr::kRvaSMhAreaPtr);
+        if (!IsUserPtr(area)) return false;
+        const std::uint8_t vil = *reinterpret_cast<const std::uint8_t*>(area + mhw1523::kOffAreaIsVillage);
+        outIsVillage = (vil != 0U);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        outIsVillage = false;
+        return false;
+    }
+}
+
+struct QuestMultiplayerState {
+    bool          hasNetwork         = false;
+    bool          questSessionOnline = false;
+    bool          isGuest            = false;
+    bool          isVillage          = false;
+    std::uint32_t questMemberCount   = 0U;
+    std::uint32_t remoteQuestPlayers = 0U;
+    bool          isMultiplayer      = false;
+};
+
+bool ReadQuestMultiplayerStateSEH(std::uintptr_t exeBase,
+                                  std::uintptr_t exeEnd,
+                                  bool inQuest,
+                                  QuestMultiplayerState& out) noexcept {
+    out = QuestMultiplayerState{};
+    if (!exeBase || exeEnd <= exeBase) return false;
+    (void)ReadIsVillageSEH(exeBase, exeEnd, out.isVillage);
+    __try {
+        // Signal 1: sNetwork Session 0 (+0x258 = 4P Quest Session ONLY; NEVER +0x260 16P Hub Lobby!)
+        if ((exeBase + addr::kRvaSNetworkPtr + 8U) <= exeEnd) {
+            const std::uintptr_t sNet = *reinterpret_cast<const std::uintptr_t*>(exeBase + addr::kRvaSNetworkPtr);
+            if (IsUserPtr(sNet)) {
+                out.hasNetwork = true;
+                const std::uintptr_t qWrap = *reinterpret_cast<const std::uintptr_t*>(sNet + addr::kOffNetworkQuestSession);
+                if (IsUserPtr(qWrap)) {
+                    const std::uintptr_t qDb = *reinterpret_cast<const std::uintptr_t*>(qWrap + addr::kOffSessionWrapperDb);
+                    if (IsUserPtr(qDb)) {
+                        const std::uint8_t flags = *reinterpret_cast<const std::uint8_t*>(qDb + addr::kOffSessionDbOnlineFlags);
+                        if ((flags & 1U) != 0U) {
+                            out.questSessionOnline = true;
+                            const std::uint32_t memCnt  = *reinterpret_cast<const std::uint32_t*>(qDb + addr::kOffSessionDbMemberCount);
+                            const std::uint32_t hostIdx = *reinterpret_cast<const std::uint32_t*>(qDb + addr::kOffSessionDbHostIdx);
+                            const std::uint32_t selfIdx = *reinterpret_cast<const std::uint32_t*>(qDb + addr::kOffSessionDbSelfIdx);
+                            out.questMemberCount = memCnt;
+                            if (hostIdx <= 15U && selfIdx <= 15U && hostIdx != selfIdx) {
+                                out.isGuest = true;
+                            }
+                            if ((memCnt > 1U && memCnt <= 16U) || out.isGuest) {
+                                out.isMultiplayer = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Signal 2 (quest map ONLY: `inQuest && !isVillage`): live remote human uPlayer* units in sPlayer+0xAE48.
+        // MUST skip while `isVillage == true`, because Gathering Hub holds up to 16 Hub players in sPlayer+0xAE48
+        // and `sQuest+0x38` flips to `2` BEFORE the Hub scene unloads when departing solo from an online Hub!
+        if (inQuest && !out.isVillage && (exeBase + addr::kRvaSPlayerPtr + 8U) <= exeEnd) {
+            const std::uintptr_t sPl = *reinterpret_cast<const std::uintptr_t*>(exeBase + addr::kRvaSPlayerPtr);
+            if (IsUserPtr(sPl)) {
+                std::uint32_t cnt = *reinterpret_cast<const std::uint32_t*>(sPl + addr::kOffSPlayerGlobalCnt);
+                if (cnt > 4U) cnt = 4U;
+                for (std::uint32_t i = 0U; i < cnt; ++i) {
+                    const std::uintptr_t up = *reinterpret_cast<const std::uintptr_t*>(
+                        sPl + addr::kOffSPlayerGlobalArr + static_cast<std::size_t>(i) * 8U);
+                    if (!IsUserPtr(up)) continue;
+                    const std::uint32_t alive = *reinterpret_cast<const std::uint32_t*>(up + addr::kOffUnitAliveFlags);
+                    if ((alive & 0x0EU) == 0U) continue;
+                    const std::uint8_t plFlags = *reinterpret_cast<const std::uint8_t*>(up + addr::kOffPlMainFlags);
+                    if ((plFlags & 1U) == 0U) {
+                        ++out.remoteQuestPlayers;
+                    }
+                }
+                if (out.remoteQuestPlayers > 0U) {
+                    out.isMultiplayer = true;
+                }
+            }
+        }
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+std::uint64_t GenerateFallbackRandomSeed64() noexcept {
+    static std::atomic<std::uint64_t> s_seq{ 0x9E3779B97F4A7C15ULL };
+    LARGE_INTEGER qpc{};
+    ::QueryPerformanceCounter(&qpc);
+    std::uint64_t x = static_cast<std::uint64_t>(qpc.QuadPart);
+    x ^= static_cast<std::uint64_t>(::GetTickCount64()) << 17U;
+    x ^= (static_cast<std::uint64_t>(::GetCurrentProcessId()) << 32U) ^
+         static_cast<std::uint64_t>(::GetCurrentThreadId());
+    x += s_seq.fetch_add(0x9E3779B97F4A7C15ULL, std::memory_order_relaxed);
+    // SplitMix64 avalanche
+    x = (x ^ (x >> 30U)) * 0xBF58476D1CE4E5B9ULL;
+    x = (x ^ (x >> 27U)) * 0x94D049BB133111EBULL;
+    x = x ^ (x >> 31U);
+    return (x != 0ULL) ? x : 0xD1B54A32D192ED03ULL;
+}
+
+bool IsAutoCleanTapeName(const std::string& cleanName) noexcept {
+    return cleanName.size() > 5U && cleanName.compare(0U, 5U, "auto/") == 0;
+}
+
+std::string BuildTapeBasePathFromClean(const std::string& tasDir, const std::string& cleanName) {
+    if (IsAutoCleanTapeName(cleanName)) {
+        return tasDir + "\\auto\\" + cleanName.substr(5U);
+    }
+    return tasDir + "\\" + cleanName;
+}
+
+std::string FlattenBackupPrefix(const std::string& cleanName) {
+    std::string flat = cleanName;
+    for (char& c : flat) {
+        if (c == '/' || c == '\\') c = '_';
+    }
+    return flat;
+}
+
 void MakeDirectoryRecursiveA(const std::string& path) {
     if (path.empty()) return;
     std::string cur;
@@ -1868,6 +2143,13 @@ void MakeDirectoryRecursiveA(const std::string& path) {
         }
     }
     ::CreateDirectoryA(cur.c_str(), nullptr);
+}
+
+void EnsureTapeParentDirA(const std::string& tasDir, const std::string& cleanName) {
+    MakeDirectoryRecursiveA(tasDir);
+    if (IsAutoCleanTapeName(cleanName)) {
+        MakeDirectoryRecursiveA(tasDir + "\\auto");
+    }
 }
 
 bool FileExistsNonEmptyA(const std::string& path) noexcept {
@@ -1911,7 +2193,7 @@ bool BackupExistingTapeFilesA(const std::string& tasDir,
     if (outBackupStem) outBackupStem->clear();
     if (tasDir.empty() || cleanName.empty()) return false;
     try {
-        const std::string basePath = tasDir + "\\" + cleanName;
+        const std::string basePath = BuildTapeBasePathFromClean(tasDir, cleanName);
         const std::string mtasPath = basePath + ".mtas";
         const std::string fpPath   = basePath + ".fp.bin";
         const bool hasMtas = backupMtas && FileExistsNonEmptyA(mtasPath);
@@ -1920,6 +2202,7 @@ bool BackupExistingTapeFilesA(const std::string& tasDir,
 
         const std::string bkDir = tasDir + "\\backups";
         MakeDirectoryRecursiveA(bkDir);
+        const std::string bkPrefix = FlattenBackupPrefix(cleanName);
 
         SYSTEMTIME st{};
         ::GetLocalTime(&st);
@@ -1929,7 +2212,7 @@ bool BackupExistingTapeFilesA(const std::string& tasDir,
                       static_cast<unsigned>(st.wDay), static_cast<unsigned>(st.wHour),
                       static_cast<unsigned>(st.wMinute), static_cast<unsigned>(st.wSecond));
 
-        std::string bkStem = cleanName + "_" + tsBuf;
+        std::string bkStem = bkPrefix + "_" + tsBuf;
         for (int suffix = 1; suffix <= 99; ++suffix) {
             const std::string candMtas = bkDir + "\\" + bkStem + ".mtas";
             const std::string candFp   = bkDir + "\\" + bkStem + ".fp.bin";
@@ -1939,7 +2222,7 @@ bool BackupExistingTapeFilesA(const std::string& tasDir,
             }
             char sbuf[16]{};
             std::snprintf(sbuf, sizeof(sbuf), "_%02d", suffix);
-            bkStem = cleanName + "_" + tsBuf + sbuf;
+            bkStem = bkPrefix + "_" + tsBuf + sbuf;
         }
 
         bool copiedAny = false;
@@ -1956,9 +2239,9 @@ bool BackupExistingTapeFilesA(const std::string& tasDir,
         if (!copiedAny) return false;
         if (outBackupStem) *outBackupStem = bkStem;
 
-        // Rolling prune: keep newest kMaxBackupsPerTape backups for this exact `cleanName`
+        // Rolling prune: keep newest kMaxBackupsPerTape backups for this exact `bkPrefix`
         std::vector<std::string> stems;
-        const std::string pattern = bkDir + "\\" + cleanName + "_*.mtas";
+        const std::string pattern = bkDir + "\\" + bkPrefix + "_*.mtas";
         WIN32_FIND_DATAA fd{};
         HANDLE hFind = ::FindFirstFileA(pattern.c_str(), &fd);
         if (hFind != INVALID_HANDLE_VALUE) {
@@ -1967,7 +2250,7 @@ bool BackupExistingTapeFilesA(const std::string& tasDir,
                 std::string fn(fd.cFileName);
                 if (fn.size() > 5U) {
                     const std::string stem = fn.substr(0U, fn.size() - 5U);
-                    if (IsBackupTimestampSuffix(stem, cleanName)) {
+                    if (IsBackupTimestampSuffix(stem, bkPrefix)) {
                         stems.push_back(stem);
                     }
                 }
@@ -2019,15 +2302,27 @@ bool IsReservedWin32DeviceName(const std::string& name) noexcept {
 
 std::string SanitizeTapeNameImpl(const char* raw) {
     if (!raw || raw[0] == '\0') return "default";
+    // Allow ONLY exact leading `auto/` or `auto\` virtual prefix (zero nested subdirs or `..` traversal!).
+    bool isAuto = false;
+    const char* p = raw;
+    if ((p[0] == 'a' || p[0] == 'A') &&
+        (p[1] == 'u' || p[1] == 'U') &&
+        (p[2] == 't' || p[2] == 'T') &&
+        (p[3] == 'o' || p[3] == 'O') &&
+        (p[4] == '/' || p[4] == '\\')) {
+        isAuto = true;
+        p += 5;
+    }
+
     std::string out;
-    for (const char* p = raw; *p != '\0'; ++p) {
+    for (; *p != '\0'; ++p) {
         const unsigned char c = static_cast<unsigned char>(*p);
         if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
             (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.') {
             out.push_back(static_cast<char>(c));
         }
     }
-    // Strip trailing ".mtas" case-insensitively BEFORE dot/traversal trimming (P1-10)
+    // Strip trailing ".mtas" case-insensitively BEFORE dot/traversal trimming & BEFORE length cap (P1-10)
     while (out.size() >= 5U) {
         const std::size_t n = out.size();
         if (out[n - 5U] == '.' &&
@@ -2047,9 +2342,10 @@ std::string SanitizeTapeNameImpl(const char* raw) {
     while (last > first && (out[last - 1U] == '.' || out[last - 1U] == ' ')) --last;
     out = out.substr(first, last - first);
 
-    constexpr std::size_t kMaxTapeNameLen = 64U;
-    if (out.size() > kMaxTapeNameLen) {
-        out.resize(kMaxTapeNameLen);
+    // Keep `"auto/" + stem` <= 63 chars so it ALWAYS fits `char tapeName[64]` cleanly!
+    const std::size_t maxStemLen = isAuto ? 58U : 64U;
+    if (out.size() > maxStemLen) {
+        out.resize(maxStemLen);
         while (!out.empty() && (out.back() == '.' || out.back() == ' ')) {
             out.pop_back();
         }
@@ -2057,9 +2353,107 @@ std::string SanitizeTapeNameImpl(const char* raw) {
     if (out.empty() || out == "." || out == "..") return "default";
     if (IsReservedWin32DeviceName(out)) {
         out = "tape_" + out;
-        if (out.size() > kMaxTapeNameLen) out.resize(kMaxTapeNameLen);
+        if (out.size() > maxStemLen) out.resize(maxStemLen);
     }
-    return out;
+    return isAuto ? ("auto/" + out) : out;
+}
+
+bool ContainsAsciiICase(const std::string& haystack, const char* needle) noexcept {
+    if (!needle || needle[0] == '\0') return false;
+    const std::size_t nLen = std::strlen(needle);
+    if (haystack.size() < nLen) return false;
+    for (std::size_t i = 0U; i + nLen <= haystack.size(); ++i) {
+        bool match = true;
+        for (std::size_t j = 0U; j < nLen; ++j) {
+            unsigned char a = static_cast<unsigned char>(haystack[i + j]);
+            unsigned char b = static_cast<unsigned char>(needle[j]);
+            if (a >= 'A' && a <= 'Z') a = static_cast<unsigned char>(a - 'A' + 'a');
+            if (b >= 'A' && b <= 'Z') b = static_cast<unsigned char>(b - 'A' + 'a');
+            if (a != b) { match = false; break; }
+        }
+        if (match) return true;
+    }
+    return false;
+}
+
+// Extracts `YYYYMMDD_HHMMSS` timestamp from `Q<id>_YYYYMMDD_HHMMSS_<tag>_<N>F[_NN]` for cross-quest chronological sorting.
+std::string ExtractAutoRecTimestampKey(const std::string& stem) {
+    auto isDig = [](char c) noexcept { return c >= '0' && c <= '9'; };
+    for (std::size_t i = 0U; i + 15U <= stem.size(); ++i) {
+        bool ok = true;
+        for (std::size_t j = 0U; j < 8U; ++j) {
+            if (!isDig(stem[i + j])) { ok = false; break; }
+        }
+        if (!ok || stem[i + 8U] != '_') continue;
+        for (std::size_t j = 0U; j < 6U; ++j) {
+            if (!isDig(stem[i + 9U + j])) { ok = false; break; }
+        }
+        if (ok) {
+            // Append trailing collision suffix (e.g. `_01`) if present at end of stem
+            std::string key = stem.substr(i, 15U);
+            if (stem.size() >= 3U && stem[stem.size() - 3U] == '_' &&
+                isDig(stem[stem.size() - 2U]) && isDig(stem[stem.size() - 1U])) {
+                key += stem.substr(stem.size() - 3U);
+            } else {
+                key += "_00";
+            }
+            key += "|";
+            key += stem;
+            return key;
+        }
+    }
+    return "00000000_000000_00|" + stem;
+}
+
+// Rolling prune for `<tasDir>\auto\`: NEVER deletes `_clear_` tapes; keeps newest `maxResets` non-clear tapes.
+std::uint32_t PruneAutoRecTapesA(const std::string& tasDir, std::uint32_t maxResets) noexcept {
+    if (tasDir.empty()) return 0U;
+    if (maxResets < TasEngine::kMinAutoRecMaxResets) maxResets = TasEngine::kMinAutoRecMaxResets;
+    std::uint32_t deleted = 0U;
+    try {
+        const std::string autoDir = tasDir + "\\auto";
+        const std::string pattern = autoDir + "\\*.mtas";
+        struct AutoEntry {
+            std::string stem;
+            std::string sortKey;
+            std::uint64_t writeTime = 0ULL;
+        };
+        std::vector<AutoEntry> nonClear;
+        WIN32_FIND_DATAA fd{};
+        HANDLE hFind = ::FindFirstFileA(pattern.c_str(), &fd);
+        if (hFind == INVALID_HANDLE_VALUE) return 0U;
+        do {
+            if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0U) continue;
+            std::string fn(fd.cFileName);
+            if (fn.size() <= 5U) continue;
+            const std::string stem = fn.substr(0U, fn.size() - 5U);
+            // `_clear_` runs are ALWAYS preserved forever!
+            if (ContainsAsciiICase(stem, "_clear_")) continue;
+            AutoEntry e{};
+            e.stem      = stem;
+            e.sortKey   = ExtractAutoRecTimestampKey(stem);
+            e.writeTime = (static_cast<std::uint64_t>(fd.ftLastWriteTime.dwHighDateTime) << 32U) |
+                          static_cast<std::uint64_t>(fd.ftLastWriteTime.dwLowDateTime);
+            nonClear.push_back(std::move(e));
+        } while (::FindNextFileA(hFind, &fd) != 0);
+        ::FindClose(hFind);
+
+        if (nonClear.size() <= static_cast<std::size_t>(maxResets)) return 0U;
+        std::sort(nonClear.begin(), nonClear.end(), [](const AutoEntry& a, const AutoEntry& b) {
+            if (a.sortKey != b.sortKey) return a.sortKey < b.sortKey;
+            return a.writeTime < b.writeTime;
+        });
+        const std::size_t toDel = nonClear.size() - static_cast<std::size_t>(maxResets);
+        for (std::size_t i = 0U; i < toDel; ++i) {
+            const std::string base = autoDir + "\\" + nonClear[i].stem;
+            if (::DeleteFileA((base + ".mtas").c_str()) != 0) {
+                ++deleted;
+            }
+            ::DeleteFileA((base + ".fp.bin").c_str());
+        }
+    } catch (...) {
+    }
+    return deleted;
 }
 
 bool ParseIniDecU32(const std::string& val, std::uint32_t& out) noexcept {
@@ -2453,6 +2847,61 @@ std::string TasEngine::SanitizeTapeName(const char* raw) {
     return SanitizeTapeNameImpl(raw);
 }
 
+std::vector<std::string> TasEngine::ListTapeNames(const std::string& tasDir) {
+    std::vector<std::string> out;
+    if (tasDir.empty()) return out;
+    try {
+        std::vector<std::string> manualNames;
+        {
+            WIN32_FIND_DATAA fd{};
+            HANDLE hFind = ::FindFirstFileA((tasDir + "\\*.mtas").c_str(), &fd);
+            if (hFind != INVALID_HANDLE_VALUE) {
+                do {
+                    if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0U) continue;
+                    const std::string clean = SanitizeTapeNameImpl(fd.cFileName);
+                    if (!clean.empty()) manualNames.push_back(clean);
+                } while (::FindNextFileA(hFind, &fd) != 0);
+                ::FindClose(hFind);
+            }
+        }
+        std::sort(manualNames.begin(), manualNames.end());
+        manualNames.erase(std::unique(manualNames.begin(), manualNames.end()), manualNames.end());
+
+        struct AutoItem {
+            std::string name;
+            std::string key;
+        };
+        std::vector<AutoItem> autoItems;
+        {
+            WIN32_FIND_DATAA fd{};
+            HANDLE hFind = ::FindFirstFileA((tasDir + "\\auto\\*.mtas").c_str(), &fd);
+            if (hFind != INVALID_HANDLE_VALUE) {
+                do {
+                    if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0U) continue;
+                    const std::string prefixed = std::string("auto/") + fd.cFileName;
+                    const std::string clean = SanitizeTapeNameImpl(prefixed.c_str());
+                    if (IsAutoCleanTapeName(clean)) {
+                        AutoItem it{};
+                        it.name = clean;
+                        it.key  = ExtractAutoRecTimestampKey(clean.substr(5U));
+                        autoItems.push_back(std::move(it));
+                    }
+                } while (::FindNextFileA(hFind, &fd) != 0);
+                ::FindClose(hFind);
+            }
+        }
+        std::sort(autoItems.begin(), autoItems.end(), [](const AutoItem& a, const AutoItem& b) {
+            return a.key > b.key; // Newest auto recordings first
+        });
+
+        out.reserve(manualNames.size() + autoItems.size());
+        for (auto& s : manualNames) out.push_back(std::move(s));
+        for (auto& a : autoItems)   out.push_back(std::move(a.name));
+    } catch (...) {
+    }
+    return out;
+}
+
 bool TasEngine::ResolveMarkerFrameLocked(const char* markerName, std::uint32_t& outFrame) const noexcept {
     if (!markerName || markerName[0] == '\0') return false;
     auto ieq = [](const std::string& a, const char* b) noexcept -> bool {
@@ -2581,8 +3030,82 @@ bool TasEngine::SetAutoSkipCg(bool enable) {
     return SaveConfigIni();
 }
 
+bool TasEngine::SetAutoRec(bool enable, std::string* outMsg) {
+    if (!IsInitialized()) {
+        if (outMsg) *outMsg = "TAS engine not initialized";
+        return false;
+    }
+    autoRecEnabled_.store(enable, std::memory_order_release);
+    (void)SaveConfigIni();
+    shmDirty_.store(true, std::memory_order_release);
+
+    PendingCmd cmd{};
+    cmd.kind    = PendingCmdKind::SetAutoRec;
+    cmd.argBool = enable;
+    EnqueuePendingCmd(cmd);
+
+    bool inQuestNow = false;
+    std::uint32_t qidNow = 0U;
+    std::uintptr_t plNow = 0U;
+    PollRestartWorldState(inQuestNow, qidNow, plNow);
+    const EngineMode curM = static_cast<EngineMode>(mode_.load(std::memory_order_acquire));
+
+    if (outMsg) {
+        if (enable) {
+            if (inQuestNow && curM == EngineMode::Idle) {
+                *outMsg = "Auto-Record armed — will start on next quest / reset";
+            } else {
+                *outMsg = "Auto-Record ON (solo quests auto-saved to tas\\auto\\)";
+            }
+        } else {
+            *outMsg = "Auto-Record OFF";
+        }
+    }
+    if (host_ && host_->Log) {
+        host_->Log(selfId_, "[tas] AutoRec toggled -> %s (inQuest=%d mode=%s)",
+                   enable ? "ON" : "OFF", inQuestNow ? 1 : 0, ModeName(curM));
+    }
+    return true;
+}
+
+bool TasEngine::SetAutoRecMaxResets(std::uint32_t maxResets) {
+    if (maxResets < kMinAutoRecMaxResets) maxResets = kMinAutoRecMaxResets;
+    if (maxResets > kMaxAutoRecMaxResets) maxResets = kMaxAutoRecMaxResets;
+    autoRecMaxResets_.store(maxResets, std::memory_order_release);
+    if (host_ && host_->Log) {
+        host_->Log(selfId_, "[tas] Config auto_rec_max_resets set to %u", maxResets);
+    }
+    return SaveConfigIni();
+}
+
+bool TasEngine::IsMultiplayerQuestLive() const noexcept {
+    bool inQuest = false;
+    std::uint32_t qid = 0U;
+    std::uintptr_t pl = 0U;
+    PollRestartWorldState(inQuest, qid, pl);
+    return CheckMultiplayerQuestNow(inQuest);
+}
+
 void TasEngine::LoadConfigIni() noexcept {
     autoSkipCg_.store(true, std::memory_order_release); // Default ON per #138
+    autoRecEnabled_.store(false, std::memory_order_release);
+    autoRecActiveAtomic_.store(false, std::memory_order_release);
+    autoRecMaxResets_.store(kDefaultAutoRecMaxResets, std::memory_order_release);
+    autoRecActive_                   = false;
+    autoRecSuppressedUntilNextQuest_ = false;
+    autoRecMultiWarned_              = false;
+    autoRecWatcherInit_              = false;
+    autoRecPrevInQuest_              = false;
+    autoRecPrevBiqRestartStage_      = -1;
+    autoRecPrevWorldEnterSeq_        = 0U;
+    autoRecQuestId_                  = 0U;
+    recSawInQuest_                   = false;
+    recSawClear_                     = false;
+    recSawFail_                      = false;
+    {
+        std::lock_guard<std::mutex> lk(stateMx_);
+        lastAutoSavedTape_.clear();
+    }
     targetFps_.store(kFixedFps, std::memory_order_release);
     ffMode_.store(static_cast<std::uint8_t>(TasFfMode::RenderSkip), std::memory_order_release);
     ffPreviewMs_.store(kTasFfPreviewDefaultMs, std::memory_order_release);
@@ -2607,6 +3130,15 @@ void TasEngine::LoadConfigIni() noexcept {
             const std::string val = TrimAscii(line.substr(eq + 1U));
             if (StrIEqAscii(key, "auto_skip_cg")) {
                 autoSkipCg_.store(ParseIniBoolVal(val, true), std::memory_order_release);
+            } else if (StrIEqAscii(key, "auto_rec")) {
+                autoRecEnabled_.store(ParseIniBoolVal(val, false), std::memory_order_release);
+            } else if (StrIEqAscii(key, "auto_rec_max_resets")) {
+                std::uint32_t parsed = 0U;
+                if (ParseIniDecU32(val, parsed)) {
+                    if (parsed < kMinAutoRecMaxResets) parsed = kMinAutoRecMaxResets;
+                    if (parsed > kMaxAutoRecMaxResets) parsed = kMaxAutoRecMaxResets;
+                    autoRecMaxResets_.store(parsed, std::memory_order_release);
+                }
             } else if (StrIEqAscii(key, "target_fps")) {
                 char* endp = nullptr;
                 const float parsed = std::strtof(val.c_str(), &endp);
@@ -2630,9 +3162,12 @@ void TasEngine::LoadConfigIni() noexcept {
             }
         }
         if (host_ && host_->Log) {
-            host_->Log(selfId_, "[tas] Loaded %s (auto_skip_cg=%d, target_fps=%.1f, ff_mode=%s, ff_preview_ms=%u)",
+            host_->Log(selfId_,
+                       "[tas] Loaded %s (auto_skip_cg=%d, auto_rec=%d, auto_rec_max_resets=%u, target_fps=%.1f, ff_mode=%s, ff_preview_ms=%u)",
                        cfgPath.c_str(),
                        autoSkipCg_.load(std::memory_order_acquire) ? 1 : 0,
+                       autoRecEnabled_.load(std::memory_order_acquire) ? 1 : 0,
+                       autoRecMaxResets_.load(std::memory_order_acquire),
                        static_cast<double>(GetTargetFps()),
                        FfModeName(GetFfMode()),
                        static_cast<unsigned>(GetFfPreviewMs()));
@@ -2646,15 +3181,19 @@ bool TasEngine::SaveConfigIni() const noexcept {
         if (tasDir_.empty()) return false;
         MakeDirectoryRecursiveA(tasDir_);
         const std::string cfgPath = tasDir_ + "\\mhw_tas.ini";
-        char buf[384]{};
+        char buf[512]{};
         std::snprintf(buf, sizeof(buf),
                       "# MHW:I 15.23 rng_tas persistent config\n"
                       "[tas]\n"
                       "auto_skip_cg = %d\n"
+                      "auto_rec = %d\n"
+                      "auto_rec_max_resets = %u\n"
                       "target_fps = %.2f\n"
                       "ff_mode = %s\n"
                       "ff_preview_ms = %u\n",
                       autoSkipCg_.load(std::memory_order_acquire) ? 1 : 0,
+                      autoRecEnabled_.load(std::memory_order_acquire) ? 1 : 0,
+                      autoRecMaxResets_.load(std::memory_order_acquire),
                       static_cast<double>(GetTargetFps()),
                       FfModeName(GetFfMode()),
                       static_cast<unsigned>(GetFfPreviewMs()));
@@ -2986,6 +3525,8 @@ bool TasEngine::Init(const MhwRngHostApi* host, MhwRngPluginId selfId) noexcept 
     hasUnsavedRecording_.store(false, std::memory_order_release);
     hasUnsavedEdits_.store(false, std::memory_order_release);
     splicedRecording_ = false;
+    kernelAutoReseedSuppressed_ = false;
+    restartRecAutoReseedRolled_ = false;
     restartInProgress_.store(false, std::memory_order_release);
     paused_.store(false, std::memory_order_release);
     pausedFromRecording_.store(false, std::memory_order_release);
@@ -3132,11 +3673,19 @@ bool TasEngine::Init(const MhwRngHostApi* host, MhwRngPluginId selfId) noexcept 
     restartResolvedBiqSetId_       = kBiqSetSkip;
     restartResolvedBiqSetName_.clear();
     restartLoadoutPrepared_        = false;
+    restartHubPouchRefillOnly_     = false;
+    restartHubRefillItemStore_     = 0;
+    restartHubRefillFood_          = 0;
+    restartHubRefillLinkRadial_    = false;
     restartExternalBiq_            = false;
     sawHubReturnLeave_             = false;
     prevRecBiqRestartStage_        = -1;
     hubLoadoutSettleStartMs_       = 0ULL;
     hubLoadoutSettleMs_            = kDefaultHubLoadoutSettleMs;
+    extBiqHubIdleSinceMs_          = 0ULL;
+    extBiqHubIdleMs_               = kDefaultExtBiqHubIdleMs;
+    questMismatchSinceMs_          = 0ULL;
+    questMismatchGraceMs_          = kDefaultQuestMismatchGraceMs;
     lastAppliedBiqSetId_           = -1;
     cachedShmBiqStatus_            = BetterINQ_Status{};
     lastShmBiqPollMs_              = 0ULL;
@@ -3379,8 +3928,15 @@ void TasEngine::Shutdown() noexcept {
     // 1b. Now that watchdog & all 8 hooks have drained, safely join IPC thread and unmap SHM
     ipcServer_.JoinAndCleanup();
 
-    // 2. Auto-save any unsaved recording before releasing buffers (#57 #1)
+    // 2. Auto-save any active AutoRec run OR unsaved manual recording before releasing buffers (#57 #1, #65)
+    FlushActiveAutoRecOnMainThread("stop", /*saveFrames=*/true);
     AutoSaveRecordedTapeOnMainThread("shutdown");
+    autoRecWatcherInit_              = false;
+    autoRecSuppressedUntilNextQuest_ = false;
+    autoRecMultiWarned_              = false;
+    recSawInQuest_                   = false;
+    recSawClear_                     = false;
+    recSawFail_                      = false;
     if (verify10Active_.load(std::memory_order_acquire) &&
         verify10Trial_.load(std::memory_order_acquire) > 0U) {
         WriteVerify10ReportFile(false, "ABORTED_SHUTDOWN");
@@ -3995,8 +4551,78 @@ void TasEngine::RestoreSingleThreadIfSaved(std::uintptr_t mhMain) noexcept {
     }
 }
 
+void TasEngine::SetKernelAutoReseedSuppressed(bool suppressed) noexcept {
+    if (!host_) {
+        if (!suppressed) kernelAutoReseedSuppressed_ = false;
+        return;
+    }
+    if (suppressed == kernelAutoReseedSuppressed_) return;
+    const bool ok = MhwRng_HostSetAutoReseedSuppressed(host_, selfId_, suppressed);
+    if (ok) {
+        kernelAutoReseedSuppressed_ = suppressed;
+        if (host_->Log) {
+            host_->Log(selfId_, "[tas] Kernel AutoReseedOnQuest suppression -> %s",
+                       suppressed ? "ON" : "OFF");
+        }
+    } else if (!suppressed) {
+        kernelAutoReseedSuppressed_ = false;
+    }
+}
+
+bool TasEngine::RollRandomMasterSeedIfAutoReseedEnabledOnMainThread(const char* reasonTag) noexcept {
+    if (!host_ || shuttingDown_.load(std::memory_order_acquire)) return false;
+    if (!MhwRng_HostIsAutoReseedOnQuestEnabled(host_)) return false;
+    if (!HostSupportsSetMasterSeed(host_)) return false;
+    const std::uint64_t nextSeed = MhwRng_HostGenerateRandomSeed(host_);
+    if (nextSeed == 0ULL) return false;
+    const std::uint64_t prevSeed = host_->GetMasterSeed ? host_->GetMasterSeed() : 0ULL;
+    host_->SetMasterSeed(nextSeed, /*resetEpoch=*/true);
+    if (host_->Log) {
+        host_->Log(selfId_,
+                   "[tas] AutoReseedOnQuest active (%s): rolled fresh MasterSeed=0x%016llX (%llu, prev=0x%016llX)",
+                   reasonTag ? reasonTag : "rec",
+                   static_cast<unsigned long long>(nextSeed),
+                   static_cast<unsigned long long>(nextSeed),
+                   static_cast<unsigned long long>(prevSeed));
+    }
+    return true;
+}
+
+bool TasEngine::RollAutoRecRandomSeedOnMainThread(const char* reasonTag) noexcept {
+    if (!host_ || shuttingDown_.load(std::memory_order_acquire)) return false;
+    if (!HostSupportsSetMasterSeed(host_)) return false;
+    std::uint64_t nextSeed = MhwRng_HostGenerateRandomSeed(host_);
+    if (nextSeed == 0ULL) {
+        nextSeed = GenerateFallbackRandomSeed64();
+    }
+    const std::uint64_t prevSeed = host_->GetMasterSeed ? host_->GetMasterSeed() : 0ULL;
+    host_->SetMasterSeed(nextSeed, /*resetEpoch=*/true);
+    if (host_->Log) {
+        host_->Log(selfId_,
+                   "[tas] AutoRec (%s): rolled fresh MasterSeed=0x%016llX (%llu, prev=0x%016llX)",
+                   reasonTag ? reasonTag : "autorec",
+                   static_cast<unsigned long long>(nextSeed),
+                   static_cast<unsigned long long>(nextSeed),
+                   static_cast<unsigned long long>(prevSeed));
+    }
+    return true;
+}
+
+bool TasEngine::CheckMultiplayerQuestNow(bool inQuest,
+                                         std::uint32_t* outMembers,
+                                         bool* outIsGuest) const noexcept {
+    QuestMultiplayerState st{};
+    (void)ReadQuestMultiplayerStateSEH(exeBase_, exeEnd_, inQuest, st);
+    if (outMembers) *outMembers = (st.questMemberCount > st.remoteQuestPlayers)
+                                    ? st.questMemberCount
+                                    : (st.remoteQuestPlayers + 1U);
+    if (outIsGuest) *outIsGuest = st.isGuest;
+    return st.isMultiplayer;
+}
+
 void TasEngine::EnsureRngTakeoverEnabled(bool resetEpoch) noexcept {
     if (!host_) return;
+    SetKernelAutoReseedSuppressed(true);
     if (HostSupportsEngineMode(host_)) {
         const std::uint32_t curMode = host_->GetEngineMode();
         if (!hasSavedRngMode_) {
@@ -4262,6 +4888,7 @@ void TasEngine::SnapshotLiveRngProfileIntoMeta(bool isFrame0Latch) noexcept {
 }
 
 void TasEngine::SaveUserRngProfileIfNeeded() noexcept {
+    SetKernelAutoReseedSuppressed(true);
     if (hasSavedUserRngProfile_) return;
     (void)SnapshotLiveRngProfile(savedUserRngProfile_);
     hasSavedUserRngProfile_ = true;
@@ -4502,7 +5129,7 @@ void TasEngine::ApplyTapeRngFallbackBeforeRecordOnMainThread(const std::string& 
         }
 
         if (!haveSrc && !targetTapeName.empty() && !tasDir_.empty()) {
-            const std::string mtasPath = tasDir_ + "\\" + targetTapeName + ".mtas";
+            const std::string mtasPath = BuildTapeBasePathFromClean(tasDir_, targetTapeName) + ".mtas";
             TasTapeMeta diskMeta{};
             std::vector<TasTapeMarker> diskMks;
             if (LoadTapeMtasHeaderOnly(mtasPath.c_str(), diskMeta, diskMks, nullptr)) {
@@ -4552,7 +5179,7 @@ bool TasEngine::ApplyTapeRngDirectOnMainThread(const std::string& tapeNameOrEmpt
             : SanitizeTapeName(tapeNameOrEmpty.c_str());
 
         if (!reqClean.empty() && !tasDir_.empty()) {
-            const std::string mtasPath = tasDir_ + "\\" + reqClean + ".mtas";
+            const std::string mtasPath = BuildTapeBasePathFromClean(tasDir_, reqClean) + ".mtas";
             std::vector<TasTapeMarker> mks;
             if (LoadTapeMtasHeaderOnly(mtasPath.c_str(), srcMeta, mks, nullptr)) {
                 haveSrc      = true;
@@ -4808,6 +5435,8 @@ void TasEngine::RestoreAllEngineOverrides(std::uintptr_t mhMain) noexcept {
     RestoreUserShortcutPageIfSaved();
     RestoreUserRngProfileIfSaved();
     RestoreRngModeIfSaved();
+    SetKernelAutoReseedSuppressed(false);
+    restartRecAutoReseedRolled_ = false;
     paused_.store(false, std::memory_order_release);
     pausedFromRecording_.store(false, std::memory_order_release);
     pausedFromPlaying_.store(false, std::memory_order_release);
@@ -4824,10 +5453,14 @@ void TasEngine::RestoreAllEngineOverrides(std::uintptr_t mhMain) noexcept {
     virtualClockAnchored_    = false;
     externalPauseWarned_.store(false, std::memory_order_release);
     warnedNativeChatOpen_    = false;
+    // Bug A1 (#114): ALWAYS force AutoRec watchdog re-seed on the first IDLE tick after ANY
+    // abort / stop / cancel / quest leave so a stale Hub `autoRecPrevInQuest_ = false` can NEVER
+    // fire a phantom `QuestEnter -> WaitingControl` input lockout mid-quest or on Reward screens!
+    autoRecWatcherInit_      = false;
 }
 
-void TasEngine::AutoSaveRecordedTapeOnMainThread(const char* reasonTag) noexcept {
-    if (!hasUnsavedRecording_.load(std::memory_order_acquire) || frames_.empty()) return;
+void TasEngine::AutoSaveRecordedTapeOnMainThread(const char* reasonTag, bool forceSave) noexcept {
+    if ((!forceSave && !hasUnsavedRecording_.load(std::memory_order_acquire)) || frames_.empty()) return;
     try {
         if (!rngProfileCapturedAtF0_) {
             SnapshotLiveRngProfileIntoMeta(/*isFrame0Latch=*/false);
@@ -4842,8 +5475,8 @@ void TasEngine::AutoSaveRecordedTapeOnMainThread(const char* reasonTag) noexcept
             markers = tapeMarkers_;
         }
 
-        MakeDirectoryRecursiveA(tasDir_);
-        const std::string basePath = tasDir_ + "\\" + curName;
+        EnsureTapeParentDirA(tasDir_, curName);
+        const std::string basePath = BuildTapeBasePathFromClean(tasDir_, curName);
         const std::string mtasPath = basePath + ".mtas";
         const std::string fpPath   = basePath + ".fp.bin";
 
@@ -4870,13 +5503,19 @@ void TasEngine::AutoSaveRecordedTapeOnMainThread(const char* reasonTag) noexcept
         std::string err;
         if (SaveTapeMtas(mtasPath.c_str(), frames_, meta, markers, &err)) {
             hasUnsavedRecording_.store(false, std::memory_order_release);
-            if (!recFingerprints_.empty()) {
+            hasUnsavedEdits_.store(false, std::memory_order_release);
+            if (!recFingerprints_.empty() && recFingerprints_.size() == frames_.size()) {
+                std::string fpErr;
+                (void)SaveFingerprintsBin(fpPath.c_str(), recFingerprints_.data(), recFingerprints_.size(), &fpErr);
+                refFingerprints_ = recFingerprints_;
+                refFpCount_.store(static_cast<std::uint32_t>(refFingerprints_.size()), std::memory_order_release);
+            } else if (!recFingerprints_.empty() && !splicedRecording_) {
                 std::string fpErr;
                 (void)SaveFingerprintsBin(fpPath.c_str(), recFingerprints_.data(), recFingerprints_.size(), &fpErr);
                 refFingerprints_ = recFingerprints_;
                 refFpCount_.store(static_cast<std::uint32_t>(refFingerprints_.size()), std::memory_order_release);
             }
-            if (!recSnaps_.empty()) {
+            if (!recSnaps_.empty() && (!splicedRecording_ || recSnaps_.size() == frames_.size())) {
                 refSnaps_ = recSnaps_;
             }
             if (host_ && host_->Log) {
@@ -4907,6 +5546,150 @@ void TasEngine::AutoSaveRecordedTapeOnMainThread(const char* reasonTag) noexcept
             host_->Log(selfId_, "[tas] Auto-save FAILED (%s): out of memory", reasonTag ? reasonTag : "auto");
         }
     }
+}
+
+bool TasEngine::SaveAutoRecTapeOnMainThread(const char* defaultTag) noexcept {
+    if (!autoRecActive_ || frames_.empty()) {
+        recSawClear_ = false;
+        recSawFail_  = false;
+        return false;
+    }
+    try {
+        if (!rngProfileCapturedAtF0_) {
+            SnapshotLiveRngProfileIntoMeta(/*isFrame0Latch=*/false);
+        }
+
+        const char* finalTag = recSawClear_ ? "clear"
+                             : recSawFail_  ? "fail"
+                                            : (defaultTag && defaultTag[0] != '\0' ? defaultTag : "stop");
+
+        TasTapeMeta meta{};
+        std::vector<TasTapeMarker> markers;
+        {
+            std::lock_guard<std::mutex> lk(stateMx_);
+            meta    = tapeMeta_;
+            markers = tapeMarkers_;
+        }
+
+        const std::uint32_t qid = (autoRecQuestId_ > 0U)
+                                    ? autoRecQuestId_
+                                    : ((meta.questId > 0U) ? meta.questId
+                                                           : ((restartQuestId_ > 0U) ? restartQuestId_ : addr::kQuestIdFatalis));
+        meta.questId     = qid;
+        meta.fps         = GetTargetFps();
+        meta.totalFrames = frames_.size();
+        // CRITICAL INVARIANT: preserve the outgoing run's latched Frame-0 MasterSeed!
+        // Only query live host seed if F0 capture somehow didn't run.
+        if (host_ && host_->GetMasterSeed && (!rngProfileCapturedAtF0_ || !meta.hasRngMasterSeed)) {
+            meta.rngMasterSeed    = host_->GetMasterSeed();
+            meta.hasRngMasterSeed = true;
+        }
+
+        const std::string autoDir = tasDir_ + "\\auto";
+        MakeDirectoryRecursiveA(autoDir);
+
+        SYSTEMTIME st{};
+        ::GetLocalTime(&st);
+        char baseStemBuf[96]{};
+        std::snprintf(baseStemBuf, sizeof(baseStemBuf),
+                      "Q%u_%04u%02u%02u_%02u%02u%02u_%s_%uF",
+                      qid,
+                      static_cast<unsigned>(st.wYear), static_cast<unsigned>(st.wMonth),
+                      static_cast<unsigned>(st.wDay), static_cast<unsigned>(st.wHour),
+                      static_cast<unsigned>(st.wMinute), static_cast<unsigned>(st.wSecond),
+                      finalTag, frames_.size());
+
+        std::string stem = baseStemBuf;
+        for (int suffix = 1; suffix <= 99; ++suffix) {
+            const std::string candMtas = autoDir + "\\" + stem + ".mtas";
+            const std::string candFp   = autoDir + "\\" + stem + ".fp.bin";
+            if (::GetFileAttributesA(candMtas.c_str()) == INVALID_FILE_ATTRIBUTES &&
+                ::GetFileAttributesA(candFp.c_str()) == INVALID_FILE_ATTRIBUTES) {
+                break;
+            }
+            char sbuf[16]{};
+            std::snprintf(sbuf, sizeof(sbuf), "_%02d", suffix);
+            stem = std::string(baseStemBuf) + sbuf;
+        }
+
+        // Enforce 58-char stem cap cleanly while keeping `_<tag>_<frames>F` intact
+        const std::string cleanAutoName = SanitizeTapeNameImpl(("auto/" + stem).c_str());
+        const std::string basePath      = BuildTapeBasePathFromClean(tasDir_, cleanAutoName);
+        const std::string mtasPath      = basePath + ".mtas";
+        const std::string fpPath        = basePath + ".fp.bin";
+
+        std::string err;
+        if (!SaveTapeMtas(mtasPath.c_str(), frames_, meta, markers, &err)) {
+            if (host_ && host_->Log) {
+                host_->Log(selfId_, "[tas] AutoRec save '%s' FAILED: %s", cleanAutoName.c_str(), err.c_str());
+            }
+            if (host_ && host_->ChatPrintfAsync && (!defaultTag || std::strcmp(defaultTag, "shutdown") != 0)) {
+                host_->ChatPrintfAsync("[tas] ERROR: AutoRec save '%s' FAILED: %s", cleanAutoName.c_str(), err.c_str());
+            }
+            return false;
+        }
+
+        if (!recFingerprints_.empty()) {
+            std::string fpErr;
+            (void)SaveFingerprintsBin(fpPath.c_str(), recFingerprints_.data(), recFingerprints_.size(), &fpErr);
+        }
+
+        hasUnsavedRecording_.store(false, std::memory_order_release);
+        recSawClear_ = false;
+        recSawFail_  = false;
+        {
+            std::lock_guard<std::mutex> lk(stateMx_);
+            lastAutoSavedTape_ = cleanAutoName;
+        }
+
+        const std::uint32_t pruned = PruneAutoRecTapesA(tasDir_, autoRecMaxResets_.load(std::memory_order_acquire));
+        shmDirty_.store(true, std::memory_order_release);
+
+        if (host_ && host_->Log) {
+            host_->Log(selfId_,
+                       "[tas] AutoRec saved '%s' (%uF, seed=0x%016llX, fp=%zu, pruned=%u) -> %s",
+                       cleanAutoName.c_str(), frames_.size(),
+                       static_cast<unsigned long long>(meta.rngMasterSeed),
+                       recFingerprints_.size(), pruned, mtasPath.c_str());
+        }
+        if (host_ && host_->ChatPrintfAsync &&
+            !shuttingDown_.load(std::memory_order_acquire) &&
+            (!defaultTag || std::strcmp(defaultTag, "shutdown") != 0)) {
+            host_->ChatPrintfAsync("[tas] AutoRec saved '%s' (%uF, tag=%s, seed=0x%llX).",
+                                   cleanAutoName.c_str(), frames_.size(), finalTag,
+                                   static_cast<unsigned long long>(meta.rngMasterSeed));
+        }
+        return true;
+    } catch (...) {
+        if (host_ && host_->Log) {
+            host_->Log(selfId_, "[tas] AutoRec save FAILED: out of memory");
+        }
+        return false;
+    }
+}
+
+void TasEngine::FlushActiveAutoRecOnMainThread(const char* tag, bool saveFrames) noexcept {
+    if (!autoRecActive_) return;
+    if (saveFrames && !frames_.empty()) {
+        (void)SaveAutoRecTapeOnMainThread(tag ? tag : "stop");
+    }
+    autoRecActive_ = false;
+    autoRecActiveAtomic_.store(false, std::memory_order_release);
+    autoRecQuestId_ = 0U;
+    recSawInQuest_  = false;
+    recSawClear_    = false;
+    recSawFail_     = false;
+    frames_.clear();
+    frameCount_.store(0U, std::memory_order_release);
+    curFrame_.store(0U, std::memory_order_release);
+    recFingerprints_.clear();
+    recFpCount_.store(0U, std::memory_order_release);
+    recSnaps_.clear();
+    hasUnsavedRecording_.store(false, std::memory_order_release);
+    hasUnsavedEdits_.store(false, std::memory_order_release);
+    splicedRecording_ = false;
+    tapeEditGen_.fetch_add(1ULL, std::memory_order_acq_rel);
+    shmDirty_.store(true, std::memory_order_release);
 }
 
 bool TasEngine::SaveTapeOnMainThread(const std::string& cleanNameOrEmpty) noexcept {
@@ -4940,7 +5723,8 @@ bool TasEngine::SaveTapeOnMainThread(const std::string& cleanNameOrEmpty) noexce
             markers = tapeMarkers_;
         }
 
-        const std::string basePath = tasDir_ + "\\" + curName;
+        EnsureTapeParentDirA(tasDir_, curName);
+        const std::string basePath = BuildTapeBasePathFromClean(tasDir_, curName);
         const std::string mtasPath = basePath + ".mtas";
         const std::string fpPath   = basePath + ".fp.bin";
 
@@ -5055,11 +5839,11 @@ bool TasEngine::RebaselineFpOnMainThread(std::string* outMsg, std::string* outEr
             std::lock_guard<std::mutex> lk(stateMx_);
             curName = tapeName_.empty() ? std::string("default") : tapeName_;
         }
-        MakeDirectoryRecursiveA(tasDir_);
+        EnsureTapeParentDirA(tasDir_, curName);
         std::string bkStem;
         (void)BackupExistingTapeFilesA(tasDir_, curName, /*backupMtas=*/false, /*backupFp=*/true, &bkStem);
 
-        const std::string fpPath = tasDir_ + "\\" + curName + ".fp.bin";
+        const std::string fpPath = BuildTapeBasePathFromClean(tasDir_, curName) + ".fp.bin";
         std::string fpErr;
         if (!SaveFingerprintsBin(fpPath.c_str(), srcFps->data(), srcFps->size(), &fpErr)) {
             if (outErr) *outErr = fpErr.empty() ? "Failed to write .fp.bin" : fpErr;
@@ -5100,7 +5884,7 @@ bool TasEngine::RebaselineFpOnMainThread(std::string* outMsg, std::string* outEr
 
 bool TasEngine::LoadTapeOnMainThread(const std::string& cleanName, std::string* outErr) noexcept {
     try {
-        const std::string basePath = tasDir_ + "\\" + cleanName;
+        const std::string basePath = BuildTapeBasePathFromClean(tasDir_, cleanName);
         const std::string mtasPath = basePath + ".mtas";
         const std::string fpPath   = basePath + ".fp.bin";
 
@@ -5747,7 +6531,11 @@ void TasEngine::ProcessPendingActionOnMainThread(std::uintptr_t mhMain) noexcept
     switch (cmd.kind) {
         case PendingCmdKind::Stop: {
             CancelCondStepInternal();
+            FlushActiveAutoRecOnMainThread("stop", /*saveFrames=*/true);
             AutoSaveRecordedTapeOnMainThread("stop");
+            recSawInQuest_ = false;
+            recSawClear_   = false;
+            recSawFail_    = false;
             if (verify10Active_.load(std::memory_order_acquire) &&
                 verify10Trial_.load(std::memory_order_acquire) > 0U) {
                 WriteVerify10ReportFile(true, "STOPPED");
@@ -5770,9 +6558,13 @@ void TasEngine::ProcessPendingActionOnMainThread(std::uintptr_t mhMain) noexcept
         case PendingCmdKind::AbortRecord: {
             CancelCondStepInternal();
             // Discard ALL unsaved recording/in-flight state WITHOUT overwriting disk `.mtas` / `.fp.bin`!
+            FlushActiveAutoRecOnMainThread("stop", /*saveFrames=*/false);
             hasUnsavedRecording_.store(false, std::memory_order_release);
             hasUnsavedEdits_.store(false, std::memory_order_release);
             splicedRecording_       = false;
+            recSawInQuest_          = false;
+            recSawClear_            = false;
+            recSawFail_             = false;
             lastTickWasActiveSim_   = false;
             lastTickWasRecording_   = false;
             lastTickWasPlaying_     = false;
@@ -5791,7 +6583,7 @@ void TasEngine::ProcessPendingActionOnMainThread(std::uintptr_t mhMain) noexcept
 
             const std::string curName = copyTapeNameLocked();
             bool reloaded = false;
-            const std::string diskPath = tasDir_ + "\\" + curName + ".mtas";
+            const std::string diskPath = BuildTapeBasePathFromClean(tasDir_, curName) + ".mtas";
             if (!curName.empty() && FileExistsNonEmptyA(diskPath)) {
                 reloaded = LoadTapeOnMainThread(curName, nullptr);
             } else {
@@ -5834,6 +6626,7 @@ void TasEngine::ProcessPendingActionOnMainThread(std::uintptr_t mhMain) noexcept
             }
             ApplyTurboState(mhMain, false);
             EnsureSingleThreadEnabled(mhMain);
+            SetKernelAutoReseedSuppressed(true);
             paused_.store(true, std::memory_order_release);
             // Preserve pausedFromRecording_/pausedFromPlaying_ if already Paused (P1-1)
             if (curM != EngineMode::Paused) {
@@ -5884,6 +6677,7 @@ void TasEngine::ProcessPendingActionOnMainThread(std::uintptr_t mhMain) noexcept
                 (cmd.argU32 == 0U) ? 1U : ((cmd.argU32 > 600U) ? 600U : cmd.argU32));
             ApplyTurboState(mhMain, false);
             EnsureSingleThreadEnabled(mhMain);
+            SetKernelAutoReseedSuppressed(true);
             paused_.store(true, std::memory_order_release);
             // If stepping directly from Recording/Playing/Idle, capture origin and transition to Paused (P1-1)
             if (curM != EngineMode::Paused) {
@@ -5897,8 +6691,22 @@ void TasEngine::ProcessPendingActionOnMainThread(std::uintptr_t mhMain) noexcept
             break;
         }
         case PendingCmdKind::StartRec: {
+            bool inQuestRec = false;
+            std::uint32_t qidRec = 0U;
+            std::uintptr_t plRec = 0U;
+            PollRestartWorldState(inQuestRec, qidRec, plRec);
+            if (CheckMultiplayerQuestNow(inQuestRec)) {
+                if (host_ && host_->Log) {
+                    host_->Log(selfId_, "[tas] StartRec rejected: multiplayer quest active (solo only).");
+                }
+                if (host_ && host_->ChatPrintAsync) {
+                    host_->ChatPrintAsync("[tas] Cannot record in multiplayer quest (solo only).");
+                }
+                break;
+            }
             CancelCondStepInternal();
             clearManualAutoVerify();
+            FlushActiveAutoRecOnMainThread("stop", /*saveFrames=*/true);
             AutoSaveRecordedTapeOnMainThread("new_record");
             std::string activeName;
             {
@@ -5930,8 +6738,10 @@ void TasEngine::ProcessPendingActionOnMainThread(std::uintptr_t mhMain) noexcept
             slowCadenceTick_ = 0ULL;
             ApplyTurboState(mhMain, false);
             ApplyPauseRegisters(mhMain, false, 0);
+            SaveUserRngProfileIfNeeded();
             EnsureSingleThreadEnabled(mhMain);
             EnsureRngTakeoverEnabled(true);
+            (void)RollRandomMasterSeedIfAutoReseedEnabledOnMainThread("start_rec");
             ApplyTapeRngFallbackBeforeRecordOnMainThread(activeName);
             ResetRngPluginsRuntimeOnMainThread();
             SaveUserShortcutPageIfNeeded();
@@ -5948,6 +6758,10 @@ void TasEngine::ProcessPendingActionOnMainThread(std::uintptr_t mhMain) noexcept
             hasUnsavedRecording_.store(false, std::memory_order_release);
             hasUnsavedEdits_.store(false, std::memory_order_release);
             splicedRecording_     = false;
+            recSawInQuest_        = inQuestRec;
+            recSawClear_          = false;
+            recSawFail_           = false;
+            autoRecQuestId_       = qidRec;
             curFrame_.store(0U, std::memory_order_release);
             virtualClockAnchored_ = false;
             warnedNativeChatOpen_ = false;
@@ -5957,11 +6771,13 @@ void TasEngine::ProcessPendingActionOnMainThread(std::uintptr_t mhMain) noexcept
                            activeName.c_str(),
                            HostSupportsEngineMode(host_) ? RngModeName(host_->GetEngineMode()) : "N/A");
             }
+            NotifyManualRecordOverridesAutoRecOnMainThread(activeName);
             break;
         }
         case PendingCmdKind::StartPlay: {
             CancelCondStepInternal();
             clearManualAutoVerify();
+            FlushActiveAutoRecOnMainThread("stop", /*saveFrames=*/true);
             AutoSaveRecordedTapeOnMainThread("play");
             if (!cmd.argStr.empty()) {
                 std::string loadErr;
@@ -6047,8 +6863,52 @@ void TasEngine::ProcessPendingActionOnMainThread(std::uintptr_t mhMain) noexcept
                 }
                 break;
             }
+            // Issue 1B (#126/#127): NEVER invoke BetterINQ::RequestRestart during Quest Clear countdown /
+            // Reward / Settlement screen (BetterINQ 0x180011E94 skips countdown straight into Reward screen
+            // and drops restartStage=0, causing a 5.4s input-lockout retry storm!). Preserve current state.
+            {
+                BetterINQ_Status endBiSt{};
+                const bool gotEndBiSt = betterInq_.IsConnected() && betterInq_.GetStatus(endBiSt);
+                std::uint32_t eState = 0U, eStatus = 0U, eEndRes = 0U;
+                if (ReadQuestEndedStateSEH(exeBase_, exeEnd_, gotEndBiSt, endBiSt, &eState, &eStatus, &eEndRes)) {
+                    if (host_ && host_->Log) {
+                        host_->Log(selfId_,
+                                   "[tas] Restart(%s) rejected: quest clear/reward screen active (st=%u/%u/%u, biqStage=%u).",
+                                   PostRestartActionName(cmd.postAction), eState, eStatus, eEndRes,
+                                   gotEndBiSt ? endBiSt.stage : 0U);
+                    }
+                    if (host_ && host_->ChatPrintfAsync) {
+                        if (MhwRng_HostIsEnglish(host_)) {
+                            host_->ChatPrintfAsync(
+                                "[tas] Cannot restart during quest clear/reward screen (st=%u/%u/%u) — finish settlement or return to Hub first.",
+                                eState, eStatus, eEndRes);
+                        } else {
+                            host_->ChatPrintfAsync(
+                                u8"[tas] 任务结算/领奖阶段不能重开 (st=%u/%u/%u) — 请先领取奖励或返回据点。",
+                                eState, eStatus, eEndRes);
+                        }
+                    }
+                    break;
+                }
+            }
+            if (cmd.postAction == PostRestartAction::Record) {
+                bool inQuestRst = false;
+                std::uint32_t qidRst = 0U;
+                std::uintptr_t plRst = 0U;
+                PollRestartWorldState(inQuestRst, qidRst, plRst);
+                if (CheckMultiplayerQuestNow(inQuestRst)) {
+                    if (host_ && host_->Log) {
+                        host_->Log(selfId_, "[tas] Restart(Record) rejected: multiplayer quest active (solo only).");
+                    }
+                    if (host_ && host_->ChatPrintAsync) {
+                        host_->ChatPrintAsync("[tas] Cannot record in multiplayer quest (solo only).");
+                    }
+                    break;
+                }
+            }
             CancelCondStepInternal();
             clearManualAutoVerify();
+            FlushActiveAutoRecOnMainThread("stop", /*saveFrames=*/true);
             if (cmd.postAction == PostRestartAction::Record) {
                 AutoSaveRecordedTapeOnMainThread("new_record");
                 std::string recTargetName;
@@ -6059,6 +6919,7 @@ void TasEngine::ProcessPendingActionOnMainThread(std::uintptr_t mhMain) noexcept
                     }
                     recTargetName = tapeName_;
                 }
+                SaveUserRngProfileIfNeeded();
                 ApplyTapeRngFallbackBeforeRecordOnMainThread(recTargetName);
             } else {
                 AutoSaveRecordedTapeOnMainThread(
@@ -6148,6 +7009,9 @@ void TasEngine::ProcessPendingActionOnMainThread(std::uintptr_t mhMain) noexcept
                            postRestartHasFfTarget_ ? "F" : "full/",
                            postRestartHasFfTarget_ ? postRestartFfTargetFrame_ : 0U);
             }
+            if (cmd.postAction == PostRestartAction::Record) {
+                NotifyManualRecordOverridesAutoRecOnMainThread(copyTapeNameLocked());
+            }
             break;
         }
         case PendingCmdKind::Verify10: {
@@ -6162,8 +7026,33 @@ void TasEngine::ProcessPendingActionOnMainThread(std::uintptr_t mhMain) noexcept
                 }
                 break;
             }
+            {
+                BetterINQ_Status endBiSt{};
+                const bool gotEndBiSt = betterInq_.IsConnected() && betterInq_.GetStatus(endBiSt);
+                std::uint32_t eState = 0U, eStatus = 0U, eEndRes = 0U;
+                if (ReadQuestEndedStateSEH(exeBase_, exeEnd_, gotEndBiSt, endBiSt, &eState, &eStatus, &eEndRes)) {
+                    if (host_ && host_->Log) {
+                        host_->Log(selfId_,
+                                   "[tas] Verify10 rejected: quest clear/reward screen active (st=%u/%u/%u, biqStage=%u).",
+                                   eState, eStatus, eEndRes, gotEndBiSt ? endBiSt.stage : 0U);
+                    }
+                    if (host_ && host_->ChatPrintfAsync) {
+                        if (MhwRng_HostIsEnglish(host_)) {
+                            host_->ChatPrintfAsync(
+                                "[tas] Cannot start verify during quest clear/reward screen (st=%u/%u/%u) — finish settlement or return to Hub first.",
+                                eState, eStatus, eEndRes);
+                        } else {
+                            host_->ChatPrintfAsync(
+                                u8"[tas] 任务结算/领奖阶段不能开始验证 (st=%u/%u/%u) — 请先领取奖励或返回据点。",
+                                eState, eStatus, eEndRes);
+                        }
+                    }
+                    break;
+                }
+            }
             CancelCondStepInternal();
             clearManualAutoVerify();
+            FlushActiveAutoRecOnMainThread("stop", /*saveFrames=*/true);
             AutoSaveRecordedTapeOnMainThread("verify10");
             if (!cmd.argStr.empty()) {
                 std::string loadErr;
@@ -6253,7 +7142,7 @@ void TasEngine::ProcessPendingActionOnMainThread(std::uintptr_t mhMain) noexcept
                     pausedFromRecording_.store(false, std::memory_order_release);
                     pausedFromPlaying_.store(!frames_.empty(), std::memory_order_release);
                 }
-                const std::string mtasPath = tasDir_ + "\\" + cmd.argStr + ".mtas";
+                const std::string mtasPath = BuildTapeBasePathFromClean(tasDir_, cmd.argStr) + ".mtas";
                 if (host_ && host_->Log) {
                     host_->Log(selfId_, "[tas] Loaded tape: %s (%uF, refFPs=%zu)",
                                mtasPath.c_str(), frames_.size(), refFingerprints_.size());
@@ -6308,6 +7197,7 @@ void TasEngine::ProcessPendingActionOnMainThread(std::uintptr_t mhMain) noexcept
             if (curM == EngineMode::Idle || curM == EngineMode::Paused) {
                 ApplyTurboState(mhMain, false);
                 EnsureSingleThreadEnabled(mhMain);
+                SetKernelAutoReseedSuppressed(true);
                 paused_.store(true, std::memory_order_release);
                 if (curM != EngineMode::Paused) {
                     pausedFromRecording_.store(false, std::memory_order_release);
@@ -6342,6 +7232,7 @@ void TasEngine::ProcessPendingActionOnMainThread(std::uintptr_t mhMain) noexcept
             }
             CancelCondStepInternal();
             clearManualAutoVerify();
+            FlushActiveAutoRecOnMainThread("stop", /*saveFrames=*/true);
             if (frames_.empty()) {
                 if (host_ && host_->ChatPrintAsync) {
                     host_->ChatPrintAsync("[tas] Rerun failed: 0 frames in memory.");
@@ -6377,6 +7268,28 @@ void TasEngine::ProcessPendingActionOnMainThread(std::uintptr_t mhMain) noexcept
             break;
         }
         case PendingCmdKind::TakeOverRecord: {
+            if (autoRecActive_) {
+                if (host_ && host_->Log) {
+                    host_->Log(selfId_, "[tas] TakeOverRecord rejected: active Auto-Record session.");
+                }
+                if (host_ && host_->ChatPrintAsync) {
+                    host_->ChatPrintAsync("[tas] Cannot TakeOver during active Auto-Record (stop/save or load an auto/ tape first).");
+                }
+                break;
+            }
+            bool inQuestTo = false;
+            std::uint32_t qidTo = 0U;
+            std::uintptr_t plTo = 0U;
+            PollRestartWorldState(inQuestTo, qidTo, plTo);
+            if (CheckMultiplayerQuestNow(inQuestTo)) {
+                if (host_ && host_->Log) {
+                    host_->Log(selfId_, "[tas] TakeOverRecord rejected: multiplayer quest active (solo only).");
+                }
+                if (host_ && host_->ChatPrintAsync) {
+                    host_->ChatPrintAsync("[tas] Cannot record in multiplayer quest (solo only).");
+                }
+                break;
+            }
             CancelCondStepInternal();
             clearManualAutoVerify();
             const EngineMode curM = static_cast<EngineMode>(mode_.load(std::memory_order_acquire));
@@ -6427,6 +7340,10 @@ void TasEngine::ProcessPendingActionOnMainThread(std::uintptr_t mhMain) noexcept
             // Preserve prefix RNG/UI profile & prevent Stop from auto-overwriting disk .mtas
             rngProfileCapturedAtF0_ = true;
             splicedRecording_       = true;
+            recSawInQuest_          = inQuestTo;
+            recSawClear_            = false;
+            recSawFail_             = false;
+            autoRecQuestId_         = qidTo;
             hasUnsavedRecording_.store(false, std::memory_order_release);
             hasUnsavedEdits_.store(true, std::memory_order_release);
 
@@ -6479,6 +7396,51 @@ void TasEngine::ProcessPendingActionOnMainThread(std::uintptr_t mhMain) noexcept
             }
             break;
         }
+        case PendingCmdKind::SetAutoRec: {
+            const bool enable = cmd.argBool;
+            bool inQuestNow = false;
+            std::uint32_t qidNow = 0U;
+            std::uintptr_t plNow = 0U;
+            PollRestartWorldState(inQuestNow, qidNow, plNow);
+            BetterINQ_Status curBiSt{};
+            const bool gotBiSt = betterInq_.IsConnected() && betterInq_.GetStatus(curBiSt);
+            if (enable) {
+                autoRecWatcherInit_         = true;
+                autoRecPrevInQuest_         = inQuestNow;
+                autoRecPrevWorldEnterSeq_   = worldEnterEvents_.load(std::memory_order_acquire);
+                autoRecPrevBiqRestartStage_ = gotBiSt ? curBiSt.restartStage : -1;
+                autoRecMultiWarned_         = false;
+                const EngineMode curM = static_cast<EngineMode>(mode_.load(std::memory_order_acquire));
+                if (inQuestNow && curM == EngineMode::Idle && GetRestartStage() == RestartStage::None) {
+                    autoRecSuppressedUntilNextQuest_ = true;
+                    if (host_ && host_->Log) {
+                        host_->Log(selfId_,
+                                   "[tas] Auto-Record armed mid-quest (Q%u) — waiting for next quest / reset.",
+                                   qidNow);
+                    }
+                    if (host_ && host_->ChatPrintAsync) {
+                        host_->ChatPrintAsync("[tas] Auto-Record armed — will start on next quest / reset.");
+                    }
+                } else {
+                    autoRecSuppressedUntilNextQuest_ = false;
+                }
+            } else {
+                autoRecSuppressedUntilNextQuest_ = false;
+                autoRecMultiWarned_              = false;
+                autoRecWatcherInit_              = false;
+                if (autoRecActive_) {
+                    FlushActiveAutoRecOnMainThread("stop", /*saveFrames=*/true);
+                    restartExternalBiq_     = false;
+                    prevRecBiqRestartStage_ = -1;
+                    SetRestartStage(RestartStage::None);
+                    hasActiveInjectFrame_.store(false, std::memory_order_release);
+                    RestoreAllEngineOverrides(mhMain);
+                    mode_.store(static_cast<std::uint8_t>(EngineMode::Idle), std::memory_order_release);
+                }
+            }
+            shmDirty_.store(true, std::memory_order_release);
+            break;
+        }
         default:
             break;
     }
@@ -6486,10 +7448,37 @@ void TasEngine::ProcessPendingActionOnMainThread(std::uintptr_t mhMain) noexcept
 }
 
 void TasEngine::ExecuteFrame0SyncBarrier(std::uintptr_t mhMain) noexcept {
+    // 0. Multiplayer gate (#69): if a 2nd hunter joined during loading (or we joined a co-op quest),
+    //    NEVER engage Record (neither AutoRec nor Manual Record); restore native overrides cleanly!
+    const PostRestartAction barrierPostAct = GetPostRestartAction();
+    if (barrierPostAct == PostRestartAction::Record && CheckMultiplayerQuestNow(/*inQuest=*/true)) {
+        const bool wasAuto = autoRecActive_;
+        autoRecActive_ = false;
+        autoRecActiveAtomic_.store(false, std::memory_order_release);
+        autoRecMultiWarned_     = true;
+        restartExternalBiq_     = false;
+        prevRecBiqRestartStage_ = -1;
+        SetRestartStage(RestartStage::None);
+        restartInProgress_.store(false, std::memory_order_release);
+        RestoreAllEngineOverrides(mhMain);
+        mode_.store(static_cast<std::uint8_t>(EngineMode::Idle), std::memory_order_release);
+        shmDirty_.store(true, std::memory_order_release);
+        if (host_ && host_->Log) {
+            host_->Log(selfId_,
+                       "[tas] Frame-0 aborted: multiplayer quest detected (%s disabled for this quest).",
+                       wasAuto ? "Auto-Record" : "Manual Record");
+        }
+        if (host_ && host_->ChatPrintAsync) {
+            host_->ChatPrintAsync(
+                wasAuto ? "[tas] Multiplayer quest detected — Auto-Record disabled for this quest."
+                        : "[tas] Cannot record in multiplayer quest (solo only).");
+        }
+        return;
+    }
+
     // 1. Atomic MIRA RNG TAKEOVER + Epoch Reset + sync `thk`/`crit`/sweetspot on main thread (#59, #60 §1, #282)
     //    Check shuttingDown_ immediately before service/command calls to avoid AB-BA with MIRA g_lifecycleMx (P0-4).
     EnsureRngTakeoverEnabled(true);
-    const PostRestartAction barrierPostAct = GetPostRestartAction();
     if (barrierPostAct == PostRestartAction::Play ||
         (barrierPostAct == PostRestartAction::Pause && !frames_.empty()) ||
         (barrierPostAct == PostRestartAction::Verify10 && !frames_.empty())) {
@@ -6519,6 +7508,7 @@ void TasEngine::ExecuteFrame0SyncBarrier(std::uintptr_t mhMain) noexcept {
     bool ubaReset                = false;
     std::uint32_t ubaJoints      = 0U;
     bool pendulumReset           = false;
+    std::uint32_t actBlendReset  = 0U;
     // Sync targetFps_ before Frame-0 camera dt-ring reset:
     //   - Record: keep user-selected targetFps_ and stamp into tapeMeta_.fps
     //   - Play / Verify10 / Pause(with tape): lock targetFps_ to loaded tapeMeta_.fps
@@ -6539,10 +7529,10 @@ void TasEngine::ExecuteFrame0SyncBarrier(std::uintptr_t mhMain) noexcept {
                              &camShoulderReset, &emoteReset, &camLerpReset, &hmProxReset,
                              &purgedCollNodes,
                              &lookAtReset, &lookAtJoints, &plLookAtCtrlReset,
-                             &ubaReset, &ubaJoints, &pendulumReset);
+                             &ubaReset, &ubaJoints, &pendulumReset, &actBlendReset);
     if (host_ && host_->Log) {
         host_->Log(selfId_,
-                   "[tas] Frame-0 camera/wall-probe/skeleton reset: wallProbe=%d camSpring=%d camDtRing=%d camShldr=%d camLerp=%d hmProx=%d emoteRst=%d purgedCollNodes=%u lookAt=%d(%u) plLookAt=%d uba=%d(%u) pend=%d",
+                   "[tas] Frame-0 camera/wall-probe/skeleton reset: wallProbe=%d camSpring=%d camDtRing=%d camShldr=%d camLerp=%d hmProx=%d emoteRst=%d purgedCollNodes=%u lookAt=%d(%u) plLookAt=%d uba=%d(%u) pend=%d actBlendRst=%u",
                    wallProbeReset ? 1 : 0, camSpringReset ? 1 : 0,
                    camDtRingReset ? 1 : 0, camShoulderReset ? 1 : 0,
                    camLerpReset ? 1 : 0, hmProxReset ? 1 : 0, emoteReset ? 1 : 0,
@@ -6550,7 +7540,7 @@ void TasEngine::ExecuteFrame0SyncBarrier(std::uintptr_t mhMain) noexcept {
                    lookAtReset ? 1 : 0, lookAtJoints,
                    plLookAtCtrlReset ? 1 : 0,
                    ubaReset ? 1 : 0, ubaJoints,
-                   pendulumReset ? 1 : 0);
+                   pendulumReset ? 1 : 0, actBlendReset);
     }
     StopPadVibrationViaExeSEH(exeBase_, exeEnd_, true);
     ResetInputPlaybackTrackers();
@@ -6642,15 +7632,34 @@ void TasEngine::ExecuteFrame0SyncBarrier(std::uintptr_t mhMain) noexcept {
             hasUnsavedRecording_.store(false, std::memory_order_release);
             hasUnsavedEdits_.store(false, std::memory_order_release);
             splicedRecording_ = false;
+            recSawInQuest_    = true;
+            recSawClear_      = false;
+            recSawFail_       = false;
+            if (restartQuestId_ > 0U) {
+                autoRecQuestId_ = restartQuestId_;
+            }
             {
                 std::lock_guard<std::mutex> lk(stateMx_);
+                if (autoRecActive_) {
+                    // Clean slate for tas\auto\ saves: never inherit stale manual markers, branch, or rerecords!
+                    // Leave manual `tapeName_` untouched.
+                    tapeMarkers_.clear();
+                    tapeMeta_     = TasTapeMeta{};
+                    tapeMeta_.fps = GetTargetFps();
+                }
                 tapeMeta_.f0Anchor = anchorTag;
+                if (restartQuestId_ > 0U) {
+                    tapeMeta_.questId = restartQuestId_;
+                }
             }
             SaveUserShortcutPageIfNeeded();
             SnapshotInitialUiStateIntoMeta();
             SnapshotLiveRngProfileIntoMeta(/*isFrame0Latch=*/true);
+            // Issue 2A (#126/#127): AutoRec rides BetterINQ's own departure (restartRequestedBiqSetId_ == kBiqSetSkip),
+            // so pass kBiqSetAuto to capture the live BetterINQ ActiveSet into `[betterinq]` metadata at Frame-0!
             SnapshotBetterInqIntoTapeMetaOnMainThread(
-                (restartResolvedBiqSetId_ > 0) ? restartResolvedBiqSetId_ : restartRequestedBiqSetId_);
+                (restartResolvedBiqSetId_ > 0) ? restartResolvedBiqSetId_
+                                               : (autoRecActive_ ? kBiqSetAuto : restartRequestedBiqSetId_));
             ClearPreRestartInputBlockSEH(exeBase_, exeEnd_);
             ApplyTurboState(mhMain, false);
             ApplyPauseRegisters(mhMain, false, 0);
@@ -6660,13 +7669,19 @@ void TasEngine::ExecuteFrame0SyncBarrier(std::uintptr_t mhMain) noexcept {
             shmDirty_.store(true, std::memory_order_release);
             if (host_ && host_->Log) {
                 host_->Log(selfId_,
-                           "[tas] Frame-0 Sync Barrier latched -> RECORDING '%s' @ F0 (Q%u, anchor=%s, dispState=%u, biqRst=%d, qTicks=%d)",
-                           activeTape.c_str(), restartQuestId_,
+                           "[tas] Frame-0 Sync Barrier latched -> %s '%s' @ F0 (Q%u, anchor=%s, dispState=%u, biqRst=%d, qTicks=%d)",
+                           autoRecActive_ ? "AUTO-RECORDING" : "RECORDING",
+                           autoRecActive_ ? "tas\\auto\\" : activeTape.c_str(), restartQuestId_,
                            anchorTag, f0DispState, prevRecBiqRestartStage_, f0QuestTicks);
             }
             if (host_ && host_->ChatPrintfAsync) {
-                host_->ChatPrintfAsync("[tas] Frame-0 Sync Barrier latched -> RECORDING '%s' @ F0 (anchor=%s).",
-                                       activeTape.c_str(), anchorTag);
+                if (autoRecActive_) {
+                    host_->ChatPrintfAsync("[tas] Auto-Record latched @ F0 (Q%u, anchor=%s).",
+                                           restartQuestId_, anchorTag);
+                } else {
+                    host_->ChatPrintfAsync("[tas] Frame-0 Sync Barrier latched -> RECORDING '%s' @ F0 (anchor=%s).",
+                                           activeTape.c_str(), anchorTag);
+                }
             }
             break;
         }
@@ -6894,8 +7909,12 @@ void TasEngine::AbortRestartOnMainThread(std::uintptr_t mhMain,
                                          const char* reasonDetail) noexcept {
     const bool wasVerify = verify10Active_.load(std::memory_order_acquire);
     const bool wasWarmup = (GetPostRestartAction() == PostRestartAction::AutoVerifyWarmup);
+    autoRecActive_ = false;
+    autoRecActiveAtomic_.store(false, std::memory_order_release);
     restartExternalBiq_     = false;
     prevRecBiqRestartStage_ = 0;
+    extBiqHubIdleSinceMs_   = 0ULL;
+    questMismatchSinceMs_   = 0ULL;
     SetRestartStage(RestartStage::None);
     verify10Active_.store(false, std::memory_order_release);
     if (wasVerify || wasWarmup) {
@@ -6951,16 +7970,23 @@ bool TasEngine::ComputeRestartEarlyCtrlAnchor(PostRestartAction postAction) cons
 void TasEngine::BeginRestartSequence(std::uint32_t questId,
                                      PostRestartAction postAction,
                                      std::int32_t biqSetId) noexcept {
+    SetKernelAutoReseedSuppressed(true);
+    restartRecAutoReseedRolled_ = false;
     restartQuestId_            = (questId > 0U) ? questId : addr::kQuestIdFatalis;
-    restartRequestedBiqSetId_  = biqSetId;
-    restartResolvedBiqSetId_   = kBiqSetSkip;
+    restartRequestedBiqSetId_   = biqSetId;
+    restartResolvedBiqSetId_    = kBiqSetSkip;
     try { restartResolvedBiqSetName_.clear(); } catch (...) {}
-    restartLoadoutPrepared_    = false;
-    restartExternalBiq_        = false;
+    restartLoadoutPrepared_     = false;
+    restartHubPouchRefillOnly_  = false;
+    restartHubRefillItemStore_  = 0;
+    restartHubRefillFood_       = 0;
+    restartHubRefillLinkRadial_ = false;
+    restartExternalBiq_         = false;
     sawHubReturnLeave_         = false;
     prevRecBiqRestartStage_    = 0;
     hubLoadoutSettleStartMs_   = 0ULL;
     extBiqHubIdleSinceMs_      = 0ULL;
+    questMismatchSinceMs_      = 0ULL;
     restartUseEarlyCtrlAnchor_ = ComputeRestartEarlyCtrlAnchor(postAction);
     SetPostRestartAction(postAction);
     SetRestartStage(RestartStage::IssueRequest);
@@ -7288,6 +8314,75 @@ void TasEngine::CheckExternalBetterInqRestartDuringRecord(std::uintptr_t mhMain)
         effSetId = lastAppliedBiqSetId_;
     }
 
+    // Check multiplayer before setting up next restart (#69)
+    if (CheckMultiplayerQuestNow(inQuestNow)) {
+        autoRecActive_ = false;
+        autoRecActiveAtomic_.store(false, std::memory_order_release);
+        autoRecMultiWarned_ = true;
+        hasUnsavedRecording_.store(false, std::memory_order_release);
+        recSawInQuest_ = false;
+        recSawClear_   = false;
+        recSawFail_    = false;
+        RestoreAllEngineOverrides(mhMain);
+        mode_.store(static_cast<std::uint8_t>(EngineMode::Idle), std::memory_order_release);
+        shmDirty_.store(true, std::memory_order_release);
+        if (host_ && host_->Log) {
+            host_->Log(selfId_, "[tas] Multiplayer detected during BetterINQ reset — TAS recording stopped (solo only).");
+        }
+        if (host_ && host_->ChatPrintAsync) {
+            host_->ChatPrintAsync("[tas] Multiplayer detected — TAS recording stopped (solo only).");
+        }
+        return;
+    }
+
+    // Unified Quest-Completion Auto-Save & AutoRec Reset Save (#65, #67):
+    //   - AutoRec: ALWAYS save outgoing run to `tas\auto\` FIRST using its latched F0 MasterSeed,
+    //     clear frames (so Hub Reset-Only won't double-save into manual `tapeName_`), then roll next
+    //     fresh random seed BEFORE the incoming quest loads!
+    //   - Manual Record (incl. TakeOverRecord / splicedRecording_): if `recSawClear_` was latched,
+    //     auto-save cleanly with backup FIRST before restarting for the next attempt!
+    if (autoRecActive_) {
+        if (!frames_.empty()) {
+            (void)SaveAutoRecTapeOnMainThread("reset");
+        }
+        frames_.clear();
+        frameCount_.store(0U, std::memory_order_release);
+        curFrame_.store(0U, std::memory_order_release);
+        recFingerprints_.clear();
+        recFpCount_.store(0U, std::memory_order_release);
+        recSnaps_.clear();
+        hasUnsavedRecording_.store(false, std::memory_order_release);
+        hasUnsavedEdits_.store(false, std::memory_order_release);
+        splicedRecording_ = false;
+        recSawInQuest_    = false;
+        recSawClear_      = false;
+        recSawFail_       = false;
+    } else if (recSawClear_ && !frames_.empty()) {
+        const std::uint32_t clearedF = frames_.size();
+        AutoSaveRecordedTapeOnMainThread("quest_clear_reset", /*forceSave=*/true);
+        if (host_ && host_->ChatPrintfAsync) {
+            std::string savedNm;
+            {
+                std::lock_guard<std::mutex> lk(stateMx_);
+                savedNm = tapeName_;
+            }
+            host_->ChatPrintfAsync("[tas] Quest cleared -> auto-saved '%s' (%uF) before reset.",
+                                   savedNm.c_str(), clearedF);
+        }
+        frames_.clear();
+        frameCount_.store(0U, std::memory_order_release);
+        curFrame_.store(0U, std::memory_order_release);
+        recFingerprints_.clear();
+        recFpCount_.store(0U, std::memory_order_release);
+        recSnaps_.clear();
+        hasUnsavedRecording_.store(false, std::memory_order_release);
+        hasUnsavedEdits_.store(false, std::memory_order_release);
+        splicedRecording_ = false;
+        recSawInQuest_    = false;
+        recSawClear_      = false;
+        recSawFail_       = false;
+    }
+
     hasActiveInjectFrame_.store(false, std::memory_order_release);
     pendingAutoPause_ = false;
     paused_.store(false, std::memory_order_release);
@@ -7303,6 +8398,17 @@ void TasEngine::CheckExternalBetterInqRestartDuringRecord(std::uintptr_t mhMain)
     EnsureRngTakeoverEnabled(true);
 
     BeginRestartSequence(targetQid, PostRestartAction::Record, effSetId);
+    // Freeze the outgoing recording's live MasterSeed before rolling a new seed for the incoming
+    // quest restart (so Reset-Only to Hub auto-save preserves the finished run's exact MasterSeed!).
+    if (!frames_.empty() && !rngProfileCapturedAtF0_) {
+        SnapshotLiveRngProfileIntoMeta(/*isFrame0Latch=*/true);
+    }
+    if (autoRecActive_) {
+        (void)RollAutoRecRandomSeedOnMainThread("autorec_reset");
+    } else {
+        (void)RollRandomMasterSeedIfAutoReseedEnabledOnMainThread("ext_biq_restart");
+    }
+    restartRecAutoReseedRolled_ = true;
     restartExternalBiq_      = true;
     restartLoadoutPrepared_  = true;
     restartResolvedBiqSetId_ = (effSetId > 0) ? effSetId : kBiqSetSkip;
@@ -7327,18 +8433,468 @@ void TasEngine::CheckExternalBetterInqRestartDuringRecord(std::uintptr_t mhMain)
     if (host_ && host_->Log) {
         if (droppedInFlightRec) {
             host_->Log(selfId_,
-                       "[tas] Detected external BetterINQ restart during recording (biqStage=%d, Q%u, preInQ=%d, set=%d, dropped reset-tick F%u, clean=%uF) -> WaitingLeave to re-record '%s' @ F0",
+                       "[tas] Detected external BetterINQ restart during %s (biqStage=%d, Q%u, preInQ=%d, set=%d, dropped reset-tick F%u, clean=%uF) -> WaitingLeave @ F0",
+                       autoRecActive_ ? "AutoRec" : "recording",
                        biSt.restartStage, targetQid, preRestartInQuest_ ? 1 : 0, effSetId,
-                       droppedFrameIdx, frames_.size(), activeTape.c_str());
+                       droppedFrameIdx, frames_.size());
         } else {
             host_->Log(selfId_,
-                       "[tas] Detected external BetterINQ restart during recording (biqStage=%d, Q%u, preInQ=%d, set=%d) -> WaitingLeave to re-record '%s' @ F0",
-                       biSt.restartStage, targetQid, preRestartInQuest_ ? 1 : 0, effSetId, activeTape.c_str());
+                       "[tas] Detected external BetterINQ restart during %s (biqStage=%d, Q%u, preInQ=%d, set=%d) -> WaitingLeave @ F0",
+                       autoRecActive_ ? "AutoRec" : "recording",
+                       biSt.restartStage, targetQid, preRestartInQuest_ ? 1 : 0, effSetId);
         }
     }
     if (host_ && host_->ChatPrintfAsync) {
-        host_->ChatPrintfAsync("[tas] BetterINQ restart detected -> will restart recording '%s' @ F0.",
-                               activeTape.c_str());
+        if (autoRecActive_) {
+            host_->ChatPrintfAsync("[tas] BetterINQ reset -> Auto-Record ready for next hunt @ F0.");
+        } else {
+            host_->ChatPrintfAsync("[tas] BetterINQ restart detected -> will restart recording '%s' @ F0.",
+                                   activeTape.c_str());
+        }
+    }
+}
+
+void TasEngine::StepRecordingLifecycleOnMainThread(std::uintptr_t mhMain) noexcept {
+    if (GetRestartStage() != RestartStage::None) return;
+    const EngineMode curM = static_cast<EngineMode>(mode_.load(std::memory_order_acquire));
+    const bool isRecOrPausedRec =
+        (curM == EngineMode::Recording) ||
+        (curM == EngineMode::Paused && pausedFromRecording_.load(std::memory_order_acquire));
+    if (!isRecOrPausedRec) return;
+
+    bool inQuest = false;
+    std::uint32_t qid = 0U;
+    std::uintptr_t curPl = 0U;
+    PollRestartWorldState(inQuest, qid, curPl);
+
+    // 1. Mid-recording Multiplayer Guard (#69): if a 2nd player joins (or SOS/guest detected),
+    //    IMMEDIATELY stop recording, restore ALL native overrides (MT, FPS, OBSERVE, MasterSeed,
+    //    AutoReseed unsuppressed), and NEVER pollute `tas\auto\` or overwrite disk `.mtas`!
+    std::uint32_t mpMembers = 0U;
+    bool mpGuest = false;
+    if (CheckMultiplayerQuestNow(inQuest, &mpMembers, &mpGuest)) {
+        const bool wasAuto = autoRecActive_;
+        lastTickWasActiveSim_ = false;
+        lastTickWasRecording_ = false;
+        lastTickWasPlaying_   = false;
+        lastTickWasLatchStep_ = false;
+        recTickFrame_         = TasFrame{};
+        CancelCondStepInternal();
+        if (wasAuto) {
+            FlushActiveAutoRecOnMainThread("stop", /*saveFrames=*/false);
+        } else {
+            hasUnsavedRecording_.store(false, std::memory_order_release);
+            recSawInQuest_ = false;
+            recSawClear_   = false;
+            recSawFail_    = false;
+        }
+        autoRecMultiWarned_     = true;
+        autoRecSuppressedUntilNextQuest_ = inQuest;
+        restartExternalBiq_     = false;
+        prevRecBiqRestartStage_ = -1;
+        hasActiveInjectFrame_.store(false, std::memory_order_release);
+        RestoreAllEngineOverrides(mhMain);
+        mode_.store(static_cast<std::uint8_t>(EngineMode::Idle), std::memory_order_release);
+        shmDirty_.store(true, std::memory_order_release);
+        if (host_ && host_->Log) {
+            host_->Log(selfId_,
+                       "[tas] Multiplayer detected mid-recording (members=%u, guest=%d, wasAuto=%d) -> stopped & restored native overrides (disk untouched).",
+                       mpMembers, mpGuest ? 1 : 0, wasAuto ? 1 : 0);
+        }
+        if (host_ && host_->ChatPrintAsync) {
+            host_->ChatPrintAsync("[tas] Multiplayer detected — TAS recording stopped (solo only).");
+        }
+        return;
+    }
+
+    // 2. Latch quest outcome (`Clear` / `Fail`) while continuing to record through post-quest countdown (#65, #67)
+    std::uint32_t qState     = 0U;
+    std::uint32_t qStatus    = 0U;
+    std::uint32_t qEndResult = 0U;
+    std::uint32_t qRawId     = 0U;
+    const bool hasQuestMem = ReadQuestOutcomeSEH(exeBase_, exeEnd_, qState, qStatus, qEndResult, qRawId);
+    if (inQuest) {
+        recSawInQuest_ = true;
+        const std::uint32_t effQid = (qid > 0U) ? qid : qRawId;
+        if (effQid > 0U) {
+            autoRecQuestId_ = effQid;
+        }
+    }
+    if (hasQuestMem) {
+        if (IsQuestClearOutcome(qState, qStatus, qEndResult)) {
+            if (!recSawClear_) {
+                recSawClear_ = true;
+                if (host_ && host_->Log) {
+                    host_->Log(selfId_,
+                               "[tas] Quest CLEAR latched during %s (Q%u, F%u, st=%u/%u/%u) — continuing until quest leave / reset.",
+                               autoRecActive_ ? "AutoRec" : "Manual Record",
+                               autoRecQuestId_, frames_.size(), qState, qStatus, qEndResult);
+                }
+            }
+        } else if (IsQuestFailOutcome(qState, qStatus, qEndResult)) {
+            if (!recSawFail_) {
+                recSawFail_ = true;
+                if (host_ && host_->Log) {
+                    host_->Log(selfId_,
+                               "[tas] Quest FAIL latched during %s (Q%u, F%u, st=%u/%u/%u) — continuing until quest leave / reset.",
+                               autoRecActive_ ? "AutoRec" : "Manual Record",
+                               autoRecQuestId_, frames_.size(), qState, qStatus, qEndResult);
+                }
+            }
+        }
+    }
+
+    // 3. Unified Quest-Leave Auto-Save (#65 + #67):
+    //    Triggers once player actually exits the quest back to Hub (`recSawInQuest_ && !inQuest` and
+    //    `sQuest` exited to Hub state `<= 1`), EXCEPT when BetterINQ is actively performing an in-quest
+    //    QuickReset (`biSt.restartStage > 0`, which is handled by `CheckExternalBetterInqRestartDuringRecord`).
+    BetterINQ_Status biSt{};
+    const bool gotBiSt = betterInq_.IsConnected() && betterInq_.GetStatus(biSt);
+    if (gotBiSt && biSt.restartStage > 0) {
+        return;
+    }
+
+    const bool questExitedToHub = recSawInQuest_ && !inQuest &&
+                                  (!hasQuestMem || qState <= addr::kQuestStateHub);
+    if (!questExitedToHub) {
+        return;
+    }
+
+    CancelCondStepInternal();
+    lastTickWasActiveSim_ = false;
+    lastTickWasRecording_ = false;
+    lastTickWasPlaying_   = false;
+    lastTickWasLatchStep_ = false;
+    recTickFrame_         = TasFrame{};
+
+    if (autoRecActive_) {
+        FlushActiveAutoRecOnMainThread("leave", /*saveFrames=*/true);
+        RestoreAllEngineOverrides(mhMain);
+        mode_.store(static_cast<std::uint8_t>(EngineMode::Idle), std::memory_order_release);
+        // Reset edge tracker cleanly so returning to Hub does not re-trigger until next quest depart
+        autoRecPrevInQuest_         = false;
+        autoRecPrevWorldEnterSeq_   = worldEnterEvents_.load(std::memory_order_acquire);
+        autoRecPrevBiqRestartStage_ = gotBiSt ? biSt.restartStage : -1;
+        autoRecSuppressedUntilNextQuest_ = false;
+        autoRecMultiWarned_         = false;
+        shmDirty_.store(true, std::memory_order_release);
+        if (host_ && host_->Log) {
+            host_->Log(selfId_, "[tas] AutoRec quest left -> restored native Hub (IDLE, AutoRec remains armed).");
+        }
+        return;
+    }
+
+    // Manual Record / TakeOverRecord (#67):
+    //   - If Quest Clear was observed (EVEN on TakeOverRecord / splicedRecording_!), ALWAYS auto-save
+    //     cleanly with backup into `tas\backups\` and stop to IDLE so Hub idling is never appended!
+    //   - If normal unsaved Manual Record left quest without Clear, auto-save cleanly & stop to IDLE!
+    //   - If non-clear TakeOverRecord (`splicedRecording_ && !recSawClear_`), stop cleanly to IDLE
+    //     without clobbering disk `.mtas` (preserving TakeOverRecord non-clear safety!).
+    const bool wasClear = recSawClear_;
+    const bool wasFail  = recSawFail_;
+    const std::uint32_t savedFrames = frames_.size();
+    std::string activeTape;
+    {
+        std::lock_guard<std::mutex> lk(stateMx_);
+        activeTape = tapeName_;
+    }
+
+    if (savedFrames > 0U && (wasClear || hasUnsavedRecording_.load(std::memory_order_acquire))) {
+        const char* tag = wasClear ? "quest_clear_leave" : (wasFail ? "quest_fail_leave" : "quest_leave");
+        AutoSaveRecordedTapeOnMainThread(tag, /*forceSave=*/wasClear);
+        splicedRecording_ = false;
+        if (host_ && host_->ChatPrintfAsync) {
+            if (wasClear) {
+                host_->ChatPrintfAsync("[tas] Quest cleared -> auto-saved '%s' (%uF) & stopped (IDLE).",
+                                       activeTape.c_str(), savedFrames);
+            } else if (wasFail) {
+                host_->ChatPrintfAsync("[tas] Quest failed/left -> auto-saved '%s' (%uF) & stopped (IDLE).",
+                                       activeTape.c_str(), savedFrames);
+            } else {
+                host_->ChatPrintfAsync("[tas] Quest left -> auto-saved '%s' (%uF) & stopped (IDLE).",
+                                       activeTape.c_str(), savedFrames);
+            }
+        }
+    } else if (host_ && host_->ChatPrintAsync) {
+        host_->ChatPrintAsync("[tas] Quest left -> stopped recording (IDLE).");
+    }
+
+    recSawInQuest_ = false;
+    recSawClear_   = false;
+    recSawFail_    = false;
+    restartExternalBiq_     = false;
+    prevRecBiqRestartStage_ = -1;
+    hasActiveInjectFrame_.store(false, std::memory_order_release);
+    RestoreAllEngineOverrides(mhMain);
+    mode_.store(static_cast<std::uint8_t>(EngineMode::Idle), std::memory_order_release);
+    shmDirty_.store(true, std::memory_order_release);
+}
+
+TasEngine::AutoRecWatchdogTrigger TasEngine::ShouldTriggerAutoRecWatchdog(
+    const AutoRecWatchdogInput& in) noexcept {
+    // Bug #2 fix (#89): Restrict BetterINQ departure trigger STRICTLY to Hub-origin departures!
+    // In-quest BetterINQ `ResetOnly` ("回集会") ALSO transitions `restartStage 0 -> >0` while
+    // `inQuest == 1` (`biqStage == 2`). Triggering AutoRec there hijacks Return-to-Hub and slams
+    // `sMain+0xCC` (mThreadNum N->1) mid-quest-teardown, racing `sUnit`/`uAiEm::getParent`!
+    const bool biqHubDepart =
+        in.hasBiqStatus &&
+        !in.prevInQuest && !in.inQuest &&
+        (in.biqStage == 1U) &&
+        (in.prevBiqRestartStage == 0) &&
+        (in.biqRestartStage > 0);
+    if (biqHubDepart) {
+        return AutoRecWatchdogTrigger::BiqHubDepart;
+    }
+
+    const bool questEnter =
+        !in.suppressedUntilNextQuest &&
+        !in.questEnded &&
+        in.inQuest &&
+        (!in.prevInQuest || (in.worldEnterSeq != in.prevWorldEnterSeq));
+    if (questEnter) {
+        return AutoRecWatchdogTrigger::QuestEnter;
+    }
+    return AutoRecWatchdogTrigger::None;
+}
+
+bool TasEngine::ShouldAbortWaitingControlOnEndedQuest(PostRestartAction /*postAction*/,
+                                                      bool inQuest,
+                                                      bool isLoading,
+                                                      bool sawLoadingAfterLeave,
+                                                      bool questEnded) noexcept {
+    // Issue 1C (#126/#127): widened to ALL PostRestartActions (`Play`, `Record`, `Pause`,
+    // `Verify10`, `AutoVerifyWarmup`) so no restart flow can ever lock Reward-screen inputs!
+    return inQuest &&
+           !isLoading &&
+           !sawLoadingAfterLeave &&
+           questEnded;
+}
+
+std::uint32_t TasEngine::ResetPlayerPersistentBlendWalkActionsForTest(std::uintptr_t exeBase,
+                                                                      std::uintptr_t uPlayer) noexcept {
+    std::uint32_t cnt = 0U;
+    (void)ResetPlayerPersistentBlendWalkActionsSEH(exeBase, uPlayer, &cnt);
+    return cnt;
+}
+
+TasEngine::WaitingControlQuestAction TasEngine::EvaluateWaitingControlQuestMatch(
+    const WaitingControlQuestInput& in) noexcept {
+    if (!in.inQuest || in.enteredQuestId == 0U) {
+        return WaitingControlQuestAction::Matched;
+    }
+    if (in.enteredQuestId == in.expectedQuestId) {
+        return WaitingControlQuestAction::Matched;
+    }
+    if (in.autoRecActive) {
+        return WaitingControlQuestAction::AdoptQuestId;
+    }
+
+    const bool departedOrHubOrigin = in.sawRestartLeave || !in.preRestartInQuest;
+    if (!departedOrHubOrigin || in.inVillage) {
+        return WaitingControlQuestAction::Matched;
+    }
+
+    // Bug #1 fix (#89): Manual `Record` / `Pause` restarts adopt whichever quest ID was entered
+    // after a genuine departure (e.g., Studio defaulted to Q66845 while BetterINQ Set entered Q66844),
+    // eliminating the permanent `WaitingControl` input-lockout deadlock!
+    if (in.postAction == PostRestartAction::Record ||
+        in.postAction == PostRestartAction::Pause) {
+        return WaitingControlQuestAction::AdoptQuestId;
+    }
+
+    // `Play` / `Verify10` / `AutoVerifyWarmup`: wait until solid loading & BetterINQ settle before judging.
+    if (in.isSolidLoading || in.biqRestartActive) {
+        return WaitingControlQuestAction::Matched;
+    }
+    if (in.tapeQuestId > 0U && in.tapeQuestId == in.enteredQuestId) {
+        return WaitingControlQuestAction::AdoptQuestId;
+    }
+    if (in.mismatchElapsedMs >= in.mismatchGraceMs) {
+        return WaitingControlQuestAction::AbortMismatch;
+    }
+    return WaitingControlQuestAction::WaitMismatch;
+}
+
+std::uint64_t TasEngine::ComputeWaitingLeaveStallLimitMs(bool restartExternalBiq,
+                                                         bool preRestartInQuest,
+                                                         bool sawRestartActive) noexcept {
+    // Hub-origin external BetterINQ depart (`BiqHubDepart` AutoRec): allow 2500ms after
+    // `restartStage` drops to 0 before cancelling so slow Hub quest loads never drop AutoRec (#104).
+    if (restartExternalBiq && !preRestartInQuest) {
+        return 2500ULL;
+    }
+    return sawRestartActive ? 1000ULL : 2500ULL;
+}
+
+void TasEngine::NotifyManualRecordOverridesAutoRecOnMainThread(const std::string& tapeName) const noexcept {
+    if (!autoRecEnabled_.load(std::memory_order_acquire) || autoRecActive_) return;
+    if (!host_) return;
+
+    char seedBuf[48]{};
+    if (MhwRng_HostIsAutoReseedOnQuestEnabled(host_)) {
+        std::snprintf(seedBuf, sizeof(seedBuf), "auto-reseed");
+    } else {
+        const std::uint64_t liveSeed = host_->GetMasterSeed ? host_->GetMasterSeed() : 0ULL;
+        std::snprintf(seedBuf, sizeof(seedBuf), "fixed 0x%llX",
+                      static_cast<unsigned long long>(liveSeed));
+    }
+
+    const char* nm = tapeName.empty() ? "default" : tapeName.c_str();
+    if (host_->Log) {
+        host_->Log(selfId_,
+                   "[tas] Manual recording '%s' overrides AutoRec (saves to '%s', NOT tas\\auto\\; seed=%s). Stop to IDLE & depart via Quest Board/BetterINQ for AutoRec.",
+                   nm, nm, seedBuf);
+    }
+    if (host_->ChatPrintfAsync) {
+        host_->ChatPrintfAsync(
+            "[tas] Manual recording '%s' overrides AutoRec (saves to '%s', NOT tas\\auto\\; seed=%s). Stop to IDLE & depart via Quest Board/BetterINQ for AutoRec.",
+            nm, nm, seedBuf);
+    }
+}
+
+void TasEngine::StepAutoRecWatchdogOnMainThread(std::uintptr_t mhMain) noexcept {
+    if (!autoRecEnabled_.load(std::memory_order_acquire)) return;
+    const EngineMode curM = static_cast<EngineMode>(mode_.load(std::memory_order_acquire));
+    if (curM != EngineMode::Idle ||
+        GetRestartStage() != RestartStage::None ||
+        verify10Active_.load(std::memory_order_acquire) ||
+        autoRecActive_) {
+        return;
+    }
+
+    bool inQuest = false;
+    std::uint32_t qid = 0U;
+    std::uintptr_t curPl = 0U;
+    PollRestartWorldState(inQuest, qid, curPl);
+
+    BetterINQ_Status biSt{};
+    const bool gotBiSt = betterInq_.IsConnected() && betterInq_.GetStatus(biSt);
+    const std::uint32_t enterSeq = worldEnterEvents_.load(std::memory_order_acquire);
+
+    if (!autoRecWatcherInit_) {
+        autoRecWatcherInit_         = true;
+        autoRecPrevInQuest_         = inQuest;
+        autoRecPrevWorldEnterSeq_   = enterSeq;
+        autoRecPrevBiqRestartStage_ = gotBiSt ? biSt.restartStage : -1;
+        autoRecSuppressedUntilNextQuest_ = inQuest;
+        autoRecMultiWarned_         = false;
+        return;
+    }
+
+    const bool prevInQ     = autoRecPrevInQuest_;
+    const std::int32_t prevBiq = autoRecPrevBiqRestartStage_;
+    const std::uint32_t prevEnter = autoRecPrevWorldEnterSeq_;
+
+    autoRecPrevInQuest_         = inQuest;
+    autoRecPrevWorldEnterSeq_   = enterSeq;
+    autoRecPrevBiqRestartStage_ = gotBiSt ? biSt.restartStage : -1;
+
+    // Left previous quest (including QuickRestart passing through Hub): clear mid-quest arming
+    // suppression & per-quest multiplayer warning WITHOUT touching ST/RNG/mode during teardown!
+    if (!inQuest) {
+        autoRecSuppressedUntilNextQuest_ = false;
+        autoRecMultiWarned_              = false;
+    }
+
+    const bool questEnded = ReadQuestEndedStateSEH(exeBase_, exeEnd_, gotBiSt, biSt);
+
+    AutoRecWatchdogInput wdIn{};
+    wdIn.prevInQuest              = prevInQ;
+    wdIn.inQuest                  = inQuest;
+    wdIn.suppressedUntilNextQuest = autoRecSuppressedUntilNextQuest_;
+    wdIn.questEnded               = questEnded;
+    wdIn.hasBiqStatus             = gotBiSt;
+    wdIn.biqStage                 = gotBiSt ? biSt.stage : 0U;
+    wdIn.prevBiqRestartStage      = prevBiq;
+    wdIn.biqRestartStage          = gotBiSt ? biSt.restartStage : -1;
+    wdIn.prevWorldEnterSeq        = prevEnter;
+    wdIn.worldEnterSeq            = enterSeq;
+
+    const AutoRecWatchdogTrigger trig = ShouldTriggerAutoRecWatchdog(wdIn);
+    if (trig == AutoRecWatchdogTrigger::None) {
+        return;
+    }
+    const bool biqDepartTrig = (trig == AutoRecWatchdogTrigger::BiqHubDepart);
+
+    // Multiplayer guard (#69): NEVER engage single-thread / TAKEOVER / seed roll on multiplayer quests!
+    std::uint32_t mpMembers = 0U;
+    bool mpGuest = false;
+    if (CheckMultiplayerQuestNow(inQuest, &mpMembers, &mpGuest)) {
+        if (!autoRecMultiWarned_) {
+            autoRecMultiWarned_ = true;
+            if (host_ && host_->Log) {
+                host_->Log(selfId_,
+                           "[tas] Multiplayer quest detected at departure (members=%u, guest=%d) — Auto-Record disabled for this quest.",
+                           mpMembers, mpGuest ? 1 : 0);
+            }
+            if (host_ && host_->ChatPrintAsync) {
+                host_->ChatPrintAsync("[tas] Multiplayer quest detected — Auto-Record disabled for this quest.");
+            }
+        }
+        return;
+    }
+
+    // Solo quest departure -> capture Hub RNG profile (to restore on Hub return), engage ST + TAKEOVER +
+    // AutoReseed suppression, roll a fresh 64-bit random seed BEFORE loading finishes, and wait for F0!
+    SaveUserRngProfileIfNeeded();
+    EnsureSingleThreadEnabled(mhMain);
+    EnsureRngTakeoverEnabled(true);
+    (void)RollAutoRecRandomSeedOnMainThread(biqDepartTrig ? "autorec_biq_depart" : "autorec_quest_depart");
+
+    std::uint32_t targetQid = 0U;
+    if (qid > 0U) {
+        targetQid = qid;
+    } else if (gotBiSt && biSt.questId > 0) {
+        targetQid = static_cast<std::uint32_t>(biSt.questId);
+    } else if (gotBiSt && biSt.enteredQuest > 0) {
+        targetQid = static_cast<std::uint32_t>(biSt.enteredQuest);
+    }
+
+    BeginRestartSequence(targetQid, PostRestartAction::Record, kBiqSetSkip);
+    if (targetQid == 0U) {
+        restartQuestId_ = 0U; // Dynamically adopted in WaitingControl for ANY quest ID!
+    }
+    autoRecActive_              = true;
+    autoRecActiveAtomic_.store(true, std::memory_order_release);
+    autoRecQuestId_             = targetQid;
+    restartRecAutoReseedRolled_ = true;
+    restartExternalBiq_         = true;
+    restartLoadoutPrepared_     = true;
+    restartResolvedBiqSetId_    = kBiqSetSkip;
+    restartCmdDone_             = true;
+    restartCmdIssuedMs_         = ::GetTickCount64();
+    restartCmdResult_           = BETTERINQ_OK;
+    sawRestartActive_           = biqDepartTrig;
+    preRestartInQuest_          = biqDepartTrig && (prevInQ || (gotBiSt && biSt.stage == 2U));
+    preRestartPlayerPtr_        = curPl;
+    preRestartLeaveSeq_         = worldLeaveEvents_.load(std::memory_order_acquire);
+    preRestartEnterSeq_         = enterSeq;
+    recSawInQuest_              = false;
+    recSawClear_                = false;
+    recSawFail_                 = false;
+
+    if (biqDepartTrig) {
+        SetRestartStage(RestartStage::WaitingLeave);
+    } else {
+        sawRestartLeave_ = true;
+        // Seed `prevCmdAllowed_` from live controllability (matching `WaitingLeave -> WaitingControl`),
+        // preventing premature F0 latch while still standing controllable in Hub/Expedition before loading!
+        const std::uintptr_t cmdCtrl = cachedMainCmdCtrl_.load(std::memory_order_acquire);
+        bool inVillageNow = false;
+        (void)ReadIsVillageSEH(exeBase_, exeEnd_, inVillageNow);
+        prevCmdAllowed_ = inVillageNow ||
+                          CheckPlayerControllableSEH(exeBase_, exeEnd_, curPl, cmdCtrl);
+        SetRestartStage(RestartStage::WaitingControl);
+    }
+    mode_.store(static_cast<std::uint8_t>(EngineMode::Restarting), std::memory_order_release);
+    shmDirty_.store(true, std::memory_order_release);
+
+    if (host_ && host_->Log) {
+        host_->Log(selfId_,
+                   "[tas] AutoRec triggered (%s, Q%u, preInQ=%d) -> %s",
+                   biqDepartTrig ? "biq_depart" : "quest_depart",
+                   targetQid, preRestartInQuest_ ? 1 : 0,
+                   biqDepartTrig ? "WaitingLeave" : "WaitingControl");
     }
 }
 
@@ -7448,10 +9004,41 @@ void TasEngine::StepRestartStateMachine(std::uintptr_t mhMain) noexcept {
 
         const PostRestartAction postAct = GetPostRestartAction();
 
-        // Better-IN-Q Loadout Switch State Machine:
-        //   - Hub (`stage == 1`): ALWAYS apply target set FIRST (`RequestQueueSet`), settle, then depart (`setId = -1`).
+        // Issue 1C (#126/#127): Abort immediately if quest entered Clear/Fail countdown or Reward screen
+        // before BetterINQ::RequestRestart is issued (prevents BetterINQ 0x180011E94 countdown-skip!).
+        {
+            std::uint32_t irQState = 0U, irQStatus = 0U, irQEndRes = 0U;
+            if (ReadQuestEndedStateSEH(exeBase_, exeEnd_, /*gotBiSt=*/true, st, &irQState, &irQStatus, &irQEndRes)) {
+                if (host_ && host_->Log) {
+                    host_->Log(selfId_,
+                               "[tas] IssueRequest aborted: quest clear/reward screen active (post=%s, st=%u/%u/%u, biqStage=%u) -> IDLE.",
+                               PostRestartActionName(postAct), irQState, irQStatus, irQEndRes, st.stage);
+                }
+                if (host_ && host_->ChatPrintfAsync) {
+                    if (MhwRng_HostIsEnglish(host_)) {
+                        host_->ChatPrintfAsync(
+                            "[tas] Cannot restart during quest clear/reward screen (st=%u/%u/%u) — finish settlement or return to Hub first.",
+                            irQState, irQStatus, irQEndRes);
+                    } else {
+                        host_->ChatPrintfAsync(
+                            u8"[tas] 任务结算/领奖阶段不能重开 (st=%u/%u/%u) — 请先领取奖励或返回据点。",
+                            irQState, irQStatus, irQEndRes);
+                    }
+                }
+                AbortRestartOnMainThread(mhMain, "ABORTED_QUEST_ENDED",
+                                         "Cannot restart during quest clear/reward screen");
+                return;
+            }
+        }
+
+        // Better-IN-Q Loadout Switch & Hub Item-Pouch Refill State Machine (#126/#127):
+        //   - Hub (`stage == 1`):
+        //       * `targetSet > 0`  -> ALWAYS apply target set FIRST (`RequestQueueSet`: equip+item+food), settle, then depart (`setId = -1`).
+        //       * `targetSet <= 0` -> If BetterINQ has an active set (`st.activeSet > 0`) with item/food, run zero-crash
+        //                             item-only pouch refill (`RequestApplyLoadout(equip=0, ...)` or `RequestPouchRefill`), settle,
+        //                             then depart (`setId = -1`) so Hub pre-quest pouch snapshot is 100% full without changing gear!
         //   - In-Quest (`stage == 2` or `inQuest`):
-        //       * Unchanged loadout -> fast QuickReset with `setId = -1` (preserves 0x141E033A3 crash fix).
+        //       * Unchanged loadout -> fast QuickReset with `setId = -1` (preserves 0x141E033A3 crash fix; MHW Abandon restores Hub pouch snapshot).
         //       * Changed loadout   -> `RequestResetOnly` back to Hub -> apply target set in Hub -> depart (`setId = -1`).
         if (!restartLoadoutPrepared_) {
             std::string resolvedName;
@@ -7473,17 +9060,64 @@ void TasEngine::StepRestartStateMachine(std::uintptr_t mhMain) noexcept {
             restartResolvedBiqSetId_ = targetSet;
             try { restartResolvedBiqSetName_ = resolvedName; } catch (...) {}
 
+            bool           inQuestChk = false;
+            std::uint32_t  questIdChk = 0U;
+            std::uintptr_t curPlChk   = 0U;
+            PollRestartWorldState(inQuestChk, questIdChk, curPlChk);
+
+            const bool isInQuest = inQuestChk || (st.stage == 2U);
+            const bool isInHub   = (!isInQuest) && (st.stage == 1U);
+
             if (targetSet <= 0) {
+                // Issue 2B (#126/#127): Hub departure with `set_id = -1` (AutoRec/legacy/cross-user tape or `-1 Keep Current`)
+                // still refills the player's item pouch (and meal if set) via `RequestApplyLoadout(equip=0, ...)` / `RequestPouchRefill`
+                // strictly BEFORE `RequestRestart(Q, setId=-1)` (which zeroes `g.departureItem` & `g.itemLoadout`).
+                if (isInHub && st.activeSet > 0 &&
+                    (betterInq_.SupportsApplyLoadout() || betterInq_.SupportsPouchRefill())) {
+                    std::vector<BetterINQ_SetInfo> hubSets;
+                    const bool gotHubSets = betterInq_.ListSets(hubSets);
+                    bool shouldRefill = false;
+                    std::int32_t refillItem = 0;
+                    std::int32_t refillFood = 0;
+                    bool refillLinkRadial   = false;
+                    if (gotHubSets) {
+                        for (const auto& s : hubSets) {
+                            if (s.id == st.activeSet) {
+                                if ((s.itemStore > 0 || s.food > 0) && betterInq_.SupportsApplyLoadout()) {
+                                    shouldRefill     = true;
+                                    refillItem       = (s.itemStore > 0) ? s.itemStore : 0;
+                                    refillFood       = (s.food > 0) ? s.food : 0;
+                                    refillLinkRadial = (s.linkRadial != 0U);
+                                } else if (s.itemStore > 0 && betterInq_.SupportsPouchRefill()) {
+                                    shouldRefill = true;
+                                }
+                                break;
+                            }
+                        }
+                    } else if (betterInq_.SupportsPouchRefill()) {
+                        shouldRefill = true;
+                    }
+                    if (shouldRefill) {
+                        restartHubPouchRefillOnly_  = true;
+                        restartHubRefillItemStore_  = refillItem;
+                        restartHubRefillFood_       = refillFood;
+                        restartHubRefillLinkRadial_ = refillLinkRadial;
+                        restartRetryCount_          = 0U;
+                        restartAbortRetryCount_     = 0U;
+                        restartNextRetryMs_         = 0ULL;
+                        restartWaitLogged_          = false;
+                        if (host_ && host_->Log) {
+                            host_->Log(selfId_,
+                                       "[tas] Hub departure (setId=-1): refilling item pouch from BetterINQ activeSet #%d (item=#%d, food=%d, equip=0) before Q%u...",
+                                       st.activeSet, refillItem, refillFood, restartQuestId_);
+                        }
+                        SetRestartStage(RestartStage::HubApplyLoadout);
+                        shmDirty_.store(true, std::memory_order_release);
+                        return;
+                    }
+                }
                 restartLoadoutPrepared_ = true;
             } else {
-                bool           inQuestChk = false;
-                std::uint32_t  questIdChk = 0U;
-                std::uintptr_t curPlChk   = 0U;
-                PollRestartWorldState(inQuestChk, questIdChk, curPlChk);
-
-                const bool isInQuest = inQuestChk || (st.stage == 2U);
-                const bool isInHub   = (!isInQuest) && (st.stage == 1U);
-
                 if (isInHub) {
                     if (host_ && host_->Log) {
                         host_->Log(selfId_,
@@ -7494,10 +9128,11 @@ void TasEngine::StepRestartStateMachine(std::uintptr_t mhMain) noexcept {
                         host_->ChatPrintfAsync("[tas] Hub: applying BetterINQ #%d ('%s') before Q%u...",
                                                targetSet, restartResolvedBiqSetName_.c_str(), restartQuestId_);
                     }
-                    restartRetryCount_      = 0U;
-                    restartAbortRetryCount_ = 0U;
-                    restartNextRetryMs_     = 0ULL;
-                    restartWaitLogged_      = false;
+                    restartHubPouchRefillOnly_ = false;
+                    restartRetryCount_         = 0U;
+                    restartAbortRetryCount_    = 0U;
+                    restartNextRetryMs_        = 0ULL;
+                    restartWaitLogged_         = false;
                     SetRestartStage(RestartStage::HubApplyLoadout);
                     shmDirty_.store(true, std::memory_order_release);
                     return;
@@ -7553,6 +9188,13 @@ void TasEngine::StepRestartStateMachine(std::uintptr_t mhMain) noexcept {
         // Trial 1 loads identically to in-quest Trials 2..N (#59, #60 §1, #176 Bug B(a))!
         EnsureSingleThreadEnabled(mhMain);
         EnsureRngTakeoverEnabled(true);
+
+        // 0-ULP alignment for Recording + AutoReseedOnQuest: roll fresh MasterSeed strictly BEFORE
+        // Better-IN-Q reloads the quest so loading-screen spawns + F0 + entire fight match Replay!
+        if (postAct == PostRestartAction::Record && !restartRecAutoReseedRolled_) {
+            (void)RollRandomMasterSeedIfAutoReseedEnabledOnMainThread("rec_pre_restart");
+            restartRecAutoReseedRolled_ = true;
+        }
 
         // Smoking Gun #2 (#77/#79/#80/#91, #282): restore tape's initial shortcut_page, GUI input mode,
         // and RNG (`MasterSeed` / `mhw.thk` / `mhw.crit` / sweetspot) BEFORE Better-IN-Q reloads the quest!
@@ -7630,12 +9272,17 @@ void TasEngine::StepRestartStateMachine(std::uintptr_t mhMain) noexcept {
         return;
     }
 
-    if (!gotBiSt) return;
+    if (!gotBiSt && !autoRecActive_) return;
 
     bool           inQuest = false;
     std::uint32_t  questId = 0U;
     std::uintptr_t curPl   = 0U;
     PollRestartWorldState(inQuest, questId, curPl);
+    if (!gotBiSt && autoRecActive_) {
+        biSt.restartStage = 0;
+        biSt.loading      = isLoading ? 1U : 0U;
+        biSt.stage        = inQuest ? 2U : 1U;
+    }
 
     const bool leaveEv = (worldLeaveEvents_.load(std::memory_order_acquire) != preRestartLeaveSeq_);
     const bool enterEv = (worldEnterEvents_.load(std::memory_order_acquire) != preRestartEnterSeq_);
@@ -7826,7 +9473,31 @@ void TasEngine::StepRestartStateMachine(std::uintptr_t mhMain) noexcept {
 
         std::uint64_t reqId  = 0ULL;
         std::int32_t  apiErr = BETTERINQ_OK;
-        if (!betterInq_.RequestQueueSet(restartResolvedBiqSetId_, &reqId, &apiErr)) {
+        bool issuedOk = false;
+        if (restartHubPouchRefillOnly_) {
+            if ((restartHubRefillItemStore_ > 0 || restartHubRefillFood_ > 0) &&
+                betterInq_.SupportsApplyLoadout()) {
+                BetterINQ_LoadoutParams lp{};
+                lp.structSize = sizeof(BetterINQ_LoadoutParams);
+                lp.equip      = 0; // STRICTLY 0: never swap gear in item-only refill mode!
+                lp.item       = restartHubRefillItemStore_;
+                lp.food       = restartHubRefillFood_;
+                lp.flags      = 0U;
+                if (lp.item > 0) {
+                    lp.flags |= BETTERINQ_LOADOUT_ITEM_IS_STORE | BETTERINQ_LOADOUT_SET_LINK_RADIAL;
+                    if (restartHubRefillLinkRadial_) {
+                        lp.flags |= BETTERINQ_LOADOUT_LINK_RADIAL;
+                    }
+                }
+                issuedOk = betterInq_.RequestApplyLoadout(lp, &reqId, &apiErr);
+            } else {
+                issuedOk = betterInq_.RequestPouchRefill(&reqId, &apiErr);
+            }
+        } else {
+            issuedOk = betterInq_.RequestQueueSet(restartResolvedBiqSetId_, &reqId, &apiErr);
+        }
+
+        if (!issuedOk) {
             const bool retryable = (apiErr == BETTERINQ_ERR_BUSY ||
                                     apiErr == BETTERINQ_ERR_NOT_LINKED ||
                                     apiErr == BETTERINQ_ERR_RATE_LIMITED);
@@ -7835,9 +9506,26 @@ void TasEngine::StepRestartStateMachine(std::uintptr_t mhMain) noexcept {
                 restartNextRetryMs_ = nowMs + 350ULL;
                 if (host_ && host_->Log) {
                     host_->Log(selfId_,
-                               "[tas] BetterINQ RequestQueueSet(#%d) returned %s -> retrying (%u/8) in 350ms",
-                               restartResolvedBiqSetId_, BetterInqClient::ResultName(apiErr), restartRetryCount_);
+                               "[tas] BetterINQ %s returned %s -> retrying (%u/8) in 350ms",
+                               restartHubPouchRefillOnly_ ? "HubPouchRefill" : "RequestQueueSet",
+                               BetterInqClient::ResultName(apiErr), restartRetryCount_);
                 }
+                return;
+            }
+            if (restartHubPouchRefillOnly_) {
+                // Non-fatal fallback: never block departure if item pouch refill is unavailable/empty!
+                if (host_ && host_->Log) {
+                    host_->Log(selfId_,
+                               "[tas] Hub item pouch refill skipped (%s; item=#%d, food=%d) -> proceeding directly to Q%u.",
+                               BetterInqClient::ResultName(apiErr), restartHubRefillItemStore_,
+                               restartHubRefillFood_, restartQuestId_);
+                }
+                restartHubPouchRefillOnly_ = false;
+                restartLoadoutPrepared_    = true;
+                restartRetryCount_         = 0U;
+                restartNextRetryMs_        = 0ULL;
+                SetRestartStage(RestartStage::IssueRequest);
+                shmDirty_.store(true, std::memory_order_release);
                 return;
             }
             if (host_ && host_->Log) {
@@ -7858,10 +9546,16 @@ void TasEngine::StepRestartStateMachine(std::uintptr_t mhMain) noexcept {
         restartCmdResult_        = BETTERINQ_PENDING;
         hubLoadoutSettleStartMs_ = 0ULL;
         if (host_ && host_->Log) {
-            host_->Log(selfId_,
-                       "[tas] BetterINQ RequestQueueSet(#%d '%s') accepted (reqId=%llu) -> WaitingHubLoadout",
-                       restartResolvedBiqSetId_, restartResolvedBiqSetName_.c_str(),
-                       static_cast<unsigned long long>(reqId));
+            if (restartHubPouchRefillOnly_) {
+                host_->Log(selfId_,
+                           "[tas] BetterINQ Hub item pouch refill accepted (reqId=%llu, item=#%d, food=%d, equip=0) -> WaitingHubLoadout",
+                           static_cast<unsigned long long>(reqId), restartHubRefillItemStore_, restartHubRefillFood_);
+            } else {
+                host_->Log(selfId_,
+                           "[tas] BetterINQ RequestQueueSet(#%d '%s') accepted (reqId=%llu) -> WaitingHubLoadout",
+                           restartResolvedBiqSetId_, restartResolvedBiqSetName_.c_str(),
+                           static_cast<unsigned long long>(reqId));
+            }
         }
         SetRestartStage(RestartStage::WaitingHubLoadout);
         shmDirty_.store(true, std::memory_order_release);
@@ -7888,6 +9582,23 @@ void TasEngine::StepRestartStateMachine(std::uintptr_t mhMain) noexcept {
                         SetRestartStage(RestartStage::HubApplyLoadout);
                         return;
                     }
+                    if (restartHubPouchRefillOnly_) {
+                        if (host_ && host_->Log) {
+                            host_->Log(selfId_,
+                                       "[tas] Hub item pouch refill async skipped (%s) -> proceeding directly to Q%u.",
+                                       BetterInqClient::ResultName(cmdSt.result), restartQuestId_);
+                        }
+                        restartHubPouchRefillOnly_ = false;
+                        restartLoadoutPrepared_    = true;
+                        restartRetryCount_         = 0U;
+                        restartNextRetryMs_        = 0ULL;
+                        restartReqId_              = 0ULL;
+                        restartCmdDone_            = false;
+                        restartCmdResult_          = BETTERINQ_PENDING;
+                        SetRestartStage(RestartStage::IssueRequest);
+                        shmDirty_.store(true, std::memory_order_release);
+                        return;
+                    }
                     if (host_ && host_->Log) {
                         host_->Log(selfId_, "[tas] BetterINQ RequestQueueSet(#%d) async FAILED: %s",
                                    restartResolvedBiqSetId_, BetterInqClient::ResultName(cmdSt.result));
@@ -7912,19 +9623,29 @@ void TasEngine::StepRestartStateMachine(std::uintptr_t mhMain) noexcept {
                 hubLoadoutSettleStartMs_ = nowMs;
             }
             if ((nowMs - hubLoadoutSettleStartMs_) >= hubLoadoutSettleMs_) {
-                lastAppliedBiqSetId_    = restartResolvedBiqSetId_;
-                restartLoadoutPrepared_ = true;
-                restartStartMs_         = nowMs;
-                restartRetryCount_      = 0U;
-                restartAbortRetryCount_ = 0U;
-                restartNextRetryMs_     = 0ULL;
-                restartReqId_           = 0ULL;
-                restartCmdDone_         = false;
-                restartCmdResult_       = BETTERINQ_PENDING;
+                const bool wasRefillOnly   = restartHubPouchRefillOnly_;
+                if (!wasRefillOnly) {
+                    lastAppliedBiqSetId_   = restartResolvedBiqSetId_;
+                }
+                restartHubPouchRefillOnly_ = false;
+                restartLoadoutPrepared_    = true;
+                restartStartMs_            = nowMs;
+                restartRetryCount_         = 0U;
+                restartAbortRetryCount_    = 0U;
+                restartNextRetryMs_        = 0ULL;
+                restartReqId_              = 0ULL;
+                restartCmdDone_            = false;
+                restartCmdResult_          = BETTERINQ_PENDING;
                 if (host_ && host_->Log) {
-                    host_->Log(selfId_,
-                               "[tas] Hub BetterINQ set #%d ('%s') applied & settled -> departing Q%u (setId=-1)",
-                               restartResolvedBiqSetId_, restartResolvedBiqSetName_.c_str(), restartQuestId_);
+                    if (wasRefillOnly) {
+                        host_->Log(selfId_,
+                                   "[tas] Hub item pouch refill settled (item=#%d, food=%d, equip=0) -> departing Q%u (setId=-1)",
+                                   restartHubRefillItemStore_, restartHubRefillFood_, restartQuestId_);
+                    } else {
+                        host_->Log(selfId_,
+                                   "[tas] Hub BetterINQ set #%d ('%s') applied & settled -> departing Q%u (setId=-1)",
+                                   restartResolvedBiqSetId_, restartResolvedBiqSetName_.c_str(), restartQuestId_);
+                    }
                 }
                 SetRestartStage(RestartStage::IssueRequest);
                 shmDirty_.store(true, std::memory_order_release);
@@ -8003,10 +9724,11 @@ void TasEngine::StepRestartStateMachine(std::uintptr_t mhMain) noexcept {
             }
         }
 
-        // 3. Hub vs In-Quest departure check (#110, #176 Bug A): NEVER exit WaitingLeave on stale `!inQuest` from Hub!
+        // 3. Hub vs In-Quest departure check (#110, #176 Bug A, #89): NEVER exit WaitingLeave on stale `!inQuest` from Hub;
+        //    accept any entered `questId > 0U` from Hub so WaitingControl handles adoption or mismatch abort cleanly.
         const bool departed = preRestartInQuest_
             ? (leaveEv || !inQuest || isLoading || ptrDiff)
-            : (isLoading || enterEv || (inQuest && questId == restartQuestId_) || ptrDiff);
+            : (isLoading || enterEv || (inQuest && questId > 0U) || ptrDiff);
         if (departed) {
             sawRestartLeave_           = true;
             sawLoadingAfterLeave_      = isLoading;
@@ -8032,7 +9754,8 @@ void TasEngine::StepRestartStateMachine(std::uintptr_t mhMain) noexcept {
         // 4. Catch CantQ() & BetterINQ 12s RestartWatchdog aborts (`restartStage == 0`) with auto-retry (up to 3x)
         if (restartCmdDone_ && restartCmdResult_ == BETTERINQ_OK &&
             biSt.restartStage == 0 && !isLoading) {
-            const std::uint64_t stallLimitMs = sawRestartActive_ ? 1000ULL : 2500ULL;
+            const std::uint64_t stallLimitMs =
+                ComputeWaitingLeaveStallLimitMs(restartExternalBiq_, preRestartInQuest_, sawRestartActive_);
             if (restartInactiveMs_ == 0ULL) {
                 restartInactiveMs_ = nowMs;
             } else if ((nowMs - restartInactiveMs_) >= stallLimitMs) {
@@ -8103,16 +9826,80 @@ void TasEngine::StepRestartStateMachine(std::uintptr_t mhMain) noexcept {
             sawSolidLoadingExit_ = true;
         }
 
-        // If an external Better-IN-Q restart was actually a Reset-Only back to Hub (`stage == 1, restartStage == 0`),
+        // Multiplayer guard during AutoRec/Record WaitingControl (#69): if 2nd player joins during load,
+        // abort back to IDLE & restore native overrides immediately!
+        if (GetPostRestartAction() == PostRestartAction::Record && CheckMultiplayerQuestNow(inQuest)) {
+            const bool wasAuto = autoRecActive_;
+            autoRecMultiWarned_ = true;
+            if (host_ && host_->Log) {
+                host_->Log(selfId_,
+                           "[tas] Multiplayer quest detected during WaitingControl — %s disabled for this quest.",
+                           wasAuto ? "Auto-Record" : "Manual Record");
+            }
+            if (host_ && host_->ChatPrintAsync) {
+                host_->ChatPrintAsync(
+                    wasAuto ? "[tas] Multiplayer quest detected — Auto-Record disabled for this quest."
+                            : "[tas] Cannot record in multiplayer quest (solo only).");
+            }
+            AbortRestartOnMainThread(mhMain, "ABORTED_MULTIPLAYER", "Multiplayer quest detected");
+            return;
+        }
+
+        // Bug A3 / Issue 1C failsafe (#114/#126/#127): if ANY restart action is in WaitingControl on an
+        // already-ended quest (Clear/Fail countdown or Reward/Settlement screen) without having seen a
+        // fresh load, abort immediately to IDLE so live reward-screen input can NEVER be locked out!
+        {
+            std::uint32_t wcQState     = 0U;
+            std::uint32_t wcQStatus    = 0U;
+            std::uint32_t wcQEndResult = 0U;
+            const bool wcQuestEnded = ReadQuestEndedStateSEH(
+                exeBase_, exeEnd_, gotBiSt, biSt, &wcQState, &wcQStatus, &wcQEndResult);
+            if (ShouldAbortWaitingControlOnEndedQuest(GetPostRestartAction(), inQuest, isLoading,
+                                                      sawLoadingAfterLeave_, wcQuestEnded)) {
+                if (host_ && host_->Log) {
+                    host_->Log(selfId_,
+                               "[tas] WaitingControl aborted: quest already ended (post=%s, Q%u, st=%u/%u/%u, biqStage=%u) -> restoring native control (IDLE).",
+                               PostRestartActionName(GetPostRestartAction()),
+                               questId, wcQState, wcQStatus, wcQEndResult, gotBiSt ? biSt.stage : 0U);
+                }
+                AbortRestartOnMainThread(mhMain, "ABORTED_QUEST_ENDED",
+                                         "Quest already ended (clear/reward screen)");
+                return;
+            }
+        }
+
+        bool inVillage = false;
+        (void)ReadIsVillageSEH(exeBase_, exeEnd_, inVillage);
+
+        // If an external Better-IN-Q restart or AutoRec was actually a Reset-Only back to Gathering Hub
+        // (`inVillage` OR `biSt.stage == 1`, with `!inQuest && !isLoading && biSt.restartStage == 0`),
         // require a continuous Hub-idle settle window (`extBiqHubIdleMs_`, default 2.5s) before stopping to IDLE!
         // During an in-quest QuickRestart, Better-IN-Q clears `g.restartStage = 0` (`0x18001274F`) right as it clicks
         // Depart in stage=1, leaving a ~80-300ms transient `stage=1, restartStage=0, dispState=0` gap BEFORE the new
         // quest loading screen starts — an instant check would falsely abort QuickRestart re-recording!
-        if (restartExternalBiq_ && sawRestartLeave_ && !inQuest && !isLoading &&
-            biSt.stage == 1U && biSt.restartStage == 0) {
+        const bool biqIdleNow = !gotBiSt || (biSt.restartStage == 0);
+        const bool inHubNow   = inVillage || (gotBiSt && biSt.stage == 1U);
+        if ((restartExternalBiq_ || autoRecActive_) && sawRestartLeave_ && !inQuest && !isLoading &&
+            inHubNow && biqIdleNow) {
             if (extBiqHubIdleSinceMs_ == 0ULL) {
                 extBiqHubIdleSinceMs_ = nowMs;
             } else if ((nowMs - extBiqHubIdleSinceMs_) >= extBiqHubIdleMs_) {
+                if (autoRecActive_) {
+                    // Outgoing AutoRec frames were already saved to `tas\auto\` on reset trigger;
+                    // NEVER save into user's manual `tapeName_` here! Just restore native Hub & stay armed.
+                    if (host_ && host_->Log) {
+                        host_->Log(selfId_,
+                                   "[tas] AutoRec returned to Hub (village=%d stage=%u, %llums) -> restoring native Hub (IDLE, still armed).",
+                                   inVillage ? 1 : 0, gotBiSt ? biSt.stage : 0U,
+                                   static_cast<unsigned long long>(nowMs - extBiqHubIdleSinceMs_));
+                    }
+                    autoRecPrevInQuest_              = false;
+                    autoRecPrevBiqRestartStage_      = gotBiSt ? biSt.restartStage : -1;
+                    autoRecSuppressedUntilNextQuest_ = false;
+                    AbortRestartOnMainThread(mhMain, "AUTOREC_RETURNED_HUB",
+                                             "AutoRec returned to Hub");
+                    return;
+                }
                 std::string activeTape;
                 {
                     std::lock_guard<std::mutex> lk(stateMx_);
@@ -8123,7 +9910,8 @@ void TasEngine::StepRestartStateMachine(std::uintptr_t mhMain) noexcept {
                     const bool savedOk = SaveTapeOnMainThread("");
                     if (host_ && host_->Log) {
                         host_->Log(selfId_,
-                                   "[tas] External BetterINQ reset to Hub (stage=1, %llums) -> %s '%s' (%uF) & stopping (IDLE).",
+                                   "[tas] External BetterINQ reset to Hub (village=%d stage=%u, %llums) -> %s '%s' (%uF) & stopping (IDLE).",
+                                   inVillage ? 1 : 0, gotBiSt ? biSt.stage : 0U,
                                    static_cast<unsigned long long>(nowMs - extBiqHubIdleSinceMs_),
                                    savedOk ? "saved" : "SAVE FAILED for",
                                    activeTape.c_str(), recFrames);
@@ -8140,7 +9928,8 @@ void TasEngine::StepRestartStateMachine(std::uintptr_t mhMain) noexcept {
                 } else {
                     if (host_ && host_->Log) {
                         host_->Log(selfId_,
-                                   "[tas] External BetterINQ stayed idle in Hub (stage=1, %llums, 0F recorded) -> stopping (IDLE).",
+                                   "[tas] External BetterINQ stayed idle in Hub (village=%d stage=%u, %llums, 0F recorded) -> stopping (IDLE).",
+                                   inVillage ? 1 : 0, gotBiSt ? biSt.stage : 0U,
                                    static_cast<unsigned long long>(nowMs - extBiqHubIdleSinceMs_));
                     }
                     if (host_ && host_->ChatPrintAsync) {
@@ -8153,6 +9942,77 @@ void TasEngine::StepRestartStateMachine(std::uintptr_t mhMain) noexcept {
             }
         } else {
             extBiqHubIdleSinceMs_ = 0ULL;
+        }
+
+        // Quest-ID match / adoption / clean mismatch abort guard (#89 Bug #1):
+        //   - AutoRec / Manual Record / Pause adopt whichever quest ID was entered after departure.
+        //   - Play / Verify10 adopt if entered quest matches tape metadata; otherwise abort cleanly after grace.
+        {
+            std::uint32_t tapeQid = 0U;
+            {
+                std::lock_guard<std::mutex> lk(stateMx_);
+                tapeQid = tapeMeta_.questId;
+            }
+            const PostRestartAction postAct = GetPostRestartAction();
+            WaitingControlQuestInput qmIn{};
+            qmIn.postAction        = postAct;
+            qmIn.autoRecActive     = autoRecActive_;
+            qmIn.inQuest           = inQuest;
+            qmIn.inVillage         = inVillage;
+            qmIn.isSolidLoading    = isSolidLoading;
+            qmIn.sawRestartLeave   = sawRestartLeave_;
+            qmIn.preRestartInQuest = preRestartInQuest_;
+            qmIn.biqRestartActive  = gotBiSt && (biSt.restartStage != 0);
+            qmIn.enteredQuestId    = questId;
+            qmIn.expectedQuestId   = restartQuestId_;
+            qmIn.tapeQuestId       = tapeQid;
+            qmIn.mismatchElapsedMs = (questMismatchSinceMs_ > 0ULL && nowMs >= questMismatchSinceMs_)
+                                       ? (nowMs - questMismatchSinceMs_)
+                                       : 0ULL;
+            qmIn.mismatchGraceMs   = questMismatchGraceMs_;
+
+            const WaitingControlQuestAction qmAct = EvaluateWaitingControlQuestMatch(qmIn);
+            if (qmAct == WaitingControlQuestAction::AdoptQuestId) {
+                const std::uint32_t prevQid = restartQuestId_;
+                restartQuestId_       = questId;
+                questMismatchSinceMs_ = 0ULL;
+                if (autoRecActive_) {
+                    autoRecQuestId_ = questId;
+                }
+                if (host_ && host_->Log && prevQid != questId) {
+                    host_->Log(selfId_,
+                               "[tas] Adopted entered Q%u (requested Q%u, post=%s, autoRec=%d)",
+                               questId, prevQid, PostRestartActionName(postAct), autoRecActive_ ? 1 : 0);
+                }
+            } else if (qmAct == WaitingControlQuestAction::WaitMismatch) {
+                if (questMismatchSinceMs_ == 0ULL) {
+                    questMismatchSinceMs_ = nowMs;
+                    if (host_ && host_->Log) {
+                        host_->Log(selfId_,
+                                   "[tas] WaitingControl quest mismatch: entered Q%u, expected Q%u (tape Q%u, post=%s) — waiting %llums grace...",
+                                   questId, restartQuestId_, tapeQid, PostRestartActionName(postAct),
+                                   static_cast<unsigned long long>(questMismatchGraceMs_));
+                    }
+                }
+            } else if (qmAct == WaitingControlQuestAction::AbortMismatch) {
+                const std::uint32_t expQid = restartQuestId_;
+                questMismatchSinceMs_ = 0ULL;
+                if (host_ && host_->Log) {
+                    host_->Log(selfId_,
+                               "[tas] Restart aborted: entered Q%u, expected Q%u (tape Q%u, post=%s) — check Studio Q field / BetterINQ set quest; returning to IDLE.",
+                               questId, expQid, tapeQid, PostRestartActionName(postAct));
+                }
+                if (host_ && host_->ChatPrintfAsync) {
+                    host_->ChatPrintfAsync(
+                        "[tas] Quest mismatch: entered Q%u, expected Q%u — check Studio Q / BetterINQ set (aborted to IDLE).",
+                        questId, expQid);
+                }
+                AbortRestartOnMainThread(mhMain, "ABORTED_QUEST_MISMATCH",
+                                         "Entered quest ID did not match expected quest ID");
+                return;
+            } else {
+                questMismatchSinceMs_ = 0ULL;
+            }
         }
 
         // As soon as target quest is entered (even during loading fade-in), lock single-thread & 60Hz dt (#8 §2.C)
@@ -8171,6 +10031,7 @@ void TasEngine::StepRestartStateMachine(std::uintptr_t mhMain) noexcept {
         const bool loadingCleared  = restartUseEarlyCtrlAnchor_ ? (!isSolidLoading) : (!isLoading);
 
         const bool baseReady = loadingCleared &&
+                               !inVillage &&
                                (!restartUseEarlyCtrlAnchor_ || !eventDemoActive) &&
                                (biSt.restartStage == 0) &&
                                inQuest &&
@@ -8630,6 +10491,12 @@ void TasEngine::OnMainUpdateTiming(std::uintptr_t mhMain) noexcept {
 
     // 2. Drain any pending main-thread CLI commands
     ProcessPendingActionOnMainThread(mhMain);
+
+    // 2a0. Recording lifecycle: mid-recording multiplayer stop (#69), quest Clear/Fail latch & Quest-Leave auto-save (#65/#67)
+    StepRecordingLifecycleOnMainThread(mhMain);
+
+    // 2a1. Auto-Record watchdog: detect solo quest depart / BetterINQ reset while IDLE (#65/#69)
+    StepAutoRecWatchdogOnMainThread(mhMain);
 
     // 2a. Unattended Hub/Quest auto-verify trigger (QoL 2, #138)
     if (autoVerifyArmed_.load(std::memory_order_acquire)) {
@@ -9177,7 +11044,7 @@ std::string TasEngine::BuildTapeBasePath(const char* nameOrNull) const {
         std::lock_guard<std::mutex> lk(stateMx_);
         clean = tapeName_;
     }
-    return tasDir_ + "\\" + clean;
+    return BuildTapeBasePathFromClean(tasDir_, clean);
 }
 
 bool TasEngine::StartRecord(const char* tapeNameOrNull,
@@ -9186,6 +11053,11 @@ bool TasEngine::StartRecord(const char* tapeNameOrNull,
                             std::int32_t biqSetId) {
     if (!IsInitialized()) {
         if (host_ && host_->ChatPrint) host_->ChatPrint("[tas] Record failed: TAS engine not initialized.");
+        return false;
+    }
+    if (IsMultiplayerQuestLive()) {
+        if (host_ && host_->Log) host_->Log(selfId_, "[tas] StartRecord rejected: multiplayer quest active (solo only).");
+        if (host_ && host_->ChatPrint) host_->ChatPrint("[tas] Cannot record in multiplayer quest (solo only).");
         return false;
     }
     PendingCmd cmd{};
@@ -9225,15 +11097,20 @@ bool TasEngine::StartPlay(const char* tapeNameOrNull,
         curTape = tapeName_;
     }
 
+    const bool autoRecAct = IsAutoRecActive();
     const std::string reqName = (tapeNameOrNull && tapeNameOrNull[0] != '\0')
         ? SanitizeTapeNameImpl(tapeNameOrNull)
-        : std::string();
-    const bool reuseInMemory = reqName.empty() || ((reqName == curTape) && (isRec || unsaved));
+        : (autoRecAct ? curTape : std::string());
+    const bool reuseInMemory = !autoRecAct && (reqName.empty() || ((reqName == curTape) && (isRec || unsaved)));
 
     PendingCmd cmd{};
     cmd.argI32 = biqSetId;
     if (!reuseInMemory) {
-        const std::string mtasPath = tasDir_ + "\\" + reqName + ".mtas";
+        if (reqName.empty()) {
+            if (host_ && host_->ChatPrint) host_->ChatPrint("[tas] No tape frames in memory (record or load a tape first).");
+            return false;
+        }
+        const std::string mtasPath = BuildTapeBasePathFromClean(tasDir_, reqName) + ".mtas";
         if (::GetFileAttributesA(mtasPath.c_str()) == INVALID_FILE_ATTRIBUTES) {
             if (host_ && host_->Log) {
                 host_->Log(selfId_, "[tas] Play failed: file not found (%s)", mtasPath.c_str());
@@ -9436,15 +11313,22 @@ bool TasEngine::StartFastForwardRestart(const char* tapeNameOrNull,
         curTape = tapeName_;
     }
 
+    const bool autoRecAct = IsAutoRecActive();
     const std::string reqName = (tapeNameOrNull && tapeNameOrNull[0] != '\0')
         ? SanitizeTapeNameImpl(tapeNameOrNull)
-        : std::string();
-    const bool reuseInMemory = reqName.empty() || ((reqName == curTape) && (isRec || unsaved));
+        : (autoRecAct ? curTape : std::string());
+    const bool reuseInMemory = !autoRecAct && (reqName.empty() || ((reqName == curTape) && (isRec || unsaved)));
 
     PendingCmd cmd{};
     cmd.argI32 = biqSetId;
     if (!reuseInMemory) {
-        const std::string mtasPath = tasDir_ + "\\" + reqName + ".mtas";
+        if (reqName.empty()) {
+            if (host_ && host_->ChatPrint) {
+                host_->ChatPrint("[tas] No tape frames in memory (pass a tape name: $rng tas ff -r <tape> [frame|marker]).");
+            }
+            return false;
+        }
+        const std::string mtasPath = BuildTapeBasePathFromClean(tasDir_, reqName) + ".mtas";
         if (::GetFileAttributesA(mtasPath.c_str()) == INVALID_FILE_ATTRIBUTES) {
             if (host_ && host_->Log) {
                 host_->Log(selfId_, "[tas] FF -r failed: file not found (%s)", mtasPath.c_str());
@@ -9562,6 +11446,11 @@ bool TasEngine::RequestRestart(std::uint32_t questId,
                                PostRestartAction postAction,
                                std::int32_t biqSetId) {
     if (!IsInitialized()) return false;
+    if (postAction == PostRestartAction::Record && IsMultiplayerQuestLive()) {
+        if (host_ && host_->Log) host_->Log(selfId_, "[tas] RequestRestart(Record) rejected: multiplayer quest active (solo only).");
+        if (host_ && host_->ChatPrint) host_->ChatPrint("[tas] Cannot record in multiplayer quest (solo only).");
+        return false;
+    }
     PendingCmd cmd{};
     cmd.kind       = PendingCmdKind::Restart;
     cmd.argU32     = (questId > 0U) ? questId : addr::kQuestIdFatalis;
@@ -9595,15 +11484,16 @@ bool TasEngine::StartVerify10(const char* tapeNameOrNull,
         curTape = tapeName_;
     }
 
+    const bool autoRecAct = IsAutoRecActive();
     const std::string reqName = (tapeNameOrNull && tapeNameOrNull[0] != '\0')
         ? SanitizeTapeNameImpl(tapeNameOrNull)
-        : std::string();
-    const bool reuseInMemory = reqName.empty() || ((reqName == curTape) && (isRec || unsaved));
+        : (autoRecAct ? curTape : std::string());
+    const bool reuseInMemory = !autoRecAct && (reqName.empty() || ((reqName == curTape) && (isRec || unsaved)));
 
     PendingCmd cmd{};
     cmd.argI32 = biqSetId;
-    if (!reuseInMemory) {
-        const std::string mtasPath = tasDir_ + "\\" + reqName + ".mtas";
+    if (!reuseInMemory && !reqName.empty()) {
+        const std::string mtasPath = BuildTapeBasePathFromClean(tasDir_, reqName) + ".mtas";
         if (::GetFileAttributesA(mtasPath.c_str()) == INVALID_FILE_ATTRIBUTES) {
             if (host_ && host_->Log) {
                 host_->Log(selfId_, "[tas] verify failed: file not found (%s)", mtasPath.c_str());
@@ -9654,7 +11544,7 @@ bool TasEngine::SaveTape(const char* tapeNameOrNull, std::string* outPath, std::
     }
     EnqueuePendingCmd(cmd);
 
-    if (outPath) *outPath = tasDir_ + "\\" + targetName + ".mtas";
+    if (outPath) *outPath = BuildTapeBasePathFromClean(tasDir_, targetName) + ".mtas";
     return true;
 }
 
@@ -9673,7 +11563,7 @@ bool TasEngine::LoadTape(const char* tapeNameOrNull, std::string* outPath, std::
     }
 
     const std::string clean = SanitizeTapeNameImpl(tapeNameOrNull);
-    const std::string mtasPath = tasDir_ + "\\" + clean + ".mtas";
+    const std::string mtasPath = BuildTapeBasePathFromClean(tasDir_, clean) + ".mtas";
     if (::GetFileAttributesA(mtasPath.c_str()) == INVALID_FILE_ATTRIBUTES) {
         if (outErr) *outErr = "File not found: " + mtasPath;
         return false;
@@ -9804,6 +11694,9 @@ TasStatusSnapshot TasEngine::GetStatusSnapshot() {
     s.verify10Passed      = verify10Passed_.load(std::memory_order_acquire);
     s.autoSkipCg          = autoSkipCg_.load(std::memory_order_acquire);
     s.autoVerifyArmed     = autoVerifyArmed_.load(std::memory_order_acquire);
+    s.autoRecEnabled      = autoRecEnabled_.load(std::memory_order_acquire);
+    s.autoRecActive       = autoRecActiveAtomic_.load(std::memory_order_acquire);
+    s.autoRecMaxResets    = autoRecMaxResets_.load(std::memory_order_acquire);
     s.targetFps           = GetTargetFps();
 
     {
@@ -9812,6 +11705,7 @@ TasStatusSnapshot TasEngine::GetStatusSnapshot() {
         s.firstDivergence    = firstDivergence_;
         s.latch              = latch_;
         s.tapeName           = tapeName_;
+        s.lastAutoSavedTape  = lastAutoSavedTape_;
         s.tapeF0Anchor       = tapeMeta_.f0Anchor;
         s.tapeFps            = SanitizeTargetFps(tapeMeta_.fps);
         s.tapeBiqSetId       = tapeMeta_.biqSetId;
@@ -10110,6 +12004,18 @@ bool TasEngine::SetTapeBiqMeta(const TasIpcSetTapeBiqReq& req, std::string* outE
 bool TasEngine::TakeOverRecord(bool startPaused, std::uint32_t slowFactor) {
     if (!IsInitialized()) {
         if (host_ && host_->ChatPrint) host_->ChatPrint("[tas] TakeOver failed: TAS engine not initialized.");
+        return false;
+    }
+    if (IsAutoRecActive()) {
+        if (host_ && host_->Log) host_->Log(selfId_, "[tas] TakeOverRecord rejected: active Auto-Record session.");
+        if (host_ && host_->ChatPrint) {
+            host_->ChatPrint("[tas] Cannot TakeOver during active Auto-Record (stop/save or load an auto/ tape first).");
+        }
+        return false;
+    }
+    if (IsMultiplayerQuestLive()) {
+        if (host_ && host_->Log) host_->Log(selfId_, "[tas] TakeOverRecord rejected: multiplayer quest active (solo only).");
+        if (host_ && host_->ChatPrint) host_->ChatPrint("[tas] Cannot record in multiplayer quest (solo only).");
         return false;
     }
     const EngineMode curM = static_cast<EngineMode>(mode_.load(std::memory_order_acquire));
@@ -10466,6 +12372,8 @@ void TasEngine::PublishShmOnMainThread(const TasTelemetrySnapshot* optFreshSnap,
         if (externalPauseWarned_.load(std::memory_order_acquire))   flags |= kShmFlagExternalPauseWarn;
         const bool skipActNow = IsRenderSkipActive();
         if (skipActNow)                                             flags |= kShmFlagRenderSkipActive;
+        if (autoRecEnabled_.load(std::memory_order_acquire))        flags |= kShmFlagAutoRecEnabled;
+        if (autoRecActiveAtomic_.load(std::memory_order_acquire))   flags |= kShmFlagAutoRecActive;
 
         shmScratch_.pid                   = static_cast<std::uint32_t>(::GetCurrentProcessId());
         shmScratch_.flags                 = flags;
@@ -10683,6 +12591,10 @@ void TasEngine::DispatchIpcRpcOnMainThread(TasIpcRpcInvocation& inv) noexcept {
                 break;
             }
             req.tapeName[sizeof(req.tapeName) - 1U] = '\0';
+            if (IsMultiplayerQuestLive()) {
+                setResp(TasIpcStatus::BusyOrInvalid, "Cannot record in multiplayer quest (solo only)");
+                break;
+            }
             const bool ok = StartRecord(req.tapeName[0] ? req.tapeName : nullptr,
                                         req.viaRestart != 0U,
                                         req.questId ? req.questId : addr::kQuestIdFatalis,
@@ -10747,6 +12659,10 @@ void TasEngine::DispatchIpcRpcOnMainThread(TasIpcRpcInvocation& inv) noexcept {
             const PostRestartAction act = (req.postAction <= static_cast<std::uint8_t>(PostRestartAction::Play))
                 ? static_cast<PostRestartAction>(req.postAction)
                 : PostRestartAction::Pause;
+            if (act == PostRestartAction::Record && IsMultiplayerQuestLive()) {
+                setResp(TasIpcStatus::BusyOrInvalid, "Cannot record in multiplayer quest (solo only)");
+                break;
+            }
             const bool ok = RequestRestart(req.questId ? req.questId : addr::kQuestIdFatalis, act, req.biqSetId);
             setResp(ok ? TasIpcStatus::Ok : TasIpcStatus::BusyOrInvalid, ok ? "restart queued" : "restart failed");
             break;
@@ -10782,6 +12698,14 @@ void TasEngine::DispatchIpcRpcOnMainThread(TasIpcRpcInvocation& inv) noexcept {
         case TasIpcOp::TakeOverRecord: {
             TasIpcTakeOverReq req{};
             if (!readPod(&req, sizeof(req))) { setResp(TasIpcStatus::BadRequest, "bad TakeOverRecord payload"); break; }
+            if (IsAutoRecActive()) {
+                setResp(TasIpcStatus::BusyOrInvalid, "Cannot TakeOver during active Auto-Record (stop/save or load an auto/ tape first)");
+                break;
+            }
+            if (IsMultiplayerQuestLive()) {
+                setResp(TasIpcStatus::BusyOrInvalid, "Cannot record in multiplayer quest (solo only)");
+                break;
+            }
             const bool ok = TakeOverRecord(req.startPaused != 0U, req.slowFactor);
             setResp(ok ? TasIpcStatus::Ok : TasIpcStatus::BusyOrInvalid,
                     ok ? (req.startPaused ? "takeover (paused rec) queued" : "takeover (live rec) queued")
@@ -10826,6 +12750,15 @@ void TasEngine::DispatchIpcRpcOnMainThread(TasIpcRpcInvocation& inv) noexcept {
                           FfModeName(GetFfMode()), static_cast<unsigned>(GetFfPreviewMs()));
             setResp(ok ? TasIpcStatus::Ok : TasIpcStatus::BadRequest,
                     ok ? okBuf : (err.empty() ? "failed to set ffMode" : err.c_str()));
+            break;
+        }
+        case TasIpcOp::SetAutoRec: {
+            TasIpcSetAutoRecReq req{};
+            if (!readPod(&req, sizeof(req))) { setResp(TasIpcStatus::BadRequest, "bad SetAutoRec payload"); break; }
+            std::string msg;
+            const bool ok = SetAutoRec(req.enabled != 0U, &msg);
+            setResp(ok ? TasIpcStatus::Ok : TasIpcStatus::NotInitialized,
+                    msg.empty() ? (ok ? "autorec updated" : "autorec failed") : msg.c_str());
             break;
         }
         case TasIpcOp::SetLatch: {

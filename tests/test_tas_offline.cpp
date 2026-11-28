@@ -11583,11 +11583,18 @@ bool Test_TapeRngAutoApplyBeforeRecordAndDirectRpc() {
                g_mockSvc30.critRate.c_str(), swspNow.c_str());
     }
 
-    // 4. Stop -> live RNG applied before recording MUST NOT revert back to vanilla!
+    // 4. Stop -> restores user's pre-Record RNG profile saved BEFORE fallback auto-apply (#89):
+    //    auto-filled THK/Crit revert to user's original vanilla, while user's manual sweetspot='never' stays preserved!
     EXPECT(eng.Stop(), "Test 40(4): Stop failed");
     callMain(mhMainPtr);
-    EXPECT(g_mockSvc30.thkPreset == "fatalis_p1_rv0_sequence" && g_mockSvc30.critMode == "random",
-           "Test 40(4): Recording stop should preserve live RNG profile instead of reverting to vanilla");
+    {
+        std::string swspAfterStop;
+        tas::SweetspotStats swStAfterStop{};
+        eng.GetSweetspotSnapshot(swspAfterStop, swStAfterStop);
+        EXPECT(g_mockSvc30.thkPreset.empty() && g_mockSvc30.critMode == "vanilla" && swspAfterStop == "never",
+               "Test 40(4): Recording stop must restore user's pre-Record RNG profile (thk='%s' crit='%s' swsp='%s')",
+               g_mockSvc30.thkPreset.c_str(), g_mockSvc30.critMode.c_str(), swspAfterStop.c_str());
+    }
 
     eng.Shutdown();
     ::DeleteFileA(tapePath.c_str());
@@ -14388,6 +14395,2898 @@ bool Test_MasterSeedTapeRoundTripPlayF0ApplyAndRestore() {
     return true;
 }
 
+// ---- Test 46: MIRA v3.6 AutoReseedOnQuest suppression across ALL active TAS modes,
+//               pre-restart 0-ULP seed roll for fresh Recording, TakeOverRecord preservation & v3.5 compat ----
+struct MockAutoReseed46 {
+    std::uint64_t liveSeed              = 0x1122334455667788ULL;
+    std::uint64_t nextGenSeed           = 0xCAFE000000000001ULL;
+    bool          autoReseedEnabled     = false;
+    bool          suppressed            = false;
+    MhwRngPluginId lastSuppressOwner    = 0U;
+    std::uint32_t genCalls              = 0U;
+    std::uint32_t setSeedCalls          = 0U;
+    std::uint32_t suppressTrueCalls     = 0U;
+    std::uint32_t suppressFalseCalls    = 0U;
+    std::uint32_t seqCounter            = 0U;
+    std::uint32_t lastSetSeedSeq        = 0U;
+    std::uint32_t lastRestartReqSeq     = 0U;
+    std::uint64_t seedAtRestartReq      = 0ULL;
+    bool          suppressedAtRestartReq = false;
+    std::uint32_t biqLoading            = 0U;
+    std::uint32_t biqStage              = 2U;
+    std::int32_t  biqRestartStage       = 0;
+};
+MockAutoReseed46 g_mockAr46;
+
+std::uint64_t __fastcall Fake46_GetMasterSeed() { return g_mockAr46.liveSeed; }
+void __fastcall Fake46_SetMasterSeed(std::uint64_t seed, bool) {
+    g_mockAr46.liveSeed       = seed;
+    g_mockAr46.lastSetSeedSeq = ++g_mockAr46.seqCounter;
+    ++g_mockAr46.setSeedCalls;
+}
+std::uint64_t __fastcall Fake46_GenerateRandomSeed() {
+    ++g_mockAr46.genCalls;
+    return g_mockAr46.nextGenSeed++;
+}
+bool __fastcall Fake46_SetAutoReseedOnQuest(bool enabled) {
+    g_mockAr46.autoReseedEnabled = enabled;
+    return true;
+}
+bool __fastcall Fake46_IsAutoReseedOnQuestEnabled() { return g_mockAr46.autoReseedEnabled; }
+bool __fastcall Fake46_SetAutoReseedSuppressed(MhwRngPluginId ownerId, bool suppressed) {
+    g_mockAr46.lastSuppressOwner = ownerId;
+    g_mockAr46.suppressed        = suppressed;
+    if (suppressed) ++g_mockAr46.suppressTrueCalls;
+    else ++g_mockAr46.suppressFalseCalls;
+    return true;
+}
+bool __fastcall Fake46_IsAutoReseedSuppressed() { return g_mockAr46.suppressed; }
+
+std::int32_t __cdecl MockBiq46_GetStatus(BetterINQ_Session, BetterINQ_Status* outStatus) {
+    if (!outStatus) return BETTERINQ_ERR_INVALID_ARG;
+    std::memset(outStatus, 0, sizeof(*outStatus));
+    outStatus->structSize      = sizeof(*outStatus);
+    outStatus->apiVersion      = BETTERINQ_API_VERSION_1;
+    outStatus->ready           = 1U;
+    outStatus->enabled         = 1U;
+    outStatus->characterLinked = 1U;
+    outStatus->startupReady    = 1U;
+    outStatus->loading         = static_cast<std::uint8_t>(g_mockAr46.biqLoading);
+    outStatus->stage           = g_mockAr46.biqStage;
+    outStatus->questId         = 66845;
+    outStatus->activeSet       = -1;
+    outStatus->food            = -1;
+    outStatus->restartStage    = g_mockAr46.biqRestartStage;
+    return BETTERINQ_OK;
+}
+
+std::int32_t __cdecl MockBiq46_RequestRestart(BetterINQ_Session,
+                                              const BetterINQ_RestartParams*,
+                                              std::uint64_t* outRequestId) {
+    g_mockAr46.lastRestartReqSeq      = ++g_mockAr46.seqCounter;
+    g_mockAr46.seedAtRestartReq       = g_mockAr46.liveSeed;
+    g_mockAr46.suppressedAtRestartReq = g_mockAr46.suppressed;
+    if (outRequestId) *outRequestId = 4601ULL;
+    return BETTERINQ_OK;
+}
+
+bool Test_AutoReseedSuppressionAndPreRestartRecordRoll() {
+    std::printf("[TEST 46] MIRA v3.6 AutoReseed suppression (all active TAS modes), 0-ULP pre-restart record roll & v3.5 compat...\n");
+
+    constexpr std::size_t kFakeExeSize = 0x05200000U;
+    void* fakeExe = ::VirtualAlloc(nullptr, kFakeExeSize, MEM_RESERVE, PAGE_NOACCESS);
+    EXPECT(fakeExe != nullptr, "Test 46: VirtualAlloc failed");
+    if (!fakeExe) return false;
+    const auto exeBase = reinterpret_cast<std::uintptr_t>(fakeExe);
+    const auto exeEnd  = exeBase + kFakeExeSize;
+
+    struct SynthStub { std::size_t epilogueLen; std::uint8_t epilogue[8]; };
+    const SynthStub kStubs[tas::addr::kHookCount] = {
+        { 1U, { 0xC3 } }, { 6U, { 0x41, 0x5F, 0x41, 0x5E, 0x5D, 0xC3 } },
+        { 1U, { 0xC3 } }, { 1U, { 0xC3 } },
+        { 4U, { 0x41, 0x5F, 0x5D, 0xC3 } }, { 3U, { 0x5F, 0x5D, 0xC3 } },
+        { 8U, { 0x48, 0x83, 0xC4, 0x28, 0x41, 0x5F, 0x5B, 0xC3 } }, { 3U, { 0x5B, 0x5D, 0xC3 } },
+        { 1U, { 0xC3 } }
+    };
+    auto emitAbsJmp = [](std::uintptr_t at, std::uintptr_t target) {
+        auto* p = reinterpret_cast<std::uint8_t*>(at);
+        p[0] = 0xFFU; p[1] = 0x25U;
+        std::memset(p + 2U, 0, 4U);
+        const std::uint64_t addr64 = static_cast<std::uint64_t>(target);
+        std::memcpy(p + 6U, &addr64, 8U);
+    };
+    for (std::size_t i = 0U; i < tas::addr::kHookCount; ++i) {
+        const tas::HookSpec& sp = tas::addr::kHookSpecs[i];
+        const std::uintptr_t site = exeBase + sp.rva;
+        EXPECT(::VirtualAlloc(reinterpret_cast<void*>(site & ~0xFFFULL), 4096U, MEM_COMMIT, PAGE_EXECUTE_READWRITE) != nullptr,
+               "Test 46: commit hook page %zu failed", i);
+        std::memcpy(reinterpret_cast<void*>(site), sp.prologue, sp.patchLen);
+        if (i == 0U) {
+            emitAbsJmp(site + sp.patchLen, reinterpret_cast<std::uintptr_t>(&FakeMainUpdateTimingBody15));
+        } else {
+            std::memcpy(reinterpret_cast<void*>(site + sp.patchLen), kStubs[i].epilogue, kStubs[i].epilogueLen);
+        }
+        ::FlushInstructionCache(::GetCurrentProcess(), reinterpret_cast<void*>(site), 64U);
+    }
+
+    const std::uintptr_t rvas[] = {
+        tas::addr::kRvaSMhMainPtr, tas::addr::kRvaSMhRenderPtr,
+        tas::addr::kRvaSPlayerPtr, tas::addr::kRvaSQuestPtr,
+        tas::addr::kRvaSMhGuiPtr, tas::addr::kRvaSMhPadPtr,
+        tas::addr::kRvaIsCommandAllowedA
+    };
+    for (std::uintptr_t rva : rvas) {
+        const DWORD prot = (rva == tas::addr::kRvaIsCommandAllowedA) ? PAGE_EXECUTE_READWRITE : PAGE_READWRITE;
+        EXPECT(::VirtualAlloc(reinterpret_cast<void*>((exeBase + rva) & ~0xFFFULL), 4096U, MEM_COMMIT, prot) != nullptr,
+               "Test 46: commit singleton page failed");
+    }
+    {
+        auto* fn = reinterpret_cast<std::uint8_t*>(exeBase + tas::addr::kRvaIsCommandAllowedA);
+        fn[0] = 0xB0U; fn[1] = 0x01U; fn[2] = 0xC3U;
+        ::FlushInstructionCache(::GetCurrentProcess(), fn, 16U);
+    }
+
+    alignas(16) std::vector<std::uint8_t> fakeMhMain(0x0B1000U, 0U);
+    alignas(16) std::vector<std::uint8_t> fakeRender(0x20000U, 0U);
+    alignas(16) std::vector<std::uint8_t> fakeSPlayer(0xB000U, 0U);
+    alignas(16) std::vector<std::uint8_t> fakePlayer(0x16000U, 0U);
+    alignas(16) std::vector<std::uint8_t> fakeSQuest(0x2B000U, 0U);
+    alignas(16) std::vector<std::uint8_t> fakeGui(0x15000U, 0U);
+    alignas(16) std::vector<std::uint8_t> fakePad(0x2000U, 0U);
+    alignas(16) std::vector<std::uint8_t> fakeCmdCtrl(0x1000U, 0U);
+    alignas(16) std::vector<std::uint8_t> fakeSCam(0x1000U, 0U);
+    alignas(16) std::vector<std::uint8_t> fakeCamUnit(0x2000U, 0U);
+
+    const auto mhMainPtr  = reinterpret_cast<std::uintptr_t>(fakeMhMain.data());
+    const auto sPlayerPtr = reinterpret_cast<std::uintptr_t>(fakeSPlayer.data());
+    const auto plPtr      = reinterpret_cast<std::uintptr_t>(fakePlayer.data());
+    const auto sQuestPtr  = reinterpret_cast<std::uintptr_t>(fakeSQuest.data());
+    const auto cmdCtrlPtr = reinterpret_cast<std::uintptr_t>(fakeCmdCtrl.data());
+    const auto sCamPtr    = reinterpret_cast<std::uintptr_t>(fakeSCam.data());
+    const auto camUnitPtr = reinterpret_cast<std::uintptr_t>(fakeCamUnit.data());
+
+    *reinterpret_cast<std::uintptr_t*>(cmdCtrlPtr + tas::addr::kOffCmdCtrlOwner)       = plPtr;
+    *reinterpret_cast<std::uintptr_t*>(mhMainPtr + tas::addr::kOffMhMainCamera)        = sCamPtr;
+    *reinterpret_cast<std::uintptr_t*>(sCamPtr + tas::addr::kOffVpCameraPtr)           = camUnitPtr;
+    *reinterpret_cast<std::uint8_t*>(sCamPtr + 0x0070U)                                = 1U;
+    *reinterpret_cast<std::uint8_t*>(camUnitPtr + tas::addr::kOffUnitAliveFlags)       = 0x0EU;
+    *reinterpret_cast<std::uintptr_t*>(exeBase + tas::addr::kRvaSMhMainPtr)            = mhMainPtr;
+    *reinterpret_cast<std::uintptr_t*>(exeBase + tas::addr::kRvaSMhRenderPtr)          = reinterpret_cast<std::uintptr_t>(fakeRender.data());
+    *reinterpret_cast<std::uintptr_t*>(exeBase + tas::addr::kRvaSPlayerPtr)            = sPlayerPtr;
+    *reinterpret_cast<std::uintptr_t*>(exeBase + tas::addr::kRvaSQuestPtr)             = sQuestPtr;
+    *reinterpret_cast<std::uintptr_t*>(exeBase + tas::addr::kRvaSMhGuiPtr)             = reinterpret_cast<std::uintptr_t>(fakeGui.data());
+    *reinterpret_cast<std::uintptr_t*>(exeBase + tas::addr::kRvaSMhPadPtr)             = reinterpret_cast<std::uintptr_t>(fakePad.data());
+    *reinterpret_cast<std::uint8_t*>(mhMainPtr + tas::addr::kOffMainThreadsCreated)    = 1U;
+    *reinterpret_cast<std::uint32_t*>(mhMainPtr + tas::addr::kOffMainThreadNum)        = 1U;
+    *reinterpret_cast<std::uint32_t*>(mhMainPtr + tas::addr::kOffMainRequestThreadNum) = 1U;
+    *reinterpret_cast<float*>(mhMainPtr + tas::addr::kOffMainTargetFps)                = 60.0f;
+    *reinterpret_cast<float*>(mhMainPtr + tas::addr::kOffMainFpsLimit)                 = 60.0f;
+    *reinterpret_cast<std::uint32_t*>(sPlayerPtr + tas::addr::kOffSPlayerGlobalCnt)    = 1U;
+    *reinterpret_cast<std::uintptr_t*>(sPlayerPtr + tas::addr::kOffSPlayerGlobalArr)   = plPtr;
+    *reinterpret_cast<std::uint8_t*>(plPtr + tas::addr::kOffUnitAliveFlags)            = 0x0EU;
+    *reinterpret_cast<std::uint8_t*>(plPtr + tas::addr::kOffPlMainFlags)               = 0x01U;
+    *reinterpret_cast<std::uint32_t*>(sQuestPtr + tas::addr::kOffQuestState)           = 2U;
+    *reinterpret_cast<std::uint32_t*>(sQuestPtr + tas::addr::kOffQuestId)              = 66845U;
+    *reinterpret_cast<std::uint32_t*>(sQuestPtr + tas::addr::kOffQuestCategory)        = 2U;
+
+    ::CreateDirectoryA("build\\test_tas_engine_tmp", nullptr);
+    ::CreateDirectoryA("build\\test_tas_engine_tmp\\tas", nullptr);
+    const char* pRec46a   = "build\\test_tas_engine_tmp\\tas\\ar46a.mtas";
+    const char* pRec46aFp = "build\\test_tas_engine_tmp\\tas\\ar46a.fp.bin";
+    const char* pRec46b   = "build\\test_tas_engine_tmp\\tas\\ar46b.mtas";
+    const char* pRec46bFp = "build\\test_tas_engine_tmp\\tas\\ar46b.fp.bin";
+    ::DeleteFileA(pRec46a); ::DeleteFileA(pRec46aFp); ::DeleteFileA(pRec46b); ::DeleteFileA(pRec46bFp);
+
+    auto& eng = tas::TasEngine::Instance();
+    struct Cleanup46 {
+        tas::TasEngine& e; void* mem; const char *a, *b, *c, *d;
+        ~Cleanup46() {
+            e.Shutdown();
+            ::DeleteFileA(a); ::DeleteFileA(b); ::DeleteFileA(c); ::DeleteFileA(d);
+            if (mem) ::VirtualFree(mem, 0U, MEM_RELEASE);
+        }
+    } cl46{ eng, fakeExe, pRec46a, pRec46aFp, pRec46b, pRec46bFp };
+
+    BetterINQ_ApiV1 biqApi{};
+    biqApi.structSize       = sizeof(biqApi);
+    biqApi.version          = BETTERINQ_API_VERSION_1;
+    biqApi.GetStatus        = &MockBiq46_GetStatus;
+    biqApi.RequestRestart   = &MockBiq46_RequestRestart;
+    biqApi.GetCommandStatus = &MockBiq45_GetCommandStatus;
+
+    using TickFn = void(__fastcall*)(std::uintptr_t);
+    const auto callMain = reinterpret_cast<TickFn>(exeBase + tas::addr::kRvaMainUpdateTiming);
+    const auto callCmd  = reinterpret_cast<TickFn>(exeBase + tas::addr::kRvaPlCmdCtrlUpdate);
+
+    // Part A: Backward compatibility against older v3.5 host structSize (no v3.6 fields)
+    {
+        g_mockAr46 = MockAutoReseed46{};
+        g_fakeRngMode = kMhwRngModeSelective;
+        MhwRngHostApi hostV35{};
+        hostV35.apiVersion      = kMhwRngApiVersion;
+        hostV35.structSize      = static_cast<std::uint32_t>(offsetof(MhwRngHostApi, ReleaseService) + sizeof(hostV35.ReleaseService));
+        hostV35.exeBase         = exeBase;
+        hostV35.exeEnd          = exeEnd;
+        hostV35.GetSubPluginDir = &Fake_GetSubPluginDir;
+        hostV35.Log             = &Fake_Log;
+        hostV35.ChatPrint       = &Fake_ChatPrint;
+        hostV35.ChatPrintf      = &Fake_ChatPrintf;
+        hostV35.ChatPrintAsync  = &Fake_ChatPrintAsync;
+        hostV35.ChatPrintfAsync = &Fake_ChatPrintfAsync;
+        hostV35.SetEngineMode   = &Fake_SetEngineMode;
+        hostV35.GetEngineMode   = &Fake_GetEngineMode;
+        hostV35.SetMasterSeed   = &Fake46_SetMasterSeed;
+        hostV35.GetMasterSeed   = &Fake46_GetMasterSeed;
+        hostV35.ResetEpoch      = &Fake45_ResetEpoch;
+        hostV35.ExecuteCommand  = &Fake_ExecuteCommand;
+        EXPECT(eng.Init(&hostV35, 46U), "Test 46(A): Init on v3.5 host failed");
+        EXPECT(eng.StartRecord("ar46a", false), "Test 46(A): StartRecord on v3.5 failed");
+        callMain(mhMainPtr);
+        EXPECT(eng.Stop(), "Test 46(A): Stop on v3.5 failed");
+        callMain(mhMainPtr);
+        EXPECT(g_mockAr46.genCalls == 0U && g_mockAr46.suppressTrueCalls == 0U,
+               "Test 46(A): v3.5 structSize guard failed");
+        eng.Shutdown();
+        ::DeleteFileA(pRec46a); ::DeleteFileA(pRec46aFp);
+    }
+
+    // Part B: Full MIRA v3.6 host integration
+    g_mockAr46 = MockAutoReseed46{};
+    g_fakeRngMode = kMhwRngModeSelective;
+    MhwRngHostApi host{};
+    host.apiVersion                 = kMhwRngApiVersion;
+    host.structSize                 = sizeof(MhwRngHostApi);
+    host.exeBase                    = exeBase;
+    host.exeEnd                     = exeEnd;
+    host.GetSubPluginDir            = &Fake_GetSubPluginDir;
+    host.Log                        = &Fake_Log;
+    host.ChatPrint                  = &Fake_ChatPrint;
+    host.ChatPrintf                 = &Fake_ChatPrintf;
+    host.ChatPrintAsync             = &Fake_ChatPrintAsync;
+    host.ChatPrintfAsync            = &Fake_ChatPrintfAsync;
+    host.SetEngineMode              = &Fake_SetEngineMode;
+    host.GetEngineMode              = &Fake_GetEngineMode;
+    host.SetMasterSeed              = &Fake46_SetMasterSeed;
+    host.GetMasterSeed              = &Fake46_GetMasterSeed;
+    host.ResetEpoch                 = &Fake45_ResetEpoch;
+    host.ExecuteCommand             = &Fake_ExecuteCommand;
+    host.GenerateRandomSeed         = &Fake46_GenerateRandomSeed;
+    host.SetAutoReseedOnQuest       = &Fake46_SetAutoReseedOnQuest;
+    host.IsAutoReseedOnQuestEnabled = &Fake46_IsAutoReseedOnQuestEnabled;
+    host.SetAutoReseedSuppressed    = &Fake46_SetAutoReseedSuppressed;
+    host.IsAutoReseedSuppressed     = &Fake46_IsAutoReseedSuppressed;
+
+    EXPECT(eng.Init(&host, 46U), "Test 46(B): Init failed");
+    eng.AttachCustomBetterInqForTest(biqApi, 460ULL);
+    EXPECT(!g_mockAr46.suppressed, "Test 46(B0): Idle must NOT suppress AutoReseed");
+
+    // B1. Paused from Idle & Step from Idle engage suppression; Stop releases to Idle
+    EXPECT(eng.Pause(), "Test 46(B1): Pause failed");
+    callMain(mhMainPtr);
+    EXPECT(g_mockAr46.suppressed && g_mockAr46.lastSuppressOwner == 46U,
+           "Test 46(B1): Paused mode must suppress AutoReseed under selfId=46");
+    EXPECT(eng.Stop(), "Test 46(B1): Stop from Paused failed");
+    callMain(mhMainPtr);
+    EXPECT(!g_mockAr46.suppressed, "Test 46(B1): Stop to Idle must release suppression");
+
+    EXPECT(eng.StepFrames(1U), "Test 46(B1b): StepFrames from Idle failed");
+    callMain(mhMainPtr);
+    EXPECT(g_mockAr46.suppressed, "Test 46(B1b): Step from Idle must suppress AutoReseed");
+    EXPECT(eng.Stop(), "Test 46(B1b): Stop failed");
+    callMain(mhMainPtr);
+    EXPECT(!g_mockAr46.suppressed, "Test 46(B1b): Stop must release suppression");
+
+    // B2. Neutral empty-tape Verify10 engages suppression across restart & releases on Stop
+    g_mockAr46.autoReseedEnabled = true;
+    g_mockAr46.liveSeed          = 0x2222333344445555ULL;
+    g_mockAr46.genCalls          = 0U;
+    EXPECT(eng.StartVerify10(nullptr, 66845U, 2U, tas::VerifyFfMode::Off), "Test 46(B2): neutral Verify10 failed");
+    callMain(mhMainPtr);
+    EXPECT(g_mockAr46.suppressed && g_mockAr46.suppressedAtRestartReq &&
+           g_mockAr46.genCalls == 0U && g_mockAr46.liveSeed == 0x2222333344445555ULL,
+           "Test 46(B2): Neutral Verify10 must suppress AutoReseed & NEVER re-roll seed (sup=%d atReq=%d gen=%u)",
+           g_mockAr46.suppressed ? 1 : 0, g_mockAr46.suppressedAtRestartReq ? 1 : 0, g_mockAr46.genCalls);
+    EXPECT(eng.Stop(), "Test 46(B2): Stop verify failed");
+    callMain(mhMainPtr);
+    EXPECT(!g_mockAr46.suppressed, "Test 46(B2): Stop after Verify10 must release suppression");
+
+    // B3. Fresh Record when AutoReseedOnQuest == FALSE: preserves fixed seed (0 rolls), still suppresses while active
+    g_mockAr46.autoReseedEnabled = false;
+    g_mockAr46.liveSeed          = 0x1122334455667788ULL;
+    g_mockAr46.genCalls          = 0U;
+    EXPECT(eng.StartRecord("ar46a", /*viaRestart=*/true), "Test 46(B3): StartRecord -r (auto=false) failed");
+    callMain(mhMainPtr);
+    EXPECT(g_mockAr46.suppressed && g_mockAr46.suppressedAtRestartReq &&
+           g_mockAr46.genCalls == 0U && g_mockAr46.seedAtRestartReq == 0x1122334455667788ULL,
+           "Test 46(B3): Record -r with AutoReseed=false must preserve fixed seed (gen=%u seedAtReq=0x%llX)",
+           g_mockAr46.genCalls, static_cast<unsigned long long>(g_mockAr46.seedAtRestartReq));
+    EXPECT(eng.Stop(), "Test 46(B3): Stop failed");
+    callMain(mhMainPtr);
+    EXPECT(!g_mockAr46.suppressed, "Test 46(B3): Stop must release suppression");
+
+    // B4. Fresh Record (`StartRecord -r`) when AutoReseedOnQuest == TRUE:
+    //     MUST roll kernel entropy seed STRICTLY BEFORE BetterINQ RequestRestart while suppressed,
+    //     and capture that exact rolled seed at F0 (0-ULP alignment with Replay)!
+    g_mockAr46.autoReseedEnabled = true;
+    g_mockAr46.liveSeed          = 0x1122334455667788ULL;
+    g_mockAr46.nextGenSeed       = 0xCAFE000000000101ULL;
+    g_mockAr46.genCalls          = 0U;
+    g_mockAr46.setSeedCalls      = 0U;
+    g_mockAr46.lastSetSeedSeq    = 0U;
+    g_mockAr46.lastRestartReqSeq = 0U;
+    EXPECT(eng.StartRecord("ar46a", /*viaRestart=*/true), "Test 46(B4): StartRecord -r (auto=true) failed");
+    callMain(mhMainPtr); // Restarting -> IssueRequest -> Roll BEFORE RequestRestart!
+    EXPECT(g_mockAr46.genCalls == 1U &&
+           g_mockAr46.suppressed && g_mockAr46.suppressedAtRestartReq &&
+           g_mockAr46.lastSetSeedSeq > 0U && g_mockAr46.lastRestartReqSeq > 0U &&
+           g_mockAr46.lastSetSeedSeq < g_mockAr46.lastRestartReqSeq &&
+           g_mockAr46.seedAtRestartReq == 0xCAFE000000000101ULL &&
+           g_mockAr46.liveSeed == 0xCAFE000000000101ULL,
+           "Test 46(B4): Record -r with AutoReseed=true must roll seed BEFORE RequestRestart (gen=%u setSeq=%u reqSeq=%u seedAtReq=0x%llX)",
+           g_mockAr46.genCalls, g_mockAr46.lastSetSeedSeq, g_mockAr46.lastRestartReqSeq,
+           static_cast<unsigned long long>(g_mockAr46.seedAtRestartReq));
+
+    // Complete restart -> WaitingControl -> F0 Sync Barrier -> record 2 frames
+    *reinterpret_cast<std::uint32_t*>(sQuestPtr + tas::addr::kOffQuestState)    = 0U;
+    *reinterpret_cast<std::uint32_t*>(sQuestPtr + tas::addr::kOffQuestId)       = 0U;
+    *reinterpret_cast<std::uint32_t*>(sQuestPtr + tas::addr::kOffQuestCategory) = 0U;
+    g_mockAr46.biqLoading = 1U;
+    callMain(mhMainPtr);
+    *reinterpret_cast<std::uint32_t*>(sQuestPtr + tas::addr::kOffQuestState)    = 2U;
+    *reinterpret_cast<std::uint32_t*>(sQuestPtr + tas::addr::kOffQuestId)       = 66845U;
+    *reinterpret_cast<std::uint32_t*>(sQuestPtr + tas::addr::kOffQuestCategory) = 2U;
+    g_mockAr46.biqLoading = 0U;
+    callCmd(cmdCtrlPtr);
+    callMain(mhMainPtr); // F0 latch -> Recording!
+    callMain(mhMainPtr); // F1
+    callMain(mhMainPtr); // F2
+    EXPECT(eng.GetStatusSnapshot().mode == tas::EngineMode::Recording &&
+           g_mockAr46.suppressed && g_mockAr46.genCalls == 1U,
+           "Test 46(B4 F0): Recording must stay suppressed without extra rolls (mode=%u sup=%d gen=%u)",
+           static_cast<unsigned>(eng.GetStatusSnapshot().mode),
+           g_mockAr46.suppressed ? 1 : 0, g_mockAr46.genCalls);
+
+    // B5. External BetterINQ restart while Recording with AutoReseed=true rolls next fresh seed immediately!
+    g_mockAr46.biqRestartStage = 1;
+    callMain(mhMainPtr);
+    EXPECT(eng.GetStatusSnapshot().mode == tas::EngineMode::Restarting &&
+           g_mockAr46.suppressed &&
+           g_mockAr46.genCalls == 2U &&
+           g_mockAr46.liveSeed == 0xCAFE000000000102ULL,
+           "Test 46(B5): External BetterINQ restart during Recording must roll fresh seed immediately (gen=%u seed=0x%llX)",
+           g_mockAr46.genCalls, static_cast<unsigned long long>(g_mockAr46.liveSeed));
+
+    // Complete external restart -> F0 -> record 2 frames -> Stop auto-saves ar46a with 0xCAFE000000000102!
+    g_mockAr46.biqRestartStage = 0;
+    *reinterpret_cast<std::uint32_t*>(sQuestPtr + tas::addr::kOffQuestState)    = 0U;
+    *reinterpret_cast<std::uint32_t*>(sQuestPtr + tas::addr::kOffQuestId)       = 0U;
+    *reinterpret_cast<std::uint32_t*>(sQuestPtr + tas::addr::kOffQuestCategory) = 0U;
+    g_mockAr46.biqLoading = 1U;
+    callMain(mhMainPtr);
+    *reinterpret_cast<std::uint32_t*>(sQuestPtr + tas::addr::kOffQuestState)    = 2U;
+    *reinterpret_cast<std::uint32_t*>(sQuestPtr + tas::addr::kOffQuestId)       = 66845U;
+    *reinterpret_cast<std::uint32_t*>(sQuestPtr + tas::addr::kOffQuestCategory) = 2U;
+    g_mockAr46.biqLoading = 0U;
+    callCmd(cmdCtrlPtr);
+    callMain(mhMainPtr); // F0
+    callMain(mhMainPtr); // F1
+    callMain(mhMainPtr); // F2
+    EXPECT(eng.Stop(), "Test 46(B5): Stop failed");
+    callMain(mhMainPtr);
+    EXPECT(!g_mockAr46.suppressed, "Test 46(B5): Stop must release suppression");
+    {
+        tas::PagedFrameBuffer fb; tas::TasTapeMeta m{}; std::vector<tas::TasTapeMarker> mks; std::string err;
+        EXPECT(tas::LoadTapeMtas(pRec46a, fb, m, mks, &err) &&
+               m.hasRngMasterSeed && m.rngMasterSeed == 0xCAFE000000000102ULL,
+               "Test 46(B5): Saved tape missing rolled MasterSeed 0xCAFE000000000102 (has=%d seed=0x%llX)",
+               m.hasRngMasterSeed ? 1 : 0, static_cast<unsigned long long>(m.rngMasterSeed));
+    }
+
+    // B6. Direct non-restart StartRecord with AutoReseed=true rolls fresh seed 0xCAFE000000000103 & captures it
+    EXPECT(eng.StartRecord("ar46b", false), "Test 46(B6): direct StartRecord failed");
+    callMain(mhMainPtr);
+    callMain(mhMainPtr);
+    EXPECT(g_mockAr46.suppressed && g_mockAr46.genCalls == 3U && g_mockAr46.liveSeed == 0xCAFE000000000103ULL,
+           "Test 46(B6): Direct StartRecord with AutoReseed=true must roll fresh seed (gen=%u seed=0x%llX)",
+           g_mockAr46.genCalls, static_cast<unsigned long long>(g_mockAr46.liveSeed));
+    EXPECT(eng.Stop(), "Test 46(B6): Stop failed");
+    callMain(mhMainPtr);
+    EXPECT(!g_mockAr46.suppressed, "Test 46(B6): Stop must release suppression");
+
+    // B7. TakeOverRecord from Playing/Paused with AutoReseed=true MUST keep prefix tape seed & NOT roll!
+    g_mockAr46.liveSeed = 0x9999888877776666ULL;
+    const std::uint32_t genBeforeTakeover = g_mockAr46.genCalls;
+    EXPECT(eng.StartPlay("ar46a", false), "Test 46(B7): StartPlay failed");
+    callMain(mhMainPtr); // Playing with tape seed 0xCAFE000000000102
+    EXPECT(g_mockAr46.suppressed && g_mockAr46.liveSeed == 0xCAFE000000000102ULL,
+           "Test 46(B7): StartPlay must suppress & apply tape seed");
+    EXPECT(eng.Pause(), "Test 46(B7): Pause during play failed");
+    callMain(mhMainPtr);
+    EXPECT(eng.TakeOverRecord(/*startPaused=*/false, 1U), "Test 46(B7): TakeOverRecord failed");
+    callMain(mhMainPtr);
+    EXPECT(eng.GetStatusSnapshot().mode == tas::EngineMode::Recording &&
+           g_mockAr46.suppressed &&
+           g_mockAr46.genCalls == genBeforeTakeover &&
+           g_mockAr46.liveSeed == 0xCAFE000000000102ULL,
+           "Test 46(B7): TakeOverRecord MUST NOT reroll seed & MUST keep suppression ON (gen=%u/%u seed=0x%llX)",
+           g_mockAr46.genCalls, genBeforeTakeover, static_cast<unsigned long long>(g_mockAr46.liveSeed));
+
+    // B8. Shutdown() while active MUST release suppression cleanly!
+    eng.Shutdown();
+    EXPECT(!g_mockAr46.suppressed, "Test 46(B8): Shutdown while Recording must release AutoReseed suppression!");
+
+    std::printf("[PASS] MIRA v3.6 AutoReseed suppression (all active modes + Shutdown), 0-ULP pre-restart record roll, TakeOverRecord & v3.5 compat verified!\n");
+    return true;
+}
+
+// ============================================================================
+//  Test 47: Auto-Record Mode (`tas/auto/`), Unified Quest-Completion Auto-Save
+//           (AutoRec + Manual Record + TakeOverRecord), Rolling Prune,
+//           Safe `auto/` Virtual Prefix, IPC/SHM/INI & Multiplayer Guards (#65/#67/#69)
+// ============================================================================
+static void DeleteAllFilesInDir47(const std::string& dir) {
+    WIN32_FIND_DATAA fd{};
+    HANDLE h = ::FindFirstFileA((dir + "\\*").c_str(), &fd);
+    if (h != INVALID_HANDLE_VALUE) {
+        do {
+            if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0U) continue;
+            ::DeleteFileA((dir + "\\" + fd.cFileName).c_str());
+        } while (::FindNextFileA(h, &fd) != 0);
+        ::FindClose(h);
+    }
+}
+
+static std::vector<std::string> ListMtasInDir47(const std::string& dir) {
+    std::vector<std::string> out;
+    WIN32_FIND_DATAA fd{};
+    HANDLE h = ::FindFirstFileA((dir + "\\*.mtas").c_str(), &fd);
+    if (h != INVALID_HANDLE_VALUE) {
+        do {
+            if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0U) continue;
+            out.emplace_back(fd.cFileName);
+        } while (::FindNextFileA(h, &fd) != 0);
+        ::FindClose(h);
+    }
+    return out;
+}
+
+bool Test_AutoRecUnifiedAutoSaveAndMultiplayerGuards() {
+    // --- Part A: Safe `auto/` virtual prefix, traversal defense, 58-char cap & ListTapeNames ---
+    {
+        EXPECT(tas::TasEngine::SanitizeTapeName("auto/Q66845_20261129_030000_clear_1200F") ==
+                   "auto/Q66845_20261129_030000_clear_1200F",
+               "Test 47(A): Valid auto/ name altered!");
+        EXPECT(tas::TasEngine::SanitizeTapeName("AUTO\\Q66845_run.MTAS") == "auto/Q66845_run",
+               "Test 47(A): Backslash/case/ext auto/ normalization failed!");
+        EXPECT(tas::TasEngine::SanitizeTapeName("auto/../../evil.mtas") == "auto/evil",
+               "Test 47(A): auto/ traversal not neutralized!");
+        EXPECT(tas::TasEngine::SanitizeTapeName("auto/..") == "default",
+               "Test 47(A): auto/.. did not fallback to default!");
+        EXPECT(tas::TasEngine::SanitizeTapeName("auto/") == "default",
+               "Test 47(A): auto/ empty stem did not fallback to default!");
+        EXPECT(tas::TasEngine::SanitizeTapeName("auto/CON") == "auto/tape_CON",
+               "Test 47(A): auto/CON Win32 device name not prefixed!");
+        const std::string longStem(58U, 'a');
+        const std::string longAuto = "auto/" + longStem + ".mtas";
+        const std::string sanLong = tas::TasEngine::SanitizeTapeName(longAuto.c_str());
+        EXPECT(sanLong == ("auto/" + longStem) && sanLong.size() == 63U,
+               "Test 47(A): 58-char auto stem + .mtas must strip .mtas BEFORE cap (got '%s', len=%zu)",
+               sanLong.c_str(), sanLong.size());
+    }
+
+    // Build full synthetic exeBase with sMhMain, sQuest, sPlayer, sNetwork (Quest Session 0 + Lobby Session 1),
+    // sMhCamera, cmdCtrl, and all 9 hooks so real SEH paths execute end-to-end!
+    constexpr std::size_t kFakeImageSize = 0x05200000U;
+    auto* fakeExe = static_cast<std::uint8_t*>(
+        ::VirtualAlloc(nullptr, kFakeImageSize, MEM_RESERVE, PAGE_NOACCESS));
+    EXPECT(fakeExe != nullptr, "Test 47: VirtualAlloc reserve failed");
+    struct VFree47 {
+        void* p;
+        ~VFree47() { if (p) ::VirtualFree(p, 0U, MEM_RELEASE); }
+    } vfree{ fakeExe };
+
+    const auto exeBase = reinterpret_cast<std::uintptr_t>(fakeExe);
+    const auto exeEnd  = exeBase + kFakeImageSize;
+
+    struct SynthStub47 { std::size_t epilogueLen; std::uint8_t epilogue[8]; };
+    const SynthStub47 kStubs[tas::addr::kHookCount] = {
+        { 1U, { 0xC3 } },
+        { 6U, { 0x41, 0x5F, 0x41, 0x5E, 0x5D, 0xC3 } },
+        { 1U, { 0xC3 } },
+        { 1U, { 0xC3 } },
+        { 4U, { 0x41, 0x5F, 0x5D, 0xC3 } },
+        { 3U, { 0x5F, 0x5D, 0xC3 } },
+        { 8U, { 0x48, 0x83, 0xC4, 0x28, 0x41, 0x5F, 0x5B, 0xC3 } },
+        { 3U, { 0x5B, 0x5D, 0xC3 } },
+        { 1U, { 0xC3 } }
+    };
+    for (std::size_t i = 0U; i < tas::addr::kHookCount; ++i) {
+        const tas::HookSpec& sp = tas::addr::kHookSpecs[i];
+        const std::uintptr_t site = exeBase + sp.rva;
+        const std::uintptr_t page = site & ~0xFFFULL;
+        EXPECT(::VirtualAlloc(reinterpret_cast<void*>(page), 4096U, MEM_COMMIT, PAGE_EXECUTE_READWRITE) != nullptr,
+               "Test 47: commit hook page %zu failed", i);
+        std::memcpy(reinterpret_cast<void*>(site), sp.prologue, sp.patchLen);
+        if (i == 0U) {
+            auto* tail = reinterpret_cast<std::uint8_t*>(site + sp.patchLen);
+            tail[0] = 0xFFU; tail[1] = 0x25U;
+            std::memset(tail + 2U, 0, 4U);
+            const std::uint64_t bodyAddr = reinterpret_cast<std::uintptr_t>(&FakeMainUpdateTimingBody15);
+            std::memcpy(tail + 6U, &bodyAddr, 8U);
+        } else {
+            std::memcpy(reinterpret_cast<void*>(site + sp.patchLen), kStubs[i].epilogue, kStubs[i].epilogueLen);
+        }
+        ::FlushInstructionCache(::GetCurrentProcess(), reinterpret_cast<void*>(site), 32U);
+    }
+
+    const std::uint32_t pages[] = {
+        0x0500C000U, 0x0500E000U, 0x05013000U, 0x05123000U, 0x051C4000U, 0x051C5000U
+    };
+    for (std::uint32_t pg : pages) {
+        EXPECT(::VirtualAlloc(reinterpret_cast<void*>(exeBase + pg), 4096U, MEM_COMMIT, PAGE_READWRITE) != nullptr,
+               "Test 47: commit singleton page 0x%X failed", pg);
+    }
+
+    std::vector<std::uint8_t> fakeMhMain(0xB0000U, 0U);
+    std::vector<std::uint8_t> fakeCamSys(0x1000U, 0U);
+    std::vector<std::uint8_t> fakeCamUnit(0x2000U, 0U);
+    std::vector<std::uint8_t> fakeSPlayer(0xB000U, 0U);
+    std::vector<std::uint8_t> fakeLocalPl(0x14000U, 0U);
+    std::vector<std::uint8_t> fakeRemotePl(0x14000U, 0U);
+    std::vector<std::uint8_t> fakeSQuest(0x2B000U, 0U);
+    std::vector<std::uint8_t> fakeSMhArea(0xE000U, 0U);
+    std::vector<std::uint8_t> fakeCmdCtrl(0x1000U, 0U);
+    std::vector<std::uint8_t> fakeSNet(0x400U, 0U);
+    std::vector<std::uint8_t> fakeQuestSessWrap(0x40U, 0U);
+    std::vector<std::uint8_t> fakeQuestSessDb(0xC100U, 0U);
+    std::vector<std::uint8_t> fakeLobbySessWrap(0x40U, 0U);
+    std::vector<std::uint8_t> fakeLobbySessDb(0xC100U, 0U);
+
+    const auto mhMainPtr   = reinterpret_cast<std::uintptr_t>(fakeMhMain.data());
+    const auto camSysPtr   = reinterpret_cast<std::uintptr_t>(fakeCamSys.data());
+    const auto camUnitPtr  = reinterpret_cast<std::uintptr_t>(fakeCamUnit.data());
+    const auto sPlayerPtr  = reinterpret_cast<std::uintptr_t>(fakeSPlayer.data());
+    const auto localPlPtr  = reinterpret_cast<std::uintptr_t>(fakeLocalPl.data());
+    const auto remotePlPtr = reinterpret_cast<std::uintptr_t>(fakeRemotePl.data());
+    const auto sQuestPtr   = reinterpret_cast<std::uintptr_t>(fakeSQuest.data());
+    const auto sMhAreaPtr  = reinterpret_cast<std::uintptr_t>(fakeSMhArea.data());
+    const auto cmdCtrlPtr  = reinterpret_cast<std::uintptr_t>(fakeCmdCtrl.data());
+    const auto sNetPtr     = reinterpret_cast<std::uintptr_t>(fakeSNet.data());
+    const auto qWrapPtr    = reinterpret_cast<std::uintptr_t>(fakeQuestSessWrap.data());
+    const auto qDbPtr      = reinterpret_cast<std::uintptr_t>(fakeQuestSessDb.data());
+    const auto lWrapPtr    = reinterpret_cast<std::uintptr_t>(fakeLobbySessWrap.data());
+    const auto lDbPtr      = reinterpret_cast<std::uintptr_t>(fakeLobbySessDb.data());
+
+    *reinterpret_cast<std::uintptr_t*>(exeBase + tas::addr::kRvaSMhMainPtr)  = mhMainPtr;
+    *reinterpret_cast<std::uintptr_t*>(exeBase + tas::addr::kRvaSPlayerPtr)  = sPlayerPtr;
+    *reinterpret_cast<std::uintptr_t*>(exeBase + tas::addr::kRvaSQuestPtr)   = sQuestPtr;
+    *reinterpret_cast<std::uintptr_t*>(exeBase + tas::addr::kRvaSMhAreaPtr)  = sMhAreaPtr;
+    *reinterpret_cast<std::uintptr_t*>(exeBase + tas::addr::kRvaSNetworkPtr) = sNetPtr;
+
+    *reinterpret_cast<std::uintptr_t*>(sNetPtr + tas::addr::kOffNetworkQuestSession) = qWrapPtr;
+    *reinterpret_cast<std::uintptr_t*>(sNetPtr + tas::addr::kOffNetworkLobbySession) = lWrapPtr;
+    *reinterpret_cast<std::uintptr_t*>(qWrapPtr + tas::addr::kOffSessionWrapperDb)   = qDbPtr;
+    *reinterpret_cast<std::uintptr_t*>(lWrapPtr + tas::addr::kOffSessionWrapperDb)   = lDbPtr;
+
+    // Simulate sitting inside a 16-player ONLINE HUB LOBBY (Lobby Session 1 = 16 players, non-host!)
+    // while departing SOLO (Quest Session 0 = 1 member, hostIdx == selfIdx == 0)!
+    *reinterpret_cast<std::uint8_t*>(lDbPtr + tas::addr::kOffSessionDbOnlineFlags)  = 1U;
+    *reinterpret_cast<std::uint32_t*>(lDbPtr + tas::addr::kOffSessionDbMemberCount) = 16U;
+    *reinterpret_cast<std::uint32_t*>(lDbPtr + tas::addr::kOffSessionDbHostIdx)     = 0U;
+    *reinterpret_cast<std::uint32_t*>(lDbPtr + tas::addr::kOffSessionDbSelfIdx)     = 3U;
+
+    auto setIsVillage = [&](bool isVil) {
+        *reinterpret_cast<std::uint8_t*>(sMhAreaPtr + mhw1523::kOffAreaIsVillage) = isVil ? 1U : 0U;
+    };
+
+    auto setQuestNet = [&](bool online, std::uint32_t members, std::uint32_t hostIdx, std::uint32_t selfIdx) {
+        *reinterpret_cast<std::uint8_t*>(qDbPtr + tas::addr::kOffSessionDbOnlineFlags)  = online ? 1U : 0U;
+        *reinterpret_cast<std::uint32_t*>(qDbPtr + tas::addr::kOffSessionDbMemberCount) = members;
+        *reinterpret_cast<std::uint32_t*>(qDbPtr + tas::addr::kOffSessionDbHostIdx)     = hostIdx;
+        *reinterpret_cast<std::uint32_t*>(qDbPtr + tas::addr::kOffSessionDbSelfIdx)     = selfIdx;
+    };
+    auto setRemotePlayerSpawned = [&](bool spawned) {
+        *reinterpret_cast<std::uint32_t*>(sPlayerPtr + tas::addr::kOffSPlayerGlobalCnt) = spawned ? 2U : 1U;
+        *reinterpret_cast<std::uintptr_t*>(sPlayerPtr + tas::addr::kOffSPlayerGlobalArr) = localPlPtr;
+        *reinterpret_cast<std::uintptr_t*>(sPlayerPtr + tas::addr::kOffSPlayerGlobalArr + 8U) = spawned ? remotePlPtr : 0U;
+    };
+    auto setQuestMem = [&](std::uint32_t st, std::uint32_t qid, std::uint32_t status, std::uint32_t endRes) {
+        *reinterpret_cast<std::uint32_t*>(sQuestPtr + tas::addr::kOffQuestState)     = st;
+        *reinterpret_cast<std::uint32_t*>(sQuestPtr + tas::addr::kOffQuestId)        = qid;
+        *reinterpret_cast<std::uint32_t*>(sQuestPtr + tas::addr::kOffQuestCategory)  = status;
+        *reinterpret_cast<std::uint32_t*>(sQuestPtr + tas::addr::kOffQuestEndResult) = endRes;
+    };
+
+    *reinterpret_cast<std::uintptr_t*>(mhMainPtr + tas::addr::kOffMhMainCamera)        = camSysPtr;
+    *reinterpret_cast<std::uint32_t*>(mhMainPtr + tas::addr::kOffMainThreadNum)        = 6U;
+    *reinterpret_cast<std::uint32_t*>(mhMainPtr + tas::addr::kOffMainRequestThreadNum) = 6U;
+    *reinterpret_cast<float*>(mhMainPtr + tas::addr::kOffMainFpsLimit)                 = 60.0f;
+    *reinterpret_cast<std::uint8_t*>(camSysPtr + 0x0070U)                              = 1U;
+    *reinterpret_cast<std::uintptr_t*>(camSysPtr + tas::addr::kOffVpCameraPtr)         = camUnitPtr;
+
+    *reinterpret_cast<std::uint32_t*>(localPlPtr + tas::addr::kOffUnitAliveFlags)        = 0x0EU;
+    *reinterpret_cast<std::uint8_t*>(localPlPtr + tas::addr::kOffPlMainFlags)            = 0x01U; // local player
+    *reinterpret_cast<std::uint8_t*>(localPlPtr + tas::addr::kOffPlCommandRestrictFlag)  = 0U;
+    *reinterpret_cast<std::uint32_t*>(remotePlPtr + tas::addr::kOffUnitAliveFlags)       = 0x0EU;
+    *reinterpret_cast<std::uint8_t*>(remotePlPtr + tas::addr::kOffPlMainFlags)           = 0x00U; // remote player!
+    *reinterpret_cast<std::uintptr_t*>(cmdCtrlPtr + tas::addr::kOffCmdCtrlOwner)         = localPlPtr;
+
+    setIsVillage(true);
+    setQuestNet(true, 1U, 0U, 0U);
+    setRemotePlayerSpawned(true); // Other 16P online Hub players ARE present in sPlayer+0xAE48 while in Hub!
+    setQuestMem(tas::addr::kQuestStateHub, 0U, 0U, 0U); // Start in Hub!
+
+    const std::string rootDir   = "build\\test_tas_engine_tmp";
+    const std::string tasDir    = rootDir + "\\tas";
+    const std::string autoDir   = tasDir + "\\auto";
+    const std::string bkDir     = tasDir + "\\backups";
+    ::CreateDirectoryA(rootDir.c_str(), nullptr);
+    ::CreateDirectoryA(tasDir.c_str(), nullptr);
+    ::CreateDirectoryA(autoDir.c_str(), nullptr);
+    ::CreateDirectoryA(bkDir.c_str(), nullptr);
+    DeleteAllFilesInDir47(autoDir);
+    DeleteAllFilesInDir47(bkDir);
+    ::DeleteFileA((tasDir + "\\mhw_tas.ini").c_str());
+    ::DeleteFileA((tasDir + "\\autoverify.ini").c_str());
+    ::DeleteFileA((tasDir + "\\manual_clr.mtas").c_str());
+    ::DeleteFileA((tasDir + "\\manual_clr.fp.bin").c_str());
+    ::DeleteFileA((tasDir + "\\my_manual_tape.mtas").c_str());
+
+    struct Cleanup47 {
+        std::string autoDir, bkDir, tasDir, rootDir;
+        ~Cleanup47() {
+            DeleteAllFilesInDir47(autoDir);
+            DeleteAllFilesInDir47(bkDir);
+            ::DeleteFileA((tasDir + "\\mhw_tas.ini").c_str());
+            ::DeleteFileA((tasDir + "\\manual_clr.mtas").c_str());
+            ::DeleteFileA((tasDir + "\\manual_clr.fp.bin").c_str());
+            ::DeleteFileA((tasDir + "\\my_manual_tape.mtas").c_str());
+            ::RemoveDirectoryA(autoDir.c_str());
+            ::RemoveDirectoryA(bkDir.c_str());
+        }
+    } clean47{ autoDir, bkDir, tasDir, rootDir };
+
+    g_mockAr46 = MockAutoReseed46{};
+    g_mockAr46.autoReseedEnabled = false; // Explicitly OFF — AutoRec MUST STILL roll fresh seeds!
+    g_mockAr46.liveSeed          = 0x1111222233334444ULL;
+    g_mockAr46.nextGenSeed       = 0xAAAA000000000001ULL;
+    g_mockAr46.biqStage          = 1U; // Hub
+    g_fakeRngMode                = kMhwRngModeObserveOnly;
+
+    BetterINQ_ApiV1 biqApi{};
+    biqApi.structSize       = sizeof(BetterINQ_ApiV1);
+    biqApi.version          = BETTERINQ_API_VERSION_1;
+    biqApi.Release          = &MockBiq_Release;
+    biqApi.GetStatus        = &MockBiq46_GetStatus;
+    biqApi.RequestRestart   = &MockBiq46_RequestRestart;
+    biqApi.GetCommandStatus = &MockBiq_GetCommandStatus;
+
+    MhwRngHostApi host{};
+    host.apiVersion                 = kMhwRngApiVersion;
+    host.structSize                 = sizeof(MhwRngHostApi);
+    host.exeBase                    = exeBase;
+    host.exeEnd                     = exeEnd;
+    host.GetSubPluginDir            = &Fake_GetSubPluginDir;
+    host.Log                        = &Fake_Log;
+    host.ChatPrint                  = &Fake_ChatPrint;
+    host.ChatPrintf                 = &Fake_ChatPrintf;
+    host.ChatPrintAsync             = &Fake_ChatPrintAsync;
+    host.ChatPrintfAsync            = &Fake_ChatPrintfAsync;
+    host.SetEngineMode              = &Fake_SetEngineMode;
+    host.GetEngineMode              = &Fake_GetEngineMode;
+    host.SetMasterSeed              = &Fake46_SetMasterSeed;
+    host.GetMasterSeed              = &Fake46_GetMasterSeed;
+    host.ResetEpoch                 = &Fake45_ResetEpoch;
+    host.ExecuteCommand             = &Fake_ExecuteCommand;
+    host.GenerateRandomSeed         = &Fake46_GenerateRandomSeed;
+    host.SetAutoReseedOnQuest       = &Fake46_SetAutoReseedOnQuest;
+    host.IsAutoReseedOnQuestEnabled = &Fake46_IsAutoReseedOnQuestEnabled;
+    host.SetAutoReseedSuppressed    = &Fake46_SetAutoReseedSuppressed;
+    host.IsAutoReseedSuppressed     = &Fake46_IsAutoReseedSuppressed;
+
+    using TickFn = void(__fastcall*)(std::uintptr_t);
+    const auto callMain = reinterpret_cast<TickFn>(exeBase + tas::addr::kRvaMainUpdateTiming);
+    const auto callCmd  = reinterpret_cast<TickFn>(exeBase + tas::addr::kRvaPlCmdCtrlUpdate);
+
+    auto& eng = tas::TasEngine::Instance();
+    EXPECT(eng.Init(&host, 47U), "Test 47: Init failed");
+    eng.AttachCustomBetterInqForTest(biqApi, 470ULL);
+    eng.SetExtBiqHubIdleMsForTest(0ULL);
+
+    // Seed a manual tape on disk WITH markers, branch, parentBranch & rerecords > 0 so we verify:
+    //   (1) manual `tapeName_` is NEVER clobbered by AutoRec, AND
+    //   (2) stale manual markers / branch / parentBranch / rerecords NEVER leak into `tas\auto\` saves (#74 #3)!
+    {
+        tas::PagedFrameBuffer fb;
+        tas::TasFrame fr{};
+        fr.flags = tas::kTasFrameFlagHasPad0;
+        fr.pad[0].on = tas::kPadBitY;
+        EXPECT(fb.pushBack(fr) && fb.pushBack(fr), "Test 47: pushBack manual seed tape");
+        tas::TasTapeMeta m{};
+        m.questId = 66845U;
+        m.totalFrames = 2U;
+        m.rerecords = 7U;
+        m.branch = "manual_branch";
+        m.parentBranch = "manual_parent";
+        m.hasRngMasterSeed = true;
+        m.rngMasterSeed = 0x7777000011112222ULL;
+        std::vector<tas::TasTapeMarker> mks = { { 1U, "stale_manual_mk" } };
+        std::string err;
+        EXPECT(tas::SaveTapeMtas((tasDir + "\\my_manual_tape.mtas").c_str(), fb, m, mks, &err),
+               "Test 47: save my_manual_tape failed");
+    }
+    EXPECT(eng.LoadTape("my_manual_tape"), "Test 47: LoadTape my_manual_tape failed");
+    callMain(mhMainPtr);
+    EXPECT(eng.GetStatusSnapshot().tapeName == "my_manual_tape", "Test 47: tapeName not set");
+
+    auto departHubToQuestCamp = [&](std::uint32_t qid) {
+        // Real MHW vanilla Quest-Board departure sequence (#74 #1 & #2):
+        //   Step 1: sQuest+0x38 flips to 2 WHILE STILL IN HUB (`isVillage=1`, remote Hub uPlayer* still in sPlayer+0xAE48,
+        //           player still controllable before loading starts!) -> MUST NOT false-flag multiplayer & MUST NOT latch F0 in Hub!
+        setIsVillage(true);
+        setRemotePlayerSpawned(true);
+        g_mockAr46.biqLoading = 0U;
+        setQuestMem(tas::addr::kQuestStateActive, qid, tas::addr::kQuestStatusActive, 0U);
+        callCmd(cmdCtrlPtr);
+        callMain(mhMainPtr);
+        //   Step 2: Loading screen begins & Hub unloads (`isVillage=0`, remote Hub players gone, `loading=1`)
+        g_mockAr46.biqLoading = 1U;
+        g_mockAr46.biqStage = 2U;
+        setIsVillage(false);
+        setRemotePlayerSpawned(false);
+        callMain(mhMainPtr);
+        //   Step 3: Loading completes in Camp -> F0 latches cleanly!
+        g_mockAr46.biqLoading = 0U;
+        callCmd(cmdCtrlPtr);
+        callMain(mhMainPtr);
+    };
+
+    // --- Part B: AutoRec ON + INI persistence + Solo-in-16P-Online-Hub (with Hub uPlayer* present!) -> Clear -> Quest Leave ---
+    EXPECT(!eng.GetAutoRecEnabled(), "Test 47(B): auto_rec must default OFF");
+    EXPECT(!eng.IsMultiplayerQuestLive(),
+           "Test 47(B): 16P Hub lobby with 1P Quest Session & Hub uPlayer* MUST be treated as SOLO!");
+    EXPECT(eng.SetAutoRec(true), "Test 47(B): SetAutoRec(true) failed");
+    callMain(mhMainPtr); // Drains PendingCmdKind::SetAutoRec while in Hub
+    EXPECT(eng.GetAutoRecEnabled() && !eng.IsAutoRecActive(), "Test 47(B): AutoRec armed state wrong");
+
+    // Verify INI persisted `auto_rec = 1` and `auto_rec_max_resets = 20`
+    {
+        std::string ini;
+        EXPECT(ReadTextFileToString((tasDir + "\\mhw_tas.ini").c_str(), ini) &&
+               ini.find("auto_rec = 1") != std::string::npos &&
+               ini.find("auto_rec_max_resets = 20") != std::string::npos,
+               "Test 47(B): mhw_tas.ini missing auto_rec / auto_rec_max_resets:\n%s", ini.c_str());
+    }
+
+    // Depart Hub -> Quest 66845 (Solo in 16P Online Session with remote Hub uPlayer* STILL loaded during Step 1!)
+    // Verify Step 1 explicitly: MUST NOT false-block multiplayer AND MUST stay Restarting (NO premature F0 latch in Hub!)
+    setIsVillage(true);
+    setRemotePlayerSpawned(true);
+    g_mockAr46.biqLoading = 0U;
+    setQuestMem(tas::addr::kQuestStateActive, 66845U, tas::addr::kQuestStatusActive, 0U);
+    callCmd(cmdCtrlPtr);
+    callMain(mhMainPtr);
+    EXPECT(eng.GetStatusSnapshot().mode == tas::EngineMode::Restarting &&
+           eng.IsAutoRecActive() &&
+           g_mockAr46.liveSeed == 0xAAAA000000000001ULL,
+           "Test 47(B-HubGate): Solo 16P Hub depart must enter Restarting (NOT blocked by Hub uPlayer*, NOT latched prematurely in Hub! mode=%u act=%d)",
+           static_cast<unsigned>(eng.GetStatusSnapshot().mode), eng.IsAutoRecActive() ? 1 : 0);
+
+    // Step 2: Loading screen starts, Hub unloads (`isVillage=0`, remote Hub players unloaded)
+    g_mockAr46.biqLoading = 1U;
+    g_mockAr46.biqStage = 2U;
+    setIsVillage(false);
+    setRemotePlayerSpawned(false);
+    callMain(mhMainPtr);
+    // Step 3: Loading finishes in Camp -> F0 latches cleanly!
+    g_mockAr46.biqLoading = 0U;
+    callCmd(cmdCtrlPtr);
+    callMain(mhMainPtr);
+    EXPECT(eng.GetStatusSnapshot().mode == tas::EngineMode::Recording &&
+           eng.IsAutoRecActive() &&
+           g_mockAr46.liveSeed == 0xAAAA000000000001ULL &&
+           g_mockAr46.suppressed &&
+           g_fakeRngMode == kMhwRngModeTakeover &&
+           *reinterpret_cast<std::uint32_t*>(mhMainPtr + tas::addr::kOffMainRequestThreadNum) == 1U,
+           "Test 47(B): AutoRec failed to latch F0 in Camp after solo Hub departure (mode=%u act=%d seed=0x%llX sup=%d rng=%u thr=%u)",
+           static_cast<unsigned>(eng.GetStatusSnapshot().mode), eng.IsAutoRecActive() ? 1 : 0,
+           static_cast<unsigned long long>(g_mockAr46.liveSeed), g_mockAr46.suppressed ? 1 : 0,
+           g_fakeRngMode, *reinterpret_cast<std::uint32_t*>(mhMainPtr + tas::addr::kOffMainRequestThreadNum));
+
+    // Verify TakeOverRecord is cleanly rejected during paused AutoRec (#74 #4)!
+    EXPECT(eng.Pause(), "Test 47(B-TO): Pause during AutoRec");
+    callMain(mhMainPtr);
+    EXPECT(!eng.TakeOverRecord(false, 1U),
+           "Test 47(B-TO): TakeOverRecord MUST be rejected during active AutoRec!");
+    EXPECT(eng.Resume(), "Test 47(B-TO): Resume AutoRec");
+    callMain(mhMainPtr);
+
+    // Record 2 frames, then Quest CLEAR (+0x38=4, +0x54=3, +0x58=4), record 1 more post-clear frame!
+    callMain(mhMainPtr); // F1
+    callMain(mhMainPtr); // F2
+    setQuestMem(tas::addr::kQuestStateEndCountdown, 66845U, tas::addr::kQuestStatusClear, tas::addr::kQuestEndResultClear);
+    callMain(mhMainPtr); // Latches recSawClear_, MUST KEEP RECORDING through Clear countdown!
+    EXPECT(eng.GetStatusSnapshot().mode == tas::EngineMode::Recording && eng.IsAutoRecActive(),
+           "Test 47(B): AutoRec must keep recording through Clear countdown!");
+
+    // Now return to Hub (Quest Leave: +0x38=1, +0x54=0, +0x58=0)
+    setIsVillage(true);
+    g_mockAr46.biqStage = 1U;
+    setQuestMem(tas::addr::kQuestStateHub, 0U, 0U, 0U);
+    callMain(mhMainPtr); // Finalizes post-clear frame -> StepRecordingLifecycle detects Quest Leave -> saves _clear_ & restores Hub!
+
+    const auto stAfterClear = eng.GetStatusSnapshot();
+    EXPECT(stAfterClear.mode == tas::EngineMode::Idle &&
+           stAfterClear.autoRecEnabled && !stAfterClear.autoRecActive &&
+           stAfterClear.tapeName == "my_manual_tape" &&
+           stAfterClear.lastAutoSavedTape.find("auto/Q66845_") == 0U &&
+           stAfterClear.lastAutoSavedTape.find("_clear_") != std::string::npos &&
+           g_fakeRngMode == kMhwRngModeObserveOnly &&
+           g_mockAr46.liveSeed == 0x1111222233334444ULL &&
+           !g_mockAr46.suppressed &&
+           *reinterpret_cast<std::uint32_t*>(mhMainPtr + tas::addr::kOffMainRequestThreadNum) == 6U,
+           "Test 47(B): AutoRec Clear->Leave save or Hub restore failed (mode=%u tape='%s' last='%s' rng=%u seed=0x%llX sup=%d thr=%u)",
+           static_cast<unsigned>(stAfterClear.mode), stAfterClear.tapeName.c_str(),
+           stAfterClear.lastAutoSavedTape.c_str(), g_fakeRngMode,
+           static_cast<unsigned long long>(g_mockAr46.liveSeed), g_mockAr46.suppressed ? 1 : 0,
+           *reinterpret_cast<std::uint32_t*>(mhMainPtr + tas::addr::kOffMainRequestThreadNum));
+
+    // Verify saved auto `_clear_` tape + `.fp.bin` carry latched F0 Seed_1, ZERO stale manual markers/branch/rerecords (#74 #3), AND are listed!
+    {
+        const std::string stem = stAfterClear.lastAutoSavedTape.substr(5U);
+        const std::string mtasP = autoDir + "\\" + stem + ".mtas";
+        const std::string fpP   = autoDir + "\\" + stem + ".fp.bin";
+        tas::PagedFrameBuffer fb; tas::TasTapeMeta m{}; std::vector<tas::TasTapeMarker> mks; std::string err;
+        EXPECT(tas::LoadTapeMtas(mtasP.c_str(), fb, m, mks, &err) &&
+               fb.size() >= 3U && m.hasRngMasterSeed && m.rngMasterSeed == 0xAAAA000000000001ULL &&
+               mks.empty() && m.rerecords == 0U && (m.branch.empty() || m.branch == "main") && m.parentBranch.empty() &&
+               ::GetFileAttributesA(fpP.c_str()) != INVALID_FILE_ATTRIBUTES,
+               "Test 47(B): Saved auto clear tape/fp mismatch or stale metadata leaked (frames=%u seed=0x%llX mks=%zu rerec=%u br='%s' pbr='%s')",
+               fb.size(), static_cast<unsigned long long>(m.rngMasterSeed), mks.size(), m.rerecords,
+               m.branch.c_str(), m.parentBranch.c_str());
+        const auto listed = tas::TasEngine::ListTapeNames(tasDir);
+        bool sawManual = false, sawAuto = false;
+        for (const auto& s : listed) {
+            if (s == "my_manual_tape") sawManual = true;
+            if (s == stAfterClear.lastAutoSavedTape) sawAuto = true;
+        }
+        EXPECT(sawManual && sawAuto, "Test 47(B): ListTapeNames missing manual or auto/ entry!");
+    }
+
+    // --- Part C: AutoRec BetterINQ In-Quest Reset (Run 1 `_reset_` with Seed_2 -> Roll Seed_3 -> Run 2 `_fail_`) ---
+    departHubToQuestCamp(66845U); // Rolls Seed_2 = 0xAAAA000000000002 -> F0 Recording
+    callMain(mhMainPtr); // F1
+    callMain(mhMainPtr); // F2
+    EXPECT(g_mockAr46.liveSeed == 0xAAAA000000000002ULL && eng.IsAutoRecActive(),
+           "Test 47(C): Run 1 Seed_2 mismatch");
+
+    // Trigger BetterINQ In-Quest QuickReset!
+    g_mockAr46.biqRestartStage = 1;
+    callMain(mhMainPtr); // Saves Run 1 (_reset_) with Seed_2 FIRST, THEN rolls Seed_3 = 0xAAAA000000000003!
+    const std::string savedResetName = eng.GetStatusSnapshot().lastAutoSavedTape;
+    EXPECT(eng.GetStatusSnapshot().mode == tas::EngineMode::Restarting &&
+           eng.IsAutoRecActive() &&
+           g_mockAr46.liveSeed == 0xAAAA000000000003ULL &&
+           savedResetName.find("_reset_") != std::string::npos,
+           "Test 47(C): BetterINQ reset must save _reset_ FIRST then roll Seed_3 (last='%s' seed=0x%llX)",
+           savedResetName.c_str(), static_cast<unsigned long long>(g_mockAr46.liveSeed));
+    {
+        const std::string mtasP = autoDir + "\\" + savedResetName.substr(5U) + ".mtas";
+        tas::PagedFrameBuffer fb; tas::TasTapeMeta m{}; std::vector<tas::TasTapeMarker> mks; std::string err;
+        EXPECT(tas::LoadTapeMtas(mtasP.c_str(), fb, m, mks, &err) &&
+               m.hasRngMasterSeed && m.rngMasterSeed == 0xAAAA000000000002ULL,
+               "Test 47(C): Outgoing _reset_ tape MUST keep Seed_2, NOT overwritten by Seed_3 (got 0x%llX)!",
+               static_cast<unsigned long long>(m.rngMasterSeed));
+    }
+
+    // Complete QuickReset -> Run 2 latches F0 with Seed_3 -> Quest Fail -> Quest Leave -> saves `_fail_` with Seed_3!
+    g_mockAr46.biqRestartStage = 0;
+    g_mockAr46.biqLoading = 1U;
+    setQuestMem(0U, 0U, 0U, 0U);
+    callMain(mhMainPtr); // WaitingLeave -> WaitingControl
+    g_mockAr46.biqLoading = 0U;
+    setQuestMem(tas::addr::kQuestStateActive, 66845U, tas::addr::kQuestStatusActive, 0U);
+    callCmd(cmdCtrlPtr);
+    callMain(mhMainPtr); // Run 2 F0 latched with Seed_3!
+    callMain(mhMainPtr); // F1
+    setQuestMem(tas::addr::kQuestStateEndCountdown, 66845U, tas::addr::kQuestStatusFail, tas::addr::kQuestEndResultFail);
+    callMain(mhMainPtr); // Latches recSawFail_
+    g_mockAr46.biqStage = 1U;
+    setQuestMem(tas::addr::kQuestStateHub, 0U, 0U, 0U);
+    callMain(mhMainPtr); // Quest Leave -> saves `_fail_` with Seed_3 & restores Hub!
+    const std::string savedFailName = eng.GetStatusSnapshot().lastAutoSavedTape;
+    EXPECT(eng.GetStatusSnapshot().mode == tas::EngineMode::Idle &&
+           savedFailName.find("_fail_") != std::string::npos &&
+           g_mockAr46.liveSeed == 0x1111222233334444ULL,
+           "Test 47(C): Run 2 _fail_ save or Hub seed restore failed (last='%s')", savedFailName.c_str());
+    {
+        const std::string mtasP = autoDir + "\\" + savedFailName.substr(5U) + ".mtas";
+        tas::PagedFrameBuffer fb; tas::TasTapeMeta m{}; std::vector<tas::TasTapeMarker> mks; std::string err;
+        EXPECT(tas::LoadTapeMtas(mtasP.c_str(), fb, m, mks, &err) &&
+               m.hasRngMasterSeed && m.rngMasterSeed == 0xAAAA000000000003ULL,
+               "Test 47(C): Run 2 _fail_ tape missing Seed_3!");
+    }
+
+    // --- Part D: Rolling Prune (keep ALL `_clear_` forever; prune oldest non-clear > max_resets) ---
+    {
+        DeleteAllFilesInDir47(autoDir);
+        for (int i = 1; i <= 3; ++i) {
+            char b[128]{};
+            std::snprintf(b, sizeof(b), "%s\\Q66845_20250101_0000%02d_clear_100F", autoDir.c_str(), i);
+            FILE* f = nullptr;
+            if (fopen_s(&f, (std::string(b) + ".mtas").c_str(), "wb") == 0 && f) { std::fputs("# clear\n", f); std::fclose(f); }
+            if (fopen_s(&f, (std::string(b) + ".fp.bin").c_str(), "wb") == 0 && f) { std::fputs("FP", f); std::fclose(f); }
+        }
+        for (int i = 1; i <= 23; ++i) {
+            char b[128]{};
+            std::snprintf(b, sizeof(b), "%s\\Q66845_20250102_00%02d00_reset_50F", autoDir.c_str(), i);
+            FILE* f = nullptr;
+            if (fopen_s(&f, (std::string(b) + ".mtas").c_str(), "wb") == 0 && f) { std::fputs("# reset\n", f); std::fclose(f); }
+            if (fopen_s(&f, (std::string(b) + ".fp.bin").c_str(), "wb") == 0 && f) { std::fputs("FP", f); std::fclose(f); }
+        }
+        EXPECT(eng.SetAutoRecMaxResets(20U), "Test 47(D): SetAutoRecMaxResets failed");
+        // Trigger 1 more AutoRec leave save (makes 24 non-clear -> must prune 4 oldest: 000100..000400!)
+        departHubToQuestCamp(66845U); // F0
+        callMain(mhMainPtr); // F1
+        setIsVillage(true);
+        g_mockAr46.biqStage = 1U;
+        setQuestMem(tas::addr::kQuestStateHub, 0U, 0U, 0U);
+        callMain(mhMainPtr); // Leave -> saves _leave_ + prunes!
+
+        const auto files = ListMtasInDir47(autoDir);
+        std::size_t clearCnt = 0U, nonClearCnt = 0U;
+        for (const auto& f : files) {
+            if (f.find("_clear_") != std::string::npos) ++clearCnt;
+            else ++nonClearCnt;
+        }
+        EXPECT(clearCnt == 3U && nonClearCnt == 20U &&
+               ::GetFileAttributesA((autoDir + "\\Q66845_20250102_000100_reset_50F.mtas").c_str()) == INVALID_FILE_ATTRIBUTES &&
+               ::GetFileAttributesA((autoDir + "\\Q66845_20250102_000100_reset_50F.fp.bin").c_str()) == INVALID_FILE_ATTRIBUTES &&
+               ::GetFileAttributesA((autoDir + "\\Q66845_20250102_000400_reset_50F.mtas").c_str()) == INVALID_FILE_ATTRIBUTES &&
+               ::GetFileAttributesA((autoDir + "\\Q66845_20250102_000500_reset_50F.mtas").c_str()) != INVALID_FILE_ATTRIBUTES,
+               "Test 47(D): Rolling prune failed (clear=%zu nonClear=%zu)", clearCnt, nonClearCnt);
+    }
+
+    // --- Part E: Mid-quest arming guard & Manual priority over active AutoRec ---
+    EXPECT(eng.SetAutoRec(false), "Test 47(E): disable AutoRec");
+    callMain(mhMainPtr);
+    // Enter quest while AutoRec is OFF, THEN turn AutoRec ON mid-quest -> must stay IDLE (armed for next quest/reset!)
+    g_mockAr46.biqStage = 2U;
+    setQuestMem(tas::addr::kQuestStateActive, 66845U, tas::addr::kQuestStatusActive, 0U);
+    callMain(mhMainPtr);
+    std::string armMsg;
+    EXPECT(eng.SetAutoRec(true, &armMsg) && armMsg.find("next quest") != std::string::npos,
+           "Test 47(E): Mid-quest arming message unexpected: '%s'", armMsg.c_str());
+    callMain(mhMainPtr);
+    callMain(mhMainPtr);
+    EXPECT(eng.GetStatusSnapshot().mode == tas::EngineMode::Idle && !eng.IsAutoRecActive(),
+           "Test 47(E): Mid-quest arming MUST NOT start broken mid-quest recording!");
+
+    // Return to Hub -> depart -> AutoRec becomes active -> user triggers manual StartPlay -> saves `_stop_` FIRST!
+    setIsVillage(true);
+    g_mockAr46.biqStage = 1U;
+    setQuestMem(tas::addr::kQuestStateHub, 0U, 0U, 0U);
+    callMain(mhMainPtr);
+    departHubToQuestCamp(66845U); // AutoRec F0
+    callMain(mhMainPtr); // F1
+    EXPECT(eng.IsAutoRecActive() && eng.GetStatusSnapshot().mode == tas::EngineMode::Recording,
+           "Test 47(E): AutoRec did not start after Hub round-trip");
+    EXPECT(eng.StartPlay("my_manual_tape", false), "Test 47(E): Manual StartPlay over AutoRec failed");
+    callMain(mhMainPtr);
+    EXPECT(eng.GetStatusSnapshot().mode == tas::EngineMode::Playing &&
+           !eng.IsAutoRecActive() &&
+           eng.GetStatusSnapshot().autoRecEnabled &&
+           eng.GetStatusSnapshot().lastAutoSavedTape.find("_stop_") != std::string::npos,
+           "Test 47(E): Manual Play priority must save outgoing AutoRec (_stop_) & switch to Playing!");
+    EXPECT(eng.Stop(), "Test 47(E): Stop manual play");
+    callMain(mhMainPtr);
+    EXPECT(eng.SetAutoRec(false), "Test 47(E): disable AutoRec before Part F");
+    callMain(mhMainPtr);
+
+    // --- Part F: Unified Quest-Completion Auto-Save for Manual Record & TakeOverRecord (#67) ---
+    {
+        // Pre-write an old manual_clr.mtas to verify BackupExistingTapeFilesA archives it!
+        tas::PagedFrameBuffer oldFb;
+        tas::TasFrame f{}; f.flags = tas::kTasFrameFlagHasPad0; f.pad[0].on = tas::kPadBitA;
+        EXPECT(oldFb.pushBack(f), "Test 47(F): pushBack old manual_clr");
+        tas::TasTapeMeta om{}; om.questId = 66845U; om.totalFrames = 1U;
+        om.hasRngMasterSeed = true; om.rngMasterSeed = 0x5555000000000001ULL;
+        std::vector<tas::TasTapeMarker> omks; std::string oerr;
+        EXPECT(tas::SaveTapeMtas((tasDir + "\\manual_clr.mtas").c_str(), oldFb, om, omks, &oerr),
+               "Test 47(F): pre-save manual_clr failed");
+        DeleteAllFilesInDir47(bkDir);
+
+        // F1: Manual Record -> Clear -> Quest Leave -> auto-saves with backup + stops to IDLE!
+        g_mockAr46.liveSeed = 0x5555000000000009ULL;
+        g_mockAr46.biqStage = 2U;
+        setQuestMem(tas::addr::kQuestStateActive, 66845U, tas::addr::kQuestStatusActive, 0U);
+        EXPECT(eng.StartRecord("manual_clr", false), "Test 47(F1): StartRecord failed");
+        callMain(mhMainPtr); // F0
+        callMain(mhMainPtr); // F1
+        callMain(mhMainPtr); // F2
+        setQuestMem(tas::addr::kQuestStateEndCountdown, 66845U, tas::addr::kQuestStatusClear, tas::addr::kQuestEndResultClear);
+        callMain(mhMainPtr); // Clear latched -> continues recording
+        EXPECT(eng.GetStatusSnapshot().mode == tas::EngineMode::Recording,
+               "Test 47(F1): Manual Record must keep recording through Clear countdown!");
+        g_mockAr46.biqStage = 1U;
+        setQuestMem(tas::addr::kQuestStateHub, 0U, 0U, 0U);
+        callMain(mhMainPtr); // Quest Leave -> auto-saves manual_clr.mtas + backup + IDLE!
+        EXPECT(eng.GetStatusSnapshot().mode == tas::EngineMode::Idle &&
+               !ListMtasInDir47(bkDir).empty(),
+               "Test 47(F1): Manual Record Clear->Leave did not stop to IDLE or create backup!");
+        {
+            tas::PagedFrameBuffer fb; tas::TasTapeMeta m{}; std::vector<tas::TasTapeMarker> mks; std::string err;
+            EXPECT(tas::LoadTapeMtas((tasDir + "\\manual_clr.mtas").c_str(), fb, m, mks, &err) &&
+                   fb.size() >= 3U && m.hasRngMasterSeed && m.rngMasterSeed == 0x5555000000000009ULL,
+                   "Test 47(F1): Saved manual_clr missing frames/seed (F=%u seed=0x%llX)",
+                   fb.size(), static_cast<unsigned long long>(m.rngMasterSeed));
+        }
+
+        // F2: TakeOverRecord (splicedRecording_) -> Clear -> Quest Leave -> STILL auto-saves with backup + IDLE!
+        DeleteAllFilesInDir47(bkDir);
+        g_mockAr46.biqStage = 2U;
+        setQuestMem(tas::addr::kQuestStateActive, 66845U, tas::addr::kQuestStatusActive, 0U);
+        EXPECT(eng.StartPlay("manual_clr", false), "Test 47(F2): StartPlay manual_clr");
+        callMain(mhMainPtr); // Playing F0
+        EXPECT(eng.Pause(), "Test 47(F2): Pause");
+        callMain(mhMainPtr);
+        EXPECT(eng.TakeOverRecord(false, 1U), "Test 47(F2): TakeOverRecord");
+        callMain(mhMainPtr); // Spliced Recording
+        callMain(mhMainPtr); // +1F
+        callMain(mhMainPtr); // +2F
+        callMain(mhMainPtr); // +3F
+        callMain(mhMainPtr); // +4F
+        setQuestMem(tas::addr::kQuestStateEndCountdown, 66845U, tas::addr::kQuestStatusClear, tas::addr::kQuestEndResultClear);
+        callMain(mhMainPtr); // Clear latched
+        g_mockAr46.biqStage = 1U;
+        setQuestMem(tas::addr::kQuestStateHub, 0U, 0U, 0U);
+        callMain(mhMainPtr); // Quest Leave -> MUST auto-save spliced cleared run with backup & stop to IDLE!
+        EXPECT(eng.GetStatusSnapshot().mode == tas::EngineMode::Idle &&
+               !ListMtasInDir47(bkDir).empty(),
+               "Test 47(F2): TakeOverRecord Clear->Leave did not auto-save with backup or stop to IDLE!");
+        {
+            tas::PagedFrameBuffer fb; tas::TasTapeMeta m{}; std::vector<tas::TasTapeMarker> mks; std::string err;
+            EXPECT(tas::LoadTapeMtas((tasDir + "\\manual_clr.mtas").c_str(), fb, m, mks, &err) &&
+                   m.rerecords >= 1U && m.hasRngMasterSeed && m.rngMasterSeed == 0x5555000000000009ULL,
+                   "Test 47(F2): TakeOverRecord cleared save missing rerecords/seed (rerec=%u seed=0x%llX)",
+                   m.rerecords, static_cast<unsigned long long>(m.rngMasterSeed));
+        }
+    }
+
+    // --- Part G: Multiplayer Guards for BOTH AutoRec AND Manual Record / TakeOverRecord (#69) ---
+    // G1: Multiplayer quest at Hub departure (Quest Session 0 memberCount=2) -> AutoRec skips WITHOUT ST/TAKEOVER!
+    g_fakeRngMode       = kMhwRngModeObserveOnly;
+    g_mockAr46.liveSeed = 0x1111222233334444ULL;
+    g_mockAr46.biqStage = 1U;
+    setQuestMem(tas::addr::kQuestStateHub, 0U, 0U, 0U);
+    setQuestNet(true, 1U, 0U, 0U);
+    setRemotePlayerSpawned(false);
+    EXPECT(eng.SetAutoRec(true), "Test 47(G1): enable AutoRec");
+    callMain(mhMainPtr);
+    const std::uint32_t genBeforeMp = g_mockAr46.genCalls;
+
+    // Depart into a 2-player multiplayer quest (memberCount=2)!
+    setIsVillage(false);
+    setQuestNet(true, 2U, 0U, 0U);
+    g_mockAr46.biqStage = 2U;
+    setQuestMem(tas::addr::kQuestStateActive, 66845U, tas::addr::kQuestStatusActive, 0U);
+    callCmd(cmdCtrlPtr);
+    callMain(mhMainPtr);
+    EXPECT(eng.GetStatusSnapshot().mode == tas::EngineMode::Idle &&
+           !eng.IsAutoRecActive() &&
+           eng.GetAutoRecEnabled() &&
+           g_fakeRngMode == kMhwRngModeObserveOnly &&
+           g_mockAr46.genCalls == genBeforeMp &&
+           !g_mockAr46.suppressed &&
+           *reinterpret_cast<std::uint32_t*>(mhMainPtr + tas::addr::kOffMainRequestThreadNum) == 6U,
+           "Test 47(G1): Multiplayer departure must NEVER engage AutoRec/ST/TAKEOVER/seed-roll!");
+
+    // G2: Manual StartRecord (direct & -r), RequestRestart(Record), TakeOverRecord ALL refused in multiplayer!
+    EXPECT(!eng.StartRecord("mp_block", false), "Test 47(G2): StartRecord must reject multiplayer!");
+    EXPECT(!eng.StartRecord("mp_block", true), "Test 47(G2): StartRecord -r must reject multiplayer!");
+    EXPECT(!eng.RequestRestart(66845U, tas::PostRestartAction::Record), "Test 47(G2): RequestRestart(Record) must reject multiplayer!");
+
+    // Also verify guest-only detection (memberCount=1 transient, hostIdx=0 != selfIdx=1) & remote uPlayer detection!
+    setQuestNet(true, 1U, 0U, 1U); // Guest in another hunter's quest
+    EXPECT(eng.IsMultiplayerQuestLive() && !eng.StartRecord("mp_guest", false),
+           "Test 47(G2): Guest-in-quest must be detected as multiplayer!");
+    setQuestNet(false, 0U, 0U, 0U); // Offline net, but 2nd remote uPlayer unit spawned in sPlayer+0xAE48[1]
+    setRemotePlayerSpawned(true);
+    EXPECT(eng.IsMultiplayerQuestLive() && !eng.StartRecord("mp_unit", false),
+           "Test 47(G2): Remote in-quest uPlayer must be detected as multiplayer!");
+    // TakeOverRecord refused in multiplayer too
+    setRemotePlayerSpawned(false);
+    setQuestNet(true, 1U, 0U, 0U);
+    EXPECT(eng.StartPlay("my_manual_tape", false), "Test 47(G2): StartPlay solo");
+    callMain(mhMainPtr);
+    EXPECT(eng.Pause(), "Test 47(G2): Pause");
+    callMain(mhMainPtr);
+    setQuestNet(true, 2U, 0U, 0U); // 2nd player joined!
+    EXPECT(!eng.TakeOverRecord(false, 1U), "Test 47(G2): TakeOverRecord must reject multiplayer!");
+    EXPECT(eng.Stop(), "Test 47(G2): Stop");
+    callMain(mhMainPtr);
+
+    // G3: Mid-recording 2nd player join -> IMMEDIATELY stops & restores native overrides (NO corrupt disk write!)
+    //   (a) During AutoRec
+    DeleteAllFilesInDir47(autoDir);
+    g_fakeRngMode       = kMhwRngModeObserveOnly;
+    g_mockAr46.liveSeed = 0x1111222233334444ULL;
+    setIsVillage(true);
+    g_mockAr46.biqStage = 1U;
+    setQuestNet(true, 1U, 0U, 0U);
+    setRemotePlayerSpawned(false);
+    setQuestMem(tas::addr::kQuestStateHub, 0U, 0U, 0U);
+    callMain(mhMainPtr); // Hub settles -> clears multi-warned flag
+    departHubToQuestCamp(66845U); // AutoRec F0
+    callMain(mhMainPtr); // F1
+    EXPECT(eng.GetStatusSnapshot().mode == tas::EngineMode::Recording && eng.IsAutoRecActive(),
+           "Test 47(G3a): AutoRec should be active solo");
+    // 2nd hunter joins mid-quest!
+    setQuestNet(true, 2U, 0U, 0U);
+    callMain(mhMainPtr);
+    EXPECT(eng.GetStatusSnapshot().mode == tas::EngineMode::Idle &&
+           !eng.IsAutoRecActive() &&
+           ListMtasInDir47(autoDir).empty() &&
+           g_fakeRngMode == kMhwRngModeObserveOnly &&
+           g_mockAr46.liveSeed == 0x1111222233334444ULL &&
+           !g_mockAr46.suppressed &&
+           *reinterpret_cast<std::uint32_t*>(mhMainPtr + tas::addr::kOffMainRequestThreadNum) == 6U,
+           "Test 47(G3a): Mid-AutoRec multiplayer join must stop, restore ALL overrides, and NOT write tas/auto/!");
+
+    //   (b) During Manual Record
+    EXPECT(eng.SetAutoRec(false), "Test 47(G3b): disable AutoRec");
+    callMain(mhMainPtr);
+    setQuestNet(true, 1U, 0U, 0U);
+    setRemotePlayerSpawned(false);
+    ::DeleteFileA((tasDir + "\\mp_mid_rec.mtas").c_str());
+    EXPECT(eng.StartRecord("mp_mid_rec", false), "Test 47(G3b): StartRecord solo");
+    callMain(mhMainPtr); // F0
+    callMain(mhMainPtr); // F1
+    EXPECT(eng.GetStatusSnapshot().mode == tas::EngineMode::Recording, "Test 47(G3b): should be recording");
+    setRemotePlayerSpawned(true); // 2nd hunter spawns mid-hunt!
+    callMain(mhMainPtr);
+    EXPECT(eng.GetStatusSnapshot().mode == tas::EngineMode::Idle &&
+           ::GetFileAttributesA((tasDir + "\\mp_mid_rec.mtas").c_str()) == INVALID_FILE_ATTRIBUTES &&
+           g_fakeRngMode == kMhwRngModeObserveOnly &&
+           !g_mockAr46.suppressed &&
+           *reinterpret_cast<std::uint32_t*>(mhMainPtr + tas::addr::kOffMainRequestThreadNum) == 6U,
+           "Test 47(G3b): Mid-Manual-Record multiplayer join must stop, restore ALL overrides, and NOT write disk .mtas!");
+    setRemotePlayerSpawned(false);
+
+    // --- Part H: End-to-end StudioIpcClient::SetAutoRec, SHM flags & IPC multiplayer Record refusal ---
+    {
+        setIsVillage(true);
+        g_mockAr46.biqStage = 1U;
+        setQuestNet(true, 1U, 0U, 0U);
+        setQuestMem(tas::addr::kQuestStateHub, 0U, 0U, 0U);
+        callMain(mhMainPtr);
+
+        std::atomic<bool> pumpRun{ true };
+        std::thread pumper([&]() {
+            while (pumpRun.load(std::memory_order_acquire)) {
+                callCmd(cmdCtrlPtr);
+                callMain(mhMainPtr);
+                ::Sleep(1U);
+            }
+        });
+        studio::StudioIpcClient cli;
+        struct Guard47 {
+            std::atomic<bool>& r; std::thread& t; studio::StudioIpcClient& c;
+            ~Guard47() { c.Disconnect(); r.store(false, std::memory_order_release); if (t.joinable()) t.join(); }
+        } guard{ pumpRun, pumper, cli };
+
+        EXPECT(cli.Connect(::GetCurrentProcessId()), "Test 47(H): StudioIpcClient Connect failed: %s", cli.LastError().c_str());
+
+        std::string rpcMsg;
+        EXPECT(cli.SetAutoRec(true, &rpcMsg), "Test 47(H): IPC SetAutoRec(true) failed: %s", cli.LastError().c_str());
+        ::Sleep(30U);
+        tas::TasShmBody shm{};
+        EXPECT(cli.PollShm(shm) &&
+               cli.AutoRecEnabled() && !cli.AutoRecActive() &&
+               (shm.flags & tas::kShmFlagAutoRecEnabled) != 0U &&
+               (shm.flags & tas::kShmFlagAutoRecActive) == 0U,
+               "Test 47(H): SHM AutoRecEnabled flag mismatch (flags=0x%X)", shm.flags);
+
+        // Depart solo quest -> AutoRecActive SHM flag becomes 1!
+        setIsVillage(true);
+        setQuestMem(tas::addr::kQuestStateActive, 66845U, tas::addr::kQuestStatusActive, 0U);
+        ::Sleep(15U);
+        g_mockAr46.biqLoading = 1U;
+        g_mockAr46.biqStage = 2U;
+        setIsVillage(false);
+        ::Sleep(15U);
+        g_mockAr46.biqLoading = 0U;
+        bool sawActiveShm = false;
+        for (int i = 0; i < 40; ++i) {
+            ::Sleep(10U);
+            if (cli.PollShm(shm) && cli.AutoRecActive() && (shm.flags & tas::kShmFlagAutoRecActive) != 0U) {
+                sawActiveShm = true;
+                break;
+            }
+        }
+        EXPECT(sawActiveShm, "Test 47(H): SHM AutoRecActive flag did not rise during AutoRec (flags=0x%X)", shm.flags);
+
+        // IPC TakeOverRecord MUST also reject while AutoRec is active (#74 #4)!
+        EXPECT(!cli.TakeOverRecord(false, 1U) &&
+               cli.LastError().find("Auto-Record") != std::string::npos,
+               "Test 47(H): IPC TakeOverRecord must reject active AutoRec (err='%s')", cli.LastError().c_str());
+
+        // Toggle AutoRec OFF over IPC -> saves _stop_ and restores Hub/IDLE!
+        EXPECT(cli.SetAutoRec(false, &rpcMsg), "Test 47(H): IPC SetAutoRec(false) failed: %s", cli.LastError().c_str());
+        ::Sleep(30U);
+        EXPECT(cli.PollShm(shm) && !cli.AutoRecEnabled() && !cli.AutoRecActive(),
+               "Test 47(H): SHM AutoRec flags did not clear on SetAutoRec(false) (flags=0x%X)", shm.flags);
+
+        // IPC StartRecord & TakeOverRecord must also reject multiplayer quest with clear message!
+        setQuestNet(true, 2U, 0U, 0U);
+        EXPECT(!cli.StartRecord("mp_ipc_block", false, 66845U) &&
+               cli.LastError().find("multiplayer") != std::string::npos,
+               "Test 47(H): IPC StartRecord must reject multiplayer (err='%s')", cli.LastError().c_str());
+    }
+
+    eng.Shutdown();
+    std::printf("[PASS] AutoRec (`tas/auto/` + fresh seed + rolling prune), Unified Clear->Leave Auto-Save (AutoRec/Manual/TakeOver), safe `auto/` prefix, IPC/SHM & Multiplayer guards verified!\n");
+    return true;
+}
+
+// ============================================================================
+//  Test 48: Live Bug Regressions (#89, #104) — AutoRec ResetOnly Guard,
+//           WaitingControl Village-Return Exit, QuestID Adoption vs Clean Abort,
+//           Pre-Record RNG Profile Restore, Manual-Overrides-AutoRec Notice &
+//           Hub-Depart WaitingLeave 2500ms Stall Limit
+// ============================================================================
+static std::mutex               g_t48Mx;
+static std::vector<std::string> g_t48Logs;
+static std::vector<std::string> g_t48Chats;
+static void __cdecl CaptureLog48(MhwRngPluginId, const char* fmt, ...) {
+    if (!fmt) return;
+    char buf[1024]{};
+    va_list ap;
+    va_start(ap, fmt);
+    std::vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+    std::lock_guard<std::mutex> lk(g_t48Mx);
+    g_t48Logs.emplace_back(buf);
+}
+static void __cdecl CaptureChatPrintfAsync48(const char* fmt, ...) {
+    if (!fmt) return;
+    char buf[1024]{};
+    va_list ap;
+    va_start(ap, fmt);
+    std::vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+    std::lock_guard<std::mutex> lk(g_t48Mx);
+    g_t48Chats.emplace_back(buf);
+}
+
+bool Test_AutoRecResetOnlyGuardAndWaitingControlQuestMatch() {
+    // --- Part A: Pure helper unit tests ---
+    {
+        using Trigger = tas::TasEngine::AutoRecWatchdogTrigger;
+        using WdIn    = tas::TasEngine::AutoRecWatchdogInput;
+
+        // A1: In-quest BetterINQ ResetOnly ("回集会") MUST NEVER trigger AutoRec!
+        WdIn inQuestReset{};
+        inQuestReset.prevInQuest         = true;
+        inQuestReset.inQuest             = true;
+        inQuestReset.hasBiqStatus        = true;
+        inQuestReset.biqStage            = 2U;
+        inQuestReset.prevBiqRestartStage = 0;
+        inQuestReset.biqRestartStage     = 1;
+        EXPECT(tas::TasEngine::ShouldTriggerAutoRecWatchdog(inQuestReset) == Trigger::None,
+               "Test 48(A1): In-quest BetterINQ ResetOnly must NOT trigger AutoRec!");
+
+        // Even on the exact teardown transition tick (`prevInQuest=true -> inQuest=false`, stage=1):
+        WdIn teardownEdge = inQuestReset;
+        teardownEdge.inQuest  = false;
+        teardownEdge.biqStage = 1U;
+        EXPECT(tas::TasEngine::ShouldTriggerAutoRecWatchdog(teardownEdge) == Trigger::None,
+               "Test 48(A1b): Teardown edge (prevInQuest=true) must NOT trigger BiqHubDepart!");
+
+        // A2: Hub-origin BetterINQ depart (`!prevInQuest && !inQuest && stage==1 && 0->1`) DOES trigger!
+        WdIn hubDepart{};
+        hubDepart.prevInQuest         = false;
+        hubDepart.inQuest             = false;
+        hubDepart.hasBiqStatus        = true;
+        hubDepart.biqStage            = 1U;
+        hubDepart.prevBiqRestartStage = 0;
+        hubDepart.biqRestartStage     = 1;
+        EXPECT(tas::TasEngine::ShouldTriggerAutoRecWatchdog(hubDepart) == Trigger::BiqHubDepart,
+               "Test 48(A2): Hub-origin BetterINQ depart must trigger BiqHubDepart!");
+
+        // A3: Mid-quest suppressed vs post-leave incoming quest entry
+        WdIn midSuppressed{};
+        midSuppressed.prevInQuest              = false;
+        midSuppressed.inQuest                  = true;
+        midSuppressed.suppressedUntilNextQuest = true;
+        EXPECT(tas::TasEngine::ShouldTriggerAutoRecWatchdog(midSuppressed) == Trigger::None,
+               "Test 48(A3a): Suppressed mid-quest must NOT trigger QuestEnter!");
+        midSuppressed.suppressedUntilNextQuest = false;
+        EXPECT(tas::TasEngine::ShouldTriggerAutoRecWatchdog(midSuppressed) == Trigger::QuestEnter,
+               "Test 48(A3b): Unsuppressed quest entry must trigger QuestEnter!");
+
+        // A4: EvaluateWaitingControlQuestMatch pure cases
+        using QAct = tas::TasEngine::WaitingControlQuestAction;
+        using QIn  = tas::TasEngine::WaitingControlQuestInput;
+
+        QIn recAdopt{};
+        recAdopt.postAction        = tas::PostRestartAction::Record;
+        recAdopt.inQuest           = true;
+        recAdopt.inVillage         = false;
+        recAdopt.sawRestartLeave   = true;
+        recAdopt.preRestartInQuest = true;
+        recAdopt.enteredQuestId    = 66844U;
+        recAdopt.expectedQuestId   = 66845U;
+        EXPECT(tas::TasEngine::EvaluateWaitingControlQuestMatch(recAdopt) == QAct::AdoptQuestId,
+               "Test 48(A4a): Record Q66845 entering Q66844 must adopt Q66844!");
+
+        QIn pauseAdopt = recAdopt;
+        pauseAdopt.postAction = tas::PostRestartAction::Pause;
+        EXPECT(tas::TasEngine::EvaluateWaitingControlQuestMatch(pauseAdopt) == QAct::AdoptQuestId,
+               "Test 48(A4b): Pause Q66845 entering Q66844 must adopt Q66844!");
+
+        QIn stillVillage = recAdopt;
+        stillVillage.inVillage = true;
+        EXPECT(tas::TasEngine::EvaluateWaitingControlQuestMatch(stillVillage) == QAct::Matched,
+               "Test 48(A4c): Must not adopt while still inVillage!");
+
+        QIn playTapeMatch = recAdopt;
+        playTapeMatch.postAction  = tas::PostRestartAction::Play;
+        playTapeMatch.tapeQuestId = 66844U;
+        EXPECT(tas::TasEngine::EvaluateWaitingControlQuestMatch(playTapeMatch) == QAct::AdoptQuestId,
+               "Test 48(A4d): Play entering Q66844 matching tapeMeta.questId=66844 must adopt!");
+
+        QIn playMismatch = recAdopt;
+        playMismatch.postAction        = tas::PostRestartAction::Play;
+        playMismatch.tapeQuestId       = 66845U;
+        playMismatch.mismatchGraceMs   = 1500ULL;
+        playMismatch.mismatchElapsedMs = 0ULL;
+        playMismatch.isSolidLoading    = true;
+        EXPECT(tas::TasEngine::EvaluateWaitingControlQuestMatch(playMismatch) == QAct::Matched,
+               "Test 48(A4e): Play mismatch during solid loading must wait (Matched)!");
+        playMismatch.isSolidLoading = false;
+        EXPECT(tas::TasEngine::EvaluateWaitingControlQuestMatch(playMismatch) == QAct::WaitMismatch,
+               "Test 48(A4f): Play mismatch under grace must return WaitMismatch!");
+        playMismatch.mismatchElapsedMs = 1500ULL;
+        EXPECT(tas::TasEngine::EvaluateWaitingControlQuestMatch(playMismatch) == QAct::AbortMismatch,
+               "Test 48(A4g): Play mismatch at/past grace must return AbortMismatch!");
+    }
+
+    // --- Part B: Full live-hooked TasEngine integration tests ---
+    constexpr std::size_t kFakeExeSize = 0x05200000U;
+    void* fakeExe = ::VirtualAlloc(nullptr, kFakeExeSize, MEM_RESERVE, PAGE_NOACCESS);
+    EXPECT(fakeExe != nullptr, "Test 48: VirtualAlloc reserve failed");
+    if (!fakeExe) return false;
+    struct VMemGuard48 { void* p; ~VMemGuard48() { if (p) ::VirtualFree(p, 0U, MEM_RELEASE); } } vm48{ fakeExe };
+
+    const auto exeBase = reinterpret_cast<std::uintptr_t>(fakeExe);
+    const auto exeEnd  = exeBase + kFakeExeSize;
+    struct SynthStub { std::size_t epilogueLen; std::uint8_t epilogue[8]; };
+    const SynthStub kStubs[tas::addr::kHookCount] = {
+        { 1U, { 0xC3 } }, { 6U, { 0x41, 0x5F, 0x41, 0x5E, 0x5D, 0xC3 } },
+        { 1U, { 0xC3 } }, { 1U, { 0xC3 } },
+        { 4U, { 0x41, 0x5F, 0x5D, 0xC3 } }, { 3U, { 0x5F, 0x5D, 0xC3 } },
+        { 8U, { 0x48, 0x83, 0xC4, 0x28, 0x41, 0x5F, 0x5B, 0xC3 } }, { 3U, { 0x5B, 0x5D, 0xC3 } },
+        { 1U, { 0xC3 } }
+    };
+    for (std::size_t i = 0U; i < tas::addr::kHookCount; ++i) {
+        const tas::HookSpec& sp = tas::addr::kHookSpecs[i];
+        const std::uintptr_t site = exeBase + sp.rva;
+        EXPECT(::VirtualAlloc(reinterpret_cast<void*>(site & ~0xFFFULL), 4096U, MEM_COMMIT, PAGE_EXECUTE_READWRITE) != nullptr,
+               "Test 48: commit hook page %zu failed", i);
+        std::memcpy(reinterpret_cast<void*>(site), sp.prologue, sp.patchLen);
+        if (i == 0U) {
+            auto* tail = reinterpret_cast<std::uint8_t*>(site + sp.patchLen);
+            tail[0] = 0xFFU; tail[1] = 0x25U; std::memset(tail + 2U, 0, 4U);
+            const std::uint64_t bodyAddr = reinterpret_cast<std::uintptr_t>(&FakeMainUpdateTimingBody15);
+            std::memcpy(tail + 6U, &bodyAddr, 8U);
+        } else {
+            std::memcpy(reinterpret_cast<void*>(site + sp.patchLen), kStubs[i].epilogue, kStubs[i].epilogueLen);
+        }
+        ::FlushInstructionCache(::GetCurrentProcess(), reinterpret_cast<void*>(site), 32U);
+    }
+    const std::uintptr_t rvas[] = {
+        tas::addr::kRvaSMhMainPtr, tas::addr::kRvaSMhPadPtr, tas::addr::kRvaSPlayerPtr,
+        tas::addr::kRvaSQuestPtr, tas::addr::kRvaSMhAreaPtr
+    };
+    for (std::uintptr_t rva : rvas) {
+        EXPECT(::VirtualAlloc(reinterpret_cast<void*>((exeBase + rva) & ~0xFFFULL), 4096U, MEM_COMMIT, PAGE_READWRITE) != nullptr,
+               "Test 48: commit singleton failed");
+    }
+
+    alignas(16) std::vector<std::uint8_t> fakeMhMain(0x0B1000U, 0U);
+    alignas(16) std::vector<std::uint8_t> fakePad(0x2000U, 0U);
+    alignas(16) std::vector<std::uint8_t> fakeSPlayer(0xB000U, 0U);
+    alignas(16) std::vector<std::uint8_t> fakePlayer(0x16000U, 0U);
+    alignas(16) std::vector<std::uint8_t> fakeCmdCtrl(0x1000U, 0U);
+    alignas(16) std::vector<std::uint8_t> fakeCamSys(0x1000U, 0U);
+    alignas(16) std::vector<std::uint8_t> fakeCamUnit(0x2000U, 0U);
+    alignas(16) std::vector<std::uint8_t> fakeSQuest(0x2B000U, 0U);
+    alignas(16) std::vector<std::uint8_t> fakeSMhArea(0x10000U, 0U);
+
+    const auto mhMainPtr  = reinterpret_cast<std::uintptr_t>(fakeMhMain.data());
+    const auto padPtr     = reinterpret_cast<std::uintptr_t>(fakePad.data());
+    const auto sPlayerPtr = reinterpret_cast<std::uintptr_t>(fakeSPlayer.data());
+    const auto plPtr      = reinterpret_cast<std::uintptr_t>(fakePlayer.data());
+    const auto cmdCtrlPtr = reinterpret_cast<std::uintptr_t>(fakeCmdCtrl.data());
+    const auto camSysPtr  = reinterpret_cast<std::uintptr_t>(fakeCamSys.data());
+    const auto camUnitPtr = reinterpret_cast<std::uintptr_t>(fakeCamUnit.data());
+    const auto sQuestPtr  = reinterpret_cast<std::uintptr_t>(fakeSQuest.data());
+    const auto sMhAreaPtr = reinterpret_cast<std::uintptr_t>(fakeSMhArea.data());
+
+    *reinterpret_cast<std::uintptr_t*>(exeBase + tas::addr::kRvaSMhMainPtr) = mhMainPtr;
+    *reinterpret_cast<std::uintptr_t*>(exeBase + tas::addr::kRvaSMhPadPtr)  = padPtr;
+    *reinterpret_cast<std::uintptr_t*>(exeBase + tas::addr::kRvaSPlayerPtr) = sPlayerPtr;
+    *reinterpret_cast<std::uintptr_t*>(exeBase + tas::addr::kRvaSQuestPtr)  = sQuestPtr;
+    *reinterpret_cast<std::uintptr_t*>(exeBase + tas::addr::kRvaSMhAreaPtr) = sMhAreaPtr;
+
+    *reinterpret_cast<std::uintptr_t*>(mhMainPtr + tas::addr::kOffMhMainCamera)           = camSysPtr;
+    *reinterpret_cast<std::uint8_t*>(mhMainPtr + tas::addr::kOffMainThreadsCreated)       = 1U;
+    *reinterpret_cast<std::uint32_t*>(mhMainPtr + tas::addr::kOffMainThreadNum)           = 15U;
+    *reinterpret_cast<std::uint32_t*>(mhMainPtr + tas::addr::kOffMainRequestThreadNum)    = 15U;
+    *reinterpret_cast<float*>(mhMainPtr + tas::addr::kOffMainFpsLimit)                    = 60.0f;
+    *reinterpret_cast<std::uint8_t*>(camSysPtr + 0x0070U)                                 = 1U;
+    *reinterpret_cast<std::uintptr_t*>(camSysPtr + tas::addr::kOffVpCameraPtr)            = camUnitPtr;
+    *reinterpret_cast<std::uint32_t*>(plPtr + tas::addr::kOffUnitAliveFlags)              = 0x0EU;
+    *reinterpret_cast<std::uint8_t*>(plPtr + tas::addr::kOffPlMainFlags)                  = 0x01U;
+    *reinterpret_cast<std::uint8_t*>(plPtr + tas::addr::kOffPlCommandRestrictFlag)        = 0U;
+    *reinterpret_cast<std::uint32_t*>(sPlayerPtr + tas::addr::kOffSPlayerGlobalCnt)       = 1U;
+    *reinterpret_cast<std::uintptr_t*>(sPlayerPtr + tas::addr::kOffSPlayerGlobalArr)      = plPtr;
+    *reinterpret_cast<std::uintptr_t*>(cmdCtrlPtr + tas::addr::kOffCmdCtrlOwner)          = plPtr;
+
+    auto setIsVillage = [&](bool v) {
+        *reinterpret_cast<std::uint8_t*>(sMhAreaPtr + mhw1523::kOffAreaIsVillage) = v ? 1U : 0U;
+    };
+    auto setQuestMem = [&](std::uint32_t state, std::uint32_t qid) {
+        *reinterpret_cast<std::uint32_t*>(sQuestPtr + tas::addr::kOffQuestState)    = state;
+        *reinterpret_cast<std::uint32_t*>(sQuestPtr + tas::addr::kOffQuestId)       = qid;
+        *reinterpret_cast<std::uint32_t*>(sQuestPtr + tas::addr::kOffQuestCategory) = (state == tas::addr::kQuestStateActive) ? 2U : 0U;
+    };
+
+    const std::string rootDir = "build\\test_tas_engine_tmp";
+    const std::string tasDir  = rootDir + "\\tas";
+    const std::string autoDir = tasDir + "\\auto";
+    ::CreateDirectoryA(rootDir.c_str(), nullptr);
+    ::CreateDirectoryA(tasDir.c_str(), nullptr);
+    ::CreateDirectoryA(autoDir.c_str(), nullptr);
+    DeleteAllFilesInDir47(autoDir);
+    const std::string recQ44Path = tasDir + "\\t48_rec_q44.mtas";
+    const std::string recQ44Fp   = tasDir + "\\t48_rec_q44.fp.bin";
+    const std::string play45Path = tasDir + "\\t48_play_q45.mtas";
+    const std::string play44Path = tasDir + "\\t48_play_q44.mtas";
+    const std::string rngFbPath  = tasDir + "\\t48_rng_fb.mtas";
+    const std::string rngFbFp    = tasDir + "\\t48_rng_fb.fp.bin";
+    ::DeleteFileA((tasDir + "\\mhw_tas.ini").c_str());
+    ::DeleteFileA(recQ44Path.c_str()); ::DeleteFileA(recQ44Fp.c_str());
+    ::DeleteFileA(play45Path.c_str()); ::DeleteFileA(play44Path.c_str());
+    ::DeleteFileA(rngFbPath.c_str());  ::DeleteFileA(rngFbFp.c_str());
+
+    struct Cleanup48 {
+        std::string autoDir, tasDir, p1, p2, p3, p4, p5, p6;
+        ~Cleanup48() {
+            DeleteAllFilesInDir47(autoDir);
+            ::DeleteFileA((tasDir + "\\mhw_tas.ini").c_str());
+            ::DeleteFileA(p1.c_str()); ::DeleteFileA(p2.c_str());
+            ::DeleteFileA(p3.c_str()); ::DeleteFileA(p4.c_str());
+            ::DeleteFileA(p5.c_str()); ::DeleteFileA(p6.c_str());
+        }
+    } cl48{ autoDir, tasDir, recQ44Path, recQ44Fp, play45Path, play44Path, rngFbPath, rngFbFp };
+
+    g_mockAr46 = MockAutoReseed46{};
+    g_mockAr46.autoReseedEnabled = false;
+    g_mockAr46.liveSeed          = 0x123456789ABCDEF0ULL;
+    g_mockAr46.nextGenSeed       = 0xBEEF000000000001ULL;
+    g_mockAr46.biqStage          = 2U; // Start in quest Q66844!
+    g_fakeRngMode                = kMhwRngModeObserveOnly;
+    g_mockSvc30                  = MockThkCritState30{};
+    g_mockSvc30.thkPreset.clear();
+    g_mockSvc30.critMode         = "vanilla";
+    g_mockSvc30.critRate         = "auto";
+
+    BetterINQ_ApiV1 biqApi{};
+    biqApi.structSize       = sizeof(BetterINQ_ApiV1);
+    biqApi.version          = BETTERINQ_API_VERSION_1;
+    biqApi.Release          = &MockBiq_Release;
+    biqApi.GetStatus        = &MockBiq46_GetStatus;
+    biqApi.RequestRestart   = &MockBiq46_RequestRestart;
+    biqApi.GetCommandStatus = &MockBiq_GetCommandStatus;
+
+    {
+        std::lock_guard<std::mutex> lk(g_t48Mx);
+        g_t48Logs.clear();
+        g_t48Chats.clear();
+    }
+    MhwRngHostApi host{};
+    host.apiVersion                 = kMhwRngApiVersion;
+    host.structSize                 = sizeof(MhwRngHostApi);
+    host.exeBase                    = exeBase;
+    host.exeEnd                     = exeEnd;
+    host.GetSubPluginDir            = &Fake_GetSubPluginDir;
+    host.Log                        = &CaptureLog48;
+    host.ChatPrint                  = &Fake_ChatPrint;
+    host.ChatPrintf                 = &Fake_ChatPrintf;
+    host.ChatPrintAsync             = &Fake_ChatPrintAsync;
+    host.ChatPrintfAsync            = &CaptureChatPrintfAsync48;
+    host.SetEngineMode              = &Fake_SetEngineMode;
+    host.GetEngineMode              = &Fake_GetEngineMode;
+    host.SetMasterSeed              = &Fake46_SetMasterSeed;
+    host.GetMasterSeed              = &Fake46_GetMasterSeed;
+    host.ResetEpoch                 = &Fake45_ResetEpoch;
+    host.ExecuteCommand             = &Fake_ExecuteCommand;
+    host.AcquireService             = &Fake_AcquireService30;
+    host.ReleaseService             = &Fake_ReleaseService30;
+    host.GenerateRandomSeed         = &Fake46_GenerateRandomSeed;
+    host.SetAutoReseedOnQuest       = &Fake46_SetAutoReseedOnQuest;
+    host.IsAutoReseedOnQuestEnabled = &Fake46_IsAutoReseedOnQuestEnabled;
+    host.SetAutoReseedSuppressed    = &Fake46_SetAutoReseedSuppressed;
+    host.IsAutoReseedSuppressed     = &Fake46_IsAutoReseedSuppressed;
+
+    using TickFn = void(__fastcall*)(std::uintptr_t);
+    const auto callMain = reinterpret_cast<TickFn>(exeBase + tas::addr::kRvaMainUpdateTiming);
+    const auto callCmd  = reinterpret_cast<TickFn>(exeBase + tas::addr::kRvaPlCmdCtrlUpdate);
+
+    auto& eng = tas::TasEngine::Instance();
+    EXPECT(eng.Init(&host, 48U), "Test 48: Init failed");
+    eng.AttachCustomBetterInqForTest(biqApi, 480ULL);
+    eng.SetExtBiqHubIdleMsForTest(0ULL);
+    eng.SetQuestMismatchGraceMsForTest(60ULL);
+    EXPECT(eng.SetSweetspotMode("vanilla"), "Test 48: set sweetspot vanilla");
+
+    // B1: Exact Bug #2 live scenario — AutoRec ON in quest Q66844, user clicks Stop, then hits BetterINQ ResetOnly ("回集会")!
+    //     MUST stay IDLE, MUST NOT slam sMain+0xCC (15->1), MUST NOT touch mhw_rng / MasterSeed / suppression!
+    setIsVillage(false);
+    setQuestMem(tas::addr::kQuestStateActive, 66844U);
+    EXPECT(eng.SetAutoRec(true), "Test 48(B1): SetAutoRec(true) failed");
+    callMain(mhMainPtr);
+    EXPECT(eng.GetAutoRecEnabled() && !eng.IsAutoRecActive() &&
+           eng.GetStatusSnapshot().mode == tas::EngineMode::Idle,
+           "Test 48(B1): Mid-quest AutoRec arm must stay IDLE");
+
+    // Simulate BetterINQ ResetOnly ("回集会") hotkey while IDLE in quest Q66844:
+    g_mockAr46.biqRestartStage = 1;
+    callMain(mhMainPtr); // Tick 1: restartStage 0->1 while inQuest=1!
+    EXPECT(eng.GetStatusSnapshot().mode == tas::EngineMode::Idle &&
+           !eng.IsAutoRecActive() &&
+           *reinterpret_cast<std::uint32_t*>(mhMainPtr + tas::addr::kOffMainThreadNum) == 15U &&
+           *reinterpret_cast<std::uint32_t*>(mhMainPtr + tas::addr::kOffMainRequestThreadNum) == 15U &&
+           g_fakeRngMode == kMhwRngModeObserveOnly &&
+           g_mockAr46.genCalls == 0U &&
+           !g_mockAr46.suppressed &&
+           g_mockAr46.liveSeed == 0x123456789ABCDEF0ULL,
+           "Test 48(B1): In-quest ResetOnly hijacked AutoRec / mutated mThreadNum or RNG! (mode=%u thr=%u rng=%u gen=%u sup=%d)",
+           static_cast<unsigned>(eng.GetStatusSnapshot().mode),
+           *reinterpret_cast<std::uint32_t*>(mhMainPtr + tas::addr::kOffMainThreadNum),
+           g_fakeRngMode, g_mockAr46.genCalls, g_mockAr46.suppressed ? 1 : 0);
+
+    // Quest tears down -> returns to Hub Village (`inQuest=0, isVillage=1, stage=1, restartStage=0`):
+    g_mockAr46.biqLoading = 1U;
+    setQuestMem(tas::addr::kQuestStateHub, 0U);
+    callMain(mhMainPtr);
+    g_mockAr46.biqLoading      = 0U;
+    g_mockAr46.biqStage        = 1U;
+    g_mockAr46.biqRestartStage = 0;
+    setIsVillage(true);
+    callMain(mhMainPtr);
+    EXPECT(eng.GetStatusSnapshot().mode == tas::EngineMode::Idle &&
+           !eng.IsAutoRecActive() &&
+           eng.GetAutoRecEnabled() &&
+           *reinterpret_cast<std::uint32_t*>(mhMainPtr + tas::addr::kOffMainThreadNum) == 15U &&
+           g_fakeRngMode == kMhwRngModeObserveOnly &&
+           g_mockAr46.genCalls == 0U && !g_mockAr46.suppressed,
+           "Test 48(B1): Returning to Hub after ResetOnly must remain 100%% passive IDLE!");
+
+    // B2: Hub-origin BetterINQ Depart (`!inQuest && stage==1 && restartStage 0->1`) DOES trigger AutoRec!
+    g_mockAr46.biqRestartStage = 1;
+    callMain(mhMainPtr); // Hub-origin BiqHubDepart -> rolls seed & WaitingLeave!
+    EXPECT(eng.GetStatusSnapshot().mode == tas::EngineMode::Restarting &&
+           eng.IsAutoRecActive() &&
+           *reinterpret_cast<std::uint32_t*>(mhMainPtr + tas::addr::kOffMainThreadNum) == 1U &&
+           g_fakeRngMode == kMhwRngModeTakeover &&
+           g_mockAr46.genCalls == 1U &&
+           g_mockAr46.liveSeed == 0xBEEF000000000001ULL,
+           "Test 48(B2): Hub-origin BetterINQ depart must engage AutoRec + ST + fresh seed! (mode=%u act=%d gen=%u)",
+           static_cast<unsigned>(eng.GetStatusSnapshot().mode), eng.IsAutoRecActive() ? 1 : 0, g_mockAr46.genCalls);
+
+    // Complete Hub depart -> Camp Q66844 F0 -> active AutoRec!
+    g_mockAr46.biqLoading = 1U;
+    g_mockAr46.biqStage   = 2U;
+    setIsVillage(false);
+    callMain(mhMainPtr); // WaitingLeave -> WaitingControl
+    g_mockAr46.biqLoading      = 0U;
+    g_mockAr46.biqRestartStage = 0;
+    setQuestMem(tas::addr::kQuestStateActive, 66844U);
+    callCmd(cmdCtrlPtr);
+    callMain(mhMainPtr); // F0 latched!
+    callMain(mhMainPtr); // F1
+    EXPECT(eng.GetStatusSnapshot().mode == tas::EngineMode::Recording && eng.IsAutoRecActive(),
+           "Test 48(B2): Hub BetterINQ depart failed to latch AutoRec Recording @ F0!");
+
+    // B3: ResetOnly returning to Village during active AutoRec -> WaitingControl exits cleanly to IDLE + restores overrides!
+    //     Even with `biqStage = 0` (testing native `inVillage` detection independently of BetterINQ stage!)
+    g_mockAr46.biqRestartStage = 1;
+    callMain(mhMainPtr); // External reset during AutoRec -> saves _reset_, WaitingLeave
+    g_mockAr46.biqLoading = 1U;
+    setQuestMem(tas::addr::kQuestStateHub, 0U);
+    callMain(mhMainPtr); // WaitingLeave -> WaitingControl
+    g_mockAr46.biqLoading      = 0U;
+    g_mockAr46.biqStage        = 0U; // Intentionally NOT 1 to prove `inVillage` alone catches Hub return!
+    g_mockAr46.biqRestartStage = 0;
+    setIsVillage(true);
+    callMain(mhMainPtr); // Starts Hub idle timer
+    callMain(mhMainPtr); // extBiqHubIdleMs_=0 -> exits WaitingControl cleanly to IDLE!
+    EXPECT(eng.GetStatusSnapshot().mode == tas::EngineMode::Idle &&
+           !eng.IsAutoRecActive() &&
+           eng.GetAutoRecEnabled() &&
+           *reinterpret_cast<std::uint32_t*>(mhMainPtr + tas::addr::kOffMainThreadNum) == 15U &&
+           g_fakeRngMode == kMhwRngModeObserveOnly &&
+           !g_mockAr46.suppressed &&
+           g_mockAr46.liveSeed == 0x123456789ABCDEF0ULL,
+           "Test 48(B3): ResetOnly landing in Village must exit WaitingControl cleanly to IDLE & restore overrides! (mode=%u thr=%u rng=%u seed=0x%llX)",
+           static_cast<unsigned>(eng.GetStatusSnapshot().mode),
+           *reinterpret_cast<std::uint32_t*>(mhMainPtr + tas::addr::kOffMainThreadNum),
+           g_fakeRngMode, static_cast<unsigned long long>(g_mockAr46.liveSeed));
+
+    EXPECT(eng.SetAutoRec(false), "Test 48: disable AutoRec for B4-B6");
+    callMain(mhMainPtr);
+
+    // B4: Exact Bug #1 live scenario — `Rec -r Q66845` when BetterINQ enters `Q66844` -> adopts Q66844 & latches F0!
+    g_mockAr46.biqStage = 1U;
+    setIsVillage(true);
+    setQuestMem(tas::addr::kQuestStateHub, 0U);
+    EXPECT(eng.StartRecord("t48_rec_q44", /*viaRestart=*/true, 66845U), "Test 48(B4): StartRecord -r Q66845 failed");
+    callMain(mhMainPtr); // IssueRequest -> RequestRestart(66845) -> WaitingLeave
+    g_mockAr46.biqLoading = 1U;
+    g_mockAr46.biqStage   = 2U;
+    setIsVillage(false);
+    callMain(mhMainPtr); // WaitingLeave -> WaitingControl
+    // BetterINQ actually loaded Q66844 (e.g. [Set.7] Quest=66844)!
+    g_mockAr46.biqLoading      = 0U;
+    g_mockAr46.biqRestartStage = 0;
+    setQuestMem(tas::addr::kQuestStateActive, 66844U);
+    callCmd(cmdCtrlPtr);
+    callMain(mhMainPtr); // MUST adopt Q66844 & latch F0 Recording immediately (NO deadlock!)
+    callMain(mhMainPtr); // F1
+    EXPECT(eng.GetStatusSnapshot().mode == tas::EngineMode::Recording,
+           "Test 48(B4): Rec -r Q66845 entering Q66844 deadlocked instead of adopting Q66844! (mode=%u)",
+           static_cast<unsigned>(eng.GetStatusSnapshot().mode));
+    EXPECT(eng.Stop(), "Test 48(B4): Stop failed");
+    callMain(mhMainPtr);
+    {
+        tas::PagedFrameBuffer fb; tas::TasTapeMeta m{}; std::vector<tas::TasTapeMarker> mks; std::string err;
+        EXPECT(tas::LoadTapeMtas(recQ44Path.c_str(), fb, m, mks, &err) && m.questId == 66844U && fb.size() >= 1U,
+               "Test 48(B4): Saved tape did not record adopted questId=66844 (got qid=%u frames=%u err='%s')",
+               m.questId, fb.size(), err.c_str());
+    }
+
+    // B5: `Play -r Q66845` entering mismatched `Q66844` (tape is Q66845) -> aborts cleanly to IDLE after grace!
+    //     AND `Play -r Q66845` when tape IS Q66844 entering Q66844 -> adopts Q66844 & plays cleanly!
+    {
+        tas::PagedFrameBuffer fb;
+        tas::TasFrame f{}; f.flags = tas::kTasFrameFlagHasPad0; f.pad[0].on = tas::kPadBitA;
+        EXPECT(fb.pushBack(f) && fb.pushBack(f), "Test 48(B5): pushBack");
+        std::vector<tas::TasTapeMarker> mks; std::string err;
+        tas::TasTapeMeta m45{}; m45.questId = 66845U; m45.totalFrames = 2U; m45.f0Anchor = "ctrl";
+        EXPECT(tas::SaveTapeMtas(play45Path.c_str(), fb, m45, mks, &err), "Test 48(B5): save play45");
+        tas::TasTapeMeta m44{}; m44.questId = 66844U; m44.totalFrames = 2U; m44.f0Anchor = "ctrl";
+        EXPECT(tas::SaveTapeMtas(play44Path.c_str(), fb, m44, mks, &err), "Test 48(B5): save play44");
+    }
+    g_mockAr46.biqStage = 1U;
+    setIsVillage(true);
+    setQuestMem(tas::addr::kQuestStateHub, 0U);
+    EXPECT(eng.StartPlay("t48_play_q45", /*viaRestart=*/true, 66845U), "Test 48(B5a): StartPlay -r failed");
+    callMain(mhMainPtr); // IssueRequest -> WaitingLeave
+    g_mockAr46.biqLoading = 1U; g_mockAr46.biqStage = 2U; setIsVillage(false);
+    callMain(mhMainPtr); // WaitingControl
+    g_mockAr46.biqLoading = 0U; g_mockAr46.biqRestartStage = 0;
+    setQuestMem(tas::addr::kQuestStateActive, 66844U); // Mismatch: tape=66845, req=66845, entered=66844!
+    callCmd(cmdCtrlPtr);
+    callMain(mhMainPtr); // Starts 60ms mismatch grace timer -> still Restarting
+    EXPECT(eng.GetStatusSnapshot().mode == tas::EngineMode::Restarting,
+           "Test 48(B5a): Should wait grace before aborting mismatch");
+    ::Sleep(80U);
+    callMain(mhMainPtr); // Past grace -> ABORTED_QUEST_MISMATCH -> IDLE & restored overrides!
+    EXPECT(eng.GetStatusSnapshot().mode == tas::EngineMode::Idle &&
+           *reinterpret_cast<std::uint32_t*>(mhMainPtr + tas::addr::kOffMainThreadNum) == 15U &&
+           g_fakeRngMode == kMhwRngModeObserveOnly && !g_mockAr46.suppressed,
+           "Test 48(B5a): Play -r Q66845 entering Q66844 must abort cleanly to IDLE! (mode=%u thr=%u rng=%u)",
+           static_cast<unsigned>(eng.GetStatusSnapshot().mode),
+           *reinterpret_cast<std::uint32_t*>(mhMainPtr + tas::addr::kOffMainThreadNum), g_fakeRngMode);
+
+    // B5b: Tape IS Q66844, Studio passed default Q66845, BetterINQ enters Q66844 -> adopts Q66844 & Plays!
+    g_mockAr46.biqStage = 1U; setIsVillage(true); setQuestMem(tas::addr::kQuestStateHub, 0U);
+    EXPECT(eng.StartPlay("t48_play_q44", /*viaRestart=*/true, 66845U), "Test 48(B5b): StartPlay -r failed");
+    callMain(mhMainPtr);
+    g_mockAr46.biqLoading = 1U; g_mockAr46.biqStage = 2U; setIsVillage(false);
+    callMain(mhMainPtr);
+    g_mockAr46.biqLoading = 0U; g_mockAr46.biqRestartStage = 0;
+    setQuestMem(tas::addr::kQuestStateActive, 66844U);
+    callCmd(cmdCtrlPtr);
+    callMain(mhMainPtr); // Adopts Q66844 (matches tape) -> Playing @ F0!
+    EXPECT(eng.GetStatusSnapshot().mode == tas::EngineMode::Playing,
+           "Test 48(B5b): Play -r Q66845 with Q66844 tape entering Q66844 must adopt & play! (mode=%u)",
+           static_cast<unsigned>(eng.GetStatusSnapshot().mode));
+    EXPECT(eng.Stop(), "Test 48(B5b): Stop");
+    callMain(mhMainPtr);
+
+    // B6: `Rec -r` saves user RNG profile BEFORE `ApplyTapeRngFallbackBeforeRecordOnMainThread` and `Stop` restores it!
+    {
+        tas::PagedFrameBuffer fb; tas::TasFrame f{}; f.flags = tas::kTasFrameFlagHasPad0; fb.pushBack(f);
+        tas::TasTapeMeta mf{};
+        mf.questId          = 66845U;
+        mf.f0Anchor         = "ctrl";
+        mf.rngThkPreset     = "fatalis_p1_rv0_sequence";
+        mf.rngThkPresetBody = "name = fatalis_p1_rv0_sequence\n";
+        mf.rngCritMode      = "random";
+        mf.rngCritRate      = "100";
+        mf.rngSweetspotMode = "always";
+        std::vector<tas::TasTapeMarker> mks; std::string err;
+        EXPECT(tas::SaveTapeMtas(rngFbPath.c_str(), fb, mf, mks, &err), "Test 48(B6): save rngFbPath");
+    }
+    g_mockAr46.liveSeed  = 0x123456789ABCDEF0ULL;
+    g_mockSvc30.thkPreset.clear();
+    g_mockSvc30.critMode = "vanilla";
+    g_mockSvc30.critRate = "auto";
+    EXPECT(eng.SetSweetspotMode("vanilla"), "Test 48(B6): reset sweetspot vanilla");
+
+    g_mockAr46.biqStage = 1U; setIsVillage(true); setQuestMem(tas::addr::kQuestStateHub, 0U);
+    EXPECT(eng.StartRecord("t48_rng_fb", /*viaRestart=*/true, 66845U), "Test 48(B6): StartRecord -r failed");
+    callMain(mhMainPtr); // Applies fallback [rng] AFTER saving user's vanilla profile!
+    {
+        std::string swDuring; tas::SweetspotStats stDuring{};
+        eng.GetSweetspotSnapshot(swDuring, stDuring);
+        EXPECT(g_mockSvc30.thkPreset == "fatalis_p1_rv0_sequence" &&
+               g_mockSvc30.critMode == "random" &&
+               swDuring == "always",
+               "Test 48(B6): Fallback [rng] should be active during Rec -r (thk='%s' crit='%s' sw='%s')",
+               g_mockSvc30.thkPreset.c_str(), g_mockSvc30.critMode.c_str(), swDuring.c_str());
+    }
+    EXPECT(eng.Stop(), "Test 48(B6): Stop failed");
+    callMain(mhMainPtr); // MUST restore user's original vanilla profile & MasterSeed!
+    {
+        std::string swAfter; tas::SweetspotStats stAfter{};
+        eng.GetSweetspotSnapshot(swAfter, stAfter);
+        EXPECT(g_mockSvc30.thkPreset.empty() &&
+               g_mockSvc30.critMode == "vanilla" &&
+               swAfter == "vanilla" &&
+               g_mockAr46.liveSeed == 0x123456789ABCDEF0ULL,
+               "Test 48(B6): Stop after Rec -r did not restore user RNG profile (thk='%s' crit='%s' sw='%s' seed=0x%llX)",
+               g_mockSvc30.thkPreset.c_str(), g_mockSvc30.critMode.c_str(), swAfter.c_str(),
+               static_cast<unsigned long long>(g_mockAr46.liveSeed));
+    }
+
+    // B7 (#104): Manual recording overrides AutoRec notice (fixed seed vs auto-reseed vs AutoRec OFF)
+    //            + Hub-origin BiqHubDepart WaitingLeave 2500ms stall limit!
+    {
+        EXPECT(tas::TasEngine::ComputeWaitingLeaveStallLimitMs(/*restartExternalBiq=*/true,
+                                                               /*preRestartInQuest=*/false,
+                                                               /*sawRestartActive=*/true) == 2500ULL &&
+               tas::TasEngine::ComputeWaitingLeaveStallLimitMs(true, true, true) == 1000ULL &&
+               tas::TasEngine::ComputeWaitingLeaveStallLimitMs(false, false, true) == 1000ULL &&
+               tas::TasEngine::ComputeWaitingLeaveStallLimitMs(false, false, false) == 2500ULL,
+               "Test 48(B7): ComputeWaitingLeaveStallLimitMs mismatch!");
+
+        auto vecContains = [](const std::vector<std::string>& v, const char* needle) -> bool {
+            std::lock_guard<std::mutex> lk(g_t48Mx);
+            for (const auto& s : v) {
+                if (s.find(needle) != std::string::npos) return true;
+            }
+            return false;
+        };
+        auto clearCaptures = []() {
+            std::lock_guard<std::mutex> lk(g_t48Mx);
+            g_t48Logs.clear();
+            g_t48Chats.clear();
+        };
+
+        // B7a: AutoRec ON + autoReseed=false (fixed 0x3039) + manual `Rec -r ala_random_run` -> Log + Chat notice!
+        g_mockAr46.autoReseedEnabled = false;
+        g_mockAr46.liveSeed          = 0x3039ULL;
+        g_mockAr46.biqStage          = 1U;
+        g_mockAr46.biqRestartStage   = 0;
+        setIsVillage(true);
+        setQuestMem(tas::addr::kQuestStateHub, 0U);
+        EXPECT(eng.SetAutoRec(true), "Test 48(B7a): enable AutoRec");
+        callMain(mhMainPtr);
+        clearCaptures();
+        EXPECT(eng.StartRecord("ala_random_run", /*viaRestart=*/true, 66844U), "Test 48(B7a): Rec -r failed");
+        callMain(mhMainPtr);
+        EXPECT(vecContains(g_t48Logs, "Manual recording 'ala_random_run' overrides AutoRec") &&
+               vecContains(g_t48Logs, "NOT tas\\auto\\; seed=fixed 0x3039") &&
+               vecContains(g_t48Chats, "Manual recording 'ala_random_run' overrides AutoRec") &&
+               vecContains(g_t48Chats, "seed=fixed 0x3039"),
+               "Test 48(B7a): Missing Manual-overrides-AutoRec notice with fixed 0x3039!");
+        EXPECT(eng.Stop(), "Test 48(B7a): Stop");
+        callMain(mhMainPtr);
+
+        // B7b: AutoRec ON + autoReseed=true + direct `StartRecord` -> Log + Chat notice with `seed=auto-reseed`!
+        g_mockAr46.autoReseedEnabled = true;
+        clearCaptures();
+        EXPECT(eng.StartRecord("ala_auto_reseed", /*viaRestart=*/false), "Test 48(B7b): direct StartRecord failed");
+        callMain(mhMainPtr);
+        EXPECT(vecContains(g_t48Logs, "Manual recording 'ala_auto_reseed' overrides AutoRec") &&
+               vecContains(g_t48Logs, "seed=auto-reseed") &&
+               vecContains(g_t48Chats, "Manual recording 'ala_auto_reseed' overrides AutoRec") &&
+               vecContains(g_t48Chats, "seed=auto-reseed"),
+               "Test 48(B7b): Missing Manual-overrides-AutoRec notice with auto-reseed!");
+        EXPECT(eng.Stop(), "Test 48(B7b): Stop");
+        callMain(mhMainPtr);
+
+        // B7c: Live BiqHubDepart AutoRec survives transient `restartStage=0` gap in WaitingLeave (>100ms, <2500ms)!
+        g_mockAr46.biqStage        = 1U;
+        g_mockAr46.biqRestartStage = 0;
+        g_mockAr46.biqLoading      = 0U;
+        callMain(mhMainPtr); // sync prevBiq = 0
+        g_mockAr46.biqRestartStage = 1;
+        callMain(mhMainPtr); // Hub-origin BiqHubDepart -> WaitingLeave
+        EXPECT(eng.GetStatusSnapshot().mode == tas::EngineMode::Restarting && eng.IsAutoRecActive(),
+               "Test 48(B7c): BiqHubDepart did not enter Restarting");
+        g_mockAr46.biqRestartStage = 0; // BetterINQ cleared stage=0 before loading begins
+        callMain(mhMainPtr);            // starts stall timer
+        ::Sleep(120U);
+        callMain(mhMainPtr);            // must stay Restarting (well under 2500ms stall limit!)
+        EXPECT(eng.GetStatusSnapshot().mode == tas::EngineMode::Restarting && eng.IsAutoRecActive(),
+               "Test 48(B7c): Hub-origin BiqHubDepart prematurely cancelled in WaitingLeave!");
+        EXPECT(eng.Stop(), "Test 48(B7c): Stop");
+        callMain(mhMainPtr);
+
+        // B7d: AutoRec OFF -> NO override warning emitted on manual StartRecord!
+        EXPECT(eng.SetAutoRec(false), "Test 48(B7d): disable AutoRec");
+        callMain(mhMainPtr);
+        clearCaptures();
+        EXPECT(eng.StartRecord("ala_manual_only", /*viaRestart=*/false), "Test 48(B7d): StartRecord");
+        callMain(mhMainPtr);
+        EXPECT(!vecContains(g_t48Logs, "overrides AutoRec") &&
+               !vecContains(g_t48Chats, "overrides AutoRec"),
+               "Test 48(B7d): AutoRec OFF must NOT emit overrides AutoRec warning!");
+        EXPECT(eng.Stop(), "Test 48(B7d): Stop");
+        callMain(mhMainPtr);
+        ::DeleteFileA((tasDir + "\\ala_random_run.mtas").c_str());
+        ::DeleteFileA((tasDir + "\\ala_random_run.fp.bin").c_str());
+        ::DeleteFileA((tasDir + "\\ala_auto_reseed.mtas").c_str());
+        ::DeleteFileA((tasDir + "\\ala_auto_reseed.fp.bin").c_str());
+        ::DeleteFileA((tasDir + "\\ala_manual_only.mtas").c_str());
+        ::DeleteFileA((tasDir + "\\ala_manual_only.fp.bin").c_str());
+    }
+
+    eng.Shutdown();
+    std::printf("[PASS] AutoRec ResetOnly guard, WaitingControl Village-return exit, QuestID adoption/mismatch abort, Rec -r RNG restore, manual-override notice & Hub-depart 2500ms stall verified!\n");
+    return true;
+}
+
+// ============================================================================
+//  Test 49: AutoRec Reward-Screen Input Lock Fix (A1-A4) & 14-Weapon Persistent
+//           Blend-Walk Action Reset at Frame-0 (B1-B2) (#114/#115)
+// ============================================================================
+bool Test_AutoRecRewardScreenGuardAndPersistentBlendWalkReset() {
+    std::printf("[TEST 49] AutoRec reward-screen input lock guards (A1-A4) & 14-weapon persistent blend-walk reset (B1-B2)...\n");
+
+    // --- Part A: Pure state-machine helpers ---
+    {
+        // A2: ShouldTriggerAutoRecWatchdog rejects QuestEnter when questEnded == true (Clear/Fail/Reward)
+        tas::TasEngine::AutoRecWatchdogInput endedIn{};
+        endedIn.prevInQuest              = false;
+        endedIn.inQuest                  = true;
+        endedIn.suppressedUntilNextQuest = false;
+        endedIn.questEnded               = true;
+        endedIn.hasBiqStatus             = true;
+        endedIn.biqStage                 = 4U;
+        endedIn.prevWorldEnterSeq        = 1U;
+        endedIn.worldEnterSeq            = 2U;
+        EXPECT(tas::TasEngine::ShouldTriggerAutoRecWatchdog(endedIn) == tas::TasEngine::AutoRecWatchdogTrigger::None,
+               "Test 49(A2): QuestEnter MUST be rejected when questEnded=true (even on edge + worldEnterSeq bump)!");
+
+        endedIn.questEnded = false;
+        endedIn.biqStage   = 2U;
+        EXPECT(tas::TasEngine::ShouldTriggerAutoRecWatchdog(endedIn) == tas::TasEngine::AutoRecWatchdogTrigger::QuestEnter,
+               "Test 49(A2): QuestEnter must fire normally when questEnded=false!");
+
+        // A3 / Issue 1C (#126/#127): ShouldAbortWaitingControlOnEndedQuest truth table (widened to ALL PostRestartActions)
+        EXPECT(tas::TasEngine::ShouldAbortWaitingControlOnEndedQuest(
+                   tas::PostRestartAction::Record, /*inQuest=*/true, /*isLoading=*/false,
+                   /*sawLoadingAfterLeave=*/false, /*questEnded=*/true),
+               "Test 49(A3): Record WaitingControl on ended quest without load must abort!");
+        EXPECT(tas::TasEngine::ShouldAbortWaitingControlOnEndedQuest(
+                   tas::PostRestartAction::Play, true, false, false, true),
+               "Test 49(A3): Play WaitingControl on ended quest without load must also abort (#127)!");
+        EXPECT(tas::TasEngine::ShouldAbortWaitingControlOnEndedQuest(
+                   tas::PostRestartAction::Verify10, true, false, false, true),
+               "Test 49(A3): Verify10 WaitingControl on ended quest without load must also abort (#127)!");
+        EXPECT(!tas::TasEngine::ShouldAbortWaitingControlOnEndedQuest(
+                   tas::PostRestartAction::Record, true, /*isLoading=*/true, false, true),
+               "Test 49(A3): Must not abort while loading");
+        EXPECT(!tas::TasEngine::ShouldAbortWaitingControlOnEndedQuest(
+                   tas::PostRestartAction::Record, true, false, /*sawLoadingAfterLeave=*/true, true),
+               "Test 49(A3): Must not abort after genuine reload");
+        EXPECT(!tas::TasEngine::ShouldAbortWaitingControlOnEndedQuest(
+                   tas::PostRestartAction::Record, true, false, false, /*questEnded=*/false),
+               "Test 49(A3): Active quest must not abort");
+    }
+
+    // --- Shared synthetic MHW memory arena for Part B & Part C ---
+    constexpr std::size_t kFakeExeSize = 0x05200000U;
+    void* fakeExe = ::VirtualAlloc(nullptr, kFakeExeSize, MEM_RESERVE, PAGE_NOACCESS);
+    EXPECT(fakeExe != nullptr, "Test 49: VirtualAlloc reserve failed");
+    if (!fakeExe) return false;
+    struct FreeExe49 {
+        void* p;
+        ~FreeExe49() { if (p) ::VirtualFree(p, 0U, MEM_RELEASE); }
+    } freeExe49{ fakeExe };
+
+    const auto exeBase = reinterpret_cast<std::uintptr_t>(fakeExe);
+    const auto exeEnd  = exeBase + kFakeExeSize;
+
+    auto commitPage = [&](std::uintptr_t va, DWORD prot) -> bool {
+        return ::VirtualAlloc(reinterpret_cast<void*>(va & ~0xFFFULL), 4096U, MEM_COMMIT, prot) != nullptr;
+    };
+    struct SynthStub { std::size_t epilogueLen; std::uint8_t epilogue[8]; };
+    const SynthStub kStubs[tas::addr::kHookCount] = {
+        { 1U, { 0xC3 } }, { 6U, { 0x41, 0x5F, 0x41, 0x5E, 0x5D, 0xC3 } },
+        { 1U, { 0xC3 } }, { 1U, { 0xC3 } },
+        { 4U, { 0x41, 0x5F, 0x5D, 0xC3 } }, { 3U, { 0x5F, 0x5D, 0xC3 } },
+        { 8U, { 0x48, 0x83, 0xC4, 0x28, 0x41, 0x5F, 0x5B, 0xC3 } }, { 3U, { 0x5B, 0x5D, 0xC3 } },
+        { 1U, { 0xC3 } }
+    };
+    auto emitAbsJmp = [](std::uintptr_t at, std::uintptr_t target) {
+        auto* p = reinterpret_cast<std::uint8_t*>(at);
+        p[0] = 0xFFU; p[1] = 0x25U;
+        std::memset(p + 2U, 0, 4U);
+        const std::uint64_t addr64 = static_cast<std::uint64_t>(target);
+        std::memcpy(p + 6U, &addr64, 8U);
+    };
+    for (std::size_t i = 0U; i < tas::addr::kHookCount; ++i) {
+        const tas::HookSpec& sp = tas::addr::kHookSpecs[i];
+        const std::uintptr_t site = exeBase + sp.rva;
+        EXPECT(commitPage(site, PAGE_EXECUTE_READWRITE), "Test 49: commit hook %zu", i);
+        std::memcpy(reinterpret_cast<void*>(site), sp.prologue, sp.patchLen);
+        if (i == 0U) {
+            emitAbsJmp(site + sp.patchLen, reinterpret_cast<std::uintptr_t>(&FakeMainUpdateTimingBody15));
+        } else {
+            std::memcpy(reinterpret_cast<void*>(site + sp.patchLen), kStubs[i].epilogue, kStubs[i].epilogueLen);
+        }
+        ::FlushInstructionCache(::GetCurrentProcess(), reinterpret_cast<void*>(site), 64U);
+    }
+    const std::uintptr_t rvas[] = {
+        tas::addr::kRvaSMhMainPtr, tas::addr::kRvaSMhPadPtr, tas::addr::kRvaSPlayerPtr,
+        tas::addr::kRvaSQuestPtr, tas::addr::kRvaSMhAreaPtr, tas::addr::kRvaIsCommandAllowedA
+    };
+    for (std::uintptr_t rva : rvas) {
+        const DWORD prot = (rva == tas::addr::kRvaIsCommandAllowedA) ? PAGE_EXECUTE_READWRITE : PAGE_READWRITE;
+        EXPECT(commitPage(exeBase + rva, prot), "Test 49: commit singleton rva 0x%llX", static_cast<unsigned long long>(rva));
+    }
+    {
+        auto* fn = reinterpret_cast<std::uint8_t*>(exeBase + tas::addr::kRvaIsCommandAllowedA);
+        fn[0] = 0xB0U; fn[1] = 0x01U; fn[2] = 0xC3U;
+        ::FlushInstructionCache(::GetCurrentProcess(), fn, 16U);
+    }
+
+    alignas(16) std::vector<std::uint8_t> fakeMhMain(0x0B1000U, 0U);
+    alignas(16) std::vector<std::uint8_t> fakePad(0x2000U, 0U);
+    alignas(16) std::vector<std::uint8_t> fakeSPlayer(0xB000U, 0U);
+    alignas(16) std::vector<std::uint8_t> fakePlayer(0x16000U, 0U);
+    alignas(16) std::vector<std::uint8_t> fakePlayer2(0x16000U, 0U);
+    alignas(16) std::vector<std::uint8_t> fakeCmdCtrl(0x1000U, 0U);
+    alignas(16) std::vector<std::uint8_t> fakeCamSys(0x1000U, 0U);
+    alignas(16) std::vector<std::uint8_t> fakeCamUnit(0x2000U, 0U);
+    alignas(16) std::vector<std::uint8_t> fakeSQuest(0x2B000U, 0U);
+    alignas(16) std::vector<std::uint8_t> fakeSMhArea(0x10000U, 0U);
+
+    const auto mhMainPtr  = reinterpret_cast<std::uintptr_t>(fakeMhMain.data());
+    const auto padPtr     = reinterpret_cast<std::uintptr_t>(fakePad.data());
+    const auto sPlayerPtr = reinterpret_cast<std::uintptr_t>(fakeSPlayer.data());
+    const auto plPtr      = reinterpret_cast<std::uintptr_t>(fakePlayer.data());
+    const auto plPtr2     = reinterpret_cast<std::uintptr_t>(fakePlayer2.data());
+    const auto cmdCtrlPtr = reinterpret_cast<std::uintptr_t>(fakeCmdCtrl.data());
+    const auto camSysPtr  = reinterpret_cast<std::uintptr_t>(fakeCamSys.data());
+    const auto camUnitPtr = reinterpret_cast<std::uintptr_t>(fakeCamUnit.data());
+    const auto sQuestPtr  = reinterpret_cast<std::uintptr_t>(fakeSQuest.data());
+    const auto sMhAreaPtr = reinterpret_cast<std::uintptr_t>(fakeSMhArea.data());
+
+    *reinterpret_cast<std::uintptr_t*>(exeBase + tas::addr::kRvaSMhMainPtr) = mhMainPtr;
+    *reinterpret_cast<std::uintptr_t*>(exeBase + tas::addr::kRvaSMhPadPtr)  = padPtr;
+    *reinterpret_cast<std::uintptr_t*>(exeBase + tas::addr::kRvaSPlayerPtr) = sPlayerPtr;
+    *reinterpret_cast<std::uintptr_t*>(exeBase + tas::addr::kRvaSQuestPtr)  = sQuestPtr;
+    *reinterpret_cast<std::uintptr_t*>(exeBase + tas::addr::kRvaSMhAreaPtr) = sMhAreaPtr;
+
+    *reinterpret_cast<std::uintptr_t*>(mhMainPtr + tas::addr::kOffMhMainCamera)           = camSysPtr;
+    *reinterpret_cast<std::uint8_t*>(mhMainPtr + tas::addr::kOffMainThreadsCreated)       = 1U;
+    *reinterpret_cast<std::uint32_t*>(mhMainPtr + tas::addr::kOffMainThreadNum)           = 15U;
+    *reinterpret_cast<std::uint32_t*>(mhMainPtr + tas::addr::kOffMainRequestThreadNum)    = 15U;
+    *reinterpret_cast<float*>(mhMainPtr + tas::addr::kOffMainFpsLimit)                    = 60.0f;
+    *reinterpret_cast<std::uint8_t*>(camSysPtr + 0x0070U)                                 = 1U;
+    *reinterpret_cast<std::uintptr_t*>(camSysPtr + tas::addr::kOffVpCameraPtr)            = camUnitPtr;
+    *reinterpret_cast<std::uint32_t*>(plPtr + tas::addr::kOffUnitAliveFlags)              = 0x0EU;
+    *reinterpret_cast<std::uint8_t*>(plPtr + tas::addr::kOffPlMainFlags)                  = 0x01U;
+    *reinterpret_cast<std::uint8_t*>(plPtr + tas::addr::kOffPlCommandRestrictFlag)        = 0U;
+    *reinterpret_cast<std::uint32_t*>(plPtr2 + tas::addr::kOffUnitAliveFlags)             = 0x0EU;
+    *reinterpret_cast<std::uint8_t*>(plPtr2 + tas::addr::kOffPlMainFlags)                 = 0x01U;
+    *reinterpret_cast<std::uint8_t*>(plPtr2 + tas::addr::kOffPlCommandRestrictFlag)       = 0U;
+    *reinterpret_cast<std::uint32_t*>(sPlayerPtr + tas::addr::kOffSPlayerGlobalCnt)       = 1U;
+    *reinterpret_cast<std::uintptr_t*>(sPlayerPtr + tas::addr::kOffSPlayerGlobalArr)      = plPtr;
+    *reinterpret_cast<std::uintptr_t*>(cmdCtrlPtr + tas::addr::kOffCmdCtrlOwner)          = plPtr;
+
+    // --- Part B (Bug B1-B2): Synthetic 14-weapon persistent blend-walk action reset ---
+    alignas(16) std::uint8_t actGsSlinger[0xB0]{};       // Wp00::cActWpOnSlingerAimWalk (ctrl[0], set 3, id 49) -> RESET
+    alignas(16) std::uint8_t actBowAimWalk[0xB0]{};      // Wp11::cAimWalk (ctrl[1], set 2, id 7) -> RESET
+    alignas(16) std::uint8_t actGuardWalkActive[0xB0]{}; // Wp06::cGuardWalk (ctrl[0], set 3, id 12, ACTIVE) -> SKIP
+    alignas(16) std::uint8_t actBadEaseVft[0xB0]{};      // Wp13::cActWpOnSlingerAimWalk, WRONG +0x68 vft -> SKIP
+    alignas(16) std::uint8_t actUnrelated[0xB0]{};       // Unknown vft, valid +0x68 cEaseValue::vft -> SKIP
+
+    const std::uintptr_t kCurveFnSentinel = 0x0000000142174CC0ULL;
+    auto initBlendAction = [&](std::uint8_t* buf, std::uint32_t vftRva, std::uintptr_t easeVft,
+                               std::uint32_t cfgTag, float prevW, float startW, std::int32_t prevSec) {
+        std::memset(buf, 0, 0xB0U);
+        *reinterpret_cast<std::uintptr_t*>(buf + 0x00U)                           = exeBase + vftRva;
+        *reinterpret_cast<std::uint32_t*>(buf + 0x30U)                            = cfgTag;
+        *reinterpret_cast<std::uint32_t*>(buf + 0x34U)                            = cfgTag + 1U;
+        *reinterpret_cast<std::uint32_t*>(buf + 0x58U)                            = cfgTag + 2U;
+        *reinterpret_cast<std::uint8_t*>(buf + tas::addr::kOffBlendWalkStarted)   = 1U;
+        *reinterpret_cast<float*>(buf + tas::addr::kOffBlendWalkPrevWeight)       = prevW;
+        *reinterpret_cast<float*>(buf + tas::addr::kOffBlendWalkStartWeight)      = startW;
+        *reinterpret_cast<std::uintptr_t*>(buf + tas::addr::kOffBlendWalkEaseVft) = easeVft;
+        *reinterpret_cast<std::uintptr_t*>(buf + 0x70U)                           = kCurveFnSentinel;
+        auto* pEase = reinterpret_cast<float*>(buf + tas::addr::kOffBlendWalkEaseCur);
+        pEase[0] = 0.75f; pEase[1] = 0.1f; pEase[2] = 1.0f; pEase[3] = 0.25f; pEase[4] = 0.5f;
+        *reinterpret_cast<std::uint8_t*>(buf + tas::addr::kOffBlendWalkEaseDone)  = 1U;
+        *reinterpret_cast<std::int32_t*>(buf + tas::addr::kOffBlendWalkPrevSector)= prevSec;
+    };
+    const std::uintptr_t kValidEaseVft = exeBase + tas::addr::kRvaCEaseValueVft;
+    auto dirtyAllActions = [&]() {
+        initBlendAction(actGsSlinger,       0x03379F70U, kValidEaseVft,      0x11110000U, 0.875f, 0.42f, 2);
+        initBlendAction(actBowAimWalk,      0x033A4C18U, kValidEaseVft,      0x22220000U, 0.625f, 0.25f, 1);
+        initBlendAction(actGuardWalkActive, 0x03390B18U, kValidEaseVft,      0x33330000U, 0.910f, 0.50f, 2);
+        initBlendAction(actBadEaseVft,      0x033AA880U, kValidEaseVft + 8U, 0x44440000U, 0.777f, 0.33f, 1);
+        initBlendAction(actUnrelated,       0x03300000U, kValidEaseVft,      0x55550000U, 0.555f, 0.11f, 2);
+    };
+    dirtyAllActions();
+
+    std::vector<std::uintptr_t> ctrl0Set3(64U, 0U);
+    ctrl0Set3[12] = reinterpret_cast<std::uintptr_t>(actGuardWalkActive);
+    ctrl0Set3[49] = reinterpret_cast<std::uintptr_t>(actGsSlinger);
+    ctrl0Set3[50] = reinterpret_cast<std::uintptr_t>(actBadEaseVft);
+    ctrl0Set3[51] = reinterpret_cast<std::uintptr_t>(actUnrelated);
+
+    std::vector<std::uintptr_t> ctrl1Set2(16U, 0U);
+    ctrl1Set2[7]  = reinterpret_cast<std::uintptr_t>(actBowAimWalk);
+
+    const std::uintptr_t ctrl0 = plPtr + tas::addr::kOffActionCtrlBase;
+    const std::uintptr_t ctrl1 = plPtr + tas::addr::kOffActionCtrlBase + tas::addr::kActionCtrlStride;
+    *reinterpret_cast<std::int32_t*>(ctrl0 + tas::addr::kOffActCtrlCurSet) = 3;
+    *reinterpret_cast<std::int32_t*>(ctrl0 + tas::addr::kOffActCtrlCurId)  = 12; // actGuardWalkActive is active!
+    *reinterpret_cast<std::uintptr_t*>(ctrl0 + tas::addr::kOffActCtrlTableBase + 3U * tas::addr::kActCtrlSetEntryStride) =
+        reinterpret_cast<std::uintptr_t>(ctrl0Set3.data());
+    *reinterpret_cast<std::uint32_t*>(ctrl0 + tas::addr::kOffActCtrlTableCount + 3U * tas::addr::kActCtrlSetEntryStride) =
+        static_cast<std::uint32_t>(ctrl0Set3.size());
+
+    *reinterpret_cast<std::int32_t*>(ctrl1 + tas::addr::kOffActCtrlCurSet) = 0;
+    *reinterpret_cast<std::int32_t*>(ctrl1 + tas::addr::kOffActCtrlCurId)  = 0;
+    *reinterpret_cast<std::uintptr_t*>(ctrl1 + tas::addr::kOffActCtrlTableBase + 2U * tas::addr::kActCtrlSetEntryStride) =
+        reinterpret_cast<std::uintptr_t>(ctrl1Set2.data());
+    *reinterpret_cast<std::uint32_t*>(ctrl1 + tas::addr::kOffActCtrlTableCount + 2U * tas::addr::kActCtrlSetEntryStride) =
+        static_cast<std::uint32_t>(ctrl1Set2.size());
+
+    auto verifyReset = [&](const std::uint8_t* buf, std::uint32_t vftRva, std::uint32_t cfgTag, const char* label) -> bool {
+        const auto* pEase = reinterpret_cast<const float*>(buf + tas::addr::kOffBlendWalkEaseCur);
+        EXPECT(*reinterpret_cast<const std::uintptr_t*>(buf + 0x00U) == (exeBase + vftRva) &&
+               *reinterpret_cast<const std::uint32_t*>(buf + 0x30U) == cfgTag &&
+               *reinterpret_cast<const std::uint32_t*>(buf + 0x34U) == (cfgTag + 1U) &&
+               *reinterpret_cast<const std::uint32_t*>(buf + 0x58U) == (cfgTag + 2U) &&
+               *reinterpret_cast<const std::uintptr_t*>(buf + tas::addr::kOffBlendWalkEaseVft) == kValidEaseVft &&
+               *reinterpret_cast<const std::uintptr_t*>(buf + 0x70U) == kCurveFnSentinel,
+               "Test 49(B %s): vft/config/cEaseValue header mutated!", label);
+        EXPECT(*reinterpret_cast<const std::uint8_t*>(buf + tas::addr::kOffBlendWalkStarted) == 0U &&
+               *reinterpret_cast<const float*>(buf + tas::addr::kOffBlendWalkPrevWeight) == 0.0f &&
+               *reinterpret_cast<const float*>(buf + tas::addr::kOffBlendWalkStartWeight) == 0.0f &&
+               pEase[0] == 0.0f && pEase[1] == 0.0f && pEase[2] == 0.0f && pEase[3] == 0.0f && pEase[4] == 0.0f &&
+               *reinterpret_cast<const std::uint8_t*>(buf + tas::addr::kOffBlendWalkEaseDone) == 0U &&
+               *reinterpret_cast<const std::int32_t*>(buf + tas::addr::kOffBlendWalkPrevSector) == 0,
+               "Test 49(B %s): blend fields not ctor-zeroed!", label);
+        return true;
+    };
+    auto verifyUntouched = [&](const std::uint8_t* buf, float expPrevW, std::int32_t expSec, const char* label) -> bool {
+        EXPECT(*reinterpret_cast<const std::uint8_t*>(buf + tas::addr::kOffBlendWalkStarted) == 1U &&
+               *reinterpret_cast<const float*>(buf + tas::addr::kOffBlendWalkPrevWeight) == expPrevW &&
+               *reinterpret_cast<const std::int32_t*>(buf + tas::addr::kOffBlendWalkPrevSector) == expSec,
+               "Test 49(B %s): guarded/active action was unexpectedly modified!", label);
+        return true;
+    };
+
+    const std::uint32_t directRst = tas::TasEngine::ResetPlayerPersistentBlendWalkActionsForTest(exeBase, plPtr);
+    EXPECT(directRst == 2U, "Test 49(B): expected 2 blend-walk actions reset, got %u", directRst);
+    if (!verifyReset(actGsSlinger,  0x03379F70U, 0x11110000U, "Wp00::SlingerAimWalk")) return false;
+    if (!verifyReset(actBowAimWalk, 0x033A4C18U, 0x22220000U, "Wp11::cAimWalk")) return false;
+    if (!verifyUntouched(actGuardWalkActive, 0.910f, 2, "active Wp06::cGuardWalk")) return false;
+    if (!verifyUntouched(actBadEaseVft,      0.777f, 1, "bad cEaseValue::vft")) return false;
+    if (!verifyUntouched(actUnrelated,       0.555f, 2, "unrelated vft")) return false;
+
+    // --- Part C: Live engine simulation of Bug A (04:16 Clear/Reward flow) + Frame-0 actBlendRst=2 ---
+    auto setIsVillage = [&](bool v) {
+        *reinterpret_cast<std::uint8_t*>(sMhAreaPtr + mhw1523::kOffAreaIsVillage) = v ? 1U : 0U;
+    };
+    auto setQuestOutcome = [&](std::uint32_t state, std::uint32_t qid, std::uint32_t status, std::uint32_t endRes) {
+        *reinterpret_cast<std::uint32_t*>(sQuestPtr + tas::addr::kOffQuestState)     = state;
+        *reinterpret_cast<std::uint32_t*>(sQuestPtr + tas::addr::kOffQuestId)        = qid;
+        *reinterpret_cast<std::uint32_t*>(sQuestPtr + tas::addr::kOffQuestCategory)  = status;
+        *reinterpret_cast<std::uint32_t*>(sQuestPtr + tas::addr::kOffQuestEndResult) = endRes;
+    };
+
+    const std::string rootDir = "build\\test_tas_engine_tmp";
+    const std::string tasDir  = rootDir + "\\tas";
+    const std::string autoDir = tasDir + "\\auto";
+    ::CreateDirectoryA(rootDir.c_str(), nullptr);
+    ::CreateDirectoryA(tasDir.c_str(), nullptr);
+    ::CreateDirectoryA(autoDir.c_str(), nullptr);
+    DeleteAllFilesInDir47(autoDir);
+    ::DeleteFileA((tasDir + "\\mhw_tas.ini").c_str());
+
+    struct Cleanup49 {
+        std::string autoDir, tasDir;
+        ~Cleanup49() {
+            DeleteAllFilesInDir47(autoDir);
+            ::DeleteFileA((tasDir + "\\mhw_tas.ini").c_str());
+        }
+    } cl49{ autoDir, tasDir };
+
+    g_mockAr46 = MockAutoReseed46{};
+    g_mockAr46.autoReseedEnabled = false;
+    g_mockAr46.liveSeed          = 0x123456789ABCDEF0ULL;
+    g_mockAr46.nextGenSeed       = 0xDEAD000000000001ULL;
+    g_mockAr46.biqStage          = 1U;
+    g_mockAr46.biqRestartStage   = 0;
+    g_mockAr46.biqLoading        = 0U;
+    g_fakeRngMode                = kMhwRngModeObserveOnly;
+    {
+        std::lock_guard<std::mutex> lk(g_t48Mx);
+        g_t48Logs.clear();
+        g_t48Chats.clear();
+    }
+
+    BetterINQ_ApiV1 biqApi{};
+    biqApi.structSize       = sizeof(BetterINQ_ApiV1);
+    biqApi.version          = BETTERINQ_API_VERSION_1;
+    biqApi.Release          = &MockBiq_Release;
+    biqApi.GetStatus        = &MockBiq46_GetStatus;
+    biqApi.RequestRestart   = &MockBiq46_RequestRestart;
+    biqApi.GetCommandStatus = &MockBiq_GetCommandStatus;
+
+    MhwRngHostApi host{};
+    host.apiVersion                 = kMhwRngApiVersion;
+    host.structSize                 = sizeof(MhwRngHostApi);
+    host.exeBase                    = exeBase;
+    host.exeEnd                     = exeEnd;
+    host.GetSubPluginDir            = &Fake_GetSubPluginDir;
+    host.Log                        = &CaptureLog48;
+    host.ChatPrint                  = &Fake_ChatPrint;
+    host.ChatPrintf                 = &Fake_ChatPrintf;
+    host.ChatPrintAsync             = &Fake_ChatPrintAsync;
+    host.ChatPrintfAsync            = &CaptureChatPrintfAsync48;
+    host.SetEngineMode              = &Fake_SetEngineMode;
+    host.GetEngineMode              = &Fake_GetEngineMode;
+    host.SetMasterSeed              = &Fake46_SetMasterSeed;
+    host.GetMasterSeed              = &Fake46_GetMasterSeed;
+    host.ResetEpoch                 = &Fake45_ResetEpoch;
+    host.ExecuteCommand             = &Fake_ExecuteCommand;
+    host.GenerateRandomSeed         = &Fake46_GenerateRandomSeed;
+    host.SetAutoReseedOnQuest       = &Fake46_SetAutoReseedOnQuest;
+    host.IsAutoReseedOnQuestEnabled = &Fake46_IsAutoReseedOnQuestEnabled;
+    host.SetAutoReseedSuppressed    = &Fake46_SetAutoReseedSuppressed;
+    host.IsAutoReseedSuppressed     = &Fake46_IsAutoReseedSuppressed;
+
+    using TickFn = void(__fastcall*)(std::uintptr_t);
+    const auto callMain = reinterpret_cast<TickFn>(exeBase + tas::addr::kRvaMainUpdateTiming);
+    const auto callCmd  = reinterpret_cast<TickFn>(exeBase + tas::addr::kRvaPlCmdCtrlUpdate);
+
+    auto vecContains49 = [](const std::vector<std::string>& v, const char* needle) -> bool {
+        std::lock_guard<std::mutex> lk(g_t48Mx);
+        for (const auto& s : v) {
+            if (s.find(needle) != std::string::npos) return true;
+        }
+        return false;
+    };
+
+    auto& eng = tas::TasEngine::Instance();
+    EXPECT(eng.Init(&host, 49U), "Test 49: Init failed");
+    eng.AttachCustomBetterInqForTest(biqApi, 490ULL);
+
+    // Start in Hub with AutoRec ON -> depart Q66844 -> latch F0 (also tests Frame-0 actBlendRst=2!)
+    dirtyAllActions();
+    setIsVillage(true);
+    setQuestOutcome(tas::addr::kQuestStateHub, 0U, 0U, 0U);
+    EXPECT(eng.SetAutoRec(true), "Test 49(C1): SetAutoRec(true)");
+    callMain(mhMainPtr);
+
+    g_mockAr46.biqRestartStage = 1;
+    callMain(mhMainPtr); // Hub-origin BiqHubDepart -> WaitingLeave
+    EXPECT(eng.GetStatusSnapshot().mode == tas::EngineMode::Restarting && eng.IsAutoRecActive(),
+           "Test 49(C1): Hub depart should engage AutoRec");
+    g_mockAr46.biqLoading = 1U;
+    g_mockAr46.biqStage   = 2U;
+    setIsVillage(false);
+    callMain(mhMainPtr); // WaitingControl
+    g_mockAr46.biqLoading      = 0U;
+    g_mockAr46.biqRestartStage = 0;
+    setQuestOutcome(tas::addr::kQuestStateActive, 66844U, tas::addr::kQuestStatusActive, 0U);
+    callCmd(cmdCtrlPtr);
+    callMain(mhMainPtr); // Frame-0 Sync Barrier -> Recording + resets persistent blend-walk actions!
+    callMain(mhMainPtr); // F1
+    callMain(mhMainPtr); // F2
+    EXPECT(eng.GetStatusSnapshot().mode == tas::EngineMode::Recording && eng.IsAutoRecActive(),
+           "Test 49(C1): Failed to latch AutoRec Recording @ F0");
+    if (!verifyReset(actGsSlinger,  0x03379F70U, 0x11110000U, "F0 live Wp00::SlingerAimWalk")) return false;
+    if (!verifyReset(actBowAimWalk, 0x033A4C18U, 0x22220000U, "F0 live Wp11::cAimWalk")) return false;
+    if (!verifyUntouched(actGuardWalkActive, 0.910f, 2, "F0 live active Wp06::cGuardWalk")) return false;
+    EXPECT(vecContains49(g_t48Logs, "actBlendRst=2"),
+           "Test 49(C1): Frame-0 log missing actBlendRst=2!");
+
+    // C1 (Exact 04:16 Clear/Reward scenario): Latch Quest CLEAR -> BetterINQ ResetOnly rejected ->
+    // WaitingLeave cancels after 1000ms -> MUST stay IDLE on Clear & Reward screens (ZERO input lock!)
+    setQuestOutcome(tas::addr::kQuestStateEndCountdown, 66844U,
+                    tas::addr::kQuestStatusClear, tas::addr::kQuestEndResultClear);
+    callMain(mhMainPtr); // Latches recSawClear_
+    g_mockAr46.biqRestartStage = 1; // User hits BetterINQ ResetOnly on clear/reward screen
+    callMain(mhMainPtr); // Saves auto/Q66844_*_clear_* -> WaitingLeave
+    EXPECT(eng.GetStatusSnapshot().mode == tas::EngineMode::Restarting,
+           "Test 49(C1): Expected WaitingLeave after external reset");
+    EXPECT(vecContains49(g_t48Logs, "AutoRec saved 'auto/Q66844_") &&
+           vecContains49(g_t48Logs, ", fp=") &&
+           !vecContains49(g_t48Logs, ", fps="),
+           "Test 49(C1): AutoRec save log should report 'fp=' (fingerprint count), not 'fps='!");
+
+    // BetterINQ cannot reset during post-quest Clear/Reward -> restartStage drops back to 0
+    g_mockAr46.biqRestartStage = 0;
+    callMain(mhMainPtr); // starts 1000ms WaitingLeave stall timer
+    ::Sleep(1050U);
+    callMain(mhMainPtr); // WaitingLeave cancels -> AbortRestartOnMainThread -> IDLE!
+    EXPECT(eng.GetStatusSnapshot().mode == tas::EngineMode::Idle && !eng.IsAutoRecActive() &&
+           *reinterpret_cast<std::uint32_t*>(mhMainPtr + tas::addr::kOffMainThreadNum) == 15U &&
+           g_fakeRngMode == kMhwRngModeObserveOnly,
+           "Test 49(C1): Cancelled BetterINQ reset must abort cleanly to IDLE!");
+
+    // Pump ticks on Clear Countdown (qState=4) AND Quest Reward/Settlement screen (qState=5, biqStage=5):
+    for (int t = 0; t < 5; ++t) {
+        callMain(mhMainPtr);
+        EXPECT(eng.GetStatusSnapshot().mode == tas::EngineMode::Idle && !eng.IsAutoRecActive() &&
+               *reinterpret_cast<std::uint32_t*>(mhMainPtr + tas::addr::kOffMainThreadNum) == 15U,
+               "Test 49(C1): Phantom AutoRec triggered on Clear Countdown tick %d! (mode=%u thr=%u)",
+               t, static_cast<unsigned>(eng.GetStatusSnapshot().mode),
+               *reinterpret_cast<std::uint32_t*>(mhMainPtr + tas::addr::kOffMainThreadNum));
+    }
+    setQuestOutcome(5U, 66844U, tas::addr::kQuestStatusClear, tas::addr::kQuestEndResultClear);
+    g_mockAr46.biqStage = 5U;
+    for (int t = 0; t < 5; ++t) {
+        callMain(mhMainPtr);
+        EXPECT(eng.GetStatusSnapshot().mode == tas::EngineMode::Idle && !eng.IsAutoRecActive() &&
+               *reinterpret_cast<std::uint32_t*>(mhMainPtr + tas::addr::kOffMainThreadNum) == 15U,
+               "Test 49(C1): Phantom AutoRec triggered on Quest Reward/Settlement screen tick %d! (mode=%u)",
+               t, static_cast<unsigned>(eng.GetStatusSnapshot().mode));
+    }
+
+    // Player finishes reward screen and returns to Hub -> AutoRec MUST re-arm and catch next real quest!
+    setIsVillage(true);
+    setQuestOutcome(tas::addr::kQuestStateHub, 0U, 0U, 0U);
+    g_mockAr46.biqStage        = 1U;
+    g_mockAr46.biqRestartStage = 0;
+    callMain(mhMainPtr); // clears suppression in Hub, syncs prevBiq=0
+    g_mockAr46.biqRestartStage = 1;
+    callMain(mhMainPtr); // Next real Hub departure -> triggers AutoRec!
+    EXPECT(eng.GetStatusSnapshot().mode == tas::EngineMode::Restarting && eng.IsAutoRecActive(),
+           "Test 49(C1): AutoRec failed to re-arm after returning from Reward screen to Hub!");
+
+    // C2: Stop mid-quest (`qState=2`, AutoRec ON) -> RestoreAllEngineOverrides resets autoRecWatcherInit_
+    //     so staying in-quest in IDLE NEVER phantom-triggers QuestEnter!
+    g_mockAr46.biqLoading = 1U; g_mockAr46.biqStage = 2U; setIsVillage(false);
+    callMain(mhMainPtr); // WaitingControl
+    g_mockAr46.biqLoading = 0U; g_mockAr46.biqRestartStage = 0;
+    setQuestOutcome(tas::addr::kQuestStateActive, 66844U, tas::addr::kQuestStatusActive, 0U);
+    callCmd(cmdCtrlPtr);
+    callMain(mhMainPtr); // F0 -> Recording
+    EXPECT(eng.GetStatusSnapshot().mode == tas::EngineMode::Recording, "Test 49(C2): Expected Recording");
+    EXPECT(eng.Stop(), "Test 49(C2): Stop failed");
+    for (int t = 0; t < 5; ++t) {
+        callMain(mhMainPtr);
+        EXPECT(eng.GetStatusSnapshot().mode == tas::EngineMode::Idle && !eng.IsAutoRecActive() &&
+               *reinterpret_cast<std::uint32_t*>(mhMainPtr + tas::addr::kOffMainThreadNum) == 15U,
+               "Test 49(C2): Stop mid-quest phantom-triggered AutoRec on tick %d! (mode=%u)",
+               t, static_cast<unsigned>(eng.GetStatusSnapshot().mode));
+    }
+
+    // C3 (A3 failsafe): Quest ends mid-flight between WaitingLeave and WaitingControl (`!isLoading`, `!sawLoadingAfterLeave`)
+    //                   -> WaitingControl MUST abort immediately to IDLE & release input lock!
+    setQuestOutcome(tas::addr::kQuestStateActive, 66844U, tas::addr::kQuestStatusActive, 0U);
+    g_mockAr46.biqStage = 2U;
+    EXPECT(eng.StartRecord("t49_wc_ended", /*viaRestart=*/true, 66844U), "Test 49(C3): StartRecord -r failed");
+    callMain(mhMainPtr); // IssueRequest -> WaitingLeave
+    // Quest enters Clear countdown before loading starts; force ptrDiff departure into WaitingControl (`!sawLoadingAfterLeave`)
+    setQuestOutcome(tas::addr::kQuestStateEndCountdown, 66844U,
+                    tas::addr::kQuestStatusClear, tas::addr::kQuestEndResultClear);
+    g_mockAr46.biqStage = 4U;
+    *reinterpret_cast<std::uintptr_t*>(sPlayerPtr + tas::addr::kOffSPlayerGlobalArr) = plPtr2;
+    callMain(mhMainPtr); // WaitingLeave -> WaitingControl (sawLoadingAfterLeave_ == false)
+    callMain(mhMainPtr); // WaitingControl A3 failsafe -> ABORTED_QUEST_ENDED -> IDLE!
+    EXPECT(eng.GetStatusSnapshot().mode == tas::EngineMode::Idle &&
+           *reinterpret_cast<std::uint32_t*>(mhMainPtr + tas::addr::kOffMainThreadNum) == 15U &&
+           g_fakeRngMode == kMhwRngModeObserveOnly &&
+           vecContains49(g_t48Logs, "WaitingControl aborted: quest already ended"),
+           "Test 49(C3): WaitingControl ended-quest failsafe did not abort to IDLE! (mode=%u thr=%u)",
+           static_cast<unsigned>(eng.GetStatusSnapshot().mode),
+           *reinterpret_cast<std::uint32_t*>(mhMainPtr + tas::addr::kOffMainThreadNum));
+
+    eng.Shutdown();
+    std::printf("[PASS] AutoRec reward-screen input lock guards (A1-A4) & 14-weapon persistent blend-walk reset (B1-B2) verified!\n");
+    return true;
+}
+
+// ============================================================================
+//  Test 50: Ended-Quest Restart Guard (Issue 1A-1C) & Hub Item-Only Pouch Refill
+//           + AutoRec ActiveSet Snapshot (Issue 2A-2C) (#126/#127)
+// ============================================================================
+struct MockBiq50State {
+    BetterINQ_Status            status{};
+    std::vector<std::string>    callLog;
+    std::uint64_t               nextReqId         = 5000ULL;
+    std::int32_t                applyLoadoutRet   = BETTERINQ_OK;
+    std::int32_t                pouchRefillRet    = BETTERINQ_OK;
+    BetterINQ_LoadoutParams     lastLoadout{};
+    std::uint32_t               applyLoadoutCalls = 0U;
+    std::uint32_t               pouchRefillCalls  = 0U;
+    std::uint32_t               queueSetCalls     = 0U;
+    std::uint32_t               restartCalls      = 0U;
+    std::int32_t                lastRestartSet    = -99;
+};
+static MockBiq50State g_mockBiq50{};
+
+static std::int32_t __cdecl MockBiq50_GetStatus(BetterINQ_Session, BetterINQ_Status* outStatus) {
+    if (!outStatus) return BETTERINQ_ERR_INVALID_ARG;
+    *outStatus = g_mockBiq50.status;
+    outStatus->structSize = sizeof(BetterINQ_Status);
+    outStatus->apiVersion = BETTERINQ_API_VERSION_1;
+    return BETTERINQ_OK;
+}
+
+static std::int32_t __cdecl MockBiq50_ListSets(BetterINQ_Session, BetterINQ_SetInfo* outSets,
+                                               std::uint32_t cap, std::uint32_t* outCount) {
+    if (!outCount) return BETTERINQ_ERR_INVALID_ARG;
+    *outCount = 1U;
+    if (outSets && cap >= 1U) {
+        outSets[0]            = BetterINQ_SetInfo{};
+        outSets[0].structSize = sizeof(BetterINQ_SetInfo);
+        outSets[0].id         = 23;
+        std::snprintf(outSets[0].nameUtf8, sizeof(outSets[0].nameUtf8), "%s", "Set21_GS");
+        outSets[0].equip      = 2;
+        outSets[0].itemStore  = 2;
+        outSets[0].food       = 1;
+        outSets[0].quest      = 651;
+        outSets[0].linkRadial = 1U;
+    }
+    return BETTERINQ_OK;
+}
+
+static std::int32_t __cdecl MockBiq50_ListFoods(BetterINQ_Session, BetterINQ_FoodInfo* outFoods,
+                                                std::uint32_t cap, std::uint32_t* outCount) {
+    if (!outCount) return BETTERINQ_ERR_INVALID_ARG;
+    *outCount = 1U;
+    if (outFoods && cap >= 1U) {
+        outFoods[0]            = BetterINQ_FoodInfo{};
+        outFoods[0].structSize = sizeof(BetterINQ_FoodInfo);
+        outFoods[0].id         = 1;
+        std::snprintf(outFoods[0].nameUtf8, sizeof(outFoods[0].nameUtf8), "%s", "AtkL");
+    }
+    return BETTERINQ_OK;
+}
+
+static std::int32_t __cdecl MockBiq50_GetCommandStatus(BetterINQ_Session, std::uint64_t, BetterINQ_CommandStatus* outSt) {
+    if (!outSt) return BETTERINQ_ERR_INVALID_ARG;
+    outSt->structSize = sizeof(BetterINQ_CommandStatus);
+    outSt->state      = BETTERINQ_CMD_COMPLETED;
+    outSt->result     = BETTERINQ_OK;
+    return BETTERINQ_OK;
+}
+
+static std::int32_t __cdecl MockBiq50_RequestQueueSet(BetterINQ_Session, std::int32_t setId, std::uint64_t* outReqId) {
+    ++g_mockBiq50.queueSetCalls;
+    char buf[64]{};
+    std::snprintf(buf, sizeof(buf), "QueueSet:%d", setId);
+    g_mockBiq50.callLog.emplace_back(buf);
+    g_mockBiq50.status.activeSet = setId;
+    if (outReqId) *outReqId = ++g_mockBiq50.nextReqId;
+    return BETTERINQ_OK;
+}
+
+static std::int32_t __cdecl MockBiq50_RequestApplyLoadout(BetterINQ_Session, const BetterINQ_LoadoutParams* p,
+                                                          std::uint64_t* outReqId) {
+    ++g_mockBiq50.applyLoadoutCalls;
+    if (p) g_mockBiq50.lastLoadout = *p;
+    char buf[96]{};
+    std::snprintf(buf, sizeof(buf), "ApplyLoadout:eq=%d,item=%d,food=%d,flags=0x%X",
+                  p ? p->equip : -1, p ? p->item : -1, p ? p->food : -1, p ? p->flags : 0U);
+    g_mockBiq50.callLog.emplace_back(buf);
+    if (g_mockBiq50.applyLoadoutRet != BETTERINQ_OK) return g_mockBiq50.applyLoadoutRet;
+    if (outReqId) *outReqId = ++g_mockBiq50.nextReqId;
+    return BETTERINQ_OK;
+}
+
+static std::int32_t __cdecl MockBiq50_RequestPouchRefill(BetterINQ_Session, std::uint64_t* outReqId) {
+    ++g_mockBiq50.pouchRefillCalls;
+    g_mockBiq50.callLog.emplace_back("PouchRefill");
+    if (g_mockBiq50.pouchRefillRet != BETTERINQ_OK) return g_mockBiq50.pouchRefillRet;
+    if (outReqId) *outReqId = ++g_mockBiq50.nextReqId;
+    return BETTERINQ_OK;
+}
+
+static std::int32_t __cdecl MockBiq50_RequestRestart(BetterINQ_Session, const BetterINQ_RestartParams* p,
+                                                     std::uint64_t* outReqId) {
+    ++g_mockBiq50.restartCalls;
+    g_mockBiq50.lastRestartSet = (p && (p->flags & BETTERINQ_RESTART_OVERRIDE_SET)) ? p->setId : -2;
+    char buf[64]{};
+    std::snprintf(buf, sizeof(buf), "Restart:set=%d", g_mockBiq50.lastRestartSet);
+    g_mockBiq50.callLog.emplace_back(buf);
+    if (outReqId) *outReqId = ++g_mockBiq50.nextReqId;
+    return BETTERINQ_OK;
+}
+
+bool Test_EndedQuestRestartGuardAndHubItemPouchRefill() {
+    std::printf("[TEST 50] Ended-quest restart guard (1A-1C) & Hub item-only pouch refill + AutoRec ActiveSet snapshot (2A-2C)...\n");
+
+    constexpr std::size_t kFakeExeSize = 0x05200000U;
+    void* fakeExe = ::VirtualAlloc(nullptr, kFakeExeSize, MEM_RESERVE, PAGE_NOACCESS);
+    EXPECT(fakeExe != nullptr, "Test 50: VirtualAlloc reserve failed");
+    if (!fakeExe) return false;
+    struct FreeExe50 {
+        void* p;
+        ~FreeExe50() { if (p) ::VirtualFree(p, 0U, MEM_RELEASE); }
+    } freeExe50{ fakeExe };
+
+    const auto exeBase = reinterpret_cast<std::uintptr_t>(fakeExe);
+    const auto exeEnd  = exeBase + kFakeExeSize;
+
+    auto commitPage = [&](std::uintptr_t va, DWORD prot) -> bool {
+        return ::VirtualAlloc(reinterpret_cast<void*>(va & ~0xFFFULL), 4096U, MEM_COMMIT, prot) != nullptr;
+    };
+    struct SynthStub { std::size_t epilogueLen; std::uint8_t epilogue[8]; };
+    const SynthStub kStubs[tas::addr::kHookCount] = {
+        { 1U, { 0xC3 } }, { 6U, { 0x41, 0x5F, 0x41, 0x5E, 0x5D, 0xC3 } },
+        { 1U, { 0xC3 } }, { 1U, { 0xC3 } },
+        { 4U, { 0x41, 0x5F, 0x5D, 0xC3 } }, { 3U, { 0x5F, 0x5D, 0xC3 } },
+        { 8U, { 0x48, 0x83, 0xC4, 0x28, 0x41, 0x5F, 0x5B, 0xC3 } }, { 3U, { 0x5B, 0x5D, 0xC3 } },
+        { 1U, { 0xC3 } }
+    };
+    auto emitAbsJmp = [](std::uintptr_t at, std::uintptr_t target) {
+        auto* p = reinterpret_cast<std::uint8_t*>(at);
+        p[0] = 0xFFU; p[1] = 0x25U;
+        std::memset(p + 2U, 0, 4U);
+        const std::uint64_t addr64 = static_cast<std::uint64_t>(target);
+        std::memcpy(p + 6U, &addr64, 8U);
+    };
+    for (std::size_t i = 0U; i < tas::addr::kHookCount; ++i) {
+        const tas::HookSpec& sp = tas::addr::kHookSpecs[i];
+        const std::uintptr_t site = exeBase + sp.rva;
+        EXPECT(commitPage(site, PAGE_EXECUTE_READWRITE), "Test 50: commit hook %zu", i);
+        std::memcpy(reinterpret_cast<void*>(site), sp.prologue, sp.patchLen);
+        if (i == 0U) {
+            emitAbsJmp(site + sp.patchLen, reinterpret_cast<std::uintptr_t>(&FakeMainUpdateTimingBody15));
+        } else {
+            std::memcpy(reinterpret_cast<void*>(site + sp.patchLen), kStubs[i].epilogue, kStubs[i].epilogueLen);
+        }
+        ::FlushInstructionCache(::GetCurrentProcess(), reinterpret_cast<void*>(site), 64U);
+    }
+    const std::uintptr_t rvas[] = {
+        tas::addr::kRvaSMhMainPtr, tas::addr::kRvaSMhPadPtr, tas::addr::kRvaSPlayerPtr,
+        tas::addr::kRvaSQuestPtr, tas::addr::kRvaSMhAreaPtr, tas::addr::kRvaIsCommandAllowedA
+    };
+    for (std::uintptr_t rva : rvas) {
+        const DWORD prot = (rva == tas::addr::kRvaIsCommandAllowedA) ? PAGE_EXECUTE_READWRITE : PAGE_READWRITE;
+        EXPECT(commitPage(exeBase + rva, prot), "Test 50: commit singleton");
+    }
+    {
+        auto* fn = reinterpret_cast<std::uint8_t*>(exeBase + tas::addr::kRvaIsCommandAllowedA);
+        fn[0] = 0xB0U; fn[1] = 0x01U; fn[2] = 0xC3U;
+        ::FlushInstructionCache(::GetCurrentProcess(), fn, 16U);
+    }
+
+    alignas(16) std::vector<std::uint8_t> fakeMhMain(0x0B1000U, 0U);
+    alignas(16) std::vector<std::uint8_t> fakePad(0x2000U, 0U);
+    alignas(16) std::vector<std::uint8_t> fakeSPlayer(0xB000U, 0U);
+    alignas(16) std::vector<std::uint8_t> fakePlayer(0x16000U, 0U);
+    alignas(16) std::vector<std::uint8_t> fakePlayer2(0x16000U, 0U);
+    alignas(16) std::vector<std::uint8_t> fakeCmdCtrl(0x1000U, 0U);
+    alignas(16) std::vector<std::uint8_t> fakeCamSys(0x1000U, 0U);
+    alignas(16) std::vector<std::uint8_t> fakeCamUnit(0x2000U, 0U);
+    alignas(16) std::vector<std::uint8_t> fakeSQuest(0x2B000U, 0U);
+    alignas(16) std::vector<std::uint8_t> fakeSMhArea(0x10000U, 0U);
+
+    const auto mhMainPtr  = reinterpret_cast<std::uintptr_t>(fakeMhMain.data());
+    const auto padPtr     = reinterpret_cast<std::uintptr_t>(fakePad.data());
+    const auto sPlayerPtr = reinterpret_cast<std::uintptr_t>(fakeSPlayer.data());
+    const auto plPtr      = reinterpret_cast<std::uintptr_t>(fakePlayer.data());
+    const auto plPtr2     = reinterpret_cast<std::uintptr_t>(fakePlayer2.data());
+    const auto cmdCtrlPtr = reinterpret_cast<std::uintptr_t>(fakeCmdCtrl.data());
+    const auto camSysPtr  = reinterpret_cast<std::uintptr_t>(fakeCamSys.data());
+    const auto camUnitPtr = reinterpret_cast<std::uintptr_t>(fakeCamUnit.data());
+    const auto sQuestPtr  = reinterpret_cast<std::uintptr_t>(fakeSQuest.data());
+    const auto sMhAreaPtr = reinterpret_cast<std::uintptr_t>(fakeSMhArea.data());
+
+    *reinterpret_cast<std::uintptr_t*>(exeBase + tas::addr::kRvaSMhMainPtr) = mhMainPtr;
+    *reinterpret_cast<std::uintptr_t*>(exeBase + tas::addr::kRvaSMhPadPtr)  = padPtr;
+    *reinterpret_cast<std::uintptr_t*>(exeBase + tas::addr::kRvaSPlayerPtr) = sPlayerPtr;
+    *reinterpret_cast<std::uintptr_t*>(exeBase + tas::addr::kRvaSQuestPtr)  = sQuestPtr;
+    *reinterpret_cast<std::uintptr_t*>(exeBase + tas::addr::kRvaSMhAreaPtr) = sMhAreaPtr;
+
+    *reinterpret_cast<std::uintptr_t*>(mhMainPtr + tas::addr::kOffMhMainCamera)        = camSysPtr;
+    *reinterpret_cast<std::uint8_t*>(mhMainPtr + tas::addr::kOffMainThreadsCreated)    = 1U;
+    *reinterpret_cast<std::uint32_t*>(mhMainPtr + tas::addr::kOffMainThreadNum)        = 15U;
+    *reinterpret_cast<std::uint32_t*>(mhMainPtr + tas::addr::kOffMainRequestThreadNum) = 15U;
+    *reinterpret_cast<float*>(mhMainPtr + tas::addr::kOffMainFpsLimit)                 = 60.0f;
+    *reinterpret_cast<std::uint8_t*>(camSysPtr + 0x0070U)                              = 1U;
+    *reinterpret_cast<std::uintptr_t*>(camSysPtr + tas::addr::kOffVpCameraPtr)         = camUnitPtr;
+    *reinterpret_cast<std::uint32_t*>(plPtr + tas::addr::kOffUnitAliveFlags)           = 0x0EU;
+    *reinterpret_cast<std::uint8_t*>(plPtr + tas::addr::kOffPlMainFlags)               = 0x01U;
+    *reinterpret_cast<std::uint8_t*>(plPtr + tas::addr::kOffPlCommandRestrictFlag)     = 0U;
+    *reinterpret_cast<std::uint32_t*>(plPtr2 + tas::addr::kOffUnitAliveFlags)          = 0x0EU;
+    *reinterpret_cast<std::uint8_t*>(plPtr2 + tas::addr::kOffPlMainFlags)              = 0x01U;
+    *reinterpret_cast<std::uint8_t*>(plPtr2 + tas::addr::kOffPlCommandRestrictFlag)    = 0U;
+    *reinterpret_cast<std::uint32_t*>(sPlayerPtr + tas::addr::kOffSPlayerGlobalCnt)    = 1U;
+    *reinterpret_cast<std::uintptr_t*>(sPlayerPtr + tas::addr::kOffSPlayerGlobalArr)   = plPtr;
+    *reinterpret_cast<std::uintptr_t*>(cmdCtrlPtr + tas::addr::kOffCmdCtrlOwner)       = plPtr;
+
+    auto setIsVillage = [&](bool v) {
+        *reinterpret_cast<std::uint8_t*>(sMhAreaPtr + mhw1523::kOffAreaIsVillage) = v ? 1U : 0U;
+    };
+    auto setQuestOutcome = [&](std::uint32_t state, std::uint32_t qid, std::uint32_t status, std::uint32_t endRes) {
+        *reinterpret_cast<std::uint32_t*>(sQuestPtr + tas::addr::kOffQuestState)     = state;
+        *reinterpret_cast<std::uint32_t*>(sQuestPtr + tas::addr::kOffQuestId)        = qid;
+        *reinterpret_cast<std::uint32_t*>(sQuestPtr + tas::addr::kOffQuestCategory)  = status;
+        *reinterpret_cast<std::uint32_t*>(sQuestPtr + tas::addr::kOffQuestEndResult) = endRes;
+    };
+
+    const std::string rootDir    = "build\\test_tas_engine_tmp";
+    const std::string tasDir     = rootDir + "\\tas";
+    const std::string autoDir    = tasDir + "\\auto";
+    const std::string tapeNoSet  = tasDir + "\\t50_noset.mtas";
+    const std::string tapeSet23  = tasDir + "\\t50_set23.mtas";
+    ::CreateDirectoryA(rootDir.c_str(), nullptr);
+    ::CreateDirectoryA(tasDir.c_str(), nullptr);
+    ::CreateDirectoryA(autoDir.c_str(), nullptr);
+    DeleteAllFilesInDir47(autoDir);
+    ::DeleteFileA((tasDir + "\\mhw_tas.ini").c_str());
+    ::DeleteFileA(tapeNoSet.c_str());
+    ::DeleteFileA(tapeSet23.c_str());
+
+    struct Cleanup50 {
+        std::string autoDir, tasDir, p1, p2;
+        ~Cleanup50() {
+            DeleteAllFilesInDir47(autoDir);
+            ::DeleteFileA((tasDir + "\\mhw_tas.ini").c_str());
+            ::DeleteFileA(p1.c_str());
+            ::DeleteFileA(p2.c_str());
+        }
+    } cl50{ autoDir, tasDir, tapeNoSet, tapeSet23 };
+
+    {
+        tas::PagedFrameBuffer fb;
+        tas::TasFrame f{}; f.flags = tas::kTasFrameFlagHasPad0; f.pad[0].on = tas::kPadBitA;
+        EXPECT(fb.pushBack(f) && fb.pushBack(f), "Test 50: pushBack");
+        std::vector<tas::TasTapeMarker> mks; std::string err;
+        tas::TasTapeMeta mNo{}; mNo.questId = 651U; mNo.totalFrames = 2U; mNo.f0Anchor = "ctrl"; mNo.biqSetId = -1;
+        EXPECT(tas::SaveTapeMtas(tapeNoSet.c_str(), fb, mNo, mks, &err), "Test 50: save t50_noset");
+        tas::TasTapeMeta m23{}; m23.questId = 651U; m23.totalFrames = 2U; m23.f0Anchor = "ctrl";
+        m23.biqSetId = 23; m23.biqSetName = "Set21_GS"; m23.biqEquip = 2; m23.biqItemStore = 2; m23.biqFoodId = 1;
+        EXPECT(tas::SaveTapeMtas(tapeSet23.c_str(), fb, m23, mks, &err), "Test 50: save t50_set23");
+    }
+
+    g_mockBiq50 = MockBiq50State{};
+    g_mockBiq50.status.ready           = 1U;
+    g_mockBiq50.status.enabled         = 1U;
+    g_mockBiq50.status.characterLinked = 1U;
+    g_mockBiq50.status.startupReady    = 1U;
+    g_mockBiq50.status.stage           = 1U;
+    g_mockBiq50.status.activeSet       = 23;
+    g_mockBiq50.status.questId         = 651;
+    g_mockBiq50.status.food            = 1;
+
+    BetterINQ_ApiV1 biqApi{};
+    biqApi.structSize          = sizeof(BetterINQ_ApiV1);
+    biqApi.version             = BETTERINQ_API_VERSION_1;
+    biqApi.Release             = &MockBiq_Release;
+    biqApi.GetStatus           = &MockBiq50_GetStatus;
+    biqApi.ListSets            = &MockBiq50_ListSets;
+    biqApi.ListFoods           = &MockBiq50_ListFoods;
+    biqApi.GetCommandStatus    = &MockBiq50_GetCommandStatus;
+    biqApi.RequestQueueSet     = &MockBiq50_RequestQueueSet;
+    biqApi.RequestApplyLoadout = &MockBiq50_RequestApplyLoadout;
+    biqApi.RequestPouchRefill  = &MockBiq50_RequestPouchRefill;
+    biqApi.RequestRestart      = &MockBiq50_RequestRestart;
+
+    g_mockAr46 = MockAutoReseed46{};
+    g_mockAr46.liveSeed = 0x123456789ABCDEF0ULL;
+    g_fakeRngMode       = kMhwRngModeObserveOnly;
+    {
+        std::lock_guard<std::mutex> lk(g_t48Mx);
+        g_t48Logs.clear();
+        g_t48Chats.clear();
+    }
+
+    MhwRngHostApi host{};
+    host.apiVersion                 = kMhwRngApiVersion;
+    host.structSize                 = sizeof(MhwRngHostApi);
+    host.exeBase                    = exeBase;
+    host.exeEnd                     = exeEnd;
+    host.GetSubPluginDir            = &Fake_GetSubPluginDir;
+    host.Log                        = &CaptureLog48;
+    host.ChatPrint                  = &Fake_ChatPrint;
+    host.ChatPrintf                 = &Fake_ChatPrintf;
+    host.ChatPrintAsync             = &Fake_ChatPrintAsync;
+    host.ChatPrintfAsync            = &CaptureChatPrintfAsync48;
+    host.SetEngineMode              = &Fake_SetEngineMode;
+    host.GetEngineMode              = &Fake_GetEngineMode;
+    host.SetMasterSeed              = &Fake46_SetMasterSeed;
+    host.GetMasterSeed              = &Fake46_GetMasterSeed;
+    host.ResetEpoch                 = &Fake45_ResetEpoch;
+    host.ExecuteCommand             = &Fake_ExecuteCommand;
+    host.GenerateRandomSeed         = &Fake46_GenerateRandomSeed;
+    host.SetAutoReseedOnQuest       = &Fake46_SetAutoReseedOnQuest;
+    host.IsAutoReseedOnQuestEnabled = &Fake46_IsAutoReseedOnQuestEnabled;
+    host.SetAutoReseedSuppressed    = &Fake46_SetAutoReseedSuppressed;
+    host.IsAutoReseedSuppressed     = &Fake46_IsAutoReseedSuppressed;
+
+    using TickFn = void(__fastcall*)(std::uintptr_t);
+    const auto callMain = reinterpret_cast<TickFn>(exeBase + tas::addr::kRvaMainUpdateTiming);
+    const auto callCmd  = reinterpret_cast<TickFn>(exeBase + tas::addr::kRvaPlCmdCtrlUpdate);
+
+    auto vecContains50 = [](const std::vector<std::string>& v, const char* needle) -> bool {
+        std::lock_guard<std::mutex> lk(g_t48Mx);
+        for (const auto& s : v) {
+            if (s.find(needle) != std::string::npos) return true;
+        }
+        return false;
+    };
+    auto resetBiqCounts = [&]() {
+        g_mockBiq50.callLog.clear();
+        g_mockBiq50.applyLoadoutCalls = 0U;
+        g_mockBiq50.pouchRefillCalls  = 0U;
+        g_mockBiq50.queueSetCalls     = 0U;
+        g_mockBiq50.restartCalls      = 0U;
+        g_mockBiq50.lastRestartSet    = -99;
+        g_mockBiq50.lastLoadout       = BetterINQ_LoadoutParams{};
+    };
+
+    auto& eng = tas::TasEngine::Instance();
+    EXPECT(eng.Init(&host, 50U), "Test 50: Init failed");
+    eng.AttachCustomBetterInqForTest(biqApi, 500ULL);
+    eng.SetHubLoadoutSettleMsForTest(0ULL);
+
+    // --- Part A (Issue 1A-1C): Ended-quest rejection without unfreezing or calling BetterINQ ---
+    // A1: Pause on Clear countdown (qState=4), transition (qState=5), and Reward screen (qState=7):
+    //     `Play -r`, `Rec -r`, and `Verify10` MUST all be rejected cleanly while keeping PAUSED & pNext=1!
+    setIsVillage(false);
+    setQuestOutcome(tas::addr::kQuestStateEndCountdown, 651U,
+                    tas::addr::kQuestStatusClear, tas::addr::kQuestEndResultClear);
+    g_mockBiq50.status.stage = 4U;
+    EXPECT(eng.Pause(), "Test 50(A1): Pause failed");
+    callMain(mhMainPtr);
+    EXPECT(eng.GetStatusSnapshot().mode == tas::EngineMode::Paused &&
+           *reinterpret_cast<std::uint8_t*>(mhMainPtr + tas::addr::kOffMainPauseNextFrame) == 1U,
+           "Test 50(A1): Expected Paused with sMain pauseNext=1");
+
+    resetBiqCounts();
+    const std::uint32_t endedStates[] = { 4U, 5U, 7U };
+    for (std::uint32_t stVal : endedStates) {
+        setQuestOutcome(stVal, 651U, tas::addr::kQuestStatusClear, tas::addr::kQuestEndResultClear);
+        g_mockBiq50.status.stage = (stVal == 4U) ? 4U : 5U;
+        EXPECT(eng.StartPlay("t50_noset", /*viaRestart=*/true, 651U), "Test 50(A1): StartPlay -r enqueue");
+        callMain(mhMainPtr);
+        EXPECT(eng.StartRecord("t50_rec_ended", /*viaRestart=*/true, 651U), "Test 50(A1): StartRecord -r enqueue");
+        callMain(mhMainPtr);
+        EXPECT(eng.StartVerify10("t50_noset", 651U, 2U, tas::VerifyFfMode::Off), "Test 50(A1): Verify10 enqueue");
+        callMain(mhMainPtr);
+        EXPECT(eng.GetStatusSnapshot().mode == tas::EngineMode::Paused &&
+               *reinterpret_cast<std::uint8_t*>(mhMainPtr + tas::addr::kOffMainPauseNextFrame) == 1U &&
+               g_mockBiq50.restartCalls == 0U && g_mockBiq50.applyLoadoutCalls == 0U && g_mockBiq50.queueSetCalls == 0U,
+               "Test 50(A1 qState=%u): Ended quest MUST reject Play/Rec/Verify without unfreezing or calling BetterINQ! (mode=%u pNext=%u rst=%u)",
+               stVal, static_cast<unsigned>(eng.GetStatusSnapshot().mode),
+               static_cast<unsigned>(*reinterpret_cast<std::uint8_t*>(mhMainPtr + tas::addr::kOffMainPauseNextFrame)),
+               g_mockBiq50.restartCalls);
+    }
+    EXPECT(vecContains50(g_t48Logs, "Restart(PLAY) rejected: quest clear/reward screen active") &&
+           vecContains50(g_t48Logs, "Verify10 rejected: quest clear/reward screen active"),
+           "Test 50(A1): Missing ended-quest rejection logs!");
+    EXPECT(eng.Stop(), "Test 50(A1): Stop");
+    callMain(mhMainPtr);
+
+    // A2: Expedition / Guiding Lands (`qState = 13 / 0x0D`) MUST NOT be treated as questEnded!
+    resetBiqCounts();
+    setQuestOutcome(13U, 0U, 0U, 0U);
+    g_mockBiq50.status.stage = 13U;
+    EXPECT(eng.StartPlay("t50_noset", /*viaRestart=*/true, 651U), "Test 50(A2): StartPlay -r from Expedition");
+    callMain(mhMainPtr);
+    EXPECT(eng.GetStatusSnapshot().mode == tas::EngineMode::Restarting && g_mockBiq50.restartCalls == 1U,
+           "Test 50(A2): Expedition qState=13 was falsely rejected as questEnded! (mode=%u rst=%u)",
+           static_cast<unsigned>(eng.GetStatusSnapshot().mode), g_mockBiq50.restartCalls);
+    EXPECT(eng.Stop(), "Test 50(A2): Stop");
+    callMain(mhMainPtr);
+
+    // A3: IssueRequest aborts cleanly (`ABORTED_QUEST_ENDED`) if quest ends while waiting for BetterINQ readiness!
+    resetBiqCounts();
+    setQuestOutcome(tas::addr::kQuestStateActive, 651U, tas::addr::kQuestStatusActive, 0U);
+    g_mockBiq50.status.stage   = 2U;
+    g_mockBiq50.status.loading = 1U; // holds IssueRequest waiting for readiness
+    EXPECT(eng.StartPlay("t50_noset", /*viaRestart=*/true, 651U), "Test 50(A3): StartPlay -r");
+    callMain(mhMainPtr); // enters IssueRequest, waits on loading=1
+    EXPECT(eng.GetStatusSnapshot().mode == tas::EngineMode::Restarting && g_mockBiq50.restartCalls == 0U,
+           "Test 50(A3): Expected IssueRequest wait");
+    g_mockBiq50.status.loading = 0U;
+    g_mockBiq50.status.stage   = 4U;
+    setQuestOutcome(tas::addr::kQuestStateEndCountdown, 651U,
+                    tas::addr::kQuestStatusClear, tas::addr::kQuestEndResultClear);
+    callMain(mhMainPtr); // IssueRequest sees questEnded -> ABORTED_QUEST_ENDED -> IDLE (0 RequestRestart calls!)
+    EXPECT(eng.GetStatusSnapshot().mode == tas::EngineMode::Idle && g_mockBiq50.restartCalls == 0U &&
+           vecContains50(g_t48Logs, "IssueRequest aborted: quest clear/reward screen active"),
+           "Test 50(A3): IssueRequest must abort to IDLE without calling RequestRestart! (mode=%u rst=%u)",
+           static_cast<unsigned>(eng.GetStatusSnapshot().mode), g_mockBiq50.restartCalls);
+
+    // A4: WaitingControl aborts cleanly for `PostRestartAction::Play` if quest ends without seeing loading!
+    resetBiqCounts();
+    setQuestOutcome(tas::addr::kQuestStateActive, 651U, tas::addr::kQuestStatusActive, 0U);
+    g_mockBiq50.status.stage = 2U;
+    EXPECT(eng.StartPlay("t50_noset", /*viaRestart=*/true, 651U), "Test 50(A4): StartPlay -r");
+    callMain(mhMainPtr); // IssueRequest -> WaitingLeave
+    setQuestOutcome(tas::addr::kQuestStateEndCountdown, 651U,
+                    tas::addr::kQuestStatusClear, tas::addr::kQuestEndResultClear);
+    g_mockBiq50.status.stage = 4U;
+    *reinterpret_cast<std::uintptr_t*>(sPlayerPtr + tas::addr::kOffSPlayerGlobalArr) = plPtr2;
+    callMain(mhMainPtr); // WaitingLeave -> WaitingControl (ptrDiff, !sawLoadingAfterLeave)
+    callMain(mhMainPtr); // WaitingControl -> ABORTED_QUEST_ENDED -> IDLE!
+    EXPECT(eng.GetStatusSnapshot().mode == tas::EngineMode::Idle &&
+           *reinterpret_cast<std::uint32_t*>(mhMainPtr + tas::addr::kOffMainThreadNum) == 15U &&
+           vecContains50(g_t48Logs, "WaitingControl aborted: quest already ended (post=PLAY"),
+           "Test 50(A4): WaitingControl Play ended-quest failsafe did not abort! (mode=%u)",
+           static_cast<unsigned>(eng.GetStatusSnapshot().mode));
+    *reinterpret_cast<std::uintptr_t*>(sPlayerPtr + tas::addr::kOffSPlayerGlobalArr) = plPtr;
+
+    // --- Part B (Issue 2A-2B): AutoRec ActiveSet snapshot & Hub item-only pouch refill ---
+    // B1 (2A): AutoRec Hub depart -> F0 -> Stop -> verify saved `tas/auto/Q651_*` stamps activeSet #23!
+    setIsVillage(true);
+    setQuestOutcome(tas::addr::kQuestStateHub, 0U, 0U, 0U);
+    g_mockBiq50.status.stage        = 1U;
+    g_mockBiq50.status.restartStage = 0;
+    g_mockBiq50.status.activeSet    = 23;
+    EXPECT(eng.SetAutoRec(true), "Test 50(B1): SetAutoRec(true)");
+    callMain(mhMainPtr);
+    g_mockBiq50.status.restartStage = 1;
+    callMain(mhMainPtr); // BiqHubDepart -> WaitingLeave
+    g_mockBiq50.status.loading      = 1U;
+    g_mockBiq50.status.stage        = 2U;
+    setIsVillage(false);
+    callMain(mhMainPtr); // WaitingControl
+    g_mockBiq50.status.loading      = 0U;
+    g_mockBiq50.status.restartStage = 0;
+    setQuestOutcome(tas::addr::kQuestStateActive, 651U, tas::addr::kQuestStatusActive, 0U);
+    callCmd(cmdCtrlPtr);
+    callMain(mhMainPtr); // F0 -> AutoRec Recording + SnapshotBetterInqIntoTapeMetaOnMainThread(kBiqSetAuto)!
+    callMain(mhMainPtr); // F1
+    callMain(mhMainPtr); // F2
+    EXPECT(eng.Stop(), "Test 50(B1): Stop saves AutoRec tape");
+    callMain(mhMainPtr);
+    EXPECT(eng.SetAutoRec(false), "Test 50(B1): disable AutoRec");
+    callMain(mhMainPtr);
+    {
+        const auto autoFiles = ListMtasInDir47(autoDir);
+        EXPECT(!autoFiles.empty(), "Test 50(B1): AutoRec did not save a tape to tas/auto/");
+        if (!autoFiles.empty()) {
+            tas::TasTapeMeta autoMeta{};
+            std::vector<tas::TasTapeMarker> autoMks;
+            const std::string autoPath = autoDir + "\\" + autoFiles[0];
+            EXPECT(tas::LoadTapeMtasHeaderOnly(autoPath.c_str(), autoMeta, autoMks) &&
+                   autoMeta.biqSetId == 23 &&
+                   autoMeta.biqSetName == "Set21_GS" &&
+                   autoMeta.biqEquip == 2 &&
+                   autoMeta.biqItemStore == 2 &&
+                   autoMeta.biqFoodId == 1 &&
+                   autoMeta.biqFoodName == "AtkL",
+                   "Test 50(B1): AutoRec tape did not capture active BetterINQ set #23! (id=%d name='%s' eq=%d item=%d food=%d '%s')",
+                   autoMeta.biqSetId, autoMeta.biqSetName.c_str(), autoMeta.biqEquip,
+                   autoMeta.biqItemStore, autoMeta.biqFoodId, autoMeta.biqFoodName.c_str());
+        }
+    }
+
+    // B2 (2B): Hub `Play -r` with legacy/AutoRec `set_id = -1` tape -> MUST run item-only refill
+    //          `RequestApplyLoadout(equip=0, item=2, food=1, flags=0xE)` and settle BEFORE `RequestRestart(setId=-1)`!
+    resetBiqCounts();
+    setIsVillage(true);
+    setQuestOutcome(tas::addr::kQuestStateHub, 0U, 0U, 0U);
+    g_mockBiq50.status.stage     = 1U;
+    g_mockBiq50.status.activeSet = 23;
+    const std::int32_t prevAppliedBeforeB2 = eng.GetLastAppliedBiqSetIdForTest();
+    EXPECT(eng.StartPlay("t50_noset", /*viaRestart=*/true, 651U, tas::kBiqSetAuto), "Test 50(B2): StartPlay -r");
+    callMain(mhMainPtr); // IssueRequest -> HubApplyLoadout (item-only refill!)
+    callMain(mhMainPtr); // HubApplyLoadout -> RequestApplyLoadout(equip=0, item=2, food=1) -> WaitingHubLoadout
+    callMain(mhMainPtr); // WaitingHubLoadout -> settle(0ms) -> IssueRequest (prepared=true)
+    callMain(mhMainPtr); // IssueRequest -> RequestRestart(Q651, setId=-1) -> WaitingLeave
+    EXPECT(g_mockBiq50.applyLoadoutCalls == 1U &&
+           g_mockBiq50.queueSetCalls == 0U &&
+           g_mockBiq50.restartCalls == 1U &&
+           g_mockBiq50.lastLoadout.equip == 0 &&
+           g_mockBiq50.lastLoadout.item == 2 &&
+           g_mockBiq50.lastLoadout.food == 1 &&
+           g_mockBiq50.lastLoadout.flags == (BETTERINQ_LOADOUT_ITEM_IS_STORE | BETTERINQ_LOADOUT_SET_LINK_RADIAL | BETTERINQ_LOADOUT_LINK_RADIAL) &&
+           g_mockBiq50.callLog.size() == 2U &&
+           g_mockBiq50.callLog[0] == "ApplyLoadout:eq=0,item=2,food=1,flags=0xE" &&
+           g_mockBiq50.callLog[1] == "Restart:set=-1" &&
+           eng.GetLastAppliedBiqSetIdForTest() == prevAppliedBeforeB2,
+           "Test 50(B2): Hub Play -r with set_id=-1 did not run item-only refill before Restart(-1)! (app=%u qset=%u rst=%u log0='%s' log1='%s')",
+           g_mockBiq50.applyLoadoutCalls, g_mockBiq50.queueSetCalls, g_mockBiq50.restartCalls,
+           g_mockBiq50.callLog.size() > 0U ? g_mockBiq50.callLog[0].c_str() : "",
+           g_mockBiq50.callLog.size() > 1U ? g_mockBiq50.callLog[1].c_str() : "");
+    EXPECT(eng.Stop(), "Test 50(B2): Stop");
+    callMain(mhMainPtr);
+
+    // B3 (2B): Hub `Play -r` with `set_id == st.activeSet (23)` -> MUST run `RequestQueueSet(23)`
+    //          (refilling item pouch + food + equip in Hub) and settle BEFORE `RequestRestart(setId=-1)`!
+    resetBiqCounts();
+    EXPECT(eng.StartPlay("t50_set23", /*viaRestart=*/true, 651U, tas::kBiqSetAuto), "Test 50(B3): StartPlay -r set23");
+    callMain(mhMainPtr); // IssueRequest -> HubApplyLoadout
+    callMain(mhMainPtr); // HubApplyLoadout -> RequestQueueSet(23) -> WaitingHubLoadout
+    callMain(mhMainPtr); // WaitingHubLoadout -> settle -> IssueRequest
+    callMain(mhMainPtr); // IssueRequest -> RequestRestart(setId=-1)
+    EXPECT(g_mockBiq50.queueSetCalls == 1U && g_mockBiq50.restartCalls == 1U &&
+           g_mockBiq50.callLog.size() == 2U &&
+           g_mockBiq50.callLog[0] == "QueueSet:23" &&
+           g_mockBiq50.callLog[1] == "Restart:set=-1",
+           "Test 50(B3): Hub Play -r with set_id==activeSet(23) did not run QueueSet(23) before Restart(-1)!");
+    EXPECT(eng.Stop(), "Test 50(B3): Stop");
+    callMain(mhMainPtr);
+
+    // B4 (2B): Fallback to `RequestPouchRefill` when `ListSets` is unavailable in Hub!
+    BetterINQ_ApiV1 biqNoList = biqApi;
+    biqNoList.ListSets = nullptr;
+    eng.AttachCustomBetterInqForTest(biqNoList, 501ULL);
+    resetBiqCounts();
+    EXPECT(eng.StartPlay("t50_noset", /*viaRestart=*/true, 651U, tas::kBiqSetAuto), "Test 50(B4): StartPlay -r");
+    callMain(mhMainPtr); // IssueRequest -> HubApplyLoadout (PouchRefill fallback)
+    callMain(mhMainPtr); // HubApplyLoadout -> RequestPouchRefill -> WaitingHubLoadout
+    callMain(mhMainPtr); // WaitingHubLoadout -> settle -> IssueRequest
+    callMain(mhMainPtr); // IssueRequest -> RequestRestart(setId=-1)
+    EXPECT(g_mockBiq50.pouchRefillCalls == 1U && g_mockBiq50.restartCalls == 1U &&
+           g_mockBiq50.callLog.size() == 2U &&
+           g_mockBiq50.callLog[0] == "PouchRefill" &&
+           g_mockBiq50.callLog[1] == "Restart:set=-1",
+           "Test 50(B4): Hub PouchRefill fallback sequence mismatch!");
+    EXPECT(eng.Stop(), "Test 50(B4): Stop");
+    callMain(mhMainPtr);
+
+    // B5 (2B): Non-fatal graceful fallback when `RequestApplyLoadout` fails (`ERR_NOT_FOUND`) -> still departs!
+    eng.AttachCustomBetterInqForTest(biqApi, 502ULL);
+    resetBiqCounts();
+    g_mockBiq50.applyLoadoutRet = BETTERINQ_ERR_NOT_FOUND;
+    EXPECT(eng.StartPlay("t50_noset", /*viaRestart=*/true, 651U, tas::kBiqSetAuto), "Test 50(B5): StartPlay -r");
+    callMain(mhMainPtr); // IssueRequest -> HubApplyLoadout
+    callMain(mhMainPtr); // HubApplyLoadout -> ApplyLoadout returns ERR_NOT_FOUND -> non-fatal -> IssueRequest!
+    callMain(mhMainPtr); // IssueRequest -> RequestRestart(setId=-1)!
+    EXPECT(g_mockBiq50.applyLoadoutCalls == 1U && g_mockBiq50.restartCalls == 1U &&
+           eng.GetStatusSnapshot().mode == tas::EngineMode::Restarting,
+           "Test 50(B5): Failed Hub item refill must fall back gracefully to RequestRestart(-1)!");
+    g_mockBiq50.applyLoadoutRet = BETTERINQ_OK;
+    EXPECT(eng.Stop(), "Test 50(B5): Stop");
+    callMain(mhMainPtr);
+
+    // B6 (In-Quest safety guard): In Quest (`stage == 2`), Play -r NEVER calls RequestApplyLoadout / RequestQueueSet!
+    resetBiqCounts();
+    setIsVillage(false);
+    setQuestOutcome(tas::addr::kQuestStateActive, 651U, tas::addr::kQuestStatusActive, 0U);
+    g_mockBiq50.status.stage     = 2U;
+    g_mockBiq50.status.activeSet = 23;
+    EXPECT(eng.StartPlay("t50_noset", /*viaRestart=*/true, 651U, tas::kBiqSetAuto), "Test 50(B6): In-quest Play -r");
+    callMain(mhMainPtr); // IssueRequest -> direct RequestRestart(setId=-1)!
+    EXPECT(g_mockBiq50.applyLoadoutCalls == 0U && g_mockBiq50.pouchRefillCalls == 0U &&
+           g_mockBiq50.queueSetCalls == 0U && g_mockBiq50.restartCalls == 1U &&
+           g_mockBiq50.lastRestartSet == -1,
+           "Test 50(B6): In-quest Play -r must go straight to RequestRestart(setId=-1) without in-quest equip/refill!");
+    EXPECT(eng.Stop(), "Test 50(B6): Stop");
+    callMain(mhMainPtr);
+
+    eng.Shutdown();
+    std::printf("[PASS] Ended-quest restart guard (1A-1C), Expedition qState=13 safety, AutoRec ActiveSet snapshot & Hub item-only pouch refill (2A-2C) verified!\n");
+    return true;
+}
+
 } // namespace
 
 int main() {
@@ -14439,11 +17338,16 @@ int main() {
     ok &= Test_AutoBackupAbortRecordAndRebaselineFp();
     ok &= Test_TurboTier2RenderSkip_StateMachineHooksIpcAndIni();
     ok &= Test_MasterSeedTapeRoundTripPlayF0ApplyAndRestore();
+    ok &= Test_AutoReseedSuppressionAndPreRestartRecordRoll();
+    ok &= Test_AutoRecUnifiedAutoSaveAndMultiplayerGuards();
+    ok &= Test_AutoRecResetOnlyGuardAndWaitingControlQuestMatch();
+    ok &= Test_AutoRecRewardScreenGuardAndPersistentBlendWalkReset();
+    ok &= Test_EndedQuestRestartGuardAndHubItemPouchRefill();
 
     if (!ok || g_failed > 0) {
         std::printf("=== FAILED (%d failures) ===\n", g_failed);
         return 1;
     }
-    std::printf("=== ALL 45 OFFLINE TEST SUITES PASSED ===\n");
+    std::printf("=== ALL 50 OFFLINE TEST SUITES PASSED ===\n");
     return 0;
 }

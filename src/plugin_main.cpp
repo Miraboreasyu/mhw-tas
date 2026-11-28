@@ -217,8 +217,8 @@ void PrintHelp(const MhwRngHostApi* host) {
     const bool en = MhwRng_HostIsEnglish(host);
     if (en) {
         host->ChatPrint("[tas] Commands ($rng tas <cmd>):");
-        host->ChatPrint("  status | probe | fps [30|60|90|120|144|165|240] | config [auto_skip_cg on|off] | help");
-        host->ChatPrint("  record [-r] [name] | play [-r] [name] | takeover [slowN|paused] | stop | abort");
+        host->ChatPrint("  status | probe | fps [30|60|90|120|144|165|240] | config [auto_skip_cg on|off | auto_rec_max_resets N] | help");
+        host->ChatPrint("  record [-r] [name] | autorec [on|off|status] | play [-r] [name] | takeover [slowN|paused] | stop | abort");
         host->ChatPrint("  pause | resume | step [N] | stepuntil <cond> [arg] [maxF] | ff [-r <name>] [frame|marker|off] | ffmode [render|skip] [preview_ms] | slow <N>");
         host->ChatPrint("  restart [questId] [pause|rec|play] | rerun <frame> [1x|turbo] [questId] | verify [N] [name] [--ff|--ff-all] | rebaseline");
         host->ChatPrint("  marker [list|add <name> [frame]|del <name>]");
@@ -229,8 +229,8 @@ void PrintHelp(const MhwRngHostApi* host) {
         host->ChatPrint("  save [name] | load [name]");
     } else {
         host->ChatPrint(u8"[tas] 指令列表 ($rng tas <指令>):");
-        host->ChatPrint(u8"  status (状态) | probe (Phase0探测) | fps [30|60|90|120|144|165|240] | config [auto_skip_cg on|off] | help (帮助)");
-        host->ChatPrint(u8"  record [-r] [名] | play [-r] [名] | takeover [慢放N|paused] (接管续录) | stop (停止) | abort (放弃录制不覆盖)");
+        host->ChatPrint(u8"  status (状态) | probe (Phase0探测) | fps [30|60|90|120|144|165|240] | config [auto_skip_cg on|off | auto_rec_max_resets N] | help (帮助)");
+        host->ChatPrint(u8"  record [-r] [名] | autorec [on|off|status] (自动录制) | play [-r] [名] | takeover [慢放N|paused] (接管续录) | stop (停止) | abort (放弃录制不覆盖)");
         host->ChatPrint(u8"  pause | resume | step [N] | stepuntil <条件> [参数] [最大帧] | ff [-r <录像名>] [目标帧|标记|off] | ffmode [render|skip] [预览ms] | slow <N>");
         host->ChatPrint(u8"  restart [任务ID] [pause|rec|play] | rerun <目标帧> [1x|turbo] [任务ID] | verify [次数] [名] [--ff|--ff-all] | rebaseline (更新基准)");
         host->ChatPrint(u8"  marker [list|add <名> [帧]|del <名>]");
@@ -296,8 +296,13 @@ void PrintStatus(const MhwRngHostApi* host) {
         st.latch.holdHotbar, st.latch.pulseHotbar);
 
     host->ChatPrintf(
-        en ? "[tas] Sweetspot=%s (mixed=%llu sweet=%llu normal=%llu)"
-           : u8"[tas] 刃中运=%s (混合=%llu 刃中=%llu 普通=%llu)",
+        en ? "[tas] AutoRec=%s (active=%s, maxResets=%u%s%s) | Sweetspot=%s (mixed=%llu sweet=%llu normal=%llu)"
+           : u8"[tas] 自动录制=%s (录制中=%s, 保留上限=%u%s%s) | 刃中运=%s (混合=%llu 刃中=%llu 普通=%llu)",
+        st.autoRecEnabled ? "ON" : "OFF",
+        st.autoRecActive ? "YES" : "NO",
+        st.autoRecMaxResets,
+        st.lastAutoSavedTape.empty() ? "" : ", last=",
+        st.lastAutoSavedTape.empty() ? "" : st.lastAutoSavedTape.c_str(),
         st.sweetspotModeStr.empty() ? "vanilla" : st.sweetspotModeStr.c_str(),
         static_cast<unsigned long long>(st.sweetspotStats.mixedTieBreaks),
         static_cast<unsigned long long>(st.sweetspotStats.sweetWins),
@@ -1085,10 +1090,44 @@ void __fastcall Cmd_Tas(int argc, const char* const* argv, const char* /*rawArgS
         return;
     }
 
+    if (StrIEq(sub, "autorec") || StrIEq(sub, "auto_rec") || StrIEq(sub, "ar")) {
+        if (argc < 2 || StrIEq(argv[1], "status")) {
+            const tas::TasStatusSnapshot st = eng.GetStatusSnapshot();
+            ChatPrintfSafe(host,
+                           "[tas] AutoRec=%s | active=%s | max_resets=%u (solo only, saves to %s\\auto\\)%s%s",
+                           st.autoRecEnabled ? "ON" : "OFF",
+                           st.autoRecActive ? "YES" : "NO",
+                           st.autoRecMaxResets,
+                           eng.GetTasDirectory().c_str(),
+                           st.lastAutoSavedTape.empty() ? "" : " | last=",
+                           st.lastAutoSavedTape.empty() ? "" : st.lastAutoSavedTape.c_str());
+            return;
+        }
+        bool enable = false;
+        if (StrIEq(argv[1], "on") || StrIEq(argv[1], "1") || StrIEq(argv[1], "true")) {
+            enable = true;
+        } else if (StrIEq(argv[1], "off") || StrIEq(argv[1], "0") || StrIEq(argv[1], "false")) {
+            enable = false;
+        } else {
+            ChatPrintSafe(host, "[tas] Usage: $rng tas autorec [on|off|status]");
+            return;
+        }
+        std::string msg;
+        if (eng.SetAutoRec(enable, &msg)) {
+            ChatPrintfSafe(host, "[tas] %s", msg.empty() ? (enable ? "Auto-Record ON" : "Auto-Record OFF") : msg.c_str());
+            WarnIfHook0Stalled(host, eng, "autorec");
+        } else {
+            ChatPrintfSafe(host, "[tas] AutoRec failed: %s", msg.empty() ? "TAS engine not initialized" : msg.c_str());
+        }
+        return;
+    }
+
     if (StrIEq(sub, "config") || StrIEq(sub, "cfg")) {
         if (argc < 2) {
-            ChatPrintfSafe(host, "[tas] Config: auto_skip_cg=%s | target_fps=%.2f | ff_mode=%s | ff_preview_ms=%u (%s\\mhw_tas.ini)",
+            ChatPrintfSafe(host, "[tas] Config: auto_skip_cg=%s | auto_rec=%s | auto_rec_max_resets=%u | target_fps=%.2f | ff_mode=%s | ff_preview_ms=%u (%s\\mhw_tas.ini)",
                            eng.GetAutoSkipCg() ? "ON" : "OFF",
+                           eng.GetAutoRecEnabled() ? "ON" : "OFF",
+                           eng.GetAutoRecMaxResets(),
                            static_cast<double>(eng.GetTargetFps()),
                            tas::FfModeName(eng.GetFfMode()),
                            static_cast<unsigned>(eng.GetFfPreviewMs()),
@@ -1114,7 +1153,23 @@ void __fastcall Cmd_Tas(int argc, const char* const* argv, const char* /*rawArgS
                            val ? "ON" : "OFF", saved ? "saved to mhw_tas.ini" : "in-memory only");
             return;
         }
-        ChatPrintfSafe(host, "[tas] Unknown config key '%s'. Supported: auto_skip_cg [on|off]", argv[1]);
+        if (StrIEq(argv[1], "auto_rec_max_resets") || StrIEq(argv[1], "autorec_max_resets")) {
+            if (argc < 3) {
+                ChatPrintfSafe(host, "[tas] Config auto_rec_max_resets = %u", eng.GetAutoRecMaxResets());
+                return;
+            }
+            std::uint32_t v = 0U;
+            if (!ParseU32(argv[2], v) || v < tas::TasEngine::kMinAutoRecMaxResets || v > tas::TasEngine::kMaxAutoRecMaxResets) {
+                ChatPrintfSafe(host, "[tas] Invalid value '%s' for auto_rec_max_resets (expected %u..%u).",
+                               argv[2], tas::TasEngine::kMinAutoRecMaxResets, tas::TasEngine::kMaxAutoRecMaxResets);
+                return;
+            }
+            const bool saved = eng.SetAutoRecMaxResets(v);
+            ChatPrintfSafe(host, "[tas] Config auto_rec_max_resets = %u (%s).",
+                           eng.GetAutoRecMaxResets(), saved ? "saved to mhw_tas.ini" : "in-memory only");
+            return;
+        }
+        ChatPrintfSafe(host, "[tas] Unknown config key '%s'. Supported: auto_skip_cg [on|off], auto_rec_max_resets [1..500]", argv[1]);
         return;
     }
 
@@ -1167,7 +1222,7 @@ void __fastcall Complete_Tas(const char* /*subcmd*/,
     if (!addCand) return;
     if (argc <= 0) {
         static constexpr const char* kTop[] = {
-            "status", "record", "takeover", "stop", "abort", "play", "ff", "ffmode", "slow", "fps", "pause", "resume",
+            "status", "record", "autorec", "takeover", "stop", "abort", "play", "ff", "ffmode", "slow", "fps", "pause", "resume",
             "step", "stepuntil", "rerun", "marker", "restart", "verify", "verify10", "rebaseline",
             "sweetspot", "config", "probe", "latch", "save", "load", "help"
         };
@@ -1219,8 +1274,13 @@ void __fastcall Complete_Tas(const char* /*subcmd*/,
             addCand("status", sinkCtx);
             addCand("skip", sinkCtx);
             addCand("render", sinkCtx);
+        } else if (StrIEq(argv[0], "autorec") || StrIEq(argv[0], "auto_rec") || StrIEq(argv[0], "ar")) {
+            addCand("on", sinkCtx);
+            addCand("off", sinkCtx);
+            addCand("status", sinkCtx);
         } else if (StrIEq(argv[0], "config") || StrIEq(argv[0], "cfg")) {
             addCand("auto_skip_cg", sinkCtx);
+            addCand("auto_rec_max_resets", sinkCtx);
         } else if (StrIEq(argv[0], "record") || StrIEq(argv[0], "play")) {
             addCand("-r", sinkCtx);
         }
@@ -1351,7 +1411,7 @@ MHW_RNG_PLUGIN_EXPORT bool __cdecl MhwRngPlugin_Init(const MhwRngHostApi* host, 
     MhwRng_RegisterSubcommandBi(
         host, selfId,
         "tas",
-        "tas <status|record|play|takeover|stop|pause|resume|step|stepuntil|rerun|ff|ffmode|slow|restart|marker|verify|verify10|sweetspot|config|probe|latch|save|load|help>",
+        "tas <status|record|autorec|play|takeover|stop|pause|resume|step|stepuntil|rerun|ff|ffmode|slow|restart|marker|verify|verify10|sweetspot|config|probe|latch|save|load|help>",
         u8"确定性 TAS 控制（录制/回放/帧进/跳渲染加速/刃中运/快捷栏锁存/BetterINQ Frame-0 重开/自动跳CG/verify）",
         "Deterministic TAS control (record/play/step/render-skip FF/sweetspot/latch/BetterINQ Frame-0 restart/auto-skip CG/verify)",
         &Cmd_Tas, nullptr);

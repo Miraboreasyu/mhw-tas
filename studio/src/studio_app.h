@@ -41,9 +41,13 @@ private:
 
     struct BranchSummary {
         std::string                            name;
-        std::uint32_t                          totalFrames    = 0U;
-        std::uint32_t                          rerecords      = 0U;
-        float                                  tapeFps        = 60.0f;
+        bool                                   isAuto           = false;
+        std::uint8_t                           autoTag          = 0U;
+        std::uint32_t                          totalFrames      = 0U;
+        std::uint32_t                          rerecords        = 0U;
+        float                                  tapeFps          = 60.0f;
+        std::uint64_t                          rngMasterSeed    = 0ULL;
+        bool                                   hasRngMasterSeed = false;
         std::string                            branchTag;
         std::string                            parentBranch;
         std::string                            thkPreset;
@@ -145,6 +149,8 @@ private:
     std::string                     tasDir_;
     std::vector<std::string>        availableTapes_;
     char                            tapeNameBuf_[64] = "p2_nova";
+    int                             tapeListFilter_  = 0; // 0=All, 1=Manual, 2=Auto
+    bool                            lastAutoRecActive_ = false;
 
     // Piano-roll selection & editing state
     std::int32_t               selStart_           = 0;
@@ -158,6 +164,7 @@ private:
     int                        insertCountInput_   = 1;
     int                        slowFactorInput_    = 1;
     int                        questIdInput_       = 66845;
+    bool                       questIdUserEdited_  = false;
 
     // Range cam/stick editor inputs
     float                      editLx_             = 0.0f;
@@ -222,6 +229,7 @@ private:
     std::int32_t                        biqMatchedLocalId_ = -1;
     std::uint64_t                       lastBiqRefreshMs_  = 0ULL;
     std::int32_t                        lastTapeBiqSigId_  = -999;
+    std::int32_t                        lastLiveBiqActiveSetId_ = -999;
     std::string                         lastTapeBiqSigName_;
 
     // Safety guardrails: Rec-overwrite protection modal & rolling backup restore
