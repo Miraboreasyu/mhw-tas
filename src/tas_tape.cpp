@@ -981,11 +981,23 @@ bool SerializeTapeMtas(const PagedFrameBuffer& frames,
     const std::int32_t clampedPage = (meta.shortcutPage >= 0 && meta.shortcutPage < 4) ? meta.shortcutPage : 0;
     AppendFmt(outText, "shortcut_page = %d\n", clampedPage);
     AppendFmt(outText, "active_device = %u\n", static_cast<unsigned>(meta.initialActiveDevice != 0U ? 1U : 0U));
+    if (IsEarlyCtrlF0Anchor(meta.f0Anchor)) {
+        AppendFmt(outText, "f0_anchor = \"ctrl\"\n");
+    }
 
     AppendFmt(outText, "\n[betterinq]\n");
     AppendFmt(outText, "set_id = %d\n", meta.biqSetId);
     AppendFmt(outText, "set_name = %s\n", QuoteString(meta.biqSetName).c_str());
+    if (meta.biqEquip > 0) {
+        AppendFmt(outText, "equip = %d\n", meta.biqEquip);
+    }
+    if (meta.biqItemStore > 0) {
+        AppendFmt(outText, "item_store = %d\n", meta.biqItemStore);
+    }
     AppendFmt(outText, "food_id = %d\n", meta.biqFoodId);
+    if (!meta.biqFoodName.empty()) {
+        AppendFmt(outText, "food_name = %s\n", QuoteString(meta.biqFoodName).c_str());
+    }
     AppendFmt(outText, "palico_deploy = %s\n", meta.biqPalicoDeploy ? "true" : "false");
 
     AppendFmt(outText, "\n[rng]\n");
@@ -1264,6 +1276,13 @@ bool ParseTapeMtasImpl(const std::string& text,
                     tmpMeta.shortcutPage = (ParseStrictI32Base10(val, i32) && i32 >= 0 && i32 < 4) ? i32 : 0;
                 } else if (keyLow == "active_device" || keyLow == "@active_device") {
                     tmpMeta.initialActiveDevice = (ParseStrictU32Base10(val, u32) && u32 != 0U) ? 1U : 0U;
+                } else if (keyLow == "f0_anchor") {
+                    const std::string anchorLow = ToLower(Trim(Unquote(val)));
+                    if (anchorLow == "ctrl" || anchorLow == "early_ctrl" || anchorLow == "early") {
+                        tmpMeta.f0Anchor = "ctrl";
+                    } else {
+                        tmpMeta.f0Anchor = "post_load";
+                    }
                 }
             } else if (sec == Section::BetterInq) {
                 std::int32_t i32 = 0;
@@ -1271,8 +1290,14 @@ bool ParseTapeMtasImpl(const std::string& text,
                     if (ParseStrictI32Base10(val, i32)) tmpMeta.biqSetId = i32;
                 } else if (keyLow == "set_name") {
                     tmpMeta.biqSetName = Unquote(val);
+                } else if (keyLow == "equip" || keyLow == "equip_id") {
+                    if (ParseStrictI32Base10(val, i32) && i32 >= 0) tmpMeta.biqEquip = i32;
+                } else if (keyLow == "item_store" || keyLow == "item_id") {
+                    if (ParseStrictI32Base10(val, i32) && i32 >= 0) tmpMeta.biqItemStore = i32;
                 } else if (keyLow == "food_id") {
                     if (ParseStrictI32Base10(val, i32)) tmpMeta.biqFoodId = i32;
+                } else if (keyLow == "food_name") {
+                    tmpMeta.biqFoodName = Unquote(val);
                 } else if (keyLow == "palico_deploy") {
                     const std::string v = ToLower(Unquote(val));
                     tmpMeta.biqPalicoDeploy = (v == "true" || v == "1" || v == "yes");

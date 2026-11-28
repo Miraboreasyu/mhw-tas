@@ -86,6 +86,35 @@ bool ParseFloat(const char* s, float& out) noexcept {
     return true;
 }
 
+bool ParseBiqSetArg(const char* s, std::int32_t& outSetId) noexcept {
+    if (!s) return false;
+    const char* val = nullptr;
+    if ((s[0] == 's' || s[0] == 'S') && (s[1] == 'e' || s[1] == 'E') &&
+        (s[2] == 't' || s[2] == 'T') && s[3] == '=') {
+        val = s + 4;
+    } else if ((s[0] == '-' && s[1] == '-') &&
+               (s[2] == 's' || s[2] == 'S') && (s[3] == 'e' || s[3] == 'E') &&
+               (s[4] == 't' || s[4] == 'T') && s[5] == '=') {
+        val = s + 6;
+    } else {
+        return false;
+    }
+    if (StrIEq(val, "auto")) {
+        outSetId = tas::kBiqSetAuto;
+        return true;
+    }
+    if (StrIEq(val, "off") || StrIEq(val, "none") || StrIEq(val, "-1") || StrIEq(val, "keep")) {
+        outSetId = tas::kBiqSetSkip;
+        return true;
+    }
+    std::uint32_t id = 0U;
+    if (ParseU32(val, id) && id > 0U && id <= 0x7FFFFFFFU) {
+        outSetId = static_cast<std::int32_t>(id);
+        return true;
+    }
+    return false;
+}
+
 bool ParsePadButtonTokens(const char* spec, std::uint32_t& outMask) noexcept {
     outMask = 0U;
     if (!spec || spec[0] == '\0') return false;
@@ -219,12 +248,13 @@ void PrintStatus(const MhwRngHostApi* host) {
     const bool en = MhwRng_HostIsEnglish(host);
 
     host->ChatPrintf(
-        en ? "[tas] Mode=%s%s | Tape='%s' F=%u/%u | FF=%s(tgt=%s%u) | Slow=1/%u | Hooks=0x%02X(H0=%s,ticks=%llu,rech=%u) | thr=%s%u | RNG=%s"
-           : u8"[tas] 模式=%s%s | 录像='%s' 帧=%u/%u | 加速=%s(目标=%s%u) | 慢放=1/%u | Hooks=0x%02X(H0=%s,ticks=%llu,rech=%u) | 线程=%s%u | RNG=%s",
+        en ? "[tas] Mode=%s%s | Tape='%s' F=%u/%u (F0=%s) | FF=%s(tgt=%s%u) | Slow=1/%u | Hooks=0x%02X(H0=%s,ticks=%llu,rech=%u) | thr=%s%u | RNG=%s"
+           : u8"[tas] 模式=%s%s | 录像='%s' 帧=%u/%u (F0=%s) | 加速=%s(目标=%s%u) | 慢放=1/%u | Hooks=0x%02X(H0=%s,ticks=%llu,rech=%u) | 线程=%s%u | RNG=%s",
         tas::TasEngine::ModeName(st.mode),
         st.paused ? " (PAUSED)" : "",
         st.tapeName.c_str(),
         st.curFrame, st.totalFrames,
+        st.tapeF0Anchor.empty() ? "post_load" : st.tapeF0Anchor.c_str(),
         st.turboActive ? "ON" : "OFF",
         st.hasFfTarget ? "F" : "none/",
         st.hasFfTarget ? st.ffTargetFrame : 0U,
@@ -246,10 +276,13 @@ void PrintStatus(const MhwRngHostApi* host) {
     }
 
     host->ChatPrintf(
-        "[tas] BetterINQ=%s (ready=%u en=%u link=%u load=%u rst=%d) | AutoSkipCG=%s%s | FPs rec=%u ref=%u | Latch=%s(btn=0x%X/0x%X kbm=0x%03X/0x%03X)",
+        "[tas] BetterINQ=%s (stage=%u activeSet=%d applied=%d ready=%u en=%u link=%u load=%u rst=%d) | TapeSet=#%d '%s' (eq=%d item=%d food=%d) | AutoSkipCG=%s%s | FPs rec=%u ref=%u | Latch=%s(btn=0x%X/0x%X kbm=0x%03X/0x%03X)",
         st.biqConnected ? "OK" : tas::BetterInqClient::ResultName(st.biqLastErr),
+        st.biqStatus.stage, st.biqStatus.activeSet, st.biqAppliedSetId,
         st.biqStatus.ready, st.biqStatus.enabled, st.biqStatus.characterLinked,
         st.biqStatus.loading, st.biqStatus.restartStage,
+        st.tapeBiqSetId, st.tapeBiqSetName.empty() ? "-" : st.tapeBiqSetName.c_str(),
+        st.tapeBiqEquip, st.tapeBiqItemStore, st.tapeBiqFoodId,
         st.autoSkipCg ? "ON" : "OFF",
         st.autoVerifyArmed ? " | AutoVerify=ARMED" : "",
         st.recFingerprintCount, st.refFingerprintCount,
@@ -524,20 +557,24 @@ void __fastcall Cmd_Tas(int argc, const char* const* argv, const char* /*rawArgS
     if (StrIEq(sub, "record") || StrIEq(sub, "rec")) {
         bool viaRestart = false;
         const char* name = nullptr;
+        std::int32_t biqSetId = tas::kBiqSetAuto;
         for (int i = 1; i < argc; ++i) {
+            std::int32_t parsedSet = tas::kBiqSetAuto;
             if (StrIEq(argv[i], "-r") || StrIEq(argv[i], "restart")) {
                 viaRestart = true;
+            } else if (ParseBiqSetArg(argv[i], parsedSet)) {
+                biqSetId = parsedSet;
             } else if (!name) {
                 name = argv[i];
             }
         }
-        if (eng.StartRecord(name, viaRestart)) {
-            ChatPrintfSafe(host, "[tas] Recording %s (tape='%s')...",
+        if (eng.StartRecord(name, viaRestart, tas::addr::kQuestIdFatalis, biqSetId)) {
+            ChatPrintfSafe(host, "[tas] Recording %s (tape='%s', set=%d)...",
                            viaRestart ? "queued after Frame-0 restart" : "started @ F0",
-                           name ? name : "current");
+                           name ? name : "current", biqSetId);
             if (host->Log) {
-                host->Log(g_selfId, "[tas] CLI record queued (viaRestart=%d, tape='%s', ticks=%llu)",
-                          viaRestart ? 1 : 0, name ? name : "current",
+                host->Log(g_selfId, "[tas] CLI record queued (viaRestart=%d, tape='%s', set=%d, ticks=%llu)",
+                          viaRestart ? 1 : 0, name ? name : "current", biqSetId,
                           static_cast<unsigned long long>(eng.GetMainTimingTicks()));
             }
             WarnIfHook0Stalled(host, eng, "record");
@@ -560,20 +597,24 @@ void __fastcall Cmd_Tas(int argc, const char* const* argv, const char* /*rawArgS
     if (StrIEq(sub, "play")) {
         bool viaRestart = false;
         const char* name = nullptr;
+        std::int32_t biqSetId = tas::kBiqSetAuto;
         for (int i = 1; i < argc; ++i) {
+            std::int32_t parsedSet = tas::kBiqSetAuto;
             if (StrIEq(argv[i], "-r") || StrIEq(argv[i], "restart")) {
                 viaRestart = true;
+            } else if (ParseBiqSetArg(argv[i], parsedSet)) {
+                biqSetId = parsedSet;
             } else if (!name) {
                 name = argv[i];
             }
         }
-        if (eng.StartPlay(name, viaRestart)) {
-            ChatPrintfSafe(host, "[tas] Playback %s (tape='%s')...",
+        if (eng.StartPlay(name, viaRestart, tas::addr::kQuestIdFatalis, biqSetId)) {
+            ChatPrintfSafe(host, "[tas] Playback %s (tape='%s', set=%d)...",
                            viaRestart ? "queued after Frame-0 restart" : "started",
-                           name ? name : "current");
+                           name ? name : "current", biqSetId);
             if (host->Log) {
-                host->Log(g_selfId, "[tas] CLI play queued (viaRestart=%d, tape='%s', ticks=%llu)",
-                          viaRestart ? 1 : 0, name ? name : "current",
+                host->Log(g_selfId, "[tas] CLI play queued (viaRestart=%d, tape='%s', set=%d, ticks=%llu)",
+                          viaRestart ? 1 : 0, name ? name : "current", biqSetId,
                           static_cast<unsigned long long>(eng.GetMainTimingTicks()));
             }
             WarnIfHook0Stalled(host, eng, "play");
@@ -754,17 +795,21 @@ void __fastcall Cmd_Tas(int argc, const char* const* argv, const char* /*rawArgS
         }
         bool useTurbo = true;
         std::uint32_t qid = tas::addr::kQuestIdFatalis;
+        std::int32_t biqSetId = tas::kBiqSetAuto;
         for (int i = 2; i < argc; ++i) {
+            std::int32_t parsedSet = tas::kBiqSetAuto;
             if (StrIEq(argv[i], "--1x") || StrIEq(argv[i], "1x") || StrIEq(argv[i], "noff")) {
                 useTurbo = false;
             } else if (StrIEq(argv[i], "turbo") || StrIEq(argv[i], "--turbo") || StrIEq(argv[i], "ff")) {
                 useTurbo = true;
+            } else if (ParseBiqSetArg(argv[i], parsedSet)) {
+                biqSetId = parsedSet;
             } else {
                 std::uint32_t parsed = 0U;
                 if (ParseU32(argv[i], parsed) && parsed > 0U) qid = parsed;
             }
         }
-        if (eng.RerunTo(targetFrame, useTurbo, qid)) {
+        if (eng.RerunTo(targetFrame, useTurbo, qid, biqSetId)) {
             ChatPrintfSafe(host, "[tas] In-memory Rerun queued -> auto-pause @ F%u (%s, Q%u)...",
                            targetFrame, useTurbo ? "Turbo Tier-1" : "1x", qid);
             WarnIfHook0Stalled(host, eng, "rerun");
@@ -853,9 +898,13 @@ void __fastcall Cmd_Tas(int argc, const char* const* argv, const char* /*rawArgS
     if (StrIEq(sub, "restart")) {
         std::uint32_t qid = tas::addr::kQuestIdFatalis;
         tas::PostRestartAction act = tas::PostRestartAction::Pause;
+        std::int32_t biqSetId = tas::kBiqSetAuto;
         for (int i = 1; i < argc; ++i) {
             std::uint32_t parsed = 0U;
-            if (ParseU32(argv[i], parsed) && parsed > 0U) {
+            std::int32_t parsedSet = tas::kBiqSetAuto;
+            if (ParseBiqSetArg(argv[i], parsedSet)) {
+                biqSetId = parsedSet;
+            } else if (ParseU32(argv[i], parsed) && parsed > 0U) {
                 qid = parsed;
             } else if (StrIEq(argv[i], "rec") || StrIEq(argv[i], "record")) {
                 act = tas::PostRestartAction::Record;
@@ -865,7 +914,7 @@ void __fastcall Cmd_Tas(int argc, const char* const* argv, const char* /*rawArgS
                 act = tas::PostRestartAction::Pause;
             }
         }
-        if (eng.RequestRestart(qid, act)) {
+        if (eng.RequestRestart(qid, act, biqSetId)) {
             ChatPrintfSafe(host, "[tas] Frame-0 Sync Barrier restart requested (Q%u, post=%s)...",
                            qid, tas::TasEngine::PostRestartActionName(act));
             if (host->Log) {

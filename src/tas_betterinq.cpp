@@ -135,6 +135,117 @@ bool BetterInqClient::GetStatus(BetterINQ_Status& outStatus) noexcept {
     return true;
 }
 
+bool BetterInqClient::ListSets(std::vector<BetterINQ_SetInfo>& outSets) noexcept {
+    outSets.clear();
+    std::lock_guard<std::mutex> lk(m_mx);
+    if (!EnsureConnectedLocked() || !m_api.ListSets) return false;
+    try {
+        std::uint32_t cap   = 64U;
+        std::uint32_t count = 0U;
+        for (int attempt = 0; attempt < 2; ++attempt) {
+            outSets.assign(cap, BetterINQ_SetInfo{});
+            for (auto& s : outSets) s.structSize = sizeof(BetterINQ_SetInfo);
+            count = 0U;
+            const std::int32_t res = m_api.ListSets(m_session, outSets.data(), cap, &count);
+            if (res != BETTERINQ_OK) {
+                outSets.clear();
+                if (IsSessionRevokedError(res)) ClearSessionLocal();
+                return false;
+            }
+            if (count <= cap) {
+                outSets.resize(count);
+                for (auto& s : outSets) s.nameUtf8[sizeof(s.nameUtf8) - 1U] = '\0';
+                return true;
+            }
+            cap = (count > 256U) ? 256U : count;
+        }
+        outSets.resize((count < cap) ? count : cap);
+        for (auto& s : outSets) s.nameUtf8[sizeof(s.nameUtf8) - 1U] = '\0';
+        return true;
+    } catch (...) {
+        outSets.clear();
+        return false;
+    }
+}
+
+bool BetterInqClient::ListFoods(std::vector<BetterINQ_FoodInfo>& outFoods) noexcept {
+    outFoods.clear();
+    std::lock_guard<std::mutex> lk(m_mx);
+    if (!EnsureConnectedLocked() || !m_api.ListFoods) return false;
+    try {
+        std::uint32_t cap   = 64U;
+        std::uint32_t count = 0U;
+        for (int attempt = 0; attempt < 2; ++attempt) {
+            outFoods.assign(cap, BetterINQ_FoodInfo{});
+            for (auto& f : outFoods) f.structSize = sizeof(BetterINQ_FoodInfo);
+            count = 0U;
+            const std::int32_t res = m_api.ListFoods(m_session, outFoods.data(), cap, &count);
+            if (res != BETTERINQ_OK) {
+                outFoods.clear();
+                if (IsSessionRevokedError(res)) ClearSessionLocal();
+                return false;
+            }
+            if (count <= cap) {
+                outFoods.resize(count);
+                for (auto& f : outFoods) f.nameUtf8[sizeof(f.nameUtf8) - 1U] = '\0';
+                return true;
+            }
+            cap = (count > 256U) ? 256U : count;
+        }
+        outFoods.resize((count < cap) ? count : cap);
+        for (auto& f : outFoods) f.nameUtf8[sizeof(f.nameUtf8) - 1U] = '\0';
+        return true;
+    } catch (...) {
+        outFoods.clear();
+        return false;
+    }
+}
+
+bool BetterInqClient::RequestResetOnly(std::uint64_t* outReqId,
+                                       std::int32_t* outApiErr) noexcept {
+    if (outReqId) *outReqId = 0ULL;
+    if (outApiErr) *outApiErr = BETTERINQ_ERR_NOT_FOUND;
+
+    std::lock_guard<std::mutex> lk(m_mx);
+    if (!EnsureConnectedLocked() || !m_api.RequestResetOnly) {
+        if (outApiErr) *outApiErr = m_connected ? BETTERINQ_ERR_BAD_VERSION : m_lastAcquireErr;
+        return false;
+    }
+
+    std::uint64_t reqId = 0ULL;
+    const std::int32_t res = m_api.RequestResetOnly(m_session, &reqId);
+    if (outApiErr) *outApiErr = res;
+    if (res != BETTERINQ_OK) {
+        if (IsSessionRevokedError(res)) ClearSessionLocal();
+        return false;
+    }
+    if (outReqId) *outReqId = reqId;
+    return true;
+}
+
+bool BetterInqClient::RequestQueueSet(std::int32_t setId,
+                                      std::uint64_t* outReqId,
+                                      std::int32_t* outApiErr) noexcept {
+    if (outReqId) *outReqId = 0ULL;
+    if (outApiErr) *outApiErr = BETTERINQ_ERR_NOT_FOUND;
+
+    std::lock_guard<std::mutex> lk(m_mx);
+    if (!EnsureConnectedLocked() || !m_api.RequestQueueSet) {
+        if (outApiErr) *outApiErr = m_connected ? BETTERINQ_ERR_BAD_VERSION : m_lastAcquireErr;
+        return false;
+    }
+
+    std::uint64_t reqId = 0ULL;
+    const std::int32_t res = m_api.RequestQueueSet(m_session, setId, &reqId);
+    if (outApiErr) *outApiErr = res;
+    if (res != BETTERINQ_OK) {
+        if (IsSessionRevokedError(res)) ClearSessionLocal();
+        return false;
+    }
+    if (outReqId) *outReqId = reqId;
+    return true;
+}
+
 BetterINQ_RestartParams BetterInqClient::BuildRestartParams(std::int32_t questId,
                                                             std::int32_t setId,
                                                             std::int32_t reset,

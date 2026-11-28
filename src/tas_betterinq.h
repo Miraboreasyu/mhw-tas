@@ -8,6 +8,7 @@
 
 #include <cstdint>
 #include <mutex>
+#include <vector>
 
 namespace tas {
 
@@ -38,6 +39,19 @@ public:
 
     // Fetches current Better-IN-Q snapshot (`ready`, `enabled`, `characterLinked`, `loading`, `restartStage`, etc.).
     bool GetStatus(BetterINQ_Status& outStatus) noexcept;
+
+    // Enumerates configured Better-IN-Q sets (`ListSets`) and custom meals (`ListFoods`).
+    bool ListSets(std::vector<BetterINQ_SetInfo>& outSets) noexcept;
+    bool ListFoods(std::vector<BetterINQ_FoodInfo>& outFoods) noexcept;
+
+    // Enqueues an async reset back to Gathering Hub (`BetterINQ_ApiV1::RequestResetOnly`) without equipping or re-accepting.
+    bool RequestResetOnly(std::uint64_t* outReqId = nullptr,
+                          std::int32_t* outApiErr = nullptr) noexcept;
+
+    // Enqueues an async loadout set apply in Hub (`BetterINQ_ApiV1::RequestQueueSet`), updating session activeSet.
+    bool RequestQueueSet(std::int32_t setId,
+                         std::uint64_t* outReqId = nullptr,
+                         std::int32_t* outApiErr = nullptr) noexcept;
 
     // Enqueues an async quest restart via `BetterINQ_ApiV1::RequestRestart`.
     // IMPORTANT: Caller (`tas_engine`) MUST unfreeze `sMain` & disarm input overrides BEFORE calling this!

@@ -80,6 +80,19 @@ const char* EngineModeLabel(std::uint8_t m) noexcept {
     }
 }
 
+const char* RestartSubStageLabel(std::uint8_t sub) noexcept {
+    switch (sub) {
+        case 1: return "Departing";
+        case 2: return "Leaving";
+        case 3: return "Loading F0";
+        case 4: return "Reset->Hub";
+        case 5: return "Wait Hub";
+        case 6: return "Hub Loadout";
+        case 7: return "Settling";
+        default: return "";
+    }
+}
+
 ImVec4 EngineModeColor(std::uint8_t m, bool paused) noexcept {
     if (paused || m == 3U) return ImVec4(0.95f, 0.72f, 0.20f, 1.0f);
     switch (m) {
@@ -394,6 +407,7 @@ void TasStudioApp::Init() {
             }
             SetStatusBanner("Attached to PID " + std::to_string(startupPid_));
             SyncFramesFromRemote();
+            RefreshBetterInqSets(/*forceAutoMatch=*/true);
             return;
         }
         SetStatusBanner("Startup attach failed: " + ipc_.LastError(), true);
@@ -457,6 +471,10 @@ void TasStudioApp::RefreshBranches() {
             bs.thkPreset     = meta.rngThkPreset;
             bs.critMode      = meta.rngCritMode.empty() ? "vanilla" : meta.rngCritMode;
             bs.sweetspotMode = meta.rngSweetspotMode.empty() ? "vanilla" : meta.rngSweetspotMode;
+            bs.biqSetId      = meta.biqSetId;
+            bs.biqSetName    = meta.biqSetName;
+            bs.biqEquip      = meta.biqEquip;
+            bs.biqItemStore  = meta.biqItemStore;
             bs.markers       = std::move(mks);
         }
 
@@ -511,6 +529,8 @@ bool TasStudioApp::LoadOfflineTapeByName(const char* nameOrPath) {
     selStart_ = 0;
     selEnd_   = 0;
     lastEditedFrame_ = 0;
+    biqUserPicked_   = false;
+    EvaluateBiqAutoMatch(/*forceResetSelection=*/true);
 
     // Extract short name into tapeNameBuf_
     std::string base = fullPath;
@@ -553,10 +573,88 @@ bool TasStudioApp::SaveOfflineTapeByName(const char* nameOrPath) {
     return true;
 }
 
+void TasStudioApp::EvaluateBiqAutoMatch(bool forceResetSelection) {
+    const bool conn = ipc_.IsConnected() && hasShm_;
+    const std::int32_t tapeSetId = conn ? shm_.tapeBiqSetId : offlineMeta_.biqSetId;
+    const std::string  tapeSetName = conn ? std::string(shm_.tapeBiqSetName) : offlineMeta_.biqSetName;
+
+    biqMatchState_     = BiqMatchState::None;
+    biqMatchedLocalId_ = -1;
+
+    if (tapeSetId > 0) {
+        bool exactFound = false;
+        for (const auto& s : biqSets_) {
+            if (s.id == tapeSetId && (tapeSetName.empty() || tapeSetName == s.name)) {
+                exactFound         = true;
+                biqMatchState_     = BiqMatchState::Exact;
+                biqMatchedLocalId_ = s.id;
+                break;
+            }
+        }
+        if (!exactFound && !tapeSetName.empty()) {
+            std::int32_t matchId = -1;
+            int          matchCnt = 0;
+            for (const auto& s : biqSets_) {
+                if (tapeSetName == s.name) {
+                    matchId = s.id;
+                    ++matchCnt;
+                }
+            }
+            if (matchCnt == 1 && matchId > 0) {
+                biqMatchState_     = BiqMatchState::RemappedByName;
+                biqMatchedLocalId_ = matchId;
+            } else {
+                biqMatchState_     = BiqMatchState::Mismatch;
+                biqMatchedLocalId_ = -1;
+            }
+        } else if (!exactFound) {
+            biqMatchState_     = BiqMatchState::Mismatch;
+            biqMatchedLocalId_ = -1;
+        }
+    }
+
+    if (forceResetSelection || !biqUserPicked_) {
+        if (biqMatchState_ == BiqMatchState::Exact || biqMatchState_ == BiqMatchState::RemappedByName) {
+            selectedBiqSetId_ = biqMatchedLocalId_;
+        } else if (biqMatchState_ == BiqMatchState::Mismatch) {
+            // Cross-user or missing loadout: NEVER silently auto-equip a wrong local set!
+            selectedBiqSetId_ = tas::kBiqSetSkip;
+        } else {
+            // No loadout recorded in tape (e.g. before Rec -r): default to live activeSet if present
+            selectedBiqSetId_ = tas::kBiqSetSkip;
+            if (conn && shm_.biqActiveSetId > 0) {
+                for (const auto& s : biqSets_) {
+                    if (s.id == shm_.biqActiveSetId) {
+                        selectedBiqSetId_ = s.id;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+}
+
+void TasStudioApp::RefreshBetterInqSets(bool forceAutoMatch) {
+    lastBiqRefreshMs_ = ::GetTickCount64();
+    if (!ipc_.IsConnected()) {
+        biqSets_.clear();
+        biqSetsLoadedOnce_ = false;
+        EvaluateBiqAutoMatch(forceAutoMatch);
+        return;
+    }
+    std::vector<tas::TasIpcBiqSetEntry> fetched;
+    if (ipc_.GetBetterInqSets(fetched)) {
+        biqSets_           = std::move(fetched);
+        biqSetsLoadedOnce_ = true;
+    }
+    EvaluateBiqAutoMatch(forceAutoMatch);
+}
+
 void TasStudioApp::PollConnectionAndShm() {
     const std::uint64_t nowMs = ::GetTickCount64();
     if (!ipc_.IsConnected()) {
-        hasShm_ = false;
+        hasShm_            = false;
+        biqSetsLoadedOnce_ = false;
         if (autoConnect_ && (nowMs - lastReconnectMs_) >= 500ULL) {
             lastReconnectMs_ = nowMs;
             const std::uint32_t pid = (startupPid_ != 0U)
@@ -572,7 +670,11 @@ void TasStudioApp::PollConnectionAndShm() {
                     if (ipc_.RemoteInfo().tapeName[0] != '\0') {
                         std::snprintf(tapeNameBuf_, sizeof(tapeNameBuf_), "%s", ipc_.RemoteInfo().tapeName);
                     }
-                    hasSyncedOnce_ = false;
+                    hasSyncedOnce_     = false;
+                    biqSetsLoadedOnce_ = false;
+                    biqUserPicked_     = false;
+                    lastTapeBiqSigId_  = -999;
+                    lastTapeBiqSigName_.clear();
                     SetStatusBanner("Connected to MonsterHunterWorld.exe (PID " + std::to_string(pid) + ")");
                 }
             }
@@ -585,6 +687,7 @@ void TasStudioApp::PollConnectionAndShm() {
         const bool isRec = (shm_.mode == 1U);
         if (!hasSyncedOnce_) {
             SyncFramesFromRemote(/*clearUndo=*/true);
+            RefreshBetterInqSets(/*forceAutoMatch=*/true);
         } else if (isRec) {
             // During live 60Hz recording, tail-append new frames throttled (~8Hz) instead of O(N^2) full resync!
             if (shm_.totalFrames < frames_.size()) {
@@ -605,8 +708,22 @@ void TasStudioApp::PollConnectionAndShm() {
                 SyncFramesFromRemote(/*clearUndo=*/true);
             }
         }
+
+        const bool biqOnline = (shm_.flags & tas::kShmFlagBiqConnected) != 0U;
+        if (biqOnline && (!biqSetsLoadedOnce_ || (biqSets_.empty() && (nowMs - lastBiqRefreshMs_) >= 5000ULL))) {
+            RefreshBetterInqSets(/*forceAutoMatch=*/!biqUserPicked_);
+        }
+
+        const std::string curTapeBiqName(shm_.tapeBiqSetName);
+        if (shm_.tapeBiqSetId != lastTapeBiqSigId_ || curTapeBiqName != lastTapeBiqSigName_) {
+            lastTapeBiqSigId_   = shm_.tapeBiqSetId;
+            lastTapeBiqSigName_ = curTapeBiqName;
+            biqUserPicked_      = false;
+            EvaluateBiqAutoMatch(/*forceResetSelection=*/true);
+        }
     } else if (!ipc_.IsConnected()) {
-        hasShm_ = false;
+        hasShm_            = false;
+        biqSetsLoadedOnce_ = false;
         SetStatusBanner(ipc_.LastError(), true);
     }
 }
@@ -1045,7 +1162,10 @@ void TasStudioApp::HandleHotkeys() {
         if (ipc_.IsConnected()) {
             std::string msg;
             const bool ok = ipc_.SaveTape(tapeNameBuf_, &msg);
-            if (ok) branchesDirty_ = true;
+            if (ok) {
+                branchesDirty_ = true;
+                RefreshSelectedTapeRngHeader(/*force=*/true);
+            }
             SetStatusBanner(ok ? ("Saved: " + msg) : ("Save failed: " + ipc_.LastError()), !ok);
         } else {
             SaveOfflineTapeByName(tapeNameBuf_);
@@ -1101,18 +1221,26 @@ void TasStudioApp::TickAndRender() {
     HandleHotkeys();
 
     const ImGuiViewport* vp = ImGui::GetMainViewport();
-    const float toolbarHeight = 76.0f;
-    const float statusHeight  = 26.0f;
+    const float uiScale     = std::max(0.75f, ImGui::GetFontSize() / 16.0f);
+    const float padX        = 8.0f * uiScale;
+    const float padY        = 6.0f * uiScale;
+    const float minToolbarH = 3.0f * ImGui::GetFrameHeightWithSpacing() + 2.0f * padY + 4.0f * uiScale;
+    const float maxToolbarH = std::max(minToolbarH, vp->WorkSize.y * 0.40f);
+    const float toolbarHeight = std::clamp(
+        (measuredToolbarHeight_ > 0.0f) ? measuredToolbarHeight_ : minToolbarH,
+        minToolbarH, maxToolbarH);
+    const float statusHeight  = ImGui::GetFrameHeight() + 8.0f * uiScale;
 
-    // Top Transport Toolbar Window (fixed, non-docked)
+    // Top Transport Toolbar Window (auto-sized to measured content height, DPI-safe)
     ImGui::SetNextWindowPos(vp->WorkPos);
     ImGui::SetNextWindowSize(ImVec2(vp->WorkSize.x, toolbarHeight));
     const ImGuiWindowFlags topFlags =
         ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove |
         ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoDocking;
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(8.0f, 6.0f));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(padX, padY));
     if (ImGui::Begin("##TopToolbar", nullptr, topFlags)) {
         RenderMenuAndToolbar();
+        measuredToolbarHeight_ = std::ceil(ImGui::GetCursorPosY() + padY);
     }
     ImGui::End();
     ImGui::PopStyleVar();
@@ -1149,24 +1277,51 @@ void TasStudioApp::TickAndRender() {
     // Bottom Status Bar
     ImGui::SetNextWindowPos(ImVec2(vp->WorkPos.x, vp->WorkPos.y + vp->WorkSize.y - statusHeight));
     ImGui::SetNextWindowSize(ImVec2(vp->WorkSize.x, statusHeight));
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(8.0f, 4.0f));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(padX, 4.0f * uiScale));
     if (ImGui::Begin("##BottomStatusBar", nullptr, topFlags)) {
         const ImVec4 col = statusIsErr_
             ? ImVec4(1.0f, 0.40f, 0.40f, 1.0f)
             : ImVec4(0.75f, 0.92f, 0.78f, 1.0f);
         ImGui::TextColored(col, "%s", statusMsg_.c_str());
-        ImGui::SameLine(ImGui::GetWindowWidth() - 390.0f);
-        ImGui::TextDisabled("Hotkeys: Space=Pause/Resume | F/G/H=+1/+5/+10F | Ctrl+Z/Y/S");
+        const char* hotkeyHint = "Hotkeys: Space=Pause/Resume | F/G/H=+1/+5/+10F | Ctrl+Z/Y/S";
+        const float hintW      = ImGui::CalcTextSize(hotkeyHint).x;
+        const float winW       = ImGui::GetWindowWidth();
+        const float hintX      = winW - hintW - padX;
+        const float msgEndX    = (ImGui::GetItemRectMax().x - ImGui::GetWindowPos().x) + 16.0f * uiScale;
+        if (hintX > msgEndX) {
+            ImGui::SameLine(hintX);
+            ImGui::TextDisabled("%s", hotkeyHint);
+        }
     }
     ImGui::End();
     ImGui::PopStyleVar();
 }
 
 void TasStudioApp::RenderMenuAndToolbar() {
-    const bool conn   = ipc_.IsConnected();
-    const bool paused = conn && hasShm_ && ((shm_.flags & tas::kShmFlagPaused) != 0U);
-    const bool turbo  = conn && hasShm_ && ((shm_.flags & tas::kShmFlagTurbo) != 0U);
-    const bool dirty  = conn ? (hasShm_ && ((shm_.flags & tas::kShmFlagHasUnsavedRec) != 0U)) : offlineDirty_;
+    const float uiScale     = std::max(0.75f, ImGui::GetFontSize() / 16.0f);
+    const bool conn         = ipc_.IsConnected();
+    const bool paused       = conn && hasShm_ && ((shm_.flags & tas::kShmFlagPaused) != 0U);
+    const bool turbo        = conn && hasShm_ && ((shm_.flags & tas::kShmFlagTurbo) != 0U);
+    const bool dirty        = conn ? (hasShm_ && ((shm_.flags & tas::kShmFlagHasUnsavedRec) != 0U)) : offlineDirty_;
+    const bool isRestarting = conn && hasShm_ && (shm_.mode == 4U || shm_.mode == 5U);
+
+    // Responsive group wrap helper: stays on the same line with optional `|` separator if enough
+    // horizontal space remains; otherwise starts a new row so nothing clips past the right edge.
+    auto remainingLineWidth = [&]() -> float {
+        const float winRight  = ImGui::GetWindowPos().x + ImGui::GetWindowSize().x - ImGui::GetStyle().WindowPadding.x;
+        const float prevRight = ImGui::GetItemRectMax().x;
+        return winRight - prevRight - ImGui::GetStyle().ItemSpacing.x;
+    };
+    auto sameLineOrWrap = [&](float neededWidth, bool drawSeparator = true) {
+        const float sepExtra = drawSeparator ? (14.0f * uiScale) : 0.0f;
+        if (remainingLineWidth() >= (neededWidth + sepExtra)) {
+            ImGui::SameLine();
+            if (drawSeparator) {
+                ImGui::TextDisabled("|");
+                ImGui::SameLine();
+            }
+        }
+    };
 
     // ---- Row 1: Connection, Mode/Frame/Timer Badges, Tape Selector, Undo/Redo ----
     if (conn) {
@@ -1180,7 +1335,7 @@ void TasStudioApp::RenderMenuAndToolbar() {
     } else {
         ImGui::TextColored(ImVec4(0.95f, 0.65f, 0.25f, 1.0f), "[OFFLINE]");
         ImGui::SameLine();
-        ImGui::SetNextItemWidth(76.0f);
+        ImGui::SetNextItemWidth(76.0f * uiScale);
         ImGui::InputInt("##Pid", &manualPidInput_, 0, 0);
         ImGui::SameLine();
         if (ImGui::SmallButton("Attach")) {
@@ -1203,9 +1358,7 @@ void TasStudioApp::RenderMenuAndToolbar() {
         ImGui::Checkbox("Auto", &autoConnect_);
     }
 
-    ImGui::SameLine();
-    ImGui::TextDisabled("|");
-    ImGui::SameLine();
+    sameLineOrWrap(240.0f * uiScale);
 
     if (conn && hasShm_) {
         const bool pausedRec  = paused && ((shm_.flags & tas::kShmFlagPausedFromRec) != 0U);
@@ -1232,13 +1385,11 @@ void TasStudioApp::RenderMenuAndToolbar() {
         ImGui::TextDisabled("Frames: %zu", frames_.size());
     }
 
-    ImGui::SameLine();
-    ImGui::TextDisabled("|");
-    ImGui::SameLine();
+    sameLineOrWrap(430.0f * uiScale);
 
     ImGui::Text("Tape:");
     ImGui::SameLine();
-    ImGui::SetNextItemWidth(135.0f);
+    ImGui::SetNextItemWidth(135.0f * uiScale);
     ImGui::InputText("##TapeName", tapeNameBuf_, sizeof(tapeNameBuf_));
     ImGui::SameLine();
     if (ImGui::BeginCombo("##TapeList", "", ImGuiComboFlags_NoPreview | ImGuiComboFlags_PopupAlignLeft)) {
@@ -1260,6 +1411,7 @@ void TasStudioApp::RenderMenuAndToolbar() {
             if (ok) {
                 hasSyncedOnce_ = false;
                 SyncFramesFromRemote(/*clearUndo=*/true, ipc_.LastRespTotalFrames());
+                RefreshSelectedTapeRngHeader(/*force=*/true);
             }
             SetStatusBanner(ok ? ("Loaded: " + msg) : ipc_.LastError(), !ok);
         } else {
@@ -1272,7 +1424,10 @@ void TasStudioApp::RenderMenuAndToolbar() {
         if (conn) {
             std::string msg;
             const bool ok = ipc_.SaveTape(tapeNameBuf_, &msg);
-            if (ok) branchesDirty_ = true;
+            if (ok) {
+                branchesDirty_ = true;
+                RefreshSelectedTapeRngHeader(/*force=*/true);
+            }
             SetStatusBanner(ok ? ("Saved: " + msg) : ipc_.LastError(), !ok);
         } else {
             SaveOfflineTapeByName(tapeNameBuf_);
@@ -1326,23 +1481,41 @@ void TasStudioApp::RenderMenuAndToolbar() {
         SetStatusBanner(ok ? msg : ipc_.LastError(), !ok);
     }
     ImGui::SameLine();
+    ImGui::BeginDisabled(isRestarting);
     if (ImGui::Button("Rec -r")) {
         std::string msg;
-        const bool ok = ipc_.StartRecord(tapeNameBuf_, true, static_cast<std::uint32_t>(questIdInput_), &msg);
+        const bool ok = ipc_.StartRecord(tapeNameBuf_, true, static_cast<std::uint32_t>(questIdInput_),
+                                         &msg, selectedBiqSetId_);
+        if (ok) {
+            FocusProcessWindow(ipc_.ConnectedPid());
+        }
         SetStatusBanner(ok ? msg : ipc_.LastError(), !ok);
+    }
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+        ImGui::SetTooltip("Restart into Q%d and start Recording @ F0 using the selected Better-IN-Q loadout below (saves loadout name & indices into .mtas)",
+                          questIdInput_);
     }
     ImGui::SameLine();
     if (ImGui::Button("Play -r")) {
         std::string msg;
-        const bool ok = ipc_.StartPlay(tapeNameBuf_, true, static_cast<std::uint32_t>(questIdInput_), &msg);
-        SetStatusBanner(ok ? msg : ipc_.LastError(), !ok);
+        const bool sameLoadedTape = hasShm_ && (std::strcmp(tapeNameBuf_, shm_.tapeName) == 0);
+        const std::int32_t playSetId = (biqUserPicked_ || sameLoadedTape) ? selectedBiqSetId_ : tas::kBiqSetAuto;
+        const bool ok = ipc_.StartPlay(tapeNameBuf_, true, static_cast<std::uint32_t>(questIdInput_),
+                                       &msg, playSetId);
+        if (ok && biqMatchState_ == BiqMatchState::Mismatch && playSetId == tas::kBiqSetSkip) {
+            SetStatusBanner("Playing with current gear (-1): tape loadout not matched — pick your local Better-IN-Q loadout below if needed", false);
+        } else {
+            SetStatusBanner(ok ? msg : ipc_.LastError(), !ok);
+        }
     }
     ImGui::SameLine();
     if (ImGui::Button("Restart F0")) {
         std::string msg;
-        const bool ok = ipc_.RequestRestart(static_cast<std::uint32_t>(questIdInput_), 0U, &msg);
+        const bool ok = ipc_.RequestRestart(static_cast<std::uint32_t>(questIdInput_), 0U,
+                                            &msg, selectedBiqSetId_);
         SetStatusBanner(ok ? msg : ipc_.LastError(), !ok);
     }
+    ImGui::EndDisabled();
 
     // Take Over & Splice Recording (Read+Write classic TAS continuation from current frame)
     const bool canTakeOver = conn && hasShm_ && (shm_.mode == 2U || shm_.mode == 3U);
@@ -1391,43 +1564,43 @@ void TasStudioApp::RenderMenuAndToolbar() {
     ImGui::SameLine();
     ImGui::Text("Q");
     ImGui::SameLine();
-    ImGui::SetNextItemWidth(56.0f);
+    ImGui::SetNextItemWidth(58.0f * uiScale);
     ImGui::InputInt("##QuestId", &questIdInput_, 0, 0);
     if (questIdInput_ < 1) questIdInput_ = static_cast<int>(tas::addr::kQuestIdFatalis);
 
-    ImGui::SameLine();
-    ImGui::TextDisabled("|");
-    ImGui::SameLine();
+    sameLineOrWrap(260.0f * uiScale);
 
     // Primary Authoring Loop button: Modify F[K] -> Re-run to F[K+off]
     const std::uint32_t rerunBase   = static_cast<std::uint32_t>(std::max(0, lastEditedFrame_));
     const std::uint32_t rerunTarget = rerunBase + static_cast<std::uint32_t>(std::max(0, rerunOffset_));
     char rerunLbl[64]{};
     std::snprintf(rerunLbl, sizeof(rerunLbl), "Re-run -> F%u", rerunTarget);
+    ImGui::BeginDisabled(isRestarting);
     ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.16f, 0.48f, 0.78f, 1.0f));
     if (ImGui::Button(rerunLbl)) {
         std::string msg;
-        const bool ok = ipc_.RerunTo(rerunTarget, rerunTurbo_, static_cast<std::uint32_t>(questIdInput_), &msg);
+        const bool ok = ipc_.RerunTo(rerunTarget, rerunTurbo_, static_cast<std::uint32_t>(questIdInput_),
+                                     &msg, selectedBiqSetId_);
         SetStatusBanner(ok ? msg : ipc_.LastError(), !ok);
     }
     ImGui::PopStyleColor();
-    if (ImGui::IsItemHovered()) {
+    ImGui::EndDisabled();
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
         ImGui::SetTooltip("Re-runs the in-memory edited tape from F0 and auto-pauses at F%u (K=%d + %dF) without overwriting disk .mtas",
                           rerunTarget, lastEditedFrame_, rerunOffset_);
     }
     ImGui::SameLine();
-    ImGui::SetNextItemWidth(52.0f);
+    ImGui::SetNextItemWidth(54.0f * uiScale);
     ImGui::InputInt("+F##RerunOff", &rerunOffset_, 0, 0);
     if (rerunOffset_ < 0) rerunOffset_ = 0;
     ImGui::SameLine();
     ImGui::Checkbox("Turbo", &rerunTurbo_);
 
-    ImGui::SameLine();
-    ImGui::TextDisabled("|");
-    ImGui::SameLine();
+    sameLineOrWrap(250.0f * uiScale);
+
     ImGui::Text("Slow 1/");
     ImGui::SameLine();
-    ImGui::SetNextItemWidth(42.0f);
+    ImGui::SetNextItemWidth(44.0f * uiScale);
     if (ImGui::InputInt("##SlowN", &slowFactorInput_, 0, 0)) {
         slowFactorInput_ = std::clamp(slowFactorInput_, 1, 16);
     }
@@ -1439,7 +1612,7 @@ void TasStudioApp::RenderMenuAndToolbar() {
     }
 
     ImGui::SameLine();
-    ImGui::SetNextItemWidth(62.0f);
+    ImGui::SetNextItemWidth(64.0f * uiScale);
     ImGui::InputInt("##FfTgt", &ffTargetInput_, 0, 0);
     if (ffTargetInput_ < 0) ffTargetInput_ = 0;
     ImGui::SameLine();
@@ -1451,6 +1624,191 @@ void TasStudioApp::RenderMenuAndToolbar() {
         SetStatusBanner(ok ? msg : ipc_.LastError(), !ok);
     }
     ImGui::EndDisabled();
+
+    // ---- Row 3: Better-IN-Q Loadout Picker (Pre-Record & Cross-User Tape Selector) ----
+    const bool biqConnected = conn && hasShm_ && ((shm_.flags & tas::kShmFlagBiqConnected) != 0U);
+    if (conn && hasShm_ && shm_.mode == 4U && shm_.restartSubStage != 0U) {
+        ImGui::TextColored(ImVec4(0.35f, 0.85f, 1.0f, 1.0f), "[%s]", RestartSubStageLabel(shm_.restartSubStage));
+    } else if (!conn) {
+        ImGui::TextDisabled("[OFFLINE]");
+    } else if (!biqConnected) {
+        ImGui::TextColored(ImVec4(0.85f, 0.55f, 0.25f, 1.0f), "[BIQ:OFF]");
+    } else if (shm_.biqStage == 1U) {
+        ImGui::TextColored(ImVec4(0.30f, 0.92f, 0.45f, 1.0f), "[Hub]");
+    } else if (shm_.biqStage == 2U) {
+        ImGui::TextColored(ImVec4(0.45f, 0.78f, 1.0f, 1.0f), "[Quest]");
+    } else {
+        ImGui::TextDisabled("[Stage %u]", shm_.biqStage);
+    }
+
+    ImGui::SameLine();
+    ImGui::Text("BIQ Loadout:");
+    ImGui::SameLine();
+
+    const tas::TasIpcBiqSetEntry* selEntry = nullptr;
+    for (const auto& s : biqSets_) {
+        if (s.id == selectedBiqSetId_) {
+            selEntry = &s;
+            break;
+        }
+    }
+    char previewBuf[224]{};
+    if (selEntry) {
+        std::snprintf(previewBuf, sizeof(previewBuf), "#%d %s [Eq:%d Item:#%d]",
+                      selEntry->id, selEntry->name, selEntry->equip, selEntry->itemStore);
+    } else if (selectedBiqSetId_ > 0) {
+        std::snprintf(previewBuf, sizeof(previewBuf), "#%d (not in local list)", selectedBiqSetId_);
+    } else {
+        std::snprintf(previewBuf, sizeof(previewBuf), "(None / Keep Current -1)");
+    }
+
+    ImGui::BeginDisabled(!conn || !biqConnected);
+    const float biqComboW = std::clamp(ImGui::GetContentRegionAvail().x - 180.0f * uiScale,
+                                       175.0f * uiScale, 300.0f * uiScale);
+    ImGui::SetNextItemWidth(biqComboW);
+    if (ImGui::BeginCombo("##BiqLoadout", previewBuf)) {
+        if (ImGui::Selectable("(None / Keep Current -1)", selectedBiqSetId_ == tas::kBiqSetSkip)) {
+            selectedBiqSetId_ = tas::kBiqSetSkip;
+            biqUserPicked_    = true;
+        }
+        if (!biqSets_.empty()) {
+            ImGui::Separator();
+            for (const auto& s : biqSets_) {
+                char itemLbl[288]{};
+                if (s.foodName[0] != '\0') {
+                    std::snprintf(itemLbl, sizeof(itemLbl), "#%d %s  (Eq:%d Item:#%d Food:%s)##biq_%d",
+                                  s.id, s.name, s.equip, s.itemStore, s.foodName, s.id);
+                } else if (s.food >= 0) {
+                    std::snprintf(itemLbl, sizeof(itemLbl), "#%d %s  (Eq:%d Item:#%d Food:%d)##biq_%d",
+                                  s.id, s.name, s.equip, s.itemStore, s.food, s.id);
+                } else {
+                    std::snprintf(itemLbl, sizeof(itemLbl), "#%d %s  (Eq:%d Item:#%d)##biq_%d",
+                                  s.id, s.name, s.equip, s.itemStore, s.id);
+                }
+                const bool isSel = (selectedBiqSetId_ == s.id);
+                if (ImGui::Selectable(itemLbl, isSel)) {
+                    selectedBiqSetId_ = s.id;
+                    biqUserPicked_    = true;
+                }
+                if (isSel) ImGui::SetItemDefaultFocus();
+            }
+        }
+        ImGui::EndCombo();
+    }
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+        ImGui::SetTooltip("Select a Better-IN-Q loadout BEFORE clicking Rec -r / Play -r / Re-run.\n"
+                          "- From Hub: applies loadout first, then departs quest (setId=-1).\n"
+                          "- In Quest: unchanged -> fast -1; changed -> resets to Hub, applies, then departs.");
+    }
+    ImGui::SameLine();
+    if (ImGui::SmallButton("Refresh##Biq")) {
+        RefreshBetterInqSets(/*forceAutoMatch=*/false);
+        SetStatusBanner("Refreshed Better-IN-Q sets (" + std::to_string(biqSets_.size()) + " found)");
+    }
+    ImGui::SameLine();
+    const bool canBind = conn && hasShm_ && (shm_.mode == 0U || shm_.mode == 3U);
+    ImGui::BeginDisabled(!canBind);
+    if (ImGui::SmallButton("Bind to Tape")) {
+        tas::TasIpcSetTapeBiqReq req{};
+        req.setId  = tas::kBiqSetSkip;
+        req.foodId = -1;
+        if (selEntry) {
+            req.setId     = selEntry->id;
+            req.equip     = selEntry->equip;
+            req.itemStore = selEntry->itemStore;
+            req.foodId    = selEntry->food;
+            std::snprintf(req.setName,  sizeof(req.setName),  "%s", selEntry->name);
+            std::snprintf(req.foodName, sizeof(req.foodName), "%s", selEntry->foodName);
+        }
+        std::string msg;
+        const bool ok = ipc_.SetTapeBiqMeta(req, &msg);
+        if (ok) {
+            lastSyncedEditGen_ = ipc_.LastRespEditGen();
+        }
+        SetStatusBanner(ok ? ("Tape [betterinq] updated (" + std::string(selEntry ? selEntry->name : "cleared") + "; Ctrl+S to save)")
+                           : ipc_.LastError(), !ok);
+    }
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+        ImGui::SetTooltip("Bind the selected local Better-IN-Q loadout (ID, name, equip, item_store, food) into the active tape's [betterinq] metadata");
+    }
+    ImGui::EndDisabled();
+    ImGui::EndDisabled();
+
+    // Right-side Tape [betterinq] Metadata & Cross-User Match Indicator (auto-wraps onto next row if needed)
+    const std::int32_t tapeSetId    = (conn && hasShm_) ? shm_.tapeBiqSetId     : offlineMeta_.biqSetId;
+    const std::int32_t tapeEquip    = (conn && hasShm_) ? shm_.tapeBiqEquip     : offlineMeta_.biqEquip;
+    const std::int32_t tapeItem     = (conn && hasShm_) ? shm_.tapeBiqItemStore : offlineMeta_.biqItemStore;
+    const std::int32_t tapeFoodId   = (conn && hasShm_) ? shm_.tapeBiqFoodId    : offlineMeta_.biqFoodId;
+    const std::string  tapeSetName  = (conn && hasShm_) ? std::string(shm_.tapeBiqSetName)  : offlineMeta_.biqSetName;
+    const std::string  tapeFoodName = (conn && hasShm_) ? std::string(shm_.tapeBiqFoodName) : offlineMeta_.biqFoodName;
+
+    if (tapeSetId > 0) {
+        char tapeInfoBuf[256]{};
+        std::snprintf(tapeInfoBuf, sizeof(tapeInfoBuf), "Tape: #%d \"%s\" [Eq:%d Item:#%d]",
+                      tapeSetId,
+                      tapeSetName.empty() ? "?" : tapeSetName.c_str(),
+                      tapeEquip, tapeItem);
+        char badgeBuf[64]{};
+        ImVec4 badgeCol = ImVec4(0.65f, 0.65f, 0.65f, 1.0f);
+        bool badgeMismatch = false;
+        if (!conn || !biqConnected) {
+            std::snprintf(badgeBuf, sizeof(badgeBuf), "[saved]");
+        } else if (biqMatchState_ == BiqMatchState::Exact) {
+            std::snprintf(badgeBuf, sizeof(badgeBuf), "[MATCH]");
+            badgeCol = ImVec4(0.30f, 0.92f, 0.45f, 1.0f);
+        } else if (biqMatchState_ == BiqMatchState::RemappedByName) {
+            std::snprintf(badgeBuf, sizeof(badgeBuf), "[NAME->#%d]", biqMatchedLocalId_);
+            badgeCol = ImVec4(0.40f, 0.85f, 1.0f, 1.0f);
+        } else if (biqMatchState_ == BiqMatchState::Mismatch) {
+            if (biqUserPicked_ && selectedBiqSetId_ > 0) {
+                std::snprintf(badgeBuf, sizeof(badgeBuf), "[USING #%d]", selectedBiqSetId_);
+                badgeCol = ImVec4(0.40f, 0.85f, 1.0f, 1.0f);
+            } else {
+                std::snprintf(badgeBuf, sizeof(badgeBuf), "[MISMATCH - pick local loadout!]");
+                badgeCol      = ImVec4(1.0f, 0.65f, 0.18f, 1.0f);
+                badgeMismatch = true;
+            }
+        }
+        const float neededW = ImGui::CalcTextSize(tapeInfoBuf).x +
+                              ImGui::CalcTextSize(badgeBuf).x + 20.0f * uiScale;
+        sameLineOrWrap(neededW);
+        ImGui::TextUnformatted(tapeInfoBuf);
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("Recorded in .mtas [betterinq]:\n"
+                              "  set_id     = %d\n"
+                              "  set_name   = %s\n"
+                              "  equip      = %d\n"
+                              "  item_store = %d\n"
+                              "  food       = %d (%s)",
+                              tapeSetId, tapeSetName.empty() ? "(none)" : tapeSetName.c_str(),
+                              tapeEquip, tapeItem, tapeFoodId,
+                              tapeFoodName.empty() ? "-" : tapeFoodName.c_str());
+        }
+        if (badgeBuf[0] != '\0') {
+            ImGui::SameLine();
+            if (!conn || !biqConnected) {
+                ImGui::TextDisabled("%s", badgeBuf);
+            } else {
+                ImGui::TextColored(badgeCol, "%s", badgeBuf);
+                if (badgeMismatch && ImGui::IsItemHovered()) {
+                    ImGui::SetTooltip("This .mtas was recorded with Better-IN-Q set #%d \"%s\" (Eq:%d, Item:#%d, Food:%d),\n"
+                                      "which does not exist in your local Better-IN-Q sets.\n"
+                                      "Create your matching loadout in-game and select it in the BIQ Loadout dropdown!",
+                                      tapeSetId, tapeSetName.c_str(), tapeEquip, tapeItem, tapeFoodId);
+                }
+            }
+        }
+    } else if (selEntry) {
+        char selInfoBuf[256]{};
+        std::snprintf(selInfoBuf, sizeof(selInfoBuf), "Rec/Run will use #%d \"%s\" (Eq:%d Item:#%d)",
+                      selEntry->id, selEntry->name, selEntry->equip, selEntry->itemStore);
+        sameLineOrWrap(ImGui::CalcTextSize(selInfoBuf).x + 12.0f * uiScale);
+        ImGui::TextColored(ImVec4(0.55f, 0.88f, 0.62f, 1.0f), "%s", selInfoBuf);
+    } else {
+        const char* noneTxt = "Tape Loadout: (none)";
+        sameLineOrWrap(ImGui::CalcTextSize(noneTxt).x + 12.0f * uiScale);
+        ImGui::TextDisabled("%s", noneTxt);
+    }
 }
 
 void TasStudioApp::RenderTelemetryPanel() {
@@ -1468,6 +1826,14 @@ void TasStudioApp::RenderTelemetryPanel() {
         ImGui::BulletText("Markers   : %zu", markers_.size());
         ImGui::BulletText("Quest ID  : %u", offlineMeta_.questId);
         ImGui::BulletText("Sweetspot : %s", offlineMeta_.rngSweetspotMode.c_str());
+        if (offlineMeta_.biqSetId > 0) {
+            ImGui::BulletText("Loadout   : #%d \"%s\" (Eq:%d Item:#%d Food:%d %s)",
+                              offlineMeta_.biqSetId, offlineMeta_.biqSetName.c_str(),
+                              offlineMeta_.biqEquip, offlineMeta_.biqItemStore,
+                              offlineMeta_.biqFoodId, offlineMeta_.biqFoodName.c_str());
+        } else {
+            ImGui::BulletText("Loadout   : (none)");
+        }
         ImGui::End();
         return;
     }
@@ -2273,6 +2639,35 @@ void TasStudioApp::RenderStepAndLatchPanel() {
     ImGui::End();
 }
 
+void TasStudioApp::RefreshSelectedTapeRngHeader(bool force) {
+    const std::string name = tapeNameBuf_;
+    if (!force && name == cachedTapeRngName_) return;
+    cachedTapeRngName_ = name;
+    hasCachedTapeRng_  = false;
+    cachedTapeRngMeta_ = tas::TasTapeMeta{};
+    if (name.empty() || tasDir_.empty()) return;
+
+    const std::string path = tasDir_ + "\\" + name + ".mtas";
+    tas::TasTapeMeta meta{};
+    std::vector<tas::TasTapeMarker> mks;
+    if (tas::LoadTapeMtasHeaderOnly(path.c_str(), meta, mks, nullptr)) {
+        cachedTapeRngMeta_ = std::move(meta);
+        hasCachedTapeRng_  = true;
+        if (!cachedTapeRngMeta_.rngThkPreset.empty()) {
+            std::snprintf(thkPresetBuf_, sizeof(thkPresetBuf_), "%s", cachedTapeRngMeta_.rngThkPreset.c_str());
+        }
+        if (!cachedTapeRngMeta_.rngCritMode.empty() && cachedTapeRngMeta_.rngCritMode != "vanilla") {
+            if (!cachedTapeRngMeta_.rngCritRate.empty() && cachedTapeRngMeta_.rngCritRate != "auto" &&
+                cachedTapeRngMeta_.rngCritMode.find(' ') == std::string::npos) {
+                std::snprintf(critCmdBuf_, sizeof(critCmdBuf_), "%s %s",
+                              cachedTapeRngMeta_.rngCritMode.c_str(), cachedTapeRngMeta_.rngCritRate.c_str());
+            } else {
+                std::snprintf(critCmdBuf_, sizeof(critCmdBuf_), "%s", cachedTapeRngMeta_.rngCritMode.c_str());
+            }
+        }
+    }
+}
+
 void TasStudioApp::RenderRngMarkersDesyncPanel() {
     if (!ImGui::Begin("RNG, Markers & Desync")) {
         ImGui::End();
@@ -2280,27 +2675,58 @@ void TasStudioApp::RenderRngMarkersDesyncPanel() {
     }
 
     const bool conn = ipc_.IsConnected();
+    RefreshSelectedTapeRngHeader(false);
 
     if (ImGui::BeginTabBar("##RightBottomTabs")) {
         // ---- Tab 1: RNG (MIRA / THK / Crit / Sweetspot) ----
         if (ImGui::BeginTabItem("RNG & Sweetspot")) {
             if (conn && hasShm_) {
-                ImGui::Text("RNG Mode   : %s | Seed: 0x%016llX",
+                ImGui::Text("Live RNG   : %s | Seed: 0x%016llX",
                             RngModeLabel(shm_.rngMode),
                             static_cast<unsigned long long>(shm_.masterSeed));
-                ImGui::Text("THK Preset : %s (seq=%u)",
-                            shm_.thkPreset[0] ? shm_.thkPreset : "(none)",
+                ImGui::Text("Live THK   : %s (seq=%u)",
+                            shm_.thkPreset[0] ? shm_.thkPreset : "(off)",
                             static_cast<unsigned>(shm_.telemetry.thkSeq));
-                ImGui::Text("Crit Mode  : %s  rate=%s (seq=%u)",
+                ImGui::Text("Live Crit  : %s  rate=%s (seq=%u)",
                             shm_.critMode[0] ? shm_.critMode : "vanilla",
                             shm_.critRate[0] ? shm_.critRate : "auto",
                             static_cast<unsigned>(shm_.telemetry.critSeq));
-                ImGui::Text("Sweetspot  : %s  (mixed=%llu sweet=%llu norm=%llu cur=%llu)",
+                ImGui::Text("Live Swsp  : %s  (mixed=%llu sweet=%llu norm=%llu cur=%llu)",
                             shm_.sweetspotMode[0] ? shm_.sweetspotMode : "vanilla",
                             static_cast<unsigned long long>(shm_.sweetspotStats.mixedTieBreaks),
                             static_cast<unsigned long long>(shm_.sweetspotStats.sweetWins),
                             static_cast<unsigned long long>(shm_.sweetspotStats.normalWins),
                             static_cast<unsigned long long>(shm_.sweetspotStats.seqCursor));
+                if (shm_.tapeBiqSetId > 0) {
+                    ImGui::Text("Tape BIQ   : #%d \"%s\" (Eq:%d Item:#%d Food:%d %s)",
+                                shm_.tapeBiqSetId,
+                                shm_.tapeBiqSetName[0] ? shm_.tapeBiqSetName : "?",
+                                shm_.tapeBiqEquip, shm_.tapeBiqItemStore,
+                                shm_.tapeBiqFoodId,
+                                shm_.tapeBiqFoodName[0] ? shm_.tapeBiqFoodName : "-");
+                }
+                if (hasCachedTapeRng_) {
+                    ImGui::Separator();
+                    ImGui::TextColored(ImVec4(0.65f, 0.85f, 1.0f, 1.0f),
+                                       "Tape [%s.mtas] (F0=%s):",
+                                       cachedTapeRngName_.c_str(),
+                                       cachedTapeRngMeta_.f0Anchor.empty() ? "post_load" : cachedTapeRngMeta_.f0Anchor.c_str());
+                    ImGui::Text("  THK: %s | Crit: %s (%s) | Swsp: %s",
+                                cachedTapeRngMeta_.rngThkPreset.empty() ? "(off)" : cachedTapeRngMeta_.rngThkPreset.c_str(),
+                                cachedTapeRngMeta_.rngCritMode.empty() ? "vanilla" : cachedTapeRngMeta_.rngCritMode.c_str(),
+                                cachedTapeRngMeta_.rngCritRate.empty() ? "auto" : cachedTapeRngMeta_.rngCritRate.c_str(),
+                                cachedTapeRngMeta_.rngSweetspotMode.empty() ? "vanilla" : cachedTapeRngMeta_.rngSweetspotMode.c_str());
+                    if (ImGui::SmallButton("Apply Tape [rng] -> Game")) {
+                        std::string m;
+                        const bool ok = ipc_.ApplyTapeRng(cachedTapeRngName_.c_str(), &m);
+                        SetStatusBanner(ok ? ("Applied tape [rng]: " + m) : ipc_.LastError(), !ok);
+                    }
+                    if (ImGui::IsItemHovered()) {
+                        ImGui::SetTooltip("Apply THK preset, Crit, and Sweetspot saved in '%s.mtas' to live game.\n"
+                                          "(Rec -r also auto-applies saved [rng] for any live field still at default.)",
+                                          cachedTapeRngName_.c_str());
+                    }
+                }
             } else {
                 ImGui::Text("Offline Tape [rng] Metadata:");
                 ImGui::BulletText("Seed      : 0x%016llX", static_cast<unsigned long long>(offlineMeta_.rngMasterSeed));
@@ -2309,6 +2735,14 @@ void TasStudioApp::RenderRngMarkersDesyncPanel() {
                                   offlineMeta_.rngCritMode.empty() ? "vanilla" : offlineMeta_.rngCritMode.c_str(),
                                   offlineMeta_.rngCritRate.c_str());
                 ImGui::BulletText("Sweetspot : %s", offlineMeta_.rngSweetspotMode.c_str());
+                if (offlineMeta_.biqSetId > 0) {
+                    ImGui::BulletText("BetterINQ : #%d \"%s\" (Eq:%d Item:#%d Food:%d %s)",
+                                      offlineMeta_.biqSetId, offlineMeta_.biqSetName.c_str(),
+                                      offlineMeta_.biqEquip, offlineMeta_.biqItemStore,
+                                      offlineMeta_.biqFoodId, offlineMeta_.biqFoodName.c_str());
+                } else {
+                    ImGui::BulletText("BetterINQ : (none)");
+                }
             }
 
             ImGui::Separator();
@@ -2332,11 +2766,12 @@ void TasStudioApp::RenderRngMarkersDesyncPanel() {
                 SetStatusBanner(ok ? m : ipc_.LastError(), !ok);
             }
 
-            ImGui::SetNextItemWidth(110.0f);
+            const float rngUiScale = std::max(0.75f, ImGui::GetFontSize() / 16.0f);
+            ImGui::SetNextItemWidth(110.0f * rngUiScale);
             ImGui::InputText("##SwSeq", swspSeqBuf_, sizeof(swspSeqBuf_));
             ImGui::SameLine();
             const char* endOpts[] = { "loop", "hold", "vanilla" };
-            ImGui::SetNextItemWidth(76.0f);
+            ImGui::SetNextItemWidth(76.0f * rngUiScale);
             ImGui::Combo("##SwEnd", &swspSeqEndIdx_, endOpts, 3);
             ImGui::SameLine();
             if (ImGui::SmallButton("Set Seq")) {
@@ -2347,7 +2782,7 @@ void TasStudioApp::RenderRngMarkersDesyncPanel() {
                 SetStatusBanner(ok ? m : ipc_.LastError(), !ok);
             }
 
-            ImGui::SetNextItemWidth(90.0f);
+            ImGui::SetNextItemWidth(90.0f * rngUiScale);
             ImGui::SliderInt("##SwRate", &swspRatePct_, 0, 100, "%d%%");
             ImGui::SameLine();
             if (ImGui::SmallButton("Set Rate")) {
@@ -2360,18 +2795,24 @@ void TasStudioApp::RenderRngMarkersDesyncPanel() {
 
             ImGui::Separator();
             ImGui::Text("THK / Crit / Raw MIRA Command:");
-            ImGui::SetNextItemWidth(160.0f);
+            ImGui::SetNextItemWidth(160.0f * rngUiScale);
             ImGui::InputText("##ThkPreset", thkPresetBuf_, sizeof(thkPresetBuf_));
             ImGui::SameLine();
-            if (ImGui::SmallButton("Load THK")) {
+            if (ImGui::SmallButton("Load THK") && thkPresetBuf_[0] != '\0') {
                 char cmd[128]{};
-                std::snprintf(cmd, sizeof(cmd), "thk load %s", thkPresetBuf_);
+                std::snprintf(cmd, sizeof(cmd), "thk preset load %s", thkPresetBuf_);
                 std::string m;
                 const bool ok = ipc_.ExecMiraCmd(cmd, &m);
                 SetStatusBanner(ok ? ("Executed: $rng " + std::string(cmd)) : ipc_.LastError(), !ok);
             }
+            ImGui::SameLine();
+            if (ImGui::SmallButton("THK Off")) {
+                std::string m;
+                const bool ok = ipc_.ExecMiraCmd("thk preset off", &m);
+                SetStatusBanner(ok ? "Executed: $rng thk preset off" : ipc_.LastError(), !ok);
+            }
 
-            ImGui::SetNextItemWidth(160.0f);
+            ImGui::SetNextItemWidth(160.0f * rngUiScale);
             ImGui::InputText("##CritCmd", critCmdBuf_, sizeof(critCmdBuf_));
             ImGui::SameLine();
             if (ImGui::SmallButton("Apply Crit")) {
@@ -2382,8 +2823,8 @@ void TasStudioApp::RenderRngMarkersDesyncPanel() {
                 SetStatusBanner(ok ? ("Executed: $rng " + std::string(cmd)) : ipc_.LastError(), !ok);
             }
 
-            ImGui::SetNextItemWidth(-64.0f);
-            ImGui::InputTextWithHint("##MiraRaw", "e.g. tas status / crit always / thk off", miraCmdBuf_, sizeof(miraCmdBuf_));
+            ImGui::SetNextItemWidth(-64.0f * rngUiScale);
+            ImGui::InputTextWithHint("##MiraRaw", "e.g. tas status / crit always / thk preset off", miraCmdBuf_, sizeof(miraCmdBuf_));
             ImGui::SameLine();
             if (ImGui::SmallButton("Run $rng") && miraCmdBuf_[0] != '\0') {
                 std::string m;
@@ -2632,9 +3073,16 @@ void TasStudioApp::RenderRngMarkersDesyncPanel() {
                     ImGui::TableSetColumnIndex(0);
                     ImGui::Text("%s%s", isActive ? "* " : "", b.name.c_str());
                     if (ImGui::IsItemHovered()) {
-                        ImGui::SetTooltip("Tape: %s\nFrames: %u (%.2fs)\nRerecords: %u\nTHK: %s | Crit: %s | Swsp: %s\nMarkers: %zu | .fp.bin: %s",
+                        char biqTip[160]{};
+                        if (b.biqSetId > 0) {
+                            std::snprintf(biqTip, sizeof(biqTip), "#%d \"%s\" (Eq:%d Item:#%d)",
+                                          b.biqSetId, b.biqSetName.c_str(), b.biqEquip, b.biqItemStore);
+                        } else {
+                            std::snprintf(biqTip, sizeof(biqTip), "(none)");
+                        }
+                        ImGui::SetTooltip("Tape: %s\nFrames: %u (%.2fs)\nRerecords: %u\nLoadout: %s\nTHK: %s | Crit: %s | Swsp: %s\nMarkers: %zu | .fp.bin: %s",
                                           b.name.c_str(), b.totalFrames, static_cast<double>(b.totalFrames) / 60.0,
-                                          b.rerecords,
+                                          b.rerecords, biqTip,
                                           b.thkPreset.empty() ? "(none)" : b.thkPreset.c_str(),
                                           b.critMode.c_str(), b.sweetspotMode.c_str(),
                                           b.markers.size(), b.hasFp ? "YES" : "none");

@@ -111,6 +111,20 @@ struct alignas(8) TasShmBody {
     char                 sweetspotMode[64];
     char                 lastCondStepReason[128];
 
+    // Better-IN-Q live & tape loadout status
+    std::uint32_t        biqStage;            // BetterINQ_Status::stage (1=hub, 2=quest, etc.)
+    std::int32_t         biqActiveSetId;      // BetterINQ_Status::activeSet (-1=none)
+    std::int32_t         biqAppliedSetId;     // Last set ID applied in Hub by TAS (-1=unknown)
+    std::int32_t         tapeBiqSetId;        // Loaded/recorded tape [betterinq] set_id (-1=none)
+    std::int32_t         tapeBiqEquip;        // Loaded/recorded tape [betterinq] equip (1..224 or 0)
+    std::int32_t         tapeBiqItemStore;    // Loaded/recorded tape [betterinq] item_store (1..80 or 0)
+    std::int32_t         tapeBiqFoodId;       // Loaded/recorded tape [betterinq] food_id (-1=none)
+    std::uint8_t         restartSubStage;     // TasEngine::RestartStage (0..7)
+    std::uint8_t         tapeF0Anchor;        // 0 = post_load (legacy), 1 = ctrl (early first controllable frame)
+    std::uint8_t         biqPad[2];
+    char                 tapeBiqSetName[128]; // Loaded/recorded tape [betterinq] set_name
+    char                 tapeBiqFoodName[64]; // Loaded/recorded tape [betterinq] food_name
+
     TasTelemetrySnapshot telemetry;
     TasFingerprintDiff   firstDivergence;
     TasDesyncFingerprint fpRing[kTasShmFpRingSz]; // 16,384 bytes
@@ -182,9 +196,12 @@ enum class TasIpcOp : std::uint16_t {
     SetMarker       = 61,
     DeleteMarker    = 62,
 
-    // RNG / Sweetspot Interop
-    SetSweetspot    = 70,
-    ExecMiraCmd     = 71,
+    // RNG / Sweetspot / Better-IN-Q Interop
+    SetSweetspot     = 70,
+    ExecMiraCmd      = 71,
+    GetBetterInqSets = 72,
+    SetTapeBiqMeta   = 73,
+    ApplyTapeRng     = 74,
 
     // Response envelope opcode (reply to any request)
     Response        = 0x8000U
@@ -235,11 +252,19 @@ struct TasIpcStepReq {
     std::uint32_t count;
 };
 
+// Better-IN-Q loadout selection sentinels across IPC & TasEngine launchers:
+//   kBiqSetAuto (-2): Play/Rerun uses tape's [betterinq] set (if matched); Record uses activeSet.
+//   kBiqSetSkip (-1): Explicitly skip Better-IN-Q loadout apply (always keep current gear, pass -1).
+//   > 0             : Explicit local Better-IN-Q set ID to apply before quest departure.
+constexpr std::int32_t kBiqSetAuto = -2;
+constexpr std::int32_t kBiqSetSkip = -1;
+
 struct TasIpcRecPlayReq {
     std::uint32_t questId;
     std::uint8_t  viaRestart;
     std::uint8_t  pad[3];
     char          tapeName[64];
+    std::int32_t  biqSetId; // kBiqSetAuto (-2), kBiqSetSkip (-1), or explicit set ID (> 0)
 };
 
 struct TasIpcFfReq {
@@ -258,6 +283,7 @@ struct TasIpcRestartReq {
     std::uint32_t questId;
     std::uint8_t  postAction; // PostRestartAction
     std::uint8_t  pad[3];
+    std::int32_t  biqSetId;   // kBiqSetAuto (-2), kBiqSetSkip (-1), or explicit set ID (> 0)
 };
 
 struct TasIpcRerunToReq {
@@ -265,7 +291,31 @@ struct TasIpcRerunToReq {
     std::uint32_t questId;
     std::uint8_t  useTurbo; // 1 = Turbo Tier-1 fast-forward, 0 = 1x
     std::uint8_t  pad[3];
+    std::int32_t  biqSetId; // kBiqSetAuto (-2), kBiqSetSkip (-1), or explicit set ID (> 0)
 };
+
+struct TasIpcBiqSetEntry {
+    std::int32_t  id;
+    std::int32_t  equip;       // 1..224 or 0
+    std::int32_t  itemStore;   // 1..80 (#store) or 0
+    std::int32_t  food;        // meal id or -1
+    std::int32_t  quest;       // quest id or 0
+    std::uint8_t  linkRadial;
+    std::uint8_t  pad[3];
+    char          name[128];
+    char          foodName[64];
+};
+static_assert(sizeof(TasIpcBiqSetEntry) == 216, "TasIpcBiqSetEntry must be 216 bytes");
+
+struct TasIpcSetTapeBiqReq {
+    std::int32_t  setId;      // -1 to clear binding, or > 0
+    std::int32_t  equip;      // 1..224 or 0
+    std::int32_t  itemStore;  // 1..80 or 0
+    std::int32_t  foodId;     // meal id or -1
+    char          setName[128];
+    char          foodName[64];
+};
+static_assert(sizeof(TasIpcSetTapeBiqReq) == 208, "TasIpcSetTapeBiqReq must be 208 bytes");
 
 struct TasIpcTakeOverReq {
     std::uint32_t slowFactor;  // 0 = keep current slowFactor, 1..60 = set exact 1/N slow-mo

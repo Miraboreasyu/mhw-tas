@@ -313,13 +313,23 @@ void ReadPlayerBlockSEH(std::uintptr_t exeBase,
     }
 }
 
-void ReadCameraBlockSEH(std::uintptr_t cam, TasTelemetrySnapshot& out) noexcept {
+void ReadCameraBlockSEH(std::uintptr_t exeBase,
+                        std::uintptr_t exeEnd,
+                        std::uintptr_t cam,
+                        TasTelemetrySnapshot& out) noexcept {
     __try {
         out.hasCamera = 1U;
-        out.camPitch  = *reinterpret_cast<const float*>(cam + addr::kOffCamPitch);
-        out.camYaw    = *reinterpret_cast<const float*>(cam + addr::kOffCamYaw);
         std::memcpy(out.camEyePos,    reinterpret_cast<const void*>(cam + addr::kOffCamEyePos),    12U);
         std::memcpy(out.camLookAtPos, reinterpret_cast<const void*>(cam + addr::kOffCamLookAtPos), 12U);
+        // Only read uMhCamera-specific pitch/yaw (+0x998/+0x99C) when the camera is uMhCamera
+        // (or has no DTI in offline unit-test mocks); non-uMhCamera cutscene/wingdrake cameras
+        // are smaller objects where +0x998 reads adjacent heap memory.
+        const bool knownNonMhCam = (GetObjectDtiFast(cam, exeBase, exeEnd) != 0U) &&
+                                   !ObjectHasDtiName(cam, exeBase, exeEnd, "uMhCamera");
+        if (!knownNonMhCam) {
+            out.camPitch = *reinterpret_cast<const float*>(cam + addr::kOffCamPitch);
+            out.camYaw   = *reinterpret_cast<const float*>(cam + addr::kOffCamYaw);
+        }
     } __except (EXCEPTION_EXECUTE_HANDLER) {
     }
 }
@@ -344,14 +354,25 @@ void ReadPlayerDiagSEH(std::uintptr_t pl, TasEmoteCamDiag& out) noexcept {
     }
 }
 
-void ReadCameraDiagSEH(std::uintptr_t cam, TasEmoteCamDiag& out) noexcept {
+void ReadCameraDiagSEH(std::uintptr_t exeBase,
+                       std::uintptr_t exeEnd,
+                       std::uintptr_t cam,
+                       TasEmoteCamDiag& out) noexcept {
     if (!IsAlignedPtr(cam)) return;
+    bool knownNonMhCam = false;
     __try {
-        std::memcpy(out.camEyePos,       reinterpret_cast<const void*>(cam + addr::kOffCamEyePos),       12U);
-        std::memcpy(out.camLookAt,       reinterpret_cast<const void*>(cam + addr::kOffCamLookAt),       12U);
+        std::memcpy(out.camEyePos, reinterpret_cast<const void*>(cam + addr::kOffCamEyePos), 12U);
+        std::memcpy(out.camLookAt, reinterpret_cast<const void*>(cam + addr::kOffCamLookAt), 12U);
+        out.hasDiag |= 0x02U;
+        knownNonMhCam = (GetObjectDtiFast(cam, exeBase, exeEnd) != 0U) &&
+                        !ObjectHasDtiName(cam, exeBase, exeEnd, "uMhCamera");
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return;
+    }
+    if (knownNonMhCam) return;
+    __try {
         std::memcpy(out.camFwd,          reinterpret_cast<const void*>(cam + addr::kOffCamForward),      12U);
         std::memcpy(out.camSmoothTarget, reinterpret_cast<const void*>(cam + addr::kOffCamSmoothTarget), 12U);
-        out.hasDiag |= 0x02U;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
     }
     __try {
@@ -854,8 +875,8 @@ bool CollectTelemetrySEH(std::uintptr_t exeBase,
 
     const std::uintptr_t cam = FindActiveCameraSEH(exeBase, exeEnd);
     if (IsAlignedPtr(cam)) {
-        ReadCameraBlockSEH(cam, out);
-        ReadCameraDiagSEH(cam, out.diag);
+        ReadCameraBlockSEH(exeBase, exeEnd, cam, out);
+        ReadCameraDiagSEH(exeBase, exeEnd, cam, out.diag);
     }
 
     ReadMainClockDiagSEH(exeBase, exeEnd, out.diag);

@@ -117,10 +117,18 @@ struct TasStatusSnapshot {
     bool                 biqConnected         = false;
     std::int32_t         biqLastErr           = 0;
     BetterINQ_Status     biqStatus{};
+    std::int32_t         biqAppliedSetId      = -1;
+    std::int32_t         tapeBiqSetId         = -1;
+    std::int32_t         tapeBiqEquip         = 0;
+    std::int32_t         tapeBiqItemStore     = 0;
+    std::int32_t         tapeBiqFoodId        = -1;
+    std::string          tapeBiqSetName;
+    std::string          tapeBiqFoodName;
     bool                 autoSkipCg           = true;
     bool                 autoVerifyArmed      = false;
     TasLatchState        latch{};
     std::string          tapeName;
+    std::string          tapeF0Anchor         = "post_load";
     std::string          sweetspotModeStr;
     SweetspotStats       sweetspotStats{};
     TasTelemetrySnapshot telemetry{};
@@ -156,8 +164,14 @@ public:
     void OnHostMainThreadTick(std::uint64_t tickSeq) noexcept;
 
     // ---- Main-Thread Control API (called from `$rng tas` CLI) ----
-    bool StartRecord(const char* tapeNameOrNull, bool viaRestart = false, std::uint32_t questId = addr::kQuestIdFatalis);
-    bool StartPlay(const char* tapeNameOrNull, bool viaRestart = false, std::uint32_t questId = addr::kQuestIdFatalis);
+    bool StartRecord(const char* tapeNameOrNull,
+                     bool viaRestart = false,
+                     std::uint32_t questId = addr::kQuestIdFatalis,
+                     std::int32_t biqSetId = kBiqSetAuto);
+    bool StartPlay(const char* tapeNameOrNull,
+                   bool viaRestart = false,
+                   std::uint32_t questId = addr::kQuestIdFatalis,
+                   std::int32_t biqSetId = kBiqSetAuto);
     bool Stop();
 
     bool Pause();
@@ -165,8 +179,15 @@ public:
     bool StepFrames(std::uint32_t count);
     bool StepUntil(const TasCondStepSpec& spec);
     bool CancelStepUntil();
-    bool RerunTo(std::uint32_t targetFrame, bool useTurbo = true, std::uint32_t questId = addr::kQuestIdFatalis);
+    bool RerunTo(std::uint32_t targetFrame,
+                 bool useTurbo = true,
+                 std::uint32_t questId = addr::kQuestIdFatalis,
+                 std::int32_t biqSetId = kBiqSetAuto);
     bool TakeOverRecord(bool startPaused = false, std::uint32_t slowFactor = 0U);
+
+    // Better-IN-Q Loadout query & tape metadata binding
+    bool GetBetterInqSetsSnapshot(std::vector<TasIpcBiqSetEntry>& outSets) noexcept;
+    bool SetTapeBiqMeta(const TasIpcSetTapeBiqReq& req, std::string* outErr = nullptr);
 
     // Marker & Hot-Edit API (main thread / paused or idle)
     std::vector<TasTapeMarker> GetMarkersSnapshot() const;
@@ -190,20 +211,23 @@ public:
                                  bool hasTarget,
                                  std::uint32_t targetFrame,
                                  const char* targetMarkerOrNull = nullptr,
-                                 std::uint32_t questId = addr::kQuestIdFatalis);
+                                 std::uint32_t questId = addr::kQuestIdFatalis,
+                                 std::int32_t biqSetId = kBiqSetAuto);
     bool DisableFastForward();
     // Exact-60Hz 1/N slow-motion cadence (`1` = normal 1.0x, `2..60` = 1/N speed)
     bool SetSlowMo(std::uint32_t factor);
 
     // Frame-0 Sync Barrier via Better-IN-Q
     bool RequestRestart(std::uint32_t questId = addr::kQuestIdFatalis,
-                        PostRestartAction postAction = PostRestartAction::Pause);
+                        PostRestartAction postAction = PostRestartAction::Pause,
+                        std::int32_t biqSetId = kBiqSetAuto);
 
     // Automated N-consecutive-restart determinism gate (`verify [N] [name] [--ff|--ff-all]`, default N=10)
     bool StartVerify10(const char* tapeNameOrNull,
                        std::uint32_t questId = addr::kQuestIdFatalis,
                        std::uint32_t trialCount = 10U,
-                       VerifyFfMode ffMode = VerifyFfMode::Off);
+                       VerifyFfMode ffMode = VerifyFfMode::Off,
+                       std::int32_t biqSetId = kBiqSetAuto);
 
     // Tape & Fingerprint Sidecar persistence
     bool SaveTape(const char* tapeNameOrNull, std::string* outPath = nullptr, std::string* outErr = nullptr);
@@ -241,6 +265,9 @@ public:
     using ProcessExitCallback = void(*)(std::uint32_t exitCode, void* userCtx);
     void AttachCustomBetterInqForTest(const BetterINQ_ApiV1& api, BetterINQ_Session session = 1ULL) noexcept;
     void SetCustomProcessExitForTest(ProcessExitCallback cb, void* userCtx = nullptr) noexcept;
+    void SetHubLoadoutSettleMsForTest(std::uint64_t ms) noexcept { hubLoadoutSettleMs_ = ms; }
+    void SetExtBiqHubIdleMsForTest(std::uint64_t ms) noexcept { extBiqHubIdleMs_ = ms; }
+    std::int32_t GetLastAppliedBiqSetIdForTest() const noexcept { return lastAppliedBiqSetId_; }
 
     static const char* ModeName(EngineMode m) noexcept;
     static const char* RngModeName(std::uint32_t mode) noexcept;
@@ -282,15 +309,26 @@ private:
     // Engine state helpers (main thread only)
     void ProcessPendingActionOnMainThread(std::uintptr_t mhMain) noexcept;
     void FinalizePreviousActiveSimTick() noexcept;
-    void BeginRestartSequence(std::uint32_t questId, PostRestartAction postAction) noexcept;
+    bool ComputeRestartEarlyCtrlAnchor(PostRestartAction postAction) const noexcept;
+    void BeginRestartSequence(std::uint32_t questId,
+                              PostRestartAction postAction,
+                              std::int32_t biqSetId = kBiqSetAuto) noexcept;
+    std::int32_t ResolveTargetBiqSetIdOnMainThread(PostRestartAction postAct,
+                                                   std::int32_t reqSetId,
+                                                   const BetterINQ_Status& st,
+                                                   std::string* outResolvedName = nullptr,
+                                                   std::string* outFailReason = nullptr) noexcept;
+    void SnapshotBetterInqIntoTapeMetaOnMainThread(std::int32_t preferredSetId) noexcept;
     void PollRestartWorldState(bool& outInQuest, std::uint32_t& outQuestId, std::uintptr_t& outCurPl) const noexcept;
+    void CheckExternalBetterInqRestartDuringRecord(std::uintptr_t mhMain) noexcept;
     void StepRestartStateMachine(std::uintptr_t mhMain) noexcept;
     void AbortRestartOnMainThread(std::uintptr_t mhMain, const char* abortStatusTag, const char* reasonDetail) noexcept;
     void ExecuteFrame0SyncBarrier(std::uintptr_t mhMain) noexcept;
     void StartVerify10OnMainThread(std::uintptr_t mhMain,
                                    std::uint32_t questId,
                                    std::uint32_t trialCount,
-                                   VerifyFfMode ffMode) noexcept;
+                                   VerifyFfMode ffMode,
+                                   std::int32_t biqSetId = kBiqSetAuto) noexcept;
     void AdvanceVerify10Trial(std::uintptr_t mhMain) noexcept;
     void LoadConfigIni() noexcept;
     bool SaveConfigIni() const noexcept;
@@ -306,6 +344,14 @@ private:
     bool SnapshotLiveRngProfile(TasRngProfile& outProfile) const noexcept;
     void SnapshotLiveRngProfileIntoMeta(bool isFrame0Latch) noexcept;
     void SaveUserRngProfileIfNeeded() noexcept;
+    bool ApplyRngMetaToLivePluginsOnMainThread(const TasTapeMeta& meta,
+                                               bool onlyFillDefaults,
+                                               bool emitChatWarnings,
+                                               std::string* outAppliedSummary = nullptr) noexcept;
+    void ApplyTapeRngFallbackBeforeRecordOnMainThread(const std::string& targetTapeName) noexcept;
+    bool ApplyTapeRngDirectOnMainThread(const std::string& tapeNameOrEmpty,
+                                        std::string* outSummary = nullptr,
+                                        std::string* outErr = nullptr) noexcept;
     void ApplyTapeRngProfileOnMainThread(bool emitChatWarnings = true) noexcept;
     void RestoreUserRngProfileIfSaved() noexcept;
     void ResetRngPluginsRuntimeOnMainThread() noexcept;
@@ -337,10 +383,14 @@ private:
     std::string BuildTapeBasePath(const char* nameOrNull) const;
 
     enum class RestartStage : std::uint8_t {
-        None           = 0,
-        IssueRequest   = 1,
-        WaitingLeave   = 2,
-        WaitingControl = 3
+        None              = 0,
+        IssueRequest      = 1,
+        WaitingLeave      = 2,
+        WaitingControl    = 3,
+        ResetToHub        = 4,
+        WaitingHubReturn  = 5,
+        HubApplyLoadout   = 6,
+        WaitingHubLoadout = 7
     };
 
     RestartStage GetRestartStage() const noexcept {
@@ -390,6 +440,7 @@ private:
         PendingCmdKind    kind       = PendingCmdKind::None;
         std::uint32_t     argU32     = 0U;
         std::uint32_t     argU32_2   = 0U;
+        std::int32_t      argI32     = kBiqSetAuto;
         bool              argBool    = false;
         bool              argBool2   = false;
         PostRestartAction postAction = PostRestartAction::Pause;
@@ -592,6 +643,9 @@ private:
     bool                        sawRestartLeave_       = false;
     bool                        sawLoadingAfterLeave_  = false;
     bool                        sawLoadingFallToZero_  = false;
+    bool                        restartUseEarlyCtrlAnchor_ = false;
+    bool                        sawSolidLoadingAfterLeave_ = false;
+    bool                        sawSolidLoadingExit_       = false;
     bool                        prevCmdAllowed_        = false;
     bool                        restartCmdDone_        = false;
     bool                        preRestartInQuest_     = false;
@@ -641,6 +695,32 @@ private:
     std::atomic<bool>           shmDirty_{ true };
     std::uint64_t               shmLastPublishMs_       = 0ULL;
     std::uint64_t               shmFpRingWriteCount_    = 0ULL;
+
+    // Better-IN-Q loadout switching state (main-thread owned)
+    static constexpr std::uint64_t kDefaultHubLoadoutSettleMs = 600ULL;
+    static constexpr std::uint64_t kDefaultExtBiqHubIdleMs    = 2500ULL;
+    static constexpr std::int32_t  kBiqResolveError           = -99;
+    std::int32_t                restartRequestedBiqSetId_ = kBiqSetAuto;
+    std::int32_t                restartResolvedBiqSetId_  = kBiqSetSkip;
+    std::string                 restartResolvedBiqSetName_;
+    bool                        restartLoadoutPrepared_   = false;
+    bool                        restartExternalBiq_       = false;
+    bool                        sawHubReturnLeave_        = false;
+    std::int32_t                prevRecBiqRestartStage_   = -1;
+    std::uint64_t               hubLoadoutSettleStartMs_  = 0ULL;
+    std::uint64_t               hubLoadoutSettleMs_       = kDefaultHubLoadoutSettleMs;
+    std::uint64_t               extBiqHubIdleSinceMs_     = 0ULL;
+    std::uint64_t               extBiqHubIdleMs_          = kDefaultExtBiqHubIdleMs;
+    std::int32_t                lastAppliedBiqSetId_      = -1;
+    BetterINQ_Status            cachedShmBiqStatus_{};
+    std::uint64_t               lastShmBiqPollMs_         = 0ULL;
+    std::uint64_t               lastShmBiqConnectTryMs_   = 0ULL;
+    std::uint64_t               lastShmRngPollMs_         = 0ULL;
+    bool                        hasCachedLiveThk_         = false;
+    bool                        hasCachedLiveCrit_        = false;
+    std::string                 cachedLiveThkPreset_;
+    std::string                 cachedLiveCritMode_;
+    std::string                 cachedLiveCritRate_;
 };
 
 } // namespace tas

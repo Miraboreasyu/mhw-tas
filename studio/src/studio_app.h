@@ -48,6 +48,10 @@ private:
         std::string                            thkPreset;
         std::string                            critMode;
         std::string                            sweetspotMode;
+        std::int32_t                           biqSetId       = -1;
+        std::string                            biqSetName;
+        std::int32_t                           biqEquip       = 0;
+        std::int32_t                           biqItemStore   = 0;
         std::vector<tas::TasTapeMarker>        markers;
         bool                                   hasFp          = false;
         std::vector<tas::TasDesyncFingerprint> fps;
@@ -58,8 +62,17 @@ private:
         bool                                   finalHasEm     = false;
     };
 
+    enum class BiqMatchState : std::uint8_t {
+        None           = 0,
+        Exact          = 1,
+        RemappedByName = 2,
+        Mismatch       = 3
+    };
+
     void DetectDefaultTasDir();
     void PollConnectionAndShm();
+    void RefreshBetterInqSets(bool forceAutoMatch = false);
+    void EvaluateBiqAutoMatch(bool forceResetSelection);
     void SyncFramesFromRemote(bool clearUndo = false, std::uint32_t overrideTotal = 0xFFFFFFFFU);
     void SyncRecordingTailFromRemote(std::uint32_t remoteTotal);
     void ScanLocalTapeList();
@@ -161,15 +174,19 @@ private:
     tas::TasShmLatchPod        uiLatch_{};
 
     // RNG / Marker inputs
+    void RefreshSelectedTapeRngHeader(bool force = false);
     char                       markerNameBuf_[64]  = "p1_hit";
     int                        markerFrameInput_   = 0;
     char                       swspSeqBuf_[64]     = "10110";
     int                        swspSeqEndIdx_      = 0; // 0=loop,1=hold,2=vanilla
     int                        swspRatePct_        = 100;
-    char                       thkPresetBuf_[64]   = "fatalis_p1_nasty";
-    char                       critCmdBuf_[128]    = "seq 10110";
+    char                       thkPresetBuf_[64]   = "fatalis_p1_rv0_sequence";
+    char                       critCmdBuf_[128]    = "random 100";
     char                       critRateBuf_[16]    = "auto";
     char                       miraCmdBuf_[256]    = "";
+    std::string                cachedTapeRngName_;
+    tas::TasTapeMeta           cachedTapeRngMeta_{};
+    bool                       hasCachedTapeRng_   = false;
 
     // Undo / Redo stacks
     std::deque<UndoEntry>      undoStack_;
@@ -179,6 +196,18 @@ private:
     std::string                statusMsg_          = "Ready (waiting for MonsterHunterWorld.exe or open offline .mtas)";
     bool                       statusIsErr_        = false;
     bool                       dockInitialized_    = false;
+    float                      measuredToolbarHeight_ = 0.0f;
+
+    // Better-IN-Q loadout picker & cross-user match state
+    std::vector<tas::TasIpcBiqSetEntry> biqSets_;
+    std::int32_t                        selectedBiqSetId_  = tas::kBiqSetSkip;
+    bool                                biqUserPicked_     = false;
+    bool                                biqSetsLoadedOnce_ = false;
+    BiqMatchState                       biqMatchState_     = BiqMatchState::None;
+    std::int32_t                        biqMatchedLocalId_ = -1;
+    std::uint64_t                       lastBiqRefreshMs_  = 0ULL;
+    std::int32_t                        lastTapeBiqSigId_  = -999;
+    std::string                         lastTapeBiqSigName_;
 };
 
 } // namespace studio

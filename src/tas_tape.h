@@ -25,11 +25,15 @@ struct TasTapeMeta {
     std::string   parentBranch;
     std::int32_t  shortcutPage        = 0;  // Initial radial/F1..F4 page (0..3; default 0 for legacy tapes)
     std::uint8_t  initialActiveDevice = 0U; // Initial sMhKeyboard+0x2C20 activeDevice (0=pad, 1=kbm)
+    std::string   f0Anchor            = "post_load"; // "post_load" (legacy default) or "ctrl" (true 1st controllable frame during fade-out)
 
     // [betterinq]
     std::int32_t  biqSetId        = -1;
     std::string   biqSetName;
+    std::int32_t  biqEquip        = 0;  // 1..224 equip loadout index, 0 = none/unknown
+    std::int32_t  biqItemStore    = 0;  // 1..80 item pouch #store index, 0 = none/unknown
     std::int32_t  biqFoodId       = -1;
+    std::string   biqFoodName;
     bool          biqPalicoDeploy = false;
 
     // [rng]
@@ -43,6 +47,10 @@ struct TasTapeMeta {
     std::string              rngCritRate     = "auto";
     std::string              rngSweetspotMode = "vanilla";
 };
+
+inline bool IsEarlyCtrlF0Anchor(const std::string& anchor) noexcept {
+    return anchor == "ctrl";
+}
 
 struct TasTapeMarker {
     std::uint32_t frame = 0U;

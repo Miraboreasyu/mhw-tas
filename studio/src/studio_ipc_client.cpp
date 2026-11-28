@@ -422,10 +422,12 @@ bool StudioIpcClient::StepFrames(std::uint32_t count, std::string* outMsg) {
     return ok;
 }
 
-bool StudioIpcClient::StartRecord(const char* tapeName, bool viaRestart, std::uint32_t questId, std::string* outMsg) {
+bool StudioIpcClient::StartRecord(const char* tapeName, bool viaRestart, std::uint32_t questId,
+                                  std::string* outMsg, std::int32_t biqSetId) {
     tas::TasIpcRecPlayReq req{};
     req.questId    = questId;
     req.viaRestart = viaRestart ? 1U : 0U;
+    req.biqSetId   = biqSetId;
     if (tapeName) std::snprintf(req.tapeName, sizeof(req.tapeName), "%s", tapeName);
     tas::TasIpcRespHeader resp{};
     const bool ok = CallRpc(tas::TasIpcOp::Record, &req, sizeof(req), resp);
@@ -433,10 +435,12 @@ bool StudioIpcClient::StartRecord(const char* tapeName, bool viaRestart, std::ui
     return ok;
 }
 
-bool StudioIpcClient::StartPlay(const char* tapeName, bool viaRestart, std::uint32_t questId, std::string* outMsg) {
+bool StudioIpcClient::StartPlay(const char* tapeName, bool viaRestart, std::uint32_t questId,
+                                std::string* outMsg, std::int32_t biqSetId) {
     tas::TasIpcRecPlayReq req{};
     req.questId    = questId;
     req.viaRestart = viaRestart ? 1U : 0U;
+    req.biqSetId   = biqSetId;
     if (tapeName) std::snprintf(req.tapeName, sizeof(req.tapeName), "%s", tapeName);
     tas::TasIpcRespHeader resp{};
     const bool ok = CallRpc(tas::TasIpcOp::Play, &req, sizeof(req), resp);
@@ -465,21 +469,25 @@ bool StudioIpcClient::SetSlowMo(std::uint32_t factor, std::string* outMsg) {
     return ok;
 }
 
-bool StudioIpcClient::RequestRestart(std::uint32_t questId, std::uint8_t postAction, std::string* outMsg) {
+bool StudioIpcClient::RequestRestart(std::uint32_t questId, std::uint8_t postAction,
+                                     std::string* outMsg, std::int32_t biqSetId) {
     tas::TasIpcRestartReq req{};
     req.questId    = questId;
     req.postAction = postAction;
+    req.biqSetId   = biqSetId;
     tas::TasIpcRespHeader resp{};
     const bool ok = CallRpc(tas::TasIpcOp::RequestRestart, &req, sizeof(req), resp);
     if (outMsg) *outMsg = resp.message;
     return ok;
 }
 
-bool StudioIpcClient::RerunTo(std::uint32_t targetFrame, bool useTurbo, std::uint32_t questId, std::string* outMsg) {
+bool StudioIpcClient::RerunTo(std::uint32_t targetFrame, bool useTurbo, std::uint32_t questId,
+                              std::string* outMsg, std::int32_t biqSetId) {
     tas::TasIpcRerunToReq req{};
     req.targetFrame = targetFrame;
     req.questId     = questId;
     req.useTurbo    = useTurbo ? 1U : 0U;
+    req.biqSetId    = biqSetId;
     tas::TasIpcRespHeader resp{};
     const bool ok = CallRpc(tas::TasIpcOp::RerunTo, &req, sizeof(req), resp);
     if (outMsg) *outMsg = resp.message;
@@ -652,6 +660,39 @@ bool StudioIpcClient::ExecMiraCmd(const char* cmdLine, std::string* outMsg) {
     if (cmdLine) std::snprintf(req.text, sizeof(req.text), "%s", cmdLine);
     tas::TasIpcRespHeader resp{};
     const bool ok = CallRpc(tas::TasIpcOp::ExecMiraCmd, &req, sizeof(req), resp);
+    if (outMsg) *outMsg = resp.message;
+    return ok;
+}
+
+bool StudioIpcClient::GetBetterInqSets(std::vector<tas::TasIpcBiqSetEntry>& outSets) {
+    outSets.clear();
+    tas::TasIpcRespHeader resp{};
+    std::vector<std::uint8_t> data;
+    if (!CallRpc(tas::TasIpcOp::GetBetterInqSets, nullptr, 0U, resp, &data)) return false;
+    const std::size_t n = data.size() / sizeof(tas::TasIpcBiqSetEntry);
+    outSets.resize(n);
+    if (n > 0U) {
+        std::memcpy(outSets.data(), data.data(), n * sizeof(tas::TasIpcBiqSetEntry));
+        for (auto& e : outSets) {
+            e.name[sizeof(e.name) - 1U]         = '\0';
+            e.foodName[sizeof(e.foodName) - 1U] = '\0';
+        }
+    }
+    return true;
+}
+
+bool StudioIpcClient::SetTapeBiqMeta(const tas::TasIpcSetTapeBiqReq& req, std::string* outMsg) {
+    tas::TasIpcRespHeader resp{};
+    const bool ok = CallRpc(tas::TasIpcOp::SetTapeBiqMeta, &req, sizeof(req), resp);
+    if (outMsg) *outMsg = resp.message;
+    return ok;
+}
+
+bool StudioIpcClient::ApplyTapeRng(const char* tapeNameOrNull, std::string* outMsg) {
+    tas::TasIpcTextReq req{};
+    if (tapeNameOrNull) std::snprintf(req.text, sizeof(req.text), "%s", tapeNameOrNull);
+    tas::TasIpcRespHeader resp{};
+    const bool ok = CallRpc(tas::TasIpcOp::ApplyTapeRng, &req, sizeof(req), resp);
     if (outMsg) *outMsg = resp.message;
     return ok;
 }

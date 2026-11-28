@@ -55,12 +55,16 @@ public:
     bool Resume(std::string* outMsg = nullptr);
     bool Stop(std::string* outMsg = nullptr);
     bool StepFrames(std::uint32_t count, std::string* outMsg = nullptr);
-    bool StartRecord(const char* tapeName, bool viaRestart, std::uint32_t questId, std::string* outMsg = nullptr);
-    bool StartPlay(const char* tapeName, bool viaRestart, std::uint32_t questId, std::string* outMsg = nullptr);
+    bool StartRecord(const char* tapeName, bool viaRestart, std::uint32_t questId,
+                     std::string* outMsg = nullptr, std::int32_t biqSetId = tas::kBiqSetAuto);
+    bool StartPlay(const char* tapeName, bool viaRestart, std::uint32_t questId,
+                   std::string* outMsg = nullptr, std::int32_t biqSetId = tas::kBiqSetAuto);
     bool SetFastForward(bool enable, bool hasTarget, std::uint32_t targetFrame, const char* markerOrNull, std::string* outMsg = nullptr);
     bool SetSlowMo(std::uint32_t factor, std::string* outMsg = nullptr);
-    bool RequestRestart(std::uint32_t questId, std::uint8_t postAction, std::string* outMsg = nullptr);
-    bool RerunTo(std::uint32_t targetFrame, bool useTurbo, std::uint32_t questId, std::string* outMsg = nullptr);
+    bool RequestRestart(std::uint32_t questId, std::uint8_t postAction,
+                        std::string* outMsg = nullptr, std::int32_t biqSetId = tas::kBiqSetAuto);
+    bool RerunTo(std::uint32_t targetFrame, bool useTurbo, std::uint32_t questId,
+                 std::string* outMsg = nullptr, std::int32_t biqSetId = tas::kBiqSetAuto);
     bool StepUntil(const tas::TasCondStepSpec& spec, std::string* outMsg = nullptr);
     bool CancelStepUntil(std::string* outMsg = nullptr);
     bool TakeOverRecord(bool startPaused, std::uint32_t slowFactor, std::string* outMsg = nullptr);
@@ -78,6 +82,9 @@ public:
     bool DeleteMarker(const char* name, std::string* outMsg = nullptr);
     bool SetSweetspot(const char* spec, std::string* outMsg = nullptr);
     bool ExecMiraCmd(const char* cmdLine, std::string* outMsg = nullptr);
+    bool GetBetterInqSets(std::vector<tas::TasIpcBiqSetEntry>& outSets);
+    bool SetTapeBiqMeta(const tas::TasIpcSetTapeBiqReq& req, std::string* outMsg = nullptr);
+    bool ApplyTapeRng(const char* tapeNameOrNull = nullptr, std::string* outMsg = nullptr);
 
 private:
     bool EnsurePipeOpen();

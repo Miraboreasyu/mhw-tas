@@ -444,8 +444,11 @@ constexpr std::size_t kOffActionBaseTime               = 0x0008U; // float mActi
 constexpr std::size_t kOffSPlayerLegacyLocal           = 0x0080U; // sPlayerLegacy -> uPlayer*
 constexpr std::size_t kOffSPlayerGlobalArr             = 0xAE48U; // uPlayer*[4]
 constexpr std::size_t kOffSPlayerGlobalCnt             = 0xAEC8U; // uint32_t
+constexpr std::size_t kOffPlLookAt                     = 0x09C0U; // cpLookAt* (uHuman::FUN_141F79E20 @ 0x141F7A6C1)
+constexpr std::size_t kOffPlUpperBodyAdjust            = 0x0A00U; // cpUpperBodyAdjust* (uHuman::FUN_141F79E20 @ 0x141F7A6BC)
 constexpr std::size_t kOffPlMantleCtrl                 = 0x14F8U; // cHumanControllerPlMaster* (mantle active ID at +0x0E04)
 constexpr std::size_t kOffPlHealthMgr                  = 0x7630U; // cpHealthManager*
+constexpr std::size_t kOffPlPendulum                   = 0x7648U; // cpPendulum* (uHuman::ctor, cActTaxiEm013AreaMove)
 constexpr std::size_t kOffPlWeapon                     = 0x76B0U; // uWp00* (uWeaponMain*)
 constexpr std::size_t kOffPlWeaponAux                  = 0x76C8U; // auxiliary/slinger weapon unit* (0x142019C7A)
 constexpr std::size_t kOffPlStatusMgr                  = 0x7D20U; // cHumStatusManager*
@@ -469,6 +472,89 @@ constexpr std::size_t kOffPlCommandRestrictFlag        = 0xE44CU; // uint8_t (0 
 constexpr std::size_t kOffPlMotionCommon               = 0xE470U; // PlMotionCommon* (+0x08 bit26 = NoHit)
 constexpr std::size_t kOffPlMotionInput                = 0xE480U; // PlMotionInput[2]* (+0x08 uint32_t[8])
 constexpr std::size_t kPlMotionInputStride             = 0x0060U;
+// uHuman embedded pendulum cEaseValue state (uHuman::ctor 0x141F4E236..0x141F4E29E; NEVER touch +0xE550/+0xE558/+0xE578/+0xE580 vft/fn!)
+constexpr std::size_t kOffPlPendEaseACur               = 0xE560U; // float[5] cur/start/tgt/elap/dur (init 0.0f)
+constexpr std::size_t kOffPlPendEaseADoneEdge          = 0xE574U; // uint8_t (init 0)
+constexpr std::size_t kOffPlPendEaseBCur               = 0xE588U; // float[5] cur/start/tgt/elap/dur (init 0.0f)
+constexpr std::size_t kOffPlPendEaseBDoneEdge          = 0xE59CU; // uint8_t (init 0)
+constexpr std::size_t kOffPlPendFlagA                  = 0xE5A0U; // uint8_t (init 0)
+constexpr std::size_t kOffPlPendFlagB                  = 0xE5C0U; // uint8_t (init 0)
+constexpr std::size_t kOffPlLookAtCtrl                 = 0x126C0U; // cpPlLookAtController* (uPlayer::ctor, cActTaxiEm013AreaMove)
+
+// cpLookAt & uCnsLookAtJoint (cpLookAt::ctor 0x1412BB3F0, update 0x1412BBAA0, uCnsLookAtJoint::ctor 0x141C16E50)
+// Persistent exponential IIR slerp on spine/neck/head joints leaks across in-quest QuickResets (F356 1-ULP joint[8] drift).
+constexpr std::size_t   kOffLookAtOwner                = 0x0140U; // uPlayer* self-pointer guard (0x1412C055E)
+constexpr std::size_t   kOffLookAtJointArray           = 0x0160U; // uCnsLookAtJoint[10]
+constexpr std::size_t   kLookAtJointStride             = 0x0270U;
+constexpr std::uint32_t kLookAtJointMax                = 10U;
+constexpr std::size_t   kOffLookAtTargetPos            = 0x19C0U; // float[3] + u32 pad (+0x19CC) (init 0)
+constexpr std::size_t   kOffLookAtJointCount           = 0x1AA0U; // uint32_t active count (<= 10, DO NOT WRITE)
+constexpr std::size_t   kOffLookAtFlagsA               = 0x1AA4U; // uint32_t (ctor 0x800)
+constexpr std::size_t   kOffLookAtFlagsB               = 0x1AA8U; // uint32_t (ctor 0x800)
+constexpr std::size_t   kOffLookAtFlagsC               = 0x1AACU; // uint32_t (ctor 0x822)
+constexpr std::size_t   kOffLookAtMinAngA              = 0x1AB4U; // float bits 0x3AE4C389 (0.0017453292f)
+constexpr std::size_t   kOffLookAtMinAngB              = 0x1AB8U; // float bits 0x3AE4C389
+constexpr std::size_t   kOffLookAtStateA               = 0x1ABCU; // uint32_t (ctor 0)
+constexpr std::size_t   kOffLookAtStateB               = 0x1AC0U; // uint32_t (ctor 0)
+constexpr std::size_t   kOffLookAtWeightA              = 0x1AD4U; // float (ctor 1.0f -> copied to joint+0x17C)
+constexpr std::size_t   kOffLookAtWeightB              = 0x1AD8U; // float (ctor 1.0f)
+constexpr std::size_t   kOffLookAtWeightC              = 0x1ADCU; // float (ctor 1.0f)
+// DO NOT TOUCH +0x1AE0 (initialized byte checked at 0x1412BBAC0)!
+constexpr std::size_t   kOffLookAtBlend                = 0x1AE4U; // float (ctor 0.0f)
+
+// uCnsLookAtJoint & uCnsUBAdJoint shared constraint joint offsets (0x141C16E50 / 0x141C26140)
+constexpr std::size_t   kOffCnsJointSelfPtr            = 0x0140U; // self-pointer guard (== j)
+constexpr std::size_t   kOffCnsJointOwnerPtr           = 0x0170U; // uPlayer* owner guard
+constexpr std::size_t   kOffCnsJointSpeed              = 0x0178U; // float bits 0x3CA3D70A (0.02f)
+constexpr std::size_t   kOffCnsJointWeight             = 0x017CU; // float (ctor 1.0f)
+constexpr std::size_t   kOffCnsJointEuler              = 0x01A0U; // float[4] (ctor 0.0f)
+constexpr std::size_t   kOffCnsJointTargetQuat         = 0x01B0U; // float[4] (ctor 0,0,0,1)
+constexpr std::size_t   kOffCnsJointCurQuat            = 0x01C0U; // float[4] IIR slerped curQuat (ctor 0,0,0,1)
+constexpr std::size_t   kOffCnsJointPrevQuat           = 0x01D0U; // float[4] uCnsLookAtJoint only (ctor 0,0,0,1)
+
+// cpPlLookAtController (ctor 0x1412F4B20, update 0x1412F4ED0, override 0x1412F6020)
+// NEVER touch +0x00 vft, +0x30 owner, +0x60/+0x68 cEaseValue vft/fn, +0x88 cpLookAt*, +0x90 refcounted target, +0xA8, +0xF0..+0x168, +0x178/+0x190 vfts!
+constexpr std::size_t   kOffPlLookAtCtrlOwner          = 0x0030U; // uPlayer* guard (0x1412F4EF5)
+constexpr std::size_t   kOffPlLookAtCtrlEaseCur        = 0x0070U; // float[5] cur/start/tgt/elap/dur (ctor 0.0f)
+constexpr std::size_t   kOffPlLookAtCtrlEaseDone       = 0x0084U; // uint8_t (ctor 0)
+constexpr std::size_t   kOffPlLookAtCtrlLookAtPtr      = 0x0088U; // cpLookAt* guard (0x1412F54BD)
+constexpr std::size_t   kOffPlLookAtCtrlVecC0          = 0x00C0U; // float[4] (ctor 0.0f)
+constexpr std::size_t   kOffPlLookAtCtrlDistD0         = 0x00D0U; // uint32_t[3] (ctor 0x7F7FFFFF = FLT_MAX)
+constexpr std::size_t   kOffPlLookAtCtrlPadDC          = 0x00DCU; // uint32_t (ctor 0)
+constexpr std::size_t   kOffPlLookAtCtrlStateE0        = 0x00E0U; // uint32_t (ctor 0)
+constexpr std::size_t   kOffPlLookAtCtrlFlag170        = 0x0170U; // uint32_t (ctor 0)
+constexpr std::size_t   kOffPlLookAtCtrlRampA          = 0x0180U; // float[3] (ctor 0.0f, 0.0f, 1.0f)
+constexpr std::size_t   kOffPlLookAtCtrlRampB          = 0x0198U; // float[3] (ctor 0.0f, 0.0f, 1.0f)
+constexpr std::size_t   kOffPlLookAtCtrlWeight1B0      = 0x01B0U; // float (ctor 1.0f)
+constexpr std::size_t   kOffPlLookAtCtrlFlag1B4        = 0x01B4U; // uint32_t (ctor 0)
+constexpr std::size_t   kOffPlLookAtCtrlOverrideTimer  = 0x01B8U; // float (ctor 0.0f)
+constexpr std::size_t   kOffPlLookAtCtrlFlag1BC        = 0x01BCU; // uint32_t (ctor 0)
+constexpr std::size_t   kOffPlLookAtCtrlOverridePos    = 0x01C0U; // float[4] (ctor 0.0f)
+constexpr std::size_t   kOffPlLookAtCtrlBlend1D0       = 0x01D0U; // float (ctor 0.0f)
+
+// cpUpperBodyAdjust & uCnsUBAdJoint (0x141304B95, 0x141C26140, 0x141C26490)
+constexpr std::size_t   kOffUbaJointCount              = 0x0108U; // uint32_t active count (<= 10, DO NOT WRITE)
+constexpr std::size_t   kOffUbaOwner                   = 0x0118U; // uPlayer* guard (0x141304B95)
+constexpr std::size_t   kOffUbaJointArray              = 0x0140U; // uCnsUBAdJoint[10]
+constexpr std::size_t   kUbaJointStride                = 0x02E0U;
+constexpr std::uint32_t kUbaJointMax                   = 10U;
+
+// cpPendulum (ctor 0x1412E88D0, owner guard @ 0x1422275FB; NEVER touch +0x00 vft, +0x88/+0x90 or +0xB0/+0xB8 cEaseValue vft/fn!)
+constexpr std::size_t   kOffPendOwner                  = 0x0030U; // uPlayer* guard
+constexpr std::size_t   kOffPendAnchorPos              = 0x0060U; // float[4] (ctor 0.0f)
+constexpr std::size_t   kOffPendBobPos                 = 0x0070U; // float[4] (ctor 0.0f)
+constexpr std::size_t   kOffPendScalar80               = 0x0080U; // float (ctor 0.0f)
+constexpr std::size_t   kOffPendEase1Cur               = 0x0098U; // float[5] (ctor 0.0f)
+constexpr std::size_t   kOffPendEase1Done              = 0x00ACU; // uint8_t (ctor 0)
+constexpr std::size_t   kOffPendEase2Cur               = 0x00C0U; // float[3] cur/start/tgt (ctor 45.0f)
+constexpr std::size_t   kOffPendEase2Elap              = 0x00CCU; // float[2] elap/dur (ctor 0.0f)
+constexpr std::size_t   kOffPendEase2Done              = 0x00D4U; // uint8_t (ctor 0)
+constexpr std::size_t   kOffPendFlagsD8                = 0x00D8U; // uint8_t[6]: [0]=1, [1..5]=0
+constexpr std::size_t   kOffPendAngleE0                = 0x00E0U; // float (ctor 45.0f)
+constexpr std::size_t   kOffPendScalarE4               = 0x00E4U; // float (ctor 0.0f)
+constexpr std::size_t   kOffPendScaleE8                = 0x00E8U; // float (ctor 1.0f)
+constexpr std::size_t   kOffPendScaleEC                = 0x00ECU; // float (ctor 1.0f)
+constexpr std::size_t   kOffPendLengthF0               = 0x00F0U; // float (ctor 200.0f)
 
 // uPlayer read-only emote / turn / aim diagnostic offsets (#116/#117)
 constexpr std::size_t kOffPlAimPosA                    = 0x7D30U; // float[3] cAimRay target A

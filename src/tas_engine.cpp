@@ -886,6 +886,26 @@ void ZeroMouseForRestartBlockSEH(std::uintptr_t exeBase, std::uintptr_t sMhMouse
     }
 }
 
+void ClearPreRestartInputBlockSEH(std::uintptr_t exeBase, std::uintptr_t exeEnd) noexcept {
+    if (!exeBase || exeEnd <= exeBase) return;
+    __try {
+        if (exeBase + addr::kRvaSMhKeyboardPtr + 8U <= exeEnd) {
+            const std::uintptr_t sKb = *reinterpret_cast<const std::uintptr_t*>(exeBase + addr::kRvaSMhKeyboardPtr);
+            if (IsUserPtr(sKb)) {
+                auto* pMask = reinterpret_cast<volatile std::uint32_t*>(sKb + addr::kOffKbSuppressMask);
+                *pMask = (*pMask) & ~1U;
+            }
+        }
+        if (exeBase + addr::kRvaSMousePtr + 8U <= exeEnd) {
+            const std::uintptr_t sMouse = *reinterpret_cast<const std::uintptr_t*>(exeBase + addr::kRvaSMousePtr);
+            if (IsUserPtr(sMouse)) {
+                *reinterpret_cast<volatile std::uint8_t*>(sMouse + addr::kOffSMouseDiscardDelta) = 0U;
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+}
+
 void ReadControllabilityDiagSEH(std::uintptr_t exeBase,
                                 std::uintptr_t uPlayer,
                                 std::uint32_t& outGameLock,
@@ -1170,13 +1190,15 @@ bool ResetPlayerEmoteIdSEH(std::uintptr_t uPlayer) noexcept {
     }
 }
 
-bool ReadNativeLoadingStateSEH(std::uintptr_t exeBase,
-                               std::uintptr_t exeEnd,
-                               bool&          outLoading) noexcept {
-    outLoading = false;
+bool ReadNativeLoadingDispStateSEH(std::uintptr_t exeBase,
+                                   std::uintptr_t exeEnd,
+                                   std::uint32_t& outDispState) noexcept {
+    outDispState = 0U;
     if (!exeBase || exeEnd < exeBase + addr::kRvaSMhGuiPtr + 8U) return false;
     __try {
-        // Synchronous main-thread uGUINowLoading state (`0x141ADEC0D..0x141ADEC27`, `0x14107DA06`, #176 Bug A)
+        // Synchronous main-thread uGUINowLoading state (`0x141ADEC0D..0x141ADEC27`, `0x14107DA06`, #176 Bug A;
+        // `uGUIBase` dispState machine: `0x141FB79C4`=1 fade-in, `0x141FB6F37`=2 solid load,
+        // `0x141FB55FB`=3 fade-out, `0x141FB89CB`=0 idle).
         const std::uintptr_t gui = *reinterpret_cast<const std::uintptr_t*>(exeBase + addr::kRvaSMhGuiPtr);
         if (!IsUserPtr(gui)) return false;
         const std::uint32_t guiCnt = *reinterpret_cast<const std::uint32_t*>(gui + addr::kOffMhGuiListCount);
@@ -1185,13 +1207,24 @@ bool ReadNativeLoadingStateSEH(std::uintptr_t exeBase,
         if (!IsUserPtr(guiArr)) return false;
         const std::uintptr_t loadGui = *reinterpret_cast<const std::uintptr_t*>(guiArr + addr::kOffMhGuiLoadingSlotOff);
         if (!IsUserPtr(loadGui)) return false;
-        const std::uint32_t dispState = *reinterpret_cast<const std::uint32_t*>(loadGui + addr::kOffGuiDispState);
-        outLoading = (dispState != 0U);
+        outDispState = *reinterpret_cast<const std::uint32_t*>(loadGui + addr::kOffGuiDispState);
         return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
+        outDispState = 0U;
+        return false;
+    }
+}
+
+bool ReadNativeLoadingStateSEH(std::uintptr_t exeBase,
+                               std::uintptr_t exeEnd,
+                               bool&          outLoading) noexcept {
+    std::uint32_t dispState = 0U;
+    if (!ReadNativeLoadingDispStateSEH(exeBase, exeEnd, dispState)) {
         outLoading = false;
         return false;
     }
+    outLoading = (dispState != 0U);
+    return true;
 }
 
 void ClearNodeHitHistorySEH(std::uintptr_t cpObjCol, std::uintptr_t cNode) noexcept {
@@ -1297,6 +1330,202 @@ std::uint32_t PurgeLazyWeaponAndPlayerCollNodesSEH(std::uintptr_t uPlayer) noexc
     return totalPurged;
 }
 
+bool ResetPlayerLookAtSEH(std::uintptr_t uPlayer, std::uint32_t* outJointsReset = nullptr) noexcept {
+    if (outJointsReset) *outJointsReset = 0U;
+    if (!IsUserPtr(uPlayer)) return false;
+    __try {
+        const std::uintptr_t lookAt = *reinterpret_cast<const std::uintptr_t*>(uPlayer + addr::kOffPlLookAt);
+        if (!IsUserPtr(lookAt)) return false;
+        // Self-pointer guard verified @ 0x1412C055E (`cpLookAt+0x140 == uPlayer`) and joint count <= 10.
+        if (*reinterpret_cast<const std::uintptr_t*>(lookAt + addr::kOffLookAtOwner) != uPlayer) {
+            return false;
+        }
+        const std::uint32_t jntCnt = *reinterpret_cast<const std::uint32_t*>(lookAt + addr::kOffLookAtJointCount);
+        if (jntCnt > addr::kLookAtJointMax) return false;
+
+        // Exact cpLookAt::ctor (0x1412BB3F0) runtime defaults; NEVER touch +0x00 vft, +0x5C..+0x158 resources,
+        // +0x1A50..+0x1AA0 joint map/count, or +0x1AE0 initialized byte!
+        auto* pTarget = reinterpret_cast<volatile float*>(lookAt + addr::kOffLookAtTargetPos);
+        pTarget[0] = 0.0f;
+        pTarget[1] = 0.0f;
+        pTarget[2] = 0.0f;
+        *reinterpret_cast<volatile std::uint32_t*>(lookAt + addr::kOffLookAtTargetPos + 0x0CU) = 0U;
+        *reinterpret_cast<volatile std::uint32_t*>(lookAt + addr::kOffLookAtFlagsA)  = 0x800U;
+        *reinterpret_cast<volatile std::uint32_t*>(lookAt + addr::kOffLookAtFlagsB)  = 0x800U;
+        *reinterpret_cast<volatile std::uint32_t*>(lookAt + addr::kOffLookAtFlagsC)  = 0x822U;
+        *reinterpret_cast<volatile std::uint32_t*>(lookAt + addr::kOffLookAtMinAngA) = 0x3AE4C389U; // 0.0017453292f
+        *reinterpret_cast<volatile std::uint32_t*>(lookAt + addr::kOffLookAtMinAngB) = 0x3AE4C389U;
+        *reinterpret_cast<volatile std::uint32_t*>(lookAt + addr::kOffLookAtStateA)  = 0U;
+        *reinterpret_cast<volatile std::uint32_t*>(lookAt + addr::kOffLookAtStateB)  = 0U;
+        *reinterpret_cast<volatile float*>(lookAt + addr::kOffLookAtWeightA)         = 1.0f;
+        *reinterpret_cast<volatile float*>(lookAt + addr::kOffLookAtWeightB)         = 1.0f;
+        *reinterpret_cast<volatile float*>(lookAt + addr::kOffLookAtWeightC)         = 1.0f;
+        *reinterpret_cast<volatile float*>(lookAt + addr::kOffLookAtBlend)           = 0.0f;
+
+        std::uint32_t resetCnt = 0U;
+        for (std::uint32_t i = 0U; i < jntCnt; ++i) {
+            const std::uintptr_t j = lookAt + addr::kOffLookAtJointArray +
+                                     static_cast<std::size_t>(i) * addr::kLookAtJointStride;
+            if (*reinterpret_cast<const std::uintptr_t*>(j + addr::kOffCnsJointSelfPtr) != j ||
+                *reinterpret_cast<const std::uintptr_t*>(j + addr::kOffCnsJointOwnerPtr) != uPlayer) {
+                continue;
+            }
+            // Exact uCnsLookAtJoint::ctor (0x141C16E50): snap exponential IIR curQuat/targetQuat/prevQuat -> identity!
+            // NEVER touch +0x00/+0x138 vfts, +0x140 self, +0x158 cJoint*, +0x170 owner, +0x180/+0x181/+0x188/+0x18C!
+            *reinterpret_cast<volatile std::uint32_t*>(j + addr::kOffCnsJointSpeed) = 0x3CA3D70AU; // 0.02f
+            *reinterpret_cast<volatile float*>(j + addr::kOffCnsJointWeight)        = 1.0f;
+            auto* pEuler = reinterpret_cast<volatile float*>(j + addr::kOffCnsJointEuler);
+            pEuler[0] = 0.0f; pEuler[1] = 0.0f; pEuler[2] = 0.0f; pEuler[3] = 0.0f;
+            auto* pTgtQ = reinterpret_cast<volatile float*>(j + addr::kOffCnsJointTargetQuat);
+            pTgtQ[0] = 0.0f; pTgtQ[1] = 0.0f; pTgtQ[2] = 0.0f; pTgtQ[3] = 1.0f;
+            auto* pCurQ = reinterpret_cast<volatile float*>(j + addr::kOffCnsJointCurQuat);
+            pCurQ[0] = 0.0f; pCurQ[1] = 0.0f; pCurQ[2] = 0.0f; pCurQ[3] = 1.0f;
+            auto* pPrvQ = reinterpret_cast<volatile float*>(j + addr::kOffCnsJointPrevQuat);
+            pPrvQ[0] = 0.0f; pPrvQ[1] = 0.0f; pPrvQ[2] = 0.0f; pPrvQ[3] = 1.0f;
+            ++resetCnt;
+        }
+        if (outJointsReset) *outJointsReset = resetCnt;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+bool ResetPlayerLookAtCtrlSEH(std::uintptr_t uPlayer) noexcept {
+    if (!IsUserPtr(uPlayer)) return false;
+    __try {
+        const std::uintptr_t lookAt   = *reinterpret_cast<const std::uintptr_t*>(uPlayer + addr::kOffPlLookAt);
+        const std::uintptr_t plLookAt = *reinterpret_cast<const std::uintptr_t*>(uPlayer + addr::kOffPlLookAtCtrl);
+        if (!IsUserPtr(lookAt) || !IsUserPtr(plLookAt)) return false;
+        // Double pointer guard verified @ 0x1412F4EF5 (`+0x30 == uPlayer`) & 0x1412F54BD (`+0x88 == cpLookAt`).
+        if (*reinterpret_cast<const std::uintptr_t*>(plLookAt + addr::kOffPlLookAtCtrlOwner) != uPlayer ||
+            *reinterpret_cast<const std::uintptr_t*>(plLookAt + addr::kOffPlLookAtCtrlLookAtPtr) != lookAt) {
+            return false;
+        }
+        // Exact cpPlLookAtController::ctor (0x1412F4B20) runtime scalars; NEVER touch +0x00 vft, +0x30 owner,
+        // +0x60/+0x68 cEaseValue vft/fn, +0x88 cpLookAt*, +0x90 refcounted target, +0xA8, +0xF0..+0x168, +0x178/+0x190 vfts!
+        auto* pEase = reinterpret_cast<volatile float*>(plLookAt + addr::kOffPlLookAtCtrlEaseCur);
+        pEase[0] = 0.0f; pEase[1] = 0.0f; pEase[2] = 0.0f; pEase[3] = 0.0f; pEase[4] = 0.0f;
+        *reinterpret_cast<volatile std::uint8_t*>(plLookAt + addr::kOffPlLookAtCtrlEaseDone) = 0U;
+
+        auto* pVecC0 = reinterpret_cast<volatile float*>(plLookAt + addr::kOffPlLookAtCtrlVecC0);
+        pVecC0[0] = 0.0f; pVecC0[1] = 0.0f; pVecC0[2] = 0.0f; pVecC0[3] = 0.0f;
+
+        auto* pDist = reinterpret_cast<volatile std::uint32_t*>(plLookAt + addr::kOffPlLookAtCtrlDistD0);
+        pDist[0] = 0x7F7FFFFFU; // FLT_MAX
+        pDist[1] = 0x7F7FFFFFU;
+        pDist[2] = 0x7F7FFFFFU;
+        *reinterpret_cast<volatile std::uint32_t*>(plLookAt + addr::kOffPlLookAtCtrlPadDC)   = 0U;
+        *reinterpret_cast<volatile std::uint32_t*>(plLookAt + addr::kOffPlLookAtCtrlStateE0) = 0U;
+        *reinterpret_cast<volatile std::uint32_t*>(plLookAt + addr::kOffPlLookAtCtrlFlag170) = 0U;
+
+        auto* pRampA = reinterpret_cast<volatile float*>(plLookAt + addr::kOffPlLookAtCtrlRampA);
+        pRampA[0] = 0.0f; pRampA[1] = 0.0f; pRampA[2] = 1.0f;
+        auto* pRampB = reinterpret_cast<volatile float*>(plLookAt + addr::kOffPlLookAtCtrlRampB);
+        pRampB[0] = 0.0f; pRampB[1] = 0.0f; pRampB[2] = 1.0f;
+
+        *reinterpret_cast<volatile float*>(plLookAt + addr::kOffPlLookAtCtrlWeight1B0)        = 1.0f;
+        *reinterpret_cast<volatile std::uint32_t*>(plLookAt + addr::kOffPlLookAtCtrlFlag1B4)  = 0U;
+        *reinterpret_cast<volatile float*>(plLookAt + addr::kOffPlLookAtCtrlOverrideTimer)    = 0.0f;
+        *reinterpret_cast<volatile std::uint32_t*>(plLookAt + addr::kOffPlLookAtCtrlFlag1BC)  = 0U;
+        auto* pOvrPos = reinterpret_cast<volatile float*>(plLookAt + addr::kOffPlLookAtCtrlOverridePos);
+        pOvrPos[0] = 0.0f; pOvrPos[1] = 0.0f; pOvrPos[2] = 0.0f; pOvrPos[3] = 0.0f;
+        *reinterpret_cast<volatile float*>(plLookAt + addr::kOffPlLookAtCtrlBlend1D0)         = 0.0f;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+bool ResetPlayerUpperBodyAdjustSEH(std::uintptr_t uPlayer, std::uint32_t* outJointsReset = nullptr) noexcept {
+    if (outJointsReset) *outJointsReset = 0U;
+    if (!IsUserPtr(uPlayer)) return false;
+    __try {
+        const std::uintptr_t uba = *reinterpret_cast<const std::uintptr_t*>(uPlayer + addr::kOffPlUpperBodyAdjust);
+        if (!IsUserPtr(uba)) return false;
+        if (*reinterpret_cast<const std::uintptr_t*>(uba + addr::kOffUbaOwner) != uPlayer) {
+            return false;
+        }
+        const std::uint32_t jntCnt = *reinterpret_cast<const std::uint32_t*>(uba + addr::kOffUbaJointCount);
+        if (jntCnt > addr::kUbaJointMax) return false;
+
+        std::uint32_t resetCnt = 0U;
+        for (std::uint32_t i = 0U; i < jntCnt; ++i) {
+            const std::uintptr_t j = uba + addr::kOffUbaJointArray +
+                                     static_cast<std::size_t>(i) * addr::kUbaJointStride;
+            if (*reinterpret_cast<const std::uintptr_t*>(j + addr::kOffCnsJointSelfPtr) != j ||
+                *reinterpret_cast<const std::uintptr_t*>(j + addr::kOffCnsJointOwnerPtr) != uPlayer) {
+                continue;
+            }
+            // Exact uCnsUBAdJoint::ctor (0x141C26140): snap slerped curQuat/targetQuat -> identity!
+            *reinterpret_cast<volatile std::uint32_t*>(j + addr::kOffCnsJointSpeed) = 0x3CA3D70AU; // 0.02f
+            *reinterpret_cast<volatile float*>(j + addr::kOffCnsJointWeight)        = 1.0f;
+            auto* pEuler = reinterpret_cast<volatile float*>(j + addr::kOffCnsJointEuler);
+            pEuler[0] = 0.0f; pEuler[1] = 0.0f; pEuler[2] = 0.0f; pEuler[3] = 0.0f;
+            auto* pTgtQ = reinterpret_cast<volatile float*>(j + addr::kOffCnsJointTargetQuat);
+            pTgtQ[0] = 0.0f; pTgtQ[1] = 0.0f; pTgtQ[2] = 0.0f; pTgtQ[3] = 1.0f;
+            auto* pCurQ = reinterpret_cast<volatile float*>(j + addr::kOffCnsJointCurQuat);
+            pCurQ[0] = 0.0f; pCurQ[1] = 0.0f; pCurQ[2] = 0.0f; pCurQ[3] = 1.0f;
+            ++resetCnt;
+        }
+        if (outJointsReset) *outJointsReset = resetCnt;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+bool ResetPlayerPendulumSEH(std::uintptr_t uPlayer) noexcept {
+    if (!IsUserPtr(uPlayer)) return false;
+    __try {
+        const std::uintptr_t pend = *reinterpret_cast<const std::uintptr_t*>(uPlayer + addr::kOffPlPendulum);
+        if (!IsUserPtr(pend)) return false;
+        // Owner guard verified @ 0x1422275FB (`cpComponent+0x30 == uPlayer`).
+        if (*reinterpret_cast<const std::uintptr_t*>(pend + addr::kOffPendOwner) != uPlayer) {
+            return false;
+        }
+        // Exact cpPendulum::ctor (0x1412E88D0) runtime defaults; NEVER touch +0x00 vft,
+        // +0x88/+0x90 or +0xB0/+0xB8 cEaseValue vft/fn!
+        auto* pAnchor = reinterpret_cast<volatile float*>(pend + addr::kOffPendAnchorPos);
+        pAnchor[0] = 0.0f; pAnchor[1] = 0.0f; pAnchor[2] = 0.0f; pAnchor[3] = 0.0f;
+        auto* pBob = reinterpret_cast<volatile float*>(pend + addr::kOffPendBobPos);
+        pBob[0] = 0.0f; pBob[1] = 0.0f; pBob[2] = 0.0f; pBob[3] = 0.0f;
+        *reinterpret_cast<volatile float*>(pend + addr::kOffPendScalar80) = 0.0f;
+
+        auto* pEase1 = reinterpret_cast<volatile float*>(pend + addr::kOffPendEase1Cur);
+        pEase1[0] = 0.0f; pEase1[1] = 0.0f; pEase1[2] = 0.0f; pEase1[3] = 0.0f; pEase1[4] = 0.0f;
+        *reinterpret_cast<volatile std::uint8_t*>(pend + addr::kOffPendEase1Done) = 0U;
+
+        auto* pEase2 = reinterpret_cast<volatile float*>(pend + addr::kOffPendEase2Cur);
+        pEase2[0] = 45.0f; pEase2[1] = 45.0f; pEase2[2] = 45.0f;
+        auto* pEase2Elap = reinterpret_cast<volatile float*>(pend + addr::kOffPendEase2Elap);
+        pEase2Elap[0] = 0.0f; pEase2Elap[1] = 0.0f;
+        *reinterpret_cast<volatile std::uint8_t*>(pend + addr::kOffPendEase2Done) = 0U;
+
+        auto* pFlags = reinterpret_cast<volatile std::uint8_t*>(pend + addr::kOffPendFlagsD8);
+        pFlags[0] = 1U; pFlags[1] = 0U; pFlags[2] = 0U; pFlags[3] = 0U; pFlags[4] = 0U; pFlags[5] = 0U;
+        *reinterpret_cast<volatile float*>(pend + addr::kOffPendAngleE0)  = 45.0f;
+        *reinterpret_cast<volatile float*>(pend + addr::kOffPendScalarE4) = 0.0f;
+        *reinterpret_cast<volatile float*>(pend + addr::kOffPendScaleE8)  = 1.0f;
+        *reinterpret_cast<volatile float*>(pend + addr::kOffPendScaleEC)  = 1.0f;
+        *reinterpret_cast<volatile float*>(pend + addr::kOffPendLengthF0) = 200.0f;
+
+        // Exact uHuman::ctor (0x141F4E236..0x141F4E29E) embedded pendulum eases & flags;
+        // NEVER touch +0xE550/+0xE558 or +0xE578/+0xE580 cEaseValue vft/fn!
+        auto* pPlEaseA = reinterpret_cast<volatile float*>(uPlayer + addr::kOffPlPendEaseACur);
+        pPlEaseA[0] = 0.0f; pPlEaseA[1] = 0.0f; pPlEaseA[2] = 0.0f; pPlEaseA[3] = 0.0f; pPlEaseA[4] = 0.0f;
+        *reinterpret_cast<volatile std::uint8_t*>(uPlayer + addr::kOffPlPendEaseADoneEdge) = 0U;
+        auto* pPlEaseB = reinterpret_cast<volatile float*>(uPlayer + addr::kOffPlPendEaseBCur);
+        pPlEaseB[0] = 0.0f; pPlEaseB[1] = 0.0f; pPlEaseB[2] = 0.0f; pPlEaseB[3] = 0.0f; pPlEaseB[4] = 0.0f;
+        *reinterpret_cast<volatile std::uint8_t*>(uPlayer + addr::kOffPlPendEaseBDoneEdge) = 0U;
+        *reinterpret_cast<volatile std::uint8_t*>(uPlayer + addr::kOffPlPendFlagA)         = 0U;
+        *reinterpret_cast<volatile std::uint8_t*>(uPlayer + addr::kOffPlPendFlagB)         = 0U;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
 void FlushCmdCtrlAndCameraSEH(std::uintptr_t exeBase,
                               std::uintptr_t uPlayer,
                               std::uintptr_t cmdCtrl,
@@ -1308,7 +1537,13 @@ void FlushCmdCtrlAndCameraSEH(std::uintptr_t exeBase,
                               bool* outEmoteReset               = nullptr,
                               bool* outCamLerpReset             = nullptr,
                               bool* outHmProxReset              = nullptr,
-                              std::uint32_t* outPurgedCollNodes = nullptr) noexcept {
+                              std::uint32_t* outPurgedCollNodes = nullptr,
+                              bool* outLookAtReset              = nullptr,
+                              std::uint32_t* outLookAtJoints    = nullptr,
+                              bool* outPlLookAtCtrlReset        = nullptr,
+                              bool* outUbaReset                 = nullptr,
+                              std::uint32_t* outUbaJoints       = nullptr,
+                              bool* outPendulumReset            = nullptr) noexcept {
     bool wpReset = false;
     bool spReset = false;
     bool dtReset = false;
@@ -1317,6 +1552,12 @@ void FlushCmdCtrlAndCameraSEH(std::uintptr_t exeBase,
     bool clReset = false;
     bool hpReset = false;
     std::uint32_t purgedCollNodes = 0U;
+    bool laReset = false;
+    std::uint32_t laJoints = 0U;
+    bool plcReset = false;
+    bool ubaReset = false;
+    std::uint32_t ubaJoints = 0U;
+    bool pendReset = false;
     __try {
         SuppressLiveMouseAndKbCamSEH(exeBase, true);
         if (IsUserPtr(uPlayer)) {
@@ -1347,7 +1588,8 @@ void FlushCmdCtrlAndCameraSEH(std::uintptr_t exeBase,
     // Isolated SEH resets for side-wall raycast probe, auto-framing spring damper (#124),
     // 50-frame camera dt ring, horizontal shoulder-lead IIR, player emoteId (#176/#183),
     // camera smooth/eye transition lerp anchors + world/proximity offsets (#228/#229),
-    // and cached inactive lazy attack collision nodes across QuickReset (#268/#269)
+    // cached inactive lazy attack collision nodes across QuickReset (#268/#269),
+    // and persistent skeleton constraint IIR / look-at / pendulum state across QuickReset!
     wpReset         = ResetHumanControllerWallProbeSEH(uPlayer);
     spReset         = ResetCameraAutoFramingSpringSEH(camUnit);
     dtReset         = ResetCameraDtRingSEH(camUnit);
@@ -1356,14 +1598,24 @@ void FlushCmdCtrlAndCameraSEH(std::uintptr_t exeBase,
     clReset         = ResetCameraLerpAndOffsetsSEH(camUnit);
     hpReset         = ResetHumanControllerProxOffsetSEH(uPlayer);
     purgedCollNodes = PurgeLazyWeaponAndPlayerCollNodesSEH(uPlayer);
-    if (outWallProbeReset)   *outWallProbeReset   = wpReset;
-    if (outCamSpringReset)   *outCamSpringReset   = spReset;
-    if (outCamDtRingReset)   *outCamDtRingReset   = dtReset;
-    if (outCamShoulderReset) *outCamShoulderReset = shReset;
-    if (outEmoteReset)       *outEmoteReset       = emReset;
-    if (outCamLerpReset)     *outCamLerpReset     = clReset;
-    if (outHmProxReset)      *outHmProxReset      = hpReset;
-    if (outPurgedCollNodes)  *outPurgedCollNodes  = purgedCollNodes;
+    laReset         = ResetPlayerLookAtSEH(uPlayer, &laJoints);
+    plcReset        = ResetPlayerLookAtCtrlSEH(uPlayer);
+    ubaReset        = ResetPlayerUpperBodyAdjustSEH(uPlayer, &ubaJoints);
+    pendReset       = ResetPlayerPendulumSEH(uPlayer);
+    if (outWallProbeReset)    *outWallProbeReset    = wpReset;
+    if (outCamSpringReset)    *outCamSpringReset    = spReset;
+    if (outCamDtRingReset)    *outCamDtRingReset    = dtReset;
+    if (outCamShoulderReset)  *outCamShoulderReset  = shReset;
+    if (outEmoteReset)        *outEmoteReset        = emReset;
+    if (outCamLerpReset)      *outCamLerpReset      = clReset;
+    if (outHmProxReset)       *outHmProxReset       = hpReset;
+    if (outPurgedCollNodes)   *outPurgedCollNodes   = purgedCollNodes;
+    if (outLookAtReset)       *outLookAtReset       = laReset;
+    if (outLookAtJoints)      *outLookAtJoints      = laJoints;
+    if (outPlLookAtCtrlReset) *outPlLookAtCtrlReset = plcReset;
+    if (outUbaReset)          *outUbaReset          = ubaReset;
+    if (outUbaJoints)         *outUbaJoints         = ubaJoints;
+    if (outPendulumReset)     *outPendulumReset     = pendReset;
 }
 
 void ApplyCameraPreOrigSEH(std::uintptr_t exeBase, std::uintptr_t camUnit, const TasFrame& frame) noexcept {
@@ -1832,6 +2084,63 @@ bool CheckSkippableQuestCutsceneSEH(std::uintptr_t exeBase,
     }
 }
 
+// Exact match to `sEventDemo::isPlaying()` @ 0x141A839C0..0x141A83A13:
+// returns true while any Path A event cutscene (`state > 1`), sub-demo slot, or Path B mini-demo (`miniState != 0`) is active.
+bool IsEventDemoActiveSEH(std::uintptr_t exeBase,
+                          std::uintptr_t exeEnd,
+                          std::uintptr_t mhMain) noexcept {
+    if (!exeBase || exeEnd <= exeBase) return false;
+    __try {
+        if (!IsUserPtr(mhMain) && (exeBase + addr::kRvaSMhMainPtr + 8U) <= exeEnd) {
+            mhMain = *reinterpret_cast<const std::uintptr_t*>(exeBase + addr::kRvaSMhMainPtr);
+        }
+        if (!IsUserPtr(mhMain)) return false;
+        const std::uintptr_t evDemo = *reinterpret_cast<const std::uintptr_t*>(mhMain + addr::kOffMhMainEventDemo);
+        if (!IsUserPtr(evDemo)) return false;
+
+        if (*reinterpret_cast<const std::uint32_t*>(evDemo + addr::kOffEventDemoState) > 1U) return true;
+        if (*reinterpret_cast<const std::uint32_t*>(evDemo + 0x00F8U) != 0U) return true;
+        if (*reinterpret_cast<const std::uint32_t*>(evDemo + 0x0228U) != 0U) return true;
+        if (*reinterpret_cast<const std::uint32_t*>(evDemo + 0x03B8U) != 0U) return true;
+        if (*reinterpret_cast<const std::uint32_t*>(evDemo + 0x03DCU) != 0U) return true;
+        if (*reinterpret_cast<const std::uint32_t*>(evDemo + 0x03E4U) != 0U) return true;
+        if (*reinterpret_cast<const std::uint32_t*>(evDemo + 0x043CU) != 0U) return true;
+        if (*reinterpret_cast<const std::uint32_t*>(evDemo + 0x0444U) != 0U) return true;
+        if (*reinterpret_cast<const std::uint32_t*>(evDemo + addr::kOffEventDemoMiniState) != 0U) return true;
+        return false;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+std::int32_t ReadQuestElapsedTicksQuickSEH(std::uintptr_t exeBase,
+                                           std::uintptr_t exeEnd) noexcept {
+    if (!exeBase || (exeBase + addr::kRvaSQuestPtr + 8U) > exeEnd) return -1;
+    __try {
+        const std::uintptr_t sQuest = *reinterpret_cast<const std::uintptr_t*>(exeBase + addr::kRvaSQuestPtr);
+        if (!IsUserPtr(sQuest)) return -1;
+        const std::uint32_t qState = *reinterpret_cast<const std::uint32_t*>(sQuest + addr::kOffQuestState);
+        const std::uint32_t qCat   = *reinterpret_cast<const std::uint32_t*>(sQuest + addr::kOffQuestCategory);
+        if (qState < 2U || qCat < 2U) return -1;
+        const std::uint8_t isUnlim = *reinterpret_cast<const std::uint8_t*>(sQuest + addr::kOffQuestIsUnlimited);
+        if (isUnlim != 0U) {
+            const std::int32_t ut = *reinterpret_cast<const std::int32_t*>(sQuest + addr::kOffQuestUnlimitedTicks);
+            return (ut > 0) ? ut : 0;
+        }
+        const std::int32_t totalLim = *reinterpret_cast<const std::int32_t*>(sQuest + addr::kOffQuestTotalLimitTicks);
+        const std::uint32_t limMin  = *reinterpret_cast<const std::uint32_t*>(sQuest + addr::kOffQuestTimeLimitMin);
+        if (totalLim <= 0 && limMin == 0U) return -1;
+        const std::int32_t total = (totalLim > 0)
+            ? totalLim
+            : static_cast<std::int32_t>(((limMin > 10000U) ? 10000U : limMin) * 3600U);
+        const std::int32_t remain = *reinterpret_cast<const std::int32_t*>(sQuest + addr::kOffQuestRemainTicks);
+        const std::int64_t diff   = static_cast<std::int64_t>(total) - static_cast<std::int64_t>(remain);
+        return (diff > 0) ? static_cast<std::int32_t>(diff) : 0;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return -1;
+    }
+}
+
 bool PulseCutsceneSkipButtonSEH(std::uintptr_t sMhPad, std::uint32_t& outMask) noexcept {
     outMask = 0U;
     if (!IsUserPtr(sMhPad)) return false;
@@ -1998,10 +2307,17 @@ bool TasEngine::ShouldUseTurboForVerifyTrial(std::uint32_t trialZeroBased) const
 }
 
 bool TasEngine::ShouldBlockLiveInputDuringRestart(EngineMode curMode) const noexcept {
+    // Block live physical pad/keyboard/mouse across ALL pre-Frame-0 restarts — INCLUDING
+    // `PostRestartAction::Record`! During the ~18-frame post-CG fade-in while `uGUINowLoading`
+    // is still non-zero, MHW already unlocks `cPlayer` before Frame-0 latches: any live stick or
+    // mouse input leaked before F0 during `Rec -r` moves the hunter unrecorded and guarantees an
+    // instant F0 desync on playback (`plPos` / `plAct 0.300 -> 0.017`). Auto-Skip CG still fires
+    // cleanly because `ZeroAllPadChannelsSEH` runs strictly before `PulseCutsceneSkipButtonSEH`.
     if (curMode == EngineMode::Restarting) {
         const PostRestartAction post = GetPostRestartAction();
         return post == PostRestartAction::Play ||
-               (post == PostRestartAction::Pause && !frames_.empty()) ||
+               post == PostRestartAction::Record ||
+               post == PostRestartAction::Pause ||
                post == PostRestartAction::Verify10 ||
                post == PostRestartAction::AutoVerifyWarmup;
     }
@@ -2070,6 +2386,10 @@ bool TasEngine::CheckCanEnableFastForward(EngineMode curM, bool asyncChat) const
 
 void TasEngine::AttachCustomBetterInqForTest(const BetterINQ_ApiV1& api, BetterINQ_Session session) noexcept {
     betterInq_.AttachCustomApiForTest(api, session);
+    lastAppliedBiqSetId_    = -1;
+    cachedShmBiqStatus_     = BetterINQ_Status{};
+    lastShmBiqPollMs_       = 0ULL;
+    lastShmBiqConnectTryMs_ = 0ULL;
 }
 
 void TasEngine::SetCustomProcessExitForTest(ProcessExitCallback cb, void* userCtx) noexcept {
@@ -2587,6 +2907,19 @@ bool TasEngine::Init(const MhwRngHostApi* host, MhwRngPluginId selfId) noexcept 
     postRestartTurbo_              = false;
     postRestartHasFfTarget_        = false;
     postRestartFfTargetFrame_      = 0xFFFFFFFFU;
+    restartRequestedBiqSetId_      = kBiqSetAuto;
+    restartResolvedBiqSetId_       = kBiqSetSkip;
+    restartResolvedBiqSetName_.clear();
+    restartLoadoutPrepared_        = false;
+    restartExternalBiq_            = false;
+    sawHubReturnLeave_             = false;
+    prevRecBiqRestartStage_        = -1;
+    hubLoadoutSettleStartMs_       = 0ULL;
+    hubLoadoutSettleMs_            = kDefaultHubLoadoutSettleMs;
+    lastAppliedBiqSetId_           = -1;
+    cachedShmBiqStatus_            = BetterINQ_Status{};
+    lastShmBiqPollMs_              = 0ULL;
+    lastShmBiqConnectTryMs_        = 0ULL;
     lastAutoSkipPulseTick_         = 0ULL;
     lastAutoSkipLogPath_           = 0;
     lastAutoSkipLogQuest_          = 0U;
@@ -2833,6 +3166,9 @@ void TasEngine::Shutdown() noexcept {
 
     // 4. Release Better-IN-Q ApiV1 session cleanly before DLL unload.
     betterInq_.Shutdown();
+    lastAppliedBiqSetId_    = -1;
+    restartLoadoutPrepared_ = false;
+    cachedShmBiqStatus_     = BetterINQ_Status{};
 
     {
         std::lock_guard<std::mutex> lk(stateMx_);
@@ -3586,6 +3922,297 @@ void TasEngine::ResetRngPluginsRuntimeOnMainThread() noexcept {
     }
 }
 
+bool TasEngine::ApplyRngMetaToLivePluginsOnMainThread(const TasTapeMeta& meta,
+                                                      bool onlyFillDefaults,
+                                                      bool emitChatWarnings,
+                                                      std::string* outAppliedSummary) noexcept {
+    if (outAppliedSummary) {
+        try { outAppliedSummary->clear(); } catch (...) {}
+    }
+
+    TasRngProfile live{};
+    if (onlyFillDefaults) {
+        (void)SnapshotLiveRngProfile(live);
+    }
+
+    const bool metaHasThk = !meta.rngThkPreset.empty() || !meta.rngThkPresetBody.empty() ||
+                            !meta.rngThkCustomCmds.empty();
+    const bool liveThkIsDefault = !live.hasThk ||
+                                  (live.thkPreset.empty() && live.thkCustomCmdsJoined.empty());
+    const bool applyThk = (!onlyFillDefaults) || (metaHasThk && liveThkIsDefault);
+
+    const std::string metaCritLow = sweetspot_detail::ToLowerAscii(meta.rngCritMode);
+    const bool metaHasCrit = !metaCritLow.empty() && metaCritLow != "vanilla";
+    const std::string liveCritLow = sweetspot_detail::ToLowerAscii(live.critMode);
+    const bool liveCritIsDefault = !live.hasCrit || liveCritLow.empty() || liveCritLow == "vanilla";
+    const bool applyCrit = (!onlyFillDefaults) || (metaHasCrit && liveCritIsDefault);
+
+    const std::string metaSwLow = sweetspot_detail::ToLowerAscii(meta.rngSweetspotMode);
+    const bool metaHasSw = !metaSwLow.empty() && metaSwLow != "vanilla";
+    const bool liveSwIsDefault = (FormatSweetspotModeSpec(live.sweetspot) == "vanilla");
+    const bool applySw = (!onlyFillDefaults) || (metaHasSw && liveSwIsDefault);
+
+    if (onlyFillDefaults && !applyThk && !applyCrit && !applySw) {
+        return false;
+    }
+
+    const bool allowChatWarn = emitChatWarnings;
+    bool appliedAny = false;
+    std::string summary;
+    auto appendSummary = [&](const std::string& part) {
+        try {
+            if (!summary.empty()) summary += ", ";
+            summary += part;
+        } catch (...) {
+        }
+    };
+
+    // 1. Apply `mhw.thk` config (or fall back to `thk reset` if service unavailable & !onlyFillDefaults)
+    if (applyThk) {
+        bool appliedViaThkSvc = false;
+        if (host_ && !shuttingDown_.load(std::memory_order_acquire)) {
+            MhwRngServiceGuard<MhwThkServiceApi> thk(host_, kMhwThkServiceName, kMhwThkApiVersion);
+            if (thk && thk->ApplyConfig) {
+                appliedViaThkSvc = true;
+                std::string cmdsJoined;
+                try {
+                    for (std::size_t i = 0U; i < meta.rngThkCustomCmds.size(); ++i) {
+                        if (meta.rngThkCustomCmds[i].empty()) continue;
+                        if (!cmdsJoined.empty()) cmdsJoined.push_back('\n');
+                        cmdsJoined += meta.rngThkCustomCmds[i];
+                    }
+                } catch (...) {
+                }
+                const bool hasPreset = !meta.rngThkPreset.empty() || !meta.rngThkPresetBody.empty();
+                const char* presetName   = meta.rngThkPreset.c_str();
+                const char* presetBody   = meta.rngThkPresetBody.empty() ? nullptr : meta.rngThkPresetBody.c_str();
+                const char* disabledTags = !meta.rngThkDisabledTags.empty()
+                    ? meta.rngThkDisabledTags.c_str()
+                    : (hasPreset ? nullptr : "");
+                const char* customCmds   = cmdsJoined.empty() ? nullptr : cmdsJoined.c_str();
+                char errBuf[256]{};
+                const bool ok = thk->ApplyConfig(presetName, presetBody, disabledTags, customCmds, errBuf, sizeof(errBuf));
+                if (!ok) {
+                    if (host_->Log) {
+                        host_->Log(selfId_, "[tas] WARNING: mhw.thk ApplyConfig('%s') failed: %s",
+                                   presetName, errBuf);
+                    }
+                    if (allowChatWarn && host_->ChatPrintfAsync) {
+                        host_->ChatPrintfAsync("[tas] WARNING: Failed to apply tape THK config ('%s'): %s",
+                                               presetName, errBuf);
+                    }
+                } else {
+                    appliedAny = true;
+                    appendSummary(std::string("thk=") + (meta.rngThkPreset.empty() ? "(off)" : meta.rngThkPreset));
+                    if (meta.rngThkPresetBody.empty() && !meta.rngThkPreset.empty() &&
+                        !meta.rngThkPresetSha256.empty() && thk->GetConfigSnapshot) {
+                        char loadedSha[80]{};
+                        (void)thk->GetConfigSnapshot(nullptr, 0U, loadedSha, sizeof(loadedSha),
+                                                     nullptr, 0U, nullptr, 0U, nullptr, nullptr, 0U, nullptr);
+                        const std::string expectLow = sweetspot_detail::ToLowerAscii(meta.rngThkPresetSha256);
+                        const std::string actualLow = sweetspot_detail::ToLowerAscii(std::string(loadedSha));
+                        if (!actualLow.empty() && actualLow != expectLow) {
+                            if (host_->Log) {
+                                host_->Log(selfId_,
+                                           "[tas] WARNING: Disk THK preset '%s' SHA-256 mismatch (tape=%s disk=%s)",
+                                           meta.rngThkPreset.c_str(), expectLow.c_str(), actualLow.c_str());
+                            }
+                            if (allowChatWarn && host_->ChatPrintfAsync) {
+                                host_->ChatPrintfAsync(
+                                    "[tas] WARNING: Disk THK preset '%s' SHA-256 mismatch (tape=%.12s.. disk=%.12s..) — replay may desync!",
+                                    meta.rngThkPreset.c_str(), expectLow.c_str(), actualLow.c_str());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if (!onlyFillDefaults && !appliedViaThkSvc && !shuttingDown_.load(std::memory_order_acquire) &&
+            host_ && host_->ExecuteCommand) {
+            (void)host_->ExecuteCommand("thk reset");
+        }
+    }
+
+    // 2. Apply `mhw.crit` config
+    if (applyCrit) {
+        bool appliedViaCritSvc = false;
+        if (host_ && !shuttingDown_.load(std::memory_order_acquire)) {
+            MhwRngServiceGuard<MhwCritServiceApi> crit(host_, kMhwCritServiceName, kMhwCritApiVersion);
+            if (crit && crit->ApplyConfig) {
+                appliedViaCritSvc = true;
+                const char* modeStr = meta.rngCritMode.empty() ? "vanilla" : meta.rngCritMode.c_str();
+                const char* rateStr = meta.rngCritRate.empty() ? "auto" : meta.rngCritRate.c_str();
+                char errBuf[256]{};
+                if (!crit->ApplyConfig(modeStr, rateStr, errBuf, sizeof(errBuf))) {
+                    if (host_->Log) {
+                        host_->Log(selfId_, "[tas] WARNING: mhw.crit ApplyConfig('%s', rate='%s') failed: %s",
+                                   modeStr, rateStr, errBuf);
+                    }
+                    if (allowChatWarn && host_->ChatPrintfAsync) {
+                        host_->ChatPrintfAsync("[tas] WARNING: Failed to apply tape Crit config ('%s'): %s",
+                                               modeStr, errBuf);
+                    }
+                } else {
+                    appliedAny = true;
+                    appendSummary(std::string("crit=") + modeStr + "(" + rateStr + ")");
+                }
+            }
+        }
+        if (!onlyFillDefaults && !appliedViaCritSvc && !shuttingDown_.load(std::memory_order_acquire) &&
+            host_ && host_->ExecuteCommand) {
+            (void)host_->ExecuteCommand("crit reset");
+        }
+    }
+
+    // 3. Apply tape sweetspot mode (default `vanilla`) and reset cursor + stats
+    if (applySw) {
+        SweetspotConfig swspCfg{};
+        std::string swspErr;
+        const char* swspSpec = meta.rngSweetspotMode.empty() ? "vanilla" : meta.rngSweetspotMode.c_str();
+        if (!ParseSweetspotModeSpec(swspSpec, swspCfg, &swspErr)) {
+            if (host_ && host_->Log) {
+                host_->Log(selfId_, "[tas] WARNING: Invalid tape sweetspot_mode '%s' (%s); falling back to vanilla",
+                           swspSpec, swspErr.c_str());
+            }
+            if (allowChatWarn && host_ && host_->ChatPrintfAsync) {
+                host_->ChatPrintfAsync("[tas] WARNING: Invalid tape sweetspot_mode '%s'; using vanilla.", swspSpec);
+            }
+            swspCfg = SweetspotConfig{};
+        }
+        ApplySweetspotConfig(swspCfg, /*resetStats=*/true);
+        appliedAny = true;
+        appendSummary(std::string("sweetspot=") + FormatSweetspotModeSpec(swspCfg));
+    }
+
+    lastShmRngPollMs_ = 0ULL;
+    shmDirty_.store(true, std::memory_order_release);
+    if (outAppliedSummary) {
+        try { *outAppliedSummary = summary; } catch (...) {}
+    }
+    return appliedAny;
+}
+
+void TasEngine::ApplyTapeRngFallbackBeforeRecordOnMainThread(const std::string& targetTapeName) noexcept {
+    try {
+        TasTapeMeta srcMeta{};
+        bool haveSrc = false;
+
+        {
+            std::lock_guard<std::mutex> lk(stateMx_);
+            if (targetTapeName.empty() || targetTapeName == tapeName_) {
+                const std::string critLow = sweetspot_detail::ToLowerAscii(tapeMeta_.rngCritMode);
+                const std::string swLow   = sweetspot_detail::ToLowerAscii(tapeMeta_.rngSweetspotMode);
+                const bool hasAny = !tapeMeta_.rngThkPreset.empty() ||
+                                    !tapeMeta_.rngThkPresetBody.empty() ||
+                                    !tapeMeta_.rngThkCustomCmds.empty() ||
+                                    (!critLow.empty() && critLow != "vanilla") ||
+                                    (!swLow.empty() && swLow != "vanilla");
+                if (hasAny) {
+                    srcMeta = tapeMeta_;
+                    haveSrc = true;
+                }
+            }
+        }
+
+        if (!haveSrc && !targetTapeName.empty() && !tasDir_.empty()) {
+            const std::string mtasPath = tasDir_ + "\\" + targetTapeName + ".mtas";
+            TasTapeMeta diskMeta{};
+            std::vector<TasTapeMarker> diskMks;
+            if (LoadTapeMtasHeaderOnly(mtasPath.c_str(), diskMeta, diskMks, nullptr)) {
+                const std::string critLow = sweetspot_detail::ToLowerAscii(diskMeta.rngCritMode);
+                const std::string swLow   = sweetspot_detail::ToLowerAscii(diskMeta.rngSweetspotMode);
+                const bool hasAny = !diskMeta.rngThkPreset.empty() ||
+                                    !diskMeta.rngThkPresetBody.empty() ||
+                                    !diskMeta.rngThkCustomCmds.empty() ||
+                                    (!critLow.empty() && critLow != "vanilla") ||
+                                    (!swLow.empty() && swLow != "vanilla");
+                if (hasAny) {
+                    srcMeta = std::move(diskMeta);
+                    haveSrc = true;
+                }
+            }
+        }
+
+        if (!haveSrc) return;
+
+        std::string appliedSummary;
+        if (ApplyRngMetaToLivePluginsOnMainThread(srcMeta, /*onlyFillDefaults=*/true,
+                                                  /*emitChatWarnings=*/true, &appliedSummary)) {
+            if (host_ && host_->Log) {
+                host_->Log(selfId_,
+                           "[tas] Auto-applied saved [rng] before recording '%s': %s",
+                           targetTapeName.c_str(), appliedSummary.c_str());
+            }
+            if (host_ && host_->ChatPrintfAsync) {
+                host_->ChatPrintfAsync("[tas] Auto-applied '%s' [rng] for recording: %s",
+                                       targetTapeName.c_str(), appliedSummary.c_str());
+            }
+        }
+    } catch (...) {
+    }
+}
+
+bool TasEngine::ApplyTapeRngDirectOnMainThread(const std::string& tapeNameOrEmpty,
+                                               std::string* outSummary,
+                                               std::string* outErr) noexcept {
+    try {
+        TasTapeMeta srcMeta{};
+        bool haveSrc = false;
+        std::string resolvedName;
+
+        const std::string reqClean = tapeNameOrEmpty.empty()
+            ? std::string()
+            : SanitizeTapeName(tapeNameOrEmpty.c_str());
+
+        if (!reqClean.empty() && !tasDir_.empty()) {
+            const std::string mtasPath = tasDir_ + "\\" + reqClean + ".mtas";
+            std::vector<TasTapeMarker> mks;
+            if (LoadTapeMtasHeaderOnly(mtasPath.c_str(), srcMeta, mks, nullptr)) {
+                haveSrc      = true;
+                resolvedName = reqClean;
+            }
+        }
+        if (!haveSrc) {
+            std::lock_guard<std::mutex> lk(stateMx_);
+            if (reqClean.empty() || reqClean == tapeName_) {
+                srcMeta      = tapeMeta_;
+                resolvedName = tapeName_;
+                haveSrc      = true;
+            }
+        }
+        if (!haveSrc && !reqClean.empty()) {
+            if (outErr) *outErr = "Tape '" + reqClean + ".mtas' not found";
+            return false;
+        }
+        if (!haveSrc) {
+            if (outErr) *outErr = "No tape loaded or specified";
+            return false;
+        }
+
+        std::string summary;
+        (void)ApplyRngMetaToLivePluginsOnMainThread(srcMeta, /*onlyFillDefaults=*/false,
+                                                    /*emitChatWarnings=*/true, &summary);
+        if (outSummary) {
+            *outSummary = summary.empty() ? ("applied '" + resolvedName + "' [rng]") : summary;
+        }
+        if (host_ && host_->Log) {
+            host_->Log(selfId_, "[tas] Directly applied '%s' [rng] to live game: %s",
+                       resolvedName.c_str(), summary.c_str());
+        }
+        if (host_ && host_->ChatPrintfAsync) {
+            host_->ChatPrintfAsync("[tas] Applied '%s' [rng] -> %s",
+                                   resolvedName.c_str(),
+                                   summary.empty() ? "done" : summary.c_str());
+        }
+        return true;
+    } catch (...) {
+        if (outErr) {
+            try { *outErr = "Exception applying tape [rng]"; } catch (...) {}
+        }
+        return false;
+    }
+}
+
 void TasEngine::ApplyTapeRngProfileOnMainThread(bool emitChatWarnings) noexcept {
     SaveUserRngProfileIfNeeded();
 
@@ -3595,117 +4222,13 @@ void TasEngine::ApplyTapeRngProfileOnMainThread(bool emitChatWarnings) noexcept 
         meta = tapeMeta_;
     }
 
-    const bool allowChatWarn = emitChatWarnings;
-
-    // 1. Apply `mhw.thk` config (or fall back to `thk reset` if service unavailable)
-    bool appliedViaThkSvc = false;
-    if (host_ && !shuttingDown_.load(std::memory_order_acquire)) {
-        MhwRngServiceGuard<MhwThkServiceApi> thk(host_, kMhwThkServiceName, kMhwThkApiVersion);
-        if (thk && thk->ApplyConfig) {
-            appliedViaThkSvc = true;
-            std::string cmdsJoined;
-            try {
-                for (std::size_t i = 0U; i < meta.rngThkCustomCmds.size(); ++i) {
-                    if (meta.rngThkCustomCmds[i].empty()) continue;
-                    if (!cmdsJoined.empty()) cmdsJoined.push_back('\n');
-                    cmdsJoined += meta.rngThkCustomCmds[i];
-                }
-            } catch (...) {
-            }
-            const bool hasPreset = !meta.rngThkPreset.empty() || !meta.rngThkPresetBody.empty();
-            const char* presetName   = meta.rngThkPreset.c_str();
-            const char* presetBody   = meta.rngThkPresetBody.empty() ? nullptr : meta.rngThkPresetBody.c_str();
-            const char* disabledTags = !meta.rngThkDisabledTags.empty()
-                ? meta.rngThkDisabledTags.c_str()
-                : (hasPreset ? nullptr : "");
-            const char* customCmds   = cmdsJoined.empty() ? nullptr : cmdsJoined.c_str();
-            char errBuf[256]{};
-            const bool ok = thk->ApplyConfig(presetName, presetBody, disabledTags, customCmds, errBuf, sizeof(errBuf));
-            if (!ok) {
-                if (host_->Log) {
-                    host_->Log(selfId_, "[tas] WARNING: mhw.thk ApplyConfig('%s') failed: %s",
-                               presetName, errBuf);
-                }
-                if (allowChatWarn && host_->ChatPrintfAsync) {
-                    host_->ChatPrintfAsync("[tas] WARNING: Failed to apply tape THK config ('%s'): %s",
-                                           presetName, errBuf);
-                }
-            } else if (meta.rngThkPresetBody.empty() && !meta.rngThkPreset.empty() &&
-                       !meta.rngThkPresetSha256.empty() && thk->GetConfigSnapshot) {
-                char loadedSha[80]{};
-                (void)thk->GetConfigSnapshot(nullptr, 0U, loadedSha, sizeof(loadedSha),
-                                             nullptr, 0U, nullptr, 0U, nullptr, nullptr, 0U, nullptr);
-                const std::string expectLow = sweetspot_detail::ToLowerAscii(meta.rngThkPresetSha256);
-                const std::string actualLow = sweetspot_detail::ToLowerAscii(std::string(loadedSha));
-                if (!actualLow.empty() && actualLow != expectLow) {
-                    if (host_->Log) {
-                        host_->Log(selfId_,
-                                   "[tas] WARNING: Disk THK preset '%s' SHA-256 mismatch (tape=%s disk=%s)",
-                                   meta.rngThkPreset.c_str(), expectLow.c_str(), actualLow.c_str());
-                    }
-                    if (allowChatWarn && host_->ChatPrintfAsync) {
-                        host_->ChatPrintfAsync(
-                            "[tas] WARNING: Disk THK preset '%s' SHA-256 mismatch (tape=%.12s.. disk=%.12s..) — replay may desync!",
-                            meta.rngThkPreset.c_str(), expectLow.c_str(), actualLow.c_str());
-                    }
-                }
-            }
-        }
-    }
-    if (!appliedViaThkSvc && !shuttingDown_.load(std::memory_order_acquire) && host_ && host_->ExecuteCommand) {
-        (void)host_->ExecuteCommand("thk reset");
-    }
-
-    // 2. Apply `mhw.crit` config (or fall back to `crit reset` if service unavailable)
-    bool appliedViaCritSvc = false;
-    if (host_ && !shuttingDown_.load(std::memory_order_acquire)) {
-        MhwRngServiceGuard<MhwCritServiceApi> crit(host_, kMhwCritServiceName, kMhwCritApiVersion);
-        if (crit && crit->ApplyConfig) {
-            appliedViaCritSvc = true;
-            const char* modeStr = meta.rngCritMode.empty() ? "vanilla" : meta.rngCritMode.c_str();
-            const char* rateStr = meta.rngCritRate.empty() ? "auto" : meta.rngCritRate.c_str();
-            char errBuf[256]{};
-            if (!crit->ApplyConfig(modeStr, rateStr, errBuf, sizeof(errBuf))) {
-                if (host_->Log) {
-                    host_->Log(selfId_, "[tas] WARNING: mhw.crit ApplyConfig('%s', rate='%s') failed: %s",
-                               modeStr, rateStr, errBuf);
-                }
-                if (allowChatWarn && host_->ChatPrintfAsync) {
-                    host_->ChatPrintfAsync("[tas] WARNING: Failed to apply tape Crit config ('%s'): %s",
-                                           modeStr, errBuf);
-                }
-            }
-        }
-    }
-    if (!appliedViaCritSvc && !shuttingDown_.load(std::memory_order_acquire) && host_ && host_->ExecuteCommand) {
-        (void)host_->ExecuteCommand("crit reset");
-    }
-
-    // 3. Apply tape sweetspot mode (default `vanilla`) and reset cursor + stats
-    SweetspotConfig swspCfg{};
-    std::string swspErr;
-    const char* swspSpec = meta.rngSweetspotMode.empty() ? "vanilla" : meta.rngSweetspotMode.c_str();
-    if (!ParseSweetspotModeSpec(swspSpec, swspCfg, &swspErr)) {
-        if (host_ && host_->Log) {
-            host_->Log(selfId_, "[tas] WARNING: Invalid tape sweetspot_mode '%s' (%s); falling back to vanilla",
-                       swspSpec, swspErr.c_str());
-        }
-        if (allowChatWarn && host_ && host_->ChatPrintfAsync) {
-            host_->ChatPrintfAsync("[tas] WARNING: Invalid tape sweetspot_mode '%s'; using vanilla.", swspSpec);
-        }
-        swspCfg = SweetspotConfig{};
-    }
-    ApplySweetspotConfig(swspCfg, /*resetStats=*/true);
-
+    std::string summary;
+    (void)ApplyRngMetaToLivePluginsOnMainThread(meta, /*onlyFillDefaults=*/false,
+                                                emitChatWarnings, &summary);
     if (host_ && host_->Log) {
         host_->Log(selfId_,
-                   "[tas] Applied tape RNG profile: thk='%s'(svc=%d,body=%zuB,cmds=%zu) crit='%s'(svc=%d,rate=%s) sweetspot='%s'",
-                   meta.rngThkPreset.c_str(), appliedViaThkSvc ? 1 : 0,
-                   meta.rngThkPresetBody.size(), meta.rngThkCustomCmds.size(),
-                   meta.rngCritMode.empty() ? "vanilla" : meta.rngCritMode.c_str(),
-                   appliedViaCritSvc ? 1 : 0,
-                   meta.rngCritRate.empty() ? "auto" : meta.rngCritRate.c_str(),
-                   FormatSweetspotModeSpec(swspCfg).c_str());
+                   "[tas] Applied tape RNG profile: %s (body=%zuB, cmds=%zu)",
+                   summary.c_str(), meta.rngThkPresetBody.size(), meta.rngThkCustomCmds.size());
     }
 }
 
@@ -3716,6 +4239,8 @@ void TasEngine::RestoreUserRngProfileIfSaved() noexcept {
     hasSavedUserRngProfile_ = false;
 
     ApplySweetspotConfig(saved.sweetspot, /*resetStats=*/true);
+    lastShmRngPollMs_ = 0ULL;
+    shmDirty_.store(true, std::memory_order_release);
 
     if (host_) {
         if (saved.hasThk) {
@@ -3871,6 +4396,7 @@ void TasEngine::ApplyPauseRegisters(std::uintptr_t mhMain, bool freeze, std::int
 
 void TasEngine::RestoreAllEngineOverrides(std::uintptr_t mhMain) noexcept {
     StopPadVibrationViaExeSEH(exeBase_, exeEnd_, true);
+    ClearPreRestartInputBlockSEH(exeBase_, exeEnd_);
     if (IsUserPtr(mhMain)) {
         RestoreSingleThreadIfSaved(mhMain);
         ApplyTurboState(mhMain, false);
@@ -4715,6 +5241,8 @@ void TasEngine::ProcessPendingActionOnMainThread(std::uintptr_t mhMain) noexcept
             }
             verify10Active_.store(false, std::memory_order_release);
             clearManualAutoVerify();
+            restartExternalBiq_     = false;
+            prevRecBiqRestartStage_ = -1;
             SetRestartStage(RestartStage::None);
             latchReleasePending_.store(false, std::memory_order_release);
             hasPrevPlaySnap_     = false;
@@ -4815,6 +5343,13 @@ void TasEngine::ProcessPendingActionOnMainThread(std::uintptr_t mhMain) noexcept
                 hasFirstDivergence_.store(false, std::memory_order_release);
             }
             verify10Active_.store(false, std::memory_order_release);
+            restartExternalBiq_     = false;
+            {
+                BetterINQ_Status curBiSt{};
+                prevRecBiqRestartStage_ = (betterInq_.IsConnected() && betterInq_.GetStatus(curBiSt))
+                                            ? curBiSt.restartStage
+                                            : -1;
+            }
             SetRestartStage(RestartStage::None);
             paused_.store(false, std::memory_order_release);
             pausedFromRecording_.store(false, std::memory_order_release);
@@ -4828,10 +5363,12 @@ void TasEngine::ProcessPendingActionOnMainThread(std::uintptr_t mhMain) noexcept
             ApplyPauseRegisters(mhMain, false, 0);
             EnsureSingleThreadEnabled(mhMain);
             EnsureRngTakeoverEnabled(true);
+            ApplyTapeRngFallbackBeforeRecordOnMainThread(activeName);
             ResetRngPluginsRuntimeOnMainThread();
             SaveUserShortcutPageIfNeeded();
             SnapshotInitialUiStateIntoMeta();
             SnapshotLiveRngProfileIntoMeta(/*isFrame0Latch=*/false);
+            SnapshotBetterInqIntoTapeMetaOnMainThread(cmd.argI32);
             ResetInputPlaybackTrackers();
             frames_.clear();
             frameCount_.store(0U, std::memory_order_release);
@@ -4879,6 +5416,13 @@ void TasEngine::ProcessPendingActionOnMainThread(std::uintptr_t mhMain) noexcept
                 break;
             }
             verify10Active_.store(false, std::memory_order_release);
+            restartExternalBiq_     = false;
+            {
+                BetterINQ_Status curBiSt{};
+                prevRecBiqRestartStage_ = (betterInq_.IsConnected() && betterInq_.GetStatus(curBiSt))
+                                            ? curBiSt.restartStage
+                                            : -1;
+            }
             SetRestartStage(RestartStage::None);
             paused_.store(false, std::memory_order_release);
             pausedFromRecording_.store(false, std::memory_order_release);
@@ -4922,14 +5466,30 @@ void TasEngine::ProcessPendingActionOnMainThread(std::uintptr_t mhMain) noexcept
             break;
         }
         case PendingCmdKind::Restart: {
+            if (GetRestartStage() != RestartStage::None) {
+                if (host_ && host_->Log) {
+                    host_->Log(selfId_,
+                               "[tas] Ignored Restart(%s) while restart is already in progress (stage=%d).",
+                               PostRestartActionName(cmd.postAction), static_cast<int>(GetRestartStage()));
+                }
+                if (host_ && host_->ChatPrintAsync) {
+                    host_->ChatPrintAsync("[tas] Restart already in progress — wait for Frame 0 or Stop first.");
+                }
+                break;
+            }
             CancelCondStepInternal();
             clearManualAutoVerify();
             if (cmd.postAction == PostRestartAction::Record) {
                 AutoSaveRecordedTapeOnMainThread("new_record");
-                if (!cmd.argStr.empty()) {
+                std::string recTargetName;
+                {
                     std::lock_guard<std::mutex> lk(stateMx_);
-                    tapeName_ = cmd.argStr;
+                    if (!cmd.argStr.empty()) {
+                        tapeName_ = cmd.argStr;
+                    }
+                    recTargetName = tapeName_;
                 }
+                ApplyTapeRngFallbackBeforeRecordOnMainThread(recTargetName);
             } else {
                 AutoSaveRecordedTapeOnMainThread(
                     (cmd.postAction == PostRestartAction::Play) ? "play" : "restart");
@@ -4991,7 +5551,7 @@ void TasEngine::ProcessPendingActionOnMainThread(std::uintptr_t mhMain) noexcept
             }
             const bool isVer = (cmd.postAction == PostRestartAction::Verify10);
             verify10Active_.store(isVer, std::memory_order_release);
-            BeginRestartSequence(cmd.argU32, cmd.postAction);
+            BeginRestartSequence(cmd.argU32, cmd.postAction, cmd.argI32);
             postRestartTurbo_         = wantPostTurbo;
             postRestartHasFfTarget_   = wantPostTarget;
             postRestartFfTargetFrame_ = postFrame;
@@ -5021,6 +5581,17 @@ void TasEngine::ProcessPendingActionOnMainThread(std::uintptr_t mhMain) noexcept
             break;
         }
         case PendingCmdKind::Verify10: {
+            if (GetRestartStage() != RestartStage::None) {
+                if (host_ && host_->Log) {
+                    host_->Log(selfId_,
+                               "[tas] Ignored Verify10 while restart is already in progress (stage=%d).",
+                               static_cast<int>(GetRestartStage()));
+                }
+                if (host_ && host_->ChatPrintAsync) {
+                    host_->ChatPrintAsync("[tas] Restart already in progress — wait for Frame 0 or Stop first.");
+                }
+                break;
+            }
             CancelCondStepInternal();
             clearManualAutoVerify();
             AutoSaveRecordedTapeOnMainThread("verify10");
@@ -5038,7 +5609,7 @@ void TasEngine::ProcessPendingActionOnMainThread(std::uintptr_t mhMain) noexcept
                     break;
                 }
             }
-            StartVerify10OnMainThread(mhMain, cmd.argU32, cmd.argU32_2, cmd.verifyFf);
+            StartVerify10OnMainThread(mhMain, cmd.argU32, cmd.argU32_2, cmd.verifyFf, cmd.argI32);
             break;
         }
         case PendingCmdKind::SetTurbo: {
@@ -5188,6 +5759,17 @@ void TasEngine::ProcessPendingActionOnMainThread(std::uintptr_t mhMain) noexcept
             break;
         }
         case PendingCmdKind::RerunTo: {
+            if (GetRestartStage() != RestartStage::None) {
+                if (host_ && host_->Log) {
+                    host_->Log(selfId_,
+                               "[tas] Ignored RerunTo(F%u) while restart is already in progress (stage=%d).",
+                               cmd.argU32_2, static_cast<int>(GetRestartStage()));
+                }
+                if (host_ && host_->ChatPrintAsync) {
+                    host_->ChatPrintAsync("[tas] Restart already in progress — wait for Frame 0 or Stop first.");
+                }
+                break;
+            }
             CancelCondStepInternal();
             clearManualAutoVerify();
             if (frames_.empty()) {
@@ -5200,7 +5782,7 @@ void TasEngine::ProcessPendingActionOnMainThread(std::uintptr_t mhMain) noexcept
             const bool          useTrb  = cmd.argBool;
             const std::uint32_t tgtF    = cmd.argU32_2;
             verify10Active_.store(false, std::memory_order_release);
-            BeginRestartSequence(qid, PostRestartAction::Play);
+            BeginRestartSequence(qid, PostRestartAction::Play, cmd.argI32);
             postRestartTurbo_         = useTrb;
             postRestartHasFfTarget_   = true;
             postRestartFfTargetFrame_ = tgtF;
@@ -5360,17 +5942,29 @@ void TasEngine::ExecuteFrame0SyncBarrier(std::uintptr_t mhMain) noexcept {
     bool camLerpReset            = false;
     bool hmProxReset             = false;
     std::uint32_t purgedCollNodes = 0U;
+    bool lookAtReset             = false;
+    std::uint32_t lookAtJoints   = 0U;
+    bool plLookAtCtrlReset       = false;
+    bool ubaReset                = false;
+    std::uint32_t ubaJoints      = 0U;
+    bool pendulumReset           = false;
     FlushCmdCtrlAndCameraSEH(exeBase_, uPlayer, cmdCtrl, camUnit,
                              &wallProbeReset, &camSpringReset, &camDtRingReset,
                              &camShoulderReset, &emoteReset, &camLerpReset, &hmProxReset,
-                             &purgedCollNodes);
+                             &purgedCollNodes,
+                             &lookAtReset, &lookAtJoints, &plLookAtCtrlReset,
+                             &ubaReset, &ubaJoints, &pendulumReset);
     if (host_ && host_->Log) {
         host_->Log(selfId_,
-                   "[tas] Frame-0 camera/wall-probe reset: wallProbe=%d camSpring=%d camDtRing=%d camShldr=%d camLerp=%d hmProx=%d emoteRst=%d purgedCollNodes=%u",
+                   "[tas] Frame-0 camera/wall-probe/skeleton reset: wallProbe=%d camSpring=%d camDtRing=%d camShldr=%d camLerp=%d hmProx=%d emoteRst=%d purgedCollNodes=%u lookAt=%d(%u) plLookAt=%d uba=%d(%u) pend=%d",
                    wallProbeReset ? 1 : 0, camSpringReset ? 1 : 0,
                    camDtRingReset ? 1 : 0, camShoulderReset ? 1 : 0,
                    camLerpReset ? 1 : 0, hmProxReset ? 1 : 0, emoteReset ? 1 : 0,
-                   purgedCollNodes);
+                   purgedCollNodes,
+                   lookAtReset ? 1 : 0, lookAtJoints,
+                   plLookAtCtrlReset ? 1 : 0,
+                   ubaReset ? 1 : 0, ubaJoints,
+                   pendulumReset ? 1 : 0);
     }
     StopPadVibrationViaExeSEH(exeBase_, exeEnd_, true);
     ResetInputPlaybackTrackers();
@@ -5406,7 +6000,19 @@ void TasEngine::ExecuteFrame0SyncBarrier(std::uintptr_t mhMain) noexcept {
     recFingerprints_.clear();
     recFpCount_.store(0U, std::memory_order_release);
     recSnaps_.clear();
-    hasPrevPlaySnap_      = false;
+    hasPrevPlaySnap_    = false;
+    restartExternalBiq_ = false;
+    {
+        BetterINQ_Status curBiSt{};
+        prevRecBiqRestartStage_ = (betterInq_.IsConnected() && betterInq_.GetStatus(curBiSt))
+                                    ? curBiSt.restartStage
+                                    : -1;
+    }
+    const bool        usedEarlyAnchor = restartUseEarlyCtrlAnchor_;
+    const char* const anchorTag       = usedEarlyAnchor ? "ctrl" : "post_load";
+    std::uint32_t     f0DispState     = 0U;
+    (void)ReadNativeLoadingDispStateSEH(exeBase_, exeEnd_, f0DispState);
+    const std::int32_t f0QuestTicks   = ReadQuestElapsedTicksQuickSEH(exeBase_, exeEnd_);
     SetRestartStage(RestartStage::None);
     restartInProgress_.store(false, std::memory_order_release);
 
@@ -5416,6 +6022,10 @@ void TasEngine::ExecuteFrame0SyncBarrier(std::uintptr_t mhMain) noexcept {
             const bool hasTape = !frames_.empty();
             if (hasTape) {
                 ApplyTapeInitialUiState();
+            } else {
+                // Blank `Restart F0` latches at `anchorTag` so subsequent frame-by-frame authoring saves matching f0_anchor!
+                std::lock_guard<std::mutex> lk(stateMx_);
+                tapeMeta_.f0Anchor = anchorTag;
             }
             ApplyTurboState(mhMain, false);
             ApplyPauseRegisters(mhMain, true, 0);
@@ -5424,15 +6034,18 @@ void TasEngine::ExecuteFrame0SyncBarrier(std::uintptr_t mhMain) noexcept {
             mode_.store(static_cast<std::uint8_t>(EngineMode::Paused), std::memory_order_release);
             shmDirty_.store(true, std::memory_order_release);
             if (host_ && host_->Log) {
-                host_->Log(selfId_, "[tas] Frame-0 Sync Barrier latched (Q%u, PAUSED @ F0, tape=%s, %uF)",
-                           restartQuestId_, hasTape ? activeTape.c_str() : "none", frames_.size());
+                host_->Log(selfId_,
+                           "[tas] Frame-0 Sync Barrier latched (Q%u, PAUSED @ F0, tape=%s, %uF, anchor=%s, dispState=%u, biqRst=%d, qTicks=%d)",
+                           restartQuestId_, hasTape ? activeTape.c_str() : "none", frames_.size(),
+                           anchorTag, f0DispState, prevRecBiqRestartStage_, f0QuestTicks);
             }
             if (host_ && host_->ChatPrintfAsync) {
                 if (hasTape) {
-                    host_->ChatPrintfAsync("[tas] Frame-0 latched -> PAUSED @ F0 ('%s', %uF ready for +1F/+5F/Resume).",
-                                           activeTape.c_str(), frames_.size());
+                    host_->ChatPrintfAsync("[tas] Frame-0 latched -> PAUSED @ F0 ('%s', %uF, anchor=%s).",
+                                           activeTape.c_str(), frames_.size(), anchorTag);
                 } else {
-                    host_->ChatPrintfAsync("[tas] Frame-0 Sync Barrier latched (Q%u, PAUSED @ F0).", restartQuestId_);
+                    host_->ChatPrintfAsync("[tas] Frame-0 Sync Barrier latched (Q%u, PAUSED @ F0, anchor=%s).",
+                                           restartQuestId_, anchorTag);
                 }
             }
             break;
@@ -5443,20 +6056,31 @@ void TasEngine::ExecuteFrame0SyncBarrier(std::uintptr_t mhMain) noexcept {
             hasUnsavedRecording_.store(false, std::memory_order_release);
             hasUnsavedEdits_.store(false, std::memory_order_release);
             splicedRecording_ = false;
+            {
+                std::lock_guard<std::mutex> lk(stateMx_);
+                tapeMeta_.f0Anchor = anchorTag;
+            }
             SaveUserShortcutPageIfNeeded();
             SnapshotInitialUiStateIntoMeta();
             SnapshotLiveRngProfileIntoMeta(/*isFrame0Latch=*/true);
+            SnapshotBetterInqIntoTapeMetaOnMainThread(
+                (restartResolvedBiqSetId_ > 0) ? restartResolvedBiqSetId_ : restartRequestedBiqSetId_);
+            ClearPreRestartInputBlockSEH(exeBase_, exeEnd_);
             ApplyTurboState(mhMain, false);
             ApplyPauseRegisters(mhMain, false, 0);
             paused_.store(false, std::memory_order_release);
             mode_.store(static_cast<std::uint8_t>(EngineMode::Recording), std::memory_order_release);
+            tapeEditGen_.fetch_add(1ULL, std::memory_order_release);
+            shmDirty_.store(true, std::memory_order_release);
             if (host_ && host_->Log) {
-                host_->Log(selfId_, "[tas] Frame-0 Sync Barrier latched -> RECORDING '%s' @ F0 (Q%u)",
-                           activeTape.c_str(), restartQuestId_);
+                host_->Log(selfId_,
+                           "[tas] Frame-0 Sync Barrier latched -> RECORDING '%s' @ F0 (Q%u, anchor=%s, dispState=%u, biqRst=%d, qTicks=%d)",
+                           activeTape.c_str(), restartQuestId_,
+                           anchorTag, f0DispState, prevRecBiqRestartStage_, f0QuestTicks);
             }
             if (host_ && host_->ChatPrintfAsync) {
-                host_->ChatPrintfAsync("[tas] Frame-0 Sync Barrier latched -> RECORDING '%s' @ F0.",
-                                       activeTape.c_str());
+                host_->ChatPrintfAsync("[tas] Frame-0 Sync Barrier latched -> RECORDING '%s' @ F0 (anchor=%s).",
+                                       activeTape.c_str(), anchorTag);
             }
             break;
         }
@@ -5498,16 +6122,20 @@ void TasEngine::ExecuteFrame0SyncBarrier(std::uintptr_t mhMain) noexcept {
             if (host_ && host_->Log) {
                 if (engageTurbo) {
                     host_->Log(selfId_,
-                               "[tas] Frame-0 Sync Barrier latched -> PLAYING '%s' (%uF, Q%u, Turbo Tier-1 tgt=%s%u)",
+                               "[tas] Frame-0 Sync Barrier latched -> PLAYING '%s' (%uF, Q%u, Turbo Tier-1 tgt=%s%u, anchor=%s, dispState=%u, qTicks=%d)",
                                activeTape.c_str(), frames_.size(), restartQuestId_,
-                               hasTgt ? "F" : "full/", hasTgt ? tgtFrame : 0U);
+                               hasTgt ? "F" : "full/", hasTgt ? tgtFrame : 0U,
+                               anchorTag, f0DispState, f0QuestTicks);
                 } else if (hasTgt) {
                     host_->Log(selfId_,
-                               "[tas] Frame-0 Sync Barrier latched -> PLAYING '%s' (%uF, Q%u, 1x -> F%u)",
-                               activeTape.c_str(), frames_.size(), restartQuestId_, tgtFrame);
+                               "[tas] Frame-0 Sync Barrier latched -> PLAYING '%s' (%uF, Q%u, 1x -> F%u, anchor=%s, dispState=%u, qTicks=%d)",
+                               activeTape.c_str(), frames_.size(), restartQuestId_, tgtFrame,
+                               anchorTag, f0DispState, f0QuestTicks);
                 } else {
-                    host_->Log(selfId_, "[tas] Frame-0 Sync Barrier latched -> PLAYING '%s' (%uF, Q%u)",
-                               activeTape.c_str(), frames_.size(), restartQuestId_);
+                    host_->Log(selfId_,
+                               "[tas] Frame-0 Sync Barrier latched -> PLAYING '%s' (%uF, Q%u, anchor=%s, dispState=%u, qTicks=%d)",
+                               activeTape.c_str(), frames_.size(), restartQuestId_,
+                               anchorTag, f0DispState, f0QuestTicks);
                 }
             }
             if (host_ && host_->ChatPrintfAsync) {
@@ -5547,9 +6175,10 @@ void TasEngine::ExecuteFrame0SyncBarrier(std::uintptr_t mhMain) noexcept {
             ApplyTurboState(mhMain, useTurbo);
             mode_.store(static_cast<std::uint8_t>(EngineMode::Verify10), std::memory_order_release);
             if (host_ && host_->Log) {
-                host_->Log(selfId_, "[tas] verify10 trial %u/%u Frame-0 latched (Q%u, mode=%s)",
+                host_->Log(selfId_, "[tas] verify10 trial %u/%u Frame-0 latched (Q%u, mode=%s, anchor=%s, dispState=%u, qTicks=%d)",
                            curTrial + 1U, verify10TotalTrials_.load(std::memory_order_acquire),
-                           restartQuestId_, useTurbo ? "TURBO" : "1x");
+                           restartQuestId_, useTurbo ? "TURBO" : "1x",
+                           anchorTag, f0DispState, f0QuestTicks);
             }
             break;
         }
@@ -5576,7 +6205,8 @@ void TasEngine::ExecuteFrame0SyncBarrier(std::uintptr_t mhMain) noexcept {
 void TasEngine::StartVerify10OnMainThread(std::uintptr_t mhMain,
                                           std::uint32_t questId,
                                           std::uint32_t trialCount,
-                                          VerifyFfMode ffMode) noexcept {
+                                          VerifyFfMode ffMode,
+                                          std::int32_t biqSetId) noexcept {
     const std::uint32_t clampedTrials = (trialCount >= 2U && trialCount <= 100U) ? trialCount : 10U;
     verify10Active_.store(true, std::memory_order_release);
     verify10Trial_.store(0U, std::memory_order_release);
@@ -5636,7 +6266,7 @@ void TasEngine::StartVerify10OnMainThread(std::uintptr_t mhMain,
         }
     } catch (...) {
     }
-    BeginRestartSequence(questId, PostRestartAction::Verify10);
+    BeginRestartSequence(questId, PostRestartAction::Verify10, biqSetId);
     hasActiveInjectFrame_.store(false, std::memory_order_release);
     ApplyTurboState(mhMain, false);
     ApplyPauseRegisters(mhMain, false, 0);
@@ -5673,6 +6303,8 @@ void TasEngine::AbortRestartOnMainThread(std::uintptr_t mhMain,
                                          const char* reasonDetail) noexcept {
     const bool wasVerify = verify10Active_.load(std::memory_order_acquire);
     const bool wasWarmup = (GetPostRestartAction() == PostRestartAction::AutoVerifyWarmup);
+    restartExternalBiq_     = false;
+    prevRecBiqRestartStage_ = 0;
     SetRestartStage(RestartStage::None);
     verify10Active_.store(false, std::memory_order_release);
     if (wasVerify || wasWarmup) {
@@ -5703,31 +6335,274 @@ void TasEngine::AbortRestartOnMainThread(std::uintptr_t mhMain,
     }
 }
 
-void TasEngine::BeginRestartSequence(std::uint32_t questId, PostRestartAction postAction) noexcept {
-    restartQuestId_         = (questId > 0U) ? questId : addr::kQuestIdFatalis;
+bool TasEngine::ComputeRestartEarlyCtrlAnchor(PostRestartAction postAction) const noexcept {
+    switch (postAction) {
+        case PostRestartAction::Record:
+            return true; // All new recordings latch on the true first controllable frame (`f0_anchor = "ctrl"`).
+        case PostRestartAction::AutoVerifyWarmup:
+            return false; // Warmup settles cleanly past fade-out before launching verify trials.
+        case PostRestartAction::Play: {
+            std::lock_guard<std::mutex> lk(stateMx_);
+            return IsEarlyCtrlF0Anchor(tapeMeta_.f0Anchor);
+        }
+        case PostRestartAction::Pause:
+        case PostRestartAction::Verify10: {
+            if (frames_.empty()) {
+                return true; // Blank `Restart F0` / neutral verify uses early controllable F0.
+            }
+            std::lock_guard<std::mutex> lk(stateMx_);
+            return IsEarlyCtrlF0Anchor(tapeMeta_.f0Anchor);
+        }
+    }
+    return false;
+}
+
+void TasEngine::BeginRestartSequence(std::uint32_t questId,
+                                     PostRestartAction postAction,
+                                     std::int32_t biqSetId) noexcept {
+    restartQuestId_            = (questId > 0U) ? questId : addr::kQuestIdFatalis;
+    restartRequestedBiqSetId_  = biqSetId;
+    restartResolvedBiqSetId_   = kBiqSetSkip;
+    try { restartResolvedBiqSetName_.clear(); } catch (...) {}
+    restartLoadoutPrepared_    = false;
+    restartExternalBiq_        = false;
+    sawHubReturnLeave_         = false;
+    prevRecBiqRestartStage_    = 0;
+    hubLoadoutSettleStartMs_   = 0ULL;
+    extBiqHubIdleSinceMs_      = 0ULL;
+    restartUseEarlyCtrlAnchor_ = ComputeRestartEarlyCtrlAnchor(postAction);
     SetPostRestartAction(postAction);
     SetRestartStage(RestartStage::IssueRequest);
     restartInProgress_.store(true, std::memory_order_release);
-    lastAutoSkipPulseTick_  = 0ULL;
-    lastAutoSkipLogPath_    = 0;
-    restartStartMs_         = ::GetTickCount64();
-    restartInactiveMs_      = 0ULL;
-    restartReqId_           = 0ULL;
-    restartCmdIssuedMs_     = 0ULL;
-    restartNextRetryMs_     = 0ULL;
-    restartCmdResult_       = BETTERINQ_PENDING;
-    restartRetryCount_      = 0U;
-    restartAbortRetryCount_ = 0U;
-    restartCmdDone_         = false;
-    preRestartInQuest_      = false;
-    restartWaitLogged_      = false;
-    restartStage1NudgeSent_ = false;
-    sawRestartActive_       = false;
-    sawRestartLeave_        = false;
-    sawLoadingAfterLeave_   = false;
-    sawLoadingFallToZero_   = false;
-    prevCmdAllowed_         = false;
-    warnedNativeChatOpen_   = false;
+    lastAutoSkipPulseTick_     = 0ULL;
+    lastAutoSkipLogPath_       = 0;
+    restartStartMs_            = ::GetTickCount64();
+    restartInactiveMs_         = 0ULL;
+    restartReqId_              = 0ULL;
+    restartCmdIssuedMs_        = 0ULL;
+    restartNextRetryMs_        = 0ULL;
+    restartCmdResult_          = BETTERINQ_PENDING;
+    restartRetryCount_         = 0U;
+    restartAbortRetryCount_    = 0U;
+    restartCmdDone_            = false;
+    preRestartInQuest_         = false;
+    restartWaitLogged_         = false;
+    restartStage1NudgeSent_    = false;
+    sawRestartActive_          = false;
+    sawRestartLeave_           = false;
+    sawLoadingAfterLeave_      = false;
+    sawLoadingFallToZero_      = false;
+    sawSolidLoadingAfterLeave_ = false;
+    sawSolidLoadingExit_       = false;
+    prevCmdAllowed_            = false;
+    warnedNativeChatOpen_      = false;
+}
+
+std::int32_t TasEngine::ResolveTargetBiqSetIdOnMainThread(PostRestartAction postAct,
+                                                          std::int32_t reqSetId,
+                                                          const BetterINQ_Status& st,
+                                                          std::string* outResolvedName,
+                                                          std::string* outFailReason) noexcept {
+    if (outResolvedName) { try { outResolvedName->clear(); } catch (...) {} }
+    if (outFailReason)   { try { outFailReason->clear(); } catch (...) {} }
+
+    if (reqSetId == kBiqSetSkip) {
+        return kBiqSetSkip;
+    }
+
+    try {
+        if (reqSetId > 0) {
+            std::vector<BetterINQ_SetInfo> sets;
+            if (betterInq_.ListSets(sets)) {
+                for (const auto& s : sets) {
+                    if (s.id == reqSetId) {
+                        if (outResolvedName) *outResolvedName = s.nameUtf8;
+                        return s.id;
+                    }
+                }
+                if (outFailReason) {
+                    char buf[160]{};
+                    std::snprintf(buf, sizeof(buf),
+                                  "BetterINQ set #%d not found in local configuration", reqSetId);
+                    *outFailReason = buf;
+                }
+                return kBiqResolveError;
+            }
+            // Minimal mock or ListSets unavailable: pass explicit ID through to RequestQueueSet.
+            return reqSetId;
+        }
+
+        // kBiqSetAuto (-2)
+        if (postAct == PostRestartAction::Record) {
+            if (st.activeSet <= 0) {
+                return kBiqSetSkip;
+            }
+            std::vector<BetterINQ_SetInfo> sets;
+            if (betterInq_.ListSets(sets)) {
+                for (const auto& s : sets) {
+                    if (s.id == st.activeSet) {
+                        if (outResolvedName) *outResolvedName = s.nameUtf8;
+                        return s.id;
+                    }
+                }
+                return kBiqSetSkip;
+            }
+            return st.activeSet;
+        }
+
+        // Play / Verify10 / Pause / AutoVerifyWarmup: match tape's [betterinq] loadout safely.
+        std::int32_t tapeSetId = -1;
+        std::string  tapeSetName;
+        {
+            std::lock_guard<std::mutex> lk(stateMx_);
+            tapeSetId   = tapeMeta_.biqSetId;
+            tapeSetName = tapeMeta_.biqSetName;
+        }
+        if (tapeSetId <= 0) {
+            return kBiqSetSkip;
+        }
+
+        std::vector<BetterINQ_SetInfo> sets;
+        if (!betterInq_.ListSets(sets)) {
+            return kBiqSetSkip;
+        }
+
+        // 1. Exact ID match (and matching name when tape recorded a name)
+        for (const auto& s : sets) {
+            if (s.id == tapeSetId && (tapeSetName.empty() || tapeSetName == s.nameUtf8)) {
+                if (outResolvedName) *outResolvedName = s.nameUtf8;
+                return s.id;
+            }
+        }
+
+        // 2. Unique local name match (allows cross-user / re-numbered sets with identical name)
+        if (!tapeSetName.empty()) {
+            std::int32_t nameMatchId = -1;
+            int          nameMatchCnt = 0;
+            for (const auto& s : sets) {
+                if (tapeSetName == s.nameUtf8) {
+                    nameMatchId = s.id;
+                    ++nameMatchCnt;
+                }
+            }
+            if (nameMatchCnt == 1 && nameMatchId > 0) {
+                if (outResolvedName) *outResolvedName = tapeSetName;
+                if (host_ && host_->Log) {
+                    host_->Log(selfId_,
+                               "[tas] Tape BetterINQ set #%d ('%s') remapped by unique name -> local set #%d",
+                               tapeSetId, tapeSetName.c_str(), nameMatchId);
+                }
+                return nameMatchId;
+            }
+        }
+
+        // 3. Cross-user mismatch: NEVER silently equip a different player's slot!
+        if (host_ && host_->Log) {
+            host_->Log(selfId_,
+                       "[tas] WARNING: Tape BetterINQ set #%d ('%s') does not match local BetterINQ sets — skipping auto-apply (select your local loadout in Studio).",
+                       tapeSetId, tapeSetName.c_str());
+        }
+        if (host_ && host_->ChatPrintfAsync) {
+            host_->ChatPrintfAsync(
+                "[tas] Tape loadout #%d ('%s') not matched locally -> keeping current gear (-1). Pick your BetterINQ loadout in Studio.",
+                tapeSetId, tapeSetName.c_str());
+        }
+        return kBiqSetSkip;
+    } catch (...) {
+        return kBiqSetSkip;
+    }
+}
+
+void TasEngine::SnapshotBetterInqIntoTapeMetaOnMainThread(std::int32_t preferredSetId) noexcept {
+    try {
+        if (preferredSetId == kBiqSetSkip) {
+            std::lock_guard<std::mutex> lk(stateMx_);
+            tapeMeta_.biqSetId     = -1;
+            tapeMeta_.biqSetName.clear();
+            tapeMeta_.biqEquip     = 0;
+            tapeMeta_.biqItemStore = 0;
+            tapeMeta_.biqFoodId    = -1;
+            tapeMeta_.biqFoodName.clear();
+            shmDirty_.store(true, std::memory_order_release);
+            return;
+        }
+
+        if (!betterInq_.IsConnected()) {
+            (void)betterInq_.EnsureConnected();
+        }
+        if (!betterInq_.IsConnected()) {
+            return;
+        }
+
+        BetterINQ_Status st{};
+        const bool gotSt = betterInq_.GetStatus(st);
+        std::int32_t effSetId = preferredSetId;
+        if (effSetId <= 0) {
+            if (lastAppliedBiqSetId_ > 0) {
+                effSetId = lastAppliedBiqSetId_;
+            } else if (gotSt && st.activeSet > 0) {
+                effSetId = st.activeSet;
+            } else {
+                effSetId = -1;
+            }
+        }
+
+        std::string  setName;
+        std::int32_t equipIdx  = 0;
+        std::int32_t itemStore = 0;
+        std::int32_t foodId    = gotSt ? st.food : -1;
+        std::string  foodName;
+
+        std::vector<BetterINQ_SetInfo> sets;
+        if (effSetId > 0 && betterInq_.ListSets(sets)) {
+            bool found = false;
+            for (const auto& s : sets) {
+                if (s.id == effSetId) {
+                    setName   = s.nameUtf8;
+                    equipIdx  = s.equip;
+                    itemStore = s.itemStore;
+                    if (s.food >= 0) {
+                        foodId = s.food;
+                    }
+                    found = true;
+                    break;
+                }
+            }
+            if (!found && preferredSetId <= 0) {
+                effSetId = -1;
+            }
+        }
+
+        if (foodId >= 0) {
+            std::vector<BetterINQ_FoodInfo> foods;
+            if (betterInq_.ListFoods(foods)) {
+                for (const auto& f : foods) {
+                    if (f.id == foodId) {
+                        foodName = f.nameUtf8;
+                        break;
+                    }
+                }
+            }
+        }
+
+        {
+            std::lock_guard<std::mutex> lk(stateMx_);
+            tapeMeta_.biqSetId     = (effSetId > 0) ? effSetId : -1;
+            tapeMeta_.biqSetName   = (effSetId > 0) ? setName : std::string();
+            tapeMeta_.biqEquip     = (effSetId > 0) ? equipIdx : 0;
+            tapeMeta_.biqItemStore = (effSetId > 0) ? itemStore : 0;
+            tapeMeta_.biqFoodId    = foodId;
+            tapeMeta_.biqFoodName  = foodName;
+        }
+        shmDirty_.store(true, std::memory_order_release);
+
+        if (effSetId > 0 && host_ && host_->Log) {
+            host_->Log(selfId_,
+                       "[tas] Recorded [betterinq] loadout: set=#%d ('%s') equip=%d item_store=%d food=%d ('%s')",
+                       effSetId, setName.c_str(), equipIdx, itemStore, foodId, foodName.c_str());
+        }
+    } catch (...) {
+    }
 }
 
 void TasEngine::PollRestartWorldState(bool& outInQuest,
@@ -5752,6 +6627,111 @@ void TasEngine::PollRestartWorldState(bool& outInQuest,
     }
 }
 
+void TasEngine::CheckExternalBetterInqRestartDuringRecord(std::uintptr_t mhMain) noexcept {
+    if (GetRestartStage() != RestartStage::None) return;
+    const EngineMode curM = static_cast<EngineMode>(mode_.load(std::memory_order_acquire));
+    const bool isRecOrPausedRec =
+        (curM == EngineMode::Recording) ||
+        (curM == EngineMode::Paused && pausedFromRecording_.load(std::memory_order_acquire));
+    if (!isRecOrPausedRec) {
+        prevRecBiqRestartStage_ = -1;
+        return;
+    }
+
+    if (!betterInq_.IsConnected()) {
+        prevRecBiqRestartStage_ = -1;
+        return;
+    }
+
+    BetterINQ_Status biSt{};
+    if (!betterInq_.GetStatus(biSt)) {
+        return;
+    }
+
+    const std::int32_t prevStage = prevRecBiqRestartStage_;
+    prevRecBiqRestartStage_      = biSt.restartStage;
+    if (prevStage < 0 || biSt.restartStage <= 0 || prevStage != 0) {
+        return;
+    }
+
+    // External Better-IN-Q restart/reset triggered while Recording / PAUSED [REC]:
+    // Stop capturing new frames immediately (no junk frames during reset transition),
+    // unfreeze sMain, lock pre-F0 input isolation & RNG, and ride Better-IN-Q's active
+    // transition through WaitingLeave -> WaitingControl:
+    //   - QuickRestart -> re-enters quest -> ExecuteFrame0SyncBarrier discards failed run & starts fresh Recording @ F0!
+    //   - Reset-Only to Hub -> settles idle in Hub -> auto-saves recorded tape (.mtas + .fp.bin) & stops to IDLE!
+    // Therefore keep `frames_`, `recFingerprints_`, `hasUnsavedRecording_`, and `splicedRecording_` intact here!
+    CancelCondStepInternal();
+    bool           inQuestNow = false;
+    std::uint32_t  questIdNow = 0U;
+    std::uintptr_t curPlNow   = 0U;
+    PollRestartWorldState(inQuestNow, questIdNow, curPlNow);
+
+    std::uint32_t targetQid = addr::kQuestIdFatalis;
+    if (biSt.questId > 0) {
+        targetQid = static_cast<std::uint32_t>(biSt.questId);
+    } else if (inQuestNow && questIdNow > 0U) {
+        targetQid = questIdNow;
+    } else if (biSt.enteredQuest > 0) {
+        targetQid = static_cast<std::uint32_t>(biSt.enteredQuest);
+    } else if (restartQuestId_ > 0U) {
+        targetQid = restartQuestId_;
+    }
+
+    std::int32_t effSetId = kBiqSetAuto;
+    if (biSt.activeSet > 0) {
+        effSetId = biSt.activeSet;
+    } else if (lastAppliedBiqSetId_ > 0) {
+        effSetId = lastAppliedBiqSetId_;
+    }
+
+    hasActiveInjectFrame_.store(false, std::memory_order_release);
+    pendingAutoPause_ = false;
+    paused_.store(false, std::memory_order_release);
+    pausedFromRecording_.store(false, std::memory_order_release);
+    pausedFromPlaying_.store(false, std::memory_order_release);
+    hasFfTarget_.store(false, std::memory_order_release);
+    ffTargetFrame_.store(0U, std::memory_order_release);
+    slowFactor_.store(1U, std::memory_order_release);
+    slowCadenceTick_ = 0ULL;
+    ApplyTurboState(mhMain, false);
+    ApplyPauseRegisters(mhMain, false, 0);
+    EnsureSingleThreadEnabled(mhMain);
+    EnsureRngTakeoverEnabled(true);
+
+    BeginRestartSequence(targetQid, PostRestartAction::Record, effSetId);
+    restartExternalBiq_      = true;
+    restartLoadoutPrepared_  = true;
+    restartResolvedBiqSetId_ = (effSetId > 0) ? effSetId : kBiqSetSkip;
+    restartCmdDone_          = true;
+    restartCmdIssuedMs_      = ::GetTickCount64();
+    restartCmdResult_        = BETTERINQ_OK;
+    sawRestartActive_       = true;
+    preRestartInQuest_      = inQuestNow || (biSt.stage == 2U);
+    preRestartPlayerPtr_    = curPlNow;
+    preRestartLeaveSeq_     = worldLeaveEvents_.load(std::memory_order_acquire);
+    preRestartEnterSeq_     = worldEnterEvents_.load(std::memory_order_acquire);
+    SetRestartStage(RestartStage::WaitingLeave);
+    mode_.store(static_cast<std::uint8_t>(EngineMode::Restarting), std::memory_order_release);
+    tapeEditGen_.fetch_add(1ULL, std::memory_order_release);
+    shmDirty_.store(true, std::memory_order_release);
+
+    std::string activeTape;
+    {
+        std::lock_guard<std::mutex> lk(stateMx_);
+        activeTape = tapeName_;
+    }
+    if (host_ && host_->Log) {
+        host_->Log(selfId_,
+                   "[tas] Detected external BetterINQ restart during recording (biqStage=%d, Q%u, preInQ=%d, set=%d) -> WaitingLeave to re-record '%s' @ F0",
+                   biSt.restartStage, targetQid, preRestartInQuest_ ? 1 : 0, effSetId, activeTape.c_str());
+    }
+    if (host_ && host_->ChatPrintfAsync) {
+        host_->ChatPrintfAsync("[tas] BetterINQ restart detected -> will restart recording '%s' @ F0.",
+                               activeTape.c_str());
+    }
+}
+
 void TasEngine::StepRestartStateMachine(std::uintptr_t mhMain) noexcept {
     const RestartStage curStage = GetRestartStage();
     if (curStage == RestartStage::None) return;
@@ -5766,9 +6746,14 @@ void TasEngine::StepRestartStateMachine(std::uintptr_t mhMain) noexcept {
 
     // Synchronous main-thread uGUINowLoading check (#176 Bug A — eliminates BetterINQ Sleep(16) F0 race;
     // falls back to biSt.loading only if the native GUI pointer chain is unavailable).
-    bool nativeLoading = false;
-    const bool hasNativeLoading = ReadNativeLoadingStateSEH(exeBase_, exeEnd_, nativeLoading);
-    const bool isLoading = hasNativeLoading ? nativeLoading : (biSt.loading != 0U);
+    // dispState: 0=Idle, 1=Opening/Fade-in, 2=Open/Solid loading, 3=Closing/Fade-out (player already controllable!).
+    std::uint32_t nativeDispState = 0U;
+    const bool hasNativeLoading   = ReadNativeLoadingDispStateSEH(exeBase_, exeEnd_, nativeDispState);
+    const bool nativeLoading      = hasNativeLoading && (nativeDispState != 0U);
+    const bool isLoading          = hasNativeLoading ? nativeLoading : (biSt.loading != 0U);
+    const bool isSolidLoading     = hasNativeLoading
+                                      ? (nativeDispState != 0U && nativeDispState != 3U)
+                                      : (biSt.loading != 0U);
 
     // Outer timeout safeguard across ALL stages (IssueRequest / WaitingLeave / WaitingControl)
     if (nowMs - restartStartMs_ > kRestartTimeoutMs) {
@@ -5851,6 +6836,109 @@ void TasEngine::StepRestartStateMachine(std::uintptr_t mhMain) noexcept {
             return;
         }
 
+        const PostRestartAction postAct = GetPostRestartAction();
+
+        // Better-IN-Q Loadout Switch State Machine:
+        //   - Hub (`stage == 1`): ALWAYS apply target set FIRST (`RequestQueueSet`), settle, then depart (`setId = -1`).
+        //   - In-Quest (`stage == 2` or `inQuest`):
+        //       * Unchanged loadout -> fast QuickReset with `setId = -1` (preserves 0x141E033A3 crash fix).
+        //       * Changed loadout   -> `RequestResetOnly` back to Hub -> apply target set in Hub -> depart (`setId = -1`).
+        if (!restartLoadoutPrepared_) {
+            std::string resolvedName;
+            std::string failReason;
+            const std::int32_t targetSet = ResolveTargetBiqSetIdOnMainThread(
+                postAct, restartRequestedBiqSetId_, st, &resolvedName, &failReason);
+            if (targetSet == kBiqResolveError) {
+                if (host_ && host_->Log) {
+                    host_->Log(selfId_, "[tas] Restart FAILED: %s", failReason.c_str());
+                }
+                if (host_ && host_->ChatPrintfAsync) {
+                    host_->ChatPrintfAsync("[tas] Restart FAILED: %s", failReason.c_str());
+                }
+                AbortRestartOnMainThread(mhMain, "ABORTED_BIQ_SET_NOT_FOUND",
+                                         failReason.empty() ? "BetterINQ set not found" : failReason.c_str());
+                return;
+            }
+
+            restartResolvedBiqSetId_ = targetSet;
+            try { restartResolvedBiqSetName_ = resolvedName; } catch (...) {}
+
+            if (targetSet <= 0) {
+                restartLoadoutPrepared_ = true;
+            } else {
+                bool           inQuestChk = false;
+                std::uint32_t  questIdChk = 0U;
+                std::uintptr_t curPlChk   = 0U;
+                PollRestartWorldState(inQuestChk, questIdChk, curPlChk);
+
+                const bool isInQuest = inQuestChk || (st.stage == 2U);
+                const bool isInHub   = (!isInQuest) && (st.stage == 1U);
+
+                if (isInHub) {
+                    if (host_ && host_->Log) {
+                        host_->Log(selfId_,
+                                   "[tas] Hub departure: applying BetterINQ set #%d ('%s') before Q%u...",
+                                   targetSet, restartResolvedBiqSetName_.c_str(), restartQuestId_);
+                    }
+                    if (host_ && host_->ChatPrintfAsync) {
+                        host_->ChatPrintfAsync("[tas] Hub: applying BetterINQ #%d ('%s') before Q%u...",
+                                               targetSet, restartResolvedBiqSetName_.c_str(), restartQuestId_);
+                    }
+                    restartRetryCount_      = 0U;
+                    restartAbortRetryCount_ = 0U;
+                    restartNextRetryMs_     = 0ULL;
+                    restartWaitLogged_      = false;
+                    SetRestartStage(RestartStage::HubApplyLoadout);
+                    shmDirty_.store(true, std::memory_order_release);
+                    return;
+                }
+
+                if (isInQuest) {
+                    const std::int32_t currentSetId = (lastAppliedBiqSetId_ > 0) ? lastAppliedBiqSetId_ : st.activeSet;
+                    if (currentSetId == targetSet) {
+                        lastAppliedBiqSetId_    = targetSet;
+                        restartLoadoutPrepared_ = true;
+                        if (host_ && host_->Log) {
+                            host_->Log(selfId_,
+                                       "[tas] In-quest loadout unchanged (#%d '%s') -> fast QuickReset (setId=-1).",
+                                       targetSet, restartResolvedBiqSetName_.c_str());
+                        }
+                    } else {
+                        if (host_ && host_->Log) {
+                            host_->Log(selfId_,
+                                       "[tas] In-quest loadout changed (%d -> #%d '%s') -> resetting to Hub first...",
+                                       currentSetId, targetSet, restartResolvedBiqSetName_.c_str());
+                        }
+                        if (host_ && host_->ChatPrintfAsync) {
+                            host_->ChatPrintfAsync("[tas] Loadout changed (%d -> #%d '%s'): returning to Hub first...",
+                                                   currentSetId, targetSet, restartResolvedBiqSetName_.c_str());
+                        }
+                        restartRetryCount_      = 0U;
+                        restartAbortRetryCount_ = 0U;
+                        restartNextRetryMs_     = 0ULL;
+                        restartWaitLogged_      = false;
+                        SetRestartStage(RestartStage::ResetToHub);
+                        shmDirty_.store(true, std::memory_order_release);
+                        return;
+                    }
+                } else {
+                    if (host_ && host_->Log) {
+                        host_->Log(selfId_,
+                                   "[tas] Restart FAILED: cannot apply BetterINQ set #%d in stage=%u (must be Hub=1 or Quest=2).",
+                                   targetSet, st.stage);
+                    }
+                    if (host_ && host_->ChatPrintfAsync) {
+                        host_->ChatPrintfAsync(
+                            "[tas] Cannot switch BetterINQ loadout #%d in stage=%u — return to Gathering Hub first.",
+                            targetSet, st.stage);
+                    }
+                    AbortRestartOnMainThread(mhMain, "ABORTED_BIQ_UNSAFE_STAGE",
+                                             "Cannot switch loadout from current game stage");
+                    return;
+                }
+            }
+        }
+
         // Engage single-thread + fixed 60Hz timing AND TAKEOVER + ResetEpoch PRE-restart so cold Hub
         // Trial 1 loads identically to in-quest Trials 2..N (#59, #60 §1, #176 Bug B(a))!
         EnsureSingleThreadEnabled(mhMain);
@@ -5858,7 +6946,6 @@ void TasEngine::StepRestartStateMachine(std::uintptr_t mhMain) noexcept {
 
         // Smoking Gun #2 (#77/#79/#80/#91, #282): restore tape's initial shortcut_page, GUI input mode,
         // and RNG (`mhw.thk` / `mhw.crit` / sweetspot) BEFORE Better-IN-Q reloads the quest!
-        const PostRestartAction postAct = GetPostRestartAction();
         if (postAct == PostRestartAction::Play || postAct == PostRestartAction::Verify10) {
             ApplyTapeInitialUiState();
             if (postAct == PostRestartAction::Play || !frames_.empty()) {
@@ -5942,6 +7029,298 @@ void TasEngine::StepRestartStateMachine(std::uintptr_t mhMain) noexcept {
     const bool enterEv = (worldEnterEvents_.load(std::memory_order_acquire) != preRestartEnterSeq_);
     const bool ptrDiff = (preRestartPlayerPtr_ != 0U && curPl != 0U && curPl != preRestartPlayerPtr_);
 
+    if (curStage == RestartStage::ResetToHub) {
+        if (!biSt.characterLinked || !biSt.startupReady || isLoading || biSt.restartStage != 0 ||
+            nowMs < restartNextRetryMs_) {
+            return;
+        }
+        // If already cleanly back in Gathering Hub, proceed directly to loadout apply.
+        if (!inQuest && biSt.stage == 1U) {
+            lastAppliedBiqSetId_    = -1;
+            restartStartMs_         = nowMs;
+            restartRetryCount_      = 0U;
+            restartAbortRetryCount_ = 0U;
+            restartNextRetryMs_     = 0ULL;
+            SetRestartStage(RestartStage::HubApplyLoadout);
+            shmDirty_.store(true, std::memory_order_release);
+            return;
+        }
+
+        preRestartLeaveSeq_  = worldLeaveEvents_.load(std::memory_order_acquire);
+        preRestartPlayerPtr_ = curPl;
+        sawHubReturnLeave_   = false;
+        sawRestartActive_    = false;
+        restartCmdDone_      = false;
+        restartCmdResult_    = BETTERINQ_PENDING;
+        restartInactiveMs_   = 0ULL;
+
+        std::uint64_t reqId  = 0ULL;
+        std::int32_t  apiErr = BETTERINQ_OK;
+        if (!betterInq_.RequestResetOnly(&reqId, &apiErr)) {
+            const bool retryable = (apiErr == BETTERINQ_ERR_BUSY ||
+                                    apiErr == BETTERINQ_ERR_NOT_LINKED ||
+                                    apiErr == BETTERINQ_ERR_RATE_LIMITED);
+            if (retryable && restartRetryCount_ < 8U) {
+                ++restartRetryCount_;
+                restartNextRetryMs_ = nowMs + 350ULL;
+                if (host_ && host_->Log) {
+                    host_->Log(selfId_,
+                               "[tas] BetterINQ RequestResetOnly returned %s -> retrying (%u/8) in 350ms",
+                               BetterInqClient::ResultName(apiErr), restartRetryCount_);
+                }
+                return;
+            }
+            if (host_ && host_->Log) {
+                host_->Log(selfId_, "[tas] BetterINQ RequestResetOnly FAILED: %s",
+                           BetterInqClient::ResultName(apiErr));
+            }
+            if (host_ && host_->ChatPrintfAsync) {
+                host_->ChatPrintfAsync("[tas] Return-to-Hub failed: %s",
+                                       BetterInqClient::ResultName(apiErr));
+            }
+            AbortRestartOnMainThread(mhMain, "ABORTED_BIQ_RESET_HUB_FAIL", BetterInqClient::ResultName(apiErr));
+            return;
+        }
+
+        restartReqId_       = reqId;
+        restartCmdIssuedMs_ = nowMs;
+        if (host_ && host_->Log) {
+            host_->Log(selfId_,
+                       "[tas] BetterINQ RequestResetOnly accepted (reqId=%llu) -> WaitingHubReturn",
+                       static_cast<unsigned long long>(reqId));
+        }
+        SetRestartStage(RestartStage::WaitingHubReturn);
+        shmDirty_.store(true, std::memory_order_release);
+        return;
+    }
+
+    if (curStage == RestartStage::WaitingHubReturn) {
+        if (!restartCmdDone_ && restartReqId_ != 0ULL) {
+            BetterINQ_CommandStatus cmdSt{};
+            if (betterInq_.PollCommandStatus(restartReqId_, cmdSt)) {
+                if (cmdSt.state == BETTERINQ_CMD_COMPLETED && cmdSt.result == BETTERINQ_OK) {
+                    restartCmdDone_   = true;
+                    restartCmdResult_ = cmdSt.result;
+                } else if (cmdSt.state == BETTERINQ_CMD_FAILED ||
+                           (cmdSt.state == BETTERINQ_CMD_COMPLETED && cmdSt.result != BETTERINQ_OK)) {
+                    restartCmdDone_   = true;
+                    restartCmdResult_ = cmdSt.result;
+                    const bool retryable = (cmdSt.result == BETTERINQ_ERR_BUSY ||
+                                            cmdSt.result == BETTERINQ_ERR_NOT_LINKED);
+                    if (retryable && restartRetryCount_ < 8U) {
+                        ++restartRetryCount_;
+                        restartNextRetryMs_ = nowMs + 350ULL;
+                        restartReqId_       = 0ULL;
+                        SetRestartStage(RestartStage::ResetToHub);
+                        return;
+                    }
+                    if (host_ && host_->Log) {
+                        host_->Log(selfId_, "[tas] BetterINQ ResetOnly async FAILED: %s",
+                                   BetterInqClient::ResultName(cmdSt.result));
+                    }
+                    if (host_ && host_->ChatPrintfAsync) {
+                        host_->ChatPrintfAsync("[tas] Return-to-Hub async failed: %s",
+                                               BetterInqClient::ResultName(cmdSt.result));
+                    }
+                    AbortRestartOnMainThread(mhMain, "ABORTED_BIQ_RESET_HUB_ASYNC_FAIL",
+                                             BetterInqClient::ResultName(cmdSt.result));
+                    return;
+                }
+            }
+        }
+
+        if (biSt.restartStage > 0) {
+            sawRestartActive_  = true;
+            restartInactiveMs_ = 0ULL;
+        }
+        if (leaveEv || !inQuest || isLoading || ptrDiff || biSt.stage == 1U) {
+            sawHubReturnLeave_ = true;
+        }
+
+        if (sawHubReturnLeave_ && !inQuest && !isLoading &&
+            biSt.stage == 1U && biSt.restartStage == 0 &&
+            biSt.characterLinked && biSt.startupReady) {
+            lastAppliedBiqSetId_    = -1;
+            restartStartMs_         = nowMs;
+            restartRetryCount_      = 0U;
+            restartAbortRetryCount_ = 0U;
+            restartNextRetryMs_     = 0ULL;
+            restartReqId_           = 0ULL;
+            restartCmdDone_         = false;
+            restartCmdResult_       = BETTERINQ_PENDING;
+            restartInactiveMs_      = 0ULL;
+            if (host_ && host_->Log) {
+                host_->Log(selfId_,
+                           "[tas] Returned to Hub (stage=1) -> applying BetterINQ set #%d ('%s')...",
+                           restartResolvedBiqSetId_, restartResolvedBiqSetName_.c_str());
+            }
+            SetRestartStage(RestartStage::HubApplyLoadout);
+            shmDirty_.store(true, std::memory_order_release);
+            return;
+        }
+
+        if (restartCmdDone_ && restartCmdResult_ == BETTERINQ_OK &&
+            biSt.restartStage == 0 && !isLoading && !sawHubReturnLeave_) {
+            const std::uint64_t stallLimitMs = sawRestartActive_ ? 1000ULL : 2500ULL;
+            if (restartInactiveMs_ == 0ULL) {
+                restartInactiveMs_ = nowMs;
+            } else if ((nowMs - restartInactiveMs_) >= stallLimitMs) {
+                if (restartAbortRetryCount_ < 3U) {
+                    ++restartAbortRetryCount_;
+                    restartNextRetryMs_ = nowMs + 400ULL;
+                    restartReqId_       = 0ULL;
+                    restartCmdDone_     = false;
+                    restartCmdResult_   = BETTERINQ_PENDING;
+                    restartInactiveMs_  = 0ULL;
+                    sawRestartActive_   = false;
+                    SetRestartStage(RestartStage::ResetToHub);
+                    return;
+                }
+                if (host_ && host_->Log) {
+                    host_->Log(selfId_, "[tas] Return-to-Hub stalled after %u retries (stage=%u).",
+                               restartAbortRetryCount_, biSt.stage);
+                }
+                if (host_ && host_->ChatPrintfAsync) {
+                    host_->ChatPrintfAsync("[tas] Return-to-Hub stalled after %u retries.", restartAbortRetryCount_);
+                }
+                AbortRestartOnMainThread(mhMain, "ABORTED_BIQ_HUB_RETURN_STALL",
+                                         "BetterINQ ResetOnly stalled without returning to Hub");
+            }
+        } else {
+            restartInactiveMs_ = 0ULL;
+        }
+        return;
+    }
+
+    if (curStage == RestartStage::HubApplyLoadout) {
+        if (!biSt.characterLinked || !biSt.startupReady || isLoading || biSt.restartStage != 0 ||
+            nowMs < restartNextRetryMs_) {
+            return;
+        }
+        // Strict safety guard: NEVER call QueueSet outside Gathering Hub (prevents 0x141E033A3 crash!).
+        if (inQuest || biSt.stage != 1U) {
+            if (host_ && host_->Log) {
+                host_->Log(selfId_,
+                           "[tas] HubApplyLoadout aborted: not in Hub (inQuest=%d, stage=%u).",
+                           inQuest ? 1 : 0, biSt.stage);
+            }
+            if (host_ && host_->ChatPrintfAsync) {
+                host_->ChatPrintfAsync("[tas] Loadout apply aborted: not in Gathering Hub (stage=%u).", biSt.stage);
+            }
+            AbortRestartOnMainThread(mhMain, "ABORTED_BIQ_NOT_IN_HUB",
+                                     "Refused to call QueueSet outside Gathering Hub");
+            return;
+        }
+
+        std::uint64_t reqId  = 0ULL;
+        std::int32_t  apiErr = BETTERINQ_OK;
+        if (!betterInq_.RequestQueueSet(restartResolvedBiqSetId_, &reqId, &apiErr)) {
+            const bool retryable = (apiErr == BETTERINQ_ERR_BUSY ||
+                                    apiErr == BETTERINQ_ERR_NOT_LINKED ||
+                                    apiErr == BETTERINQ_ERR_RATE_LIMITED);
+            if (retryable && restartRetryCount_ < 8U) {
+                ++restartRetryCount_;
+                restartNextRetryMs_ = nowMs + 350ULL;
+                if (host_ && host_->Log) {
+                    host_->Log(selfId_,
+                               "[tas] BetterINQ RequestQueueSet(#%d) returned %s -> retrying (%u/8) in 350ms",
+                               restartResolvedBiqSetId_, BetterInqClient::ResultName(apiErr), restartRetryCount_);
+                }
+                return;
+            }
+            if (host_ && host_->Log) {
+                host_->Log(selfId_, "[tas] BetterINQ RequestQueueSet(#%d) FAILED: %s",
+                           restartResolvedBiqSetId_, BetterInqClient::ResultName(apiErr));
+            }
+            if (host_ && host_->ChatPrintfAsync) {
+                host_->ChatPrintfAsync("[tas] Hub loadout apply (#%d) failed: %s",
+                                       restartResolvedBiqSetId_, BetterInqClient::ResultName(apiErr));
+            }
+            AbortRestartOnMainThread(mhMain, "ABORTED_BIQ_QUEUE_SET_FAIL", BetterInqClient::ResultName(apiErr));
+            return;
+        }
+
+        restartReqId_            = reqId;
+        restartCmdIssuedMs_      = nowMs;
+        restartCmdDone_          = false;
+        restartCmdResult_        = BETTERINQ_PENDING;
+        hubLoadoutSettleStartMs_ = 0ULL;
+        if (host_ && host_->Log) {
+            host_->Log(selfId_,
+                       "[tas] BetterINQ RequestQueueSet(#%d '%s') accepted (reqId=%llu) -> WaitingHubLoadout",
+                       restartResolvedBiqSetId_, restartResolvedBiqSetName_.c_str(),
+                       static_cast<unsigned long long>(reqId));
+        }
+        SetRestartStage(RestartStage::WaitingHubLoadout);
+        shmDirty_.store(true, std::memory_order_release);
+        return;
+    }
+
+    if (curStage == RestartStage::WaitingHubLoadout) {
+        if (!restartCmdDone_ && restartReqId_ != 0ULL) {
+            BetterINQ_CommandStatus cmdSt{};
+            if (betterInq_.PollCommandStatus(restartReqId_, cmdSt)) {
+                if (cmdSt.state == BETTERINQ_CMD_COMPLETED && cmdSt.result == BETTERINQ_OK) {
+                    restartCmdDone_   = true;
+                    restartCmdResult_ = cmdSt.result;
+                } else if (cmdSt.state == BETTERINQ_CMD_FAILED ||
+                           (cmdSt.state == BETTERINQ_CMD_COMPLETED && cmdSt.result != BETTERINQ_OK)) {
+                    restartCmdDone_   = true;
+                    restartCmdResult_ = cmdSt.result;
+                    const bool retryable = (cmdSt.result == BETTERINQ_ERR_BUSY ||
+                                            cmdSt.result == BETTERINQ_ERR_NOT_LINKED);
+                    if (retryable && restartRetryCount_ < 8U) {
+                        ++restartRetryCount_;
+                        restartNextRetryMs_ = nowMs + 350ULL;
+                        restartReqId_       = 0ULL;
+                        SetRestartStage(RestartStage::HubApplyLoadout);
+                        return;
+                    }
+                    if (host_ && host_->Log) {
+                        host_->Log(selfId_, "[tas] BetterINQ RequestQueueSet(#%d) async FAILED: %s",
+                                   restartResolvedBiqSetId_, BetterInqClient::ResultName(cmdSt.result));
+                    }
+                    if (host_ && host_->ChatPrintfAsync) {
+                        host_->ChatPrintfAsync("[tas] Hub loadout apply (#%d) async failed: %s",
+                                               restartResolvedBiqSetId_, BetterInqClient::ResultName(cmdSt.result));
+                    }
+                    AbortRestartOnMainThread(mhMain, "ABORTED_BIQ_QUEUE_SET_ASYNC_FAIL",
+                                             BetterInqClient::ResultName(cmdSt.result));
+                    return;
+                }
+            }
+        }
+
+        if (restartCmdDone_ && restartCmdResult_ == BETTERINQ_OK) {
+            if (isLoading || biSt.restartStage != 0) {
+                hubLoadoutSettleStartMs_ = 0ULL;
+                return;
+            }
+            if (hubLoadoutSettleStartMs_ == 0ULL) {
+                hubLoadoutSettleStartMs_ = nowMs;
+            }
+            if ((nowMs - hubLoadoutSettleStartMs_) >= hubLoadoutSettleMs_) {
+                lastAppliedBiqSetId_    = restartResolvedBiqSetId_;
+                restartLoadoutPrepared_ = true;
+                restartStartMs_         = nowMs;
+                restartRetryCount_      = 0U;
+                restartAbortRetryCount_ = 0U;
+                restartNextRetryMs_     = 0ULL;
+                restartReqId_           = 0ULL;
+                restartCmdDone_         = false;
+                restartCmdResult_       = BETTERINQ_PENDING;
+                if (host_ && host_->Log) {
+                    host_->Log(selfId_,
+                               "[tas] Hub BetterINQ set #%d ('%s') applied & settled -> departing Q%u (setId=-1)",
+                               restartResolvedBiqSetId_, restartResolvedBiqSetName_.c_str(), restartQuestId_);
+                }
+                SetRestartStage(RestartStage::IssueRequest);
+                shmDirty_.store(true, std::memory_order_release);
+            }
+        }
+        return;
+    }
+
     if (curStage == RestartStage::WaitingLeave) {
         // 1. Poll async command status until terminal (`COMPLETED`/`FAILED`) (#110)
         if (!restartCmdDone_ && restartReqId_ != 0ULL) {
@@ -6017,19 +7396,23 @@ void TasEngine::StepRestartStateMachine(std::uintptr_t mhMain) noexcept {
             ? (leaveEv || !inQuest || isLoading || ptrDiff)
             : (isLoading || enterEv || (inQuest && questId == restartQuestId_) || ptrDiff);
         if (departed) {
-            sawRestartLeave_      = true;
-            sawLoadingAfterLeave_ = isLoading;
-            sawLoadingFallToZero_ = false;
+            sawRestartLeave_           = true;
+            sawLoadingAfterLeave_      = isLoading;
+            sawLoadingFallToZero_      = false;
+            sawSolidLoadingAfterLeave_ = isSolidLoading;
+            sawSolidLoadingExit_       = false;
             const std::uintptr_t cmdCtrl = cachedMainCmdCtrl_.load(std::memory_order_acquire);
-            prevCmdAllowed_ = (!isLoading && inQuest) &&
+            const bool gateNotLoading = restartUseEarlyCtrlAnchor_ ? (!isSolidLoading) : (!isLoading);
+            prevCmdAllowed_ = (gateNotLoading && inQuest) &&
                               CheckPlayerControllableSEH(exeBase_, exeEnd_, curPl, cmdCtrl);
             SetRestartStage(RestartStage::WaitingControl);
             if (host_ && host_->Log) {
                 host_->Log(selfId_,
-                           "[tas] Restart departed (preInQ=%d leaveEv=%d enterEv=%d inQuest=%d qid=%u nativeLoad=%d(ok=%d) biqLoad=%u ptrDiff=%d) -> WaitingControl",
+                           "[tas] Restart departed (preInQ=%d leaveEv=%d enterEv=%d inQuest=%d qid=%u nativeLoad=%d(disp=%u,ok=%d) biqLoad=%u ptrDiff=%d anchor=%s) -> WaitingControl",
                            preRestartInQuest_ ? 1 : 0, leaveEv ? 1 : 0, enterEv ? 1 : 0,
-                           inQuest ? 1 : 0, questId, nativeLoading ? 1 : 0, hasNativeLoading ? 1 : 0,
-                           static_cast<unsigned>(biSt.loading), ptrDiff ? 1 : 0);
+                           inQuest ? 1 : 0, questId, nativeLoading ? 1 : 0, nativeDispState,
+                           hasNativeLoading ? 1 : 0, static_cast<unsigned>(biSt.loading),
+                           ptrDiff ? 1 : 0, restartUseEarlyCtrlAnchor_ ? "ctrl" : "post_load");
             }
             return;
         }
@@ -6041,6 +7424,17 @@ void TasEngine::StepRestartStateMachine(std::uintptr_t mhMain) noexcept {
             if (restartInactiveMs_ == 0ULL) {
                 restartInactiveMs_ = nowMs;
             } else if ((nowMs - restartInactiveMs_) >= stallLimitMs) {
+                if (restartExternalBiq_) {
+                    if (host_ && host_->Log) {
+                        host_->Log(selfId_, "[tas] External BetterINQ restart ended without leaving quest -> IDLE.");
+                    }
+                    if (host_ && host_->ChatPrintAsync) {
+                        host_->ChatPrintAsync("[tas] BetterINQ restart cancelled -> recording stopped (IDLE).");
+                    }
+                    AbortRestartOnMainThread(mhMain, "ABORTED_EXT_BIQ_CANCELLED",
+                                             "External BetterINQ restart cancelled");
+                    return;
+                }
                 const bool wasSawAct = sawRestartActive_;
                 if (restartAbortRetryCount_ < 3U) {
                     ++restartAbortRetryCount_;
@@ -6091,6 +7485,63 @@ void TasEngine::StepRestartStateMachine(std::uintptr_t mhMain) noexcept {
         } else if (sawLoadingAfterLeave_) {
             sawLoadingFallToZero_ = true;
         }
+        if (isSolidLoading) {
+            sawSolidLoadingAfterLeave_ = true;
+        } else if (sawSolidLoadingAfterLeave_) {
+            sawSolidLoadingExit_ = true;
+        }
+
+        // If an external Better-IN-Q restart was actually a Reset-Only back to Hub (`stage == 1, restartStage == 0`),
+        // require a continuous Hub-idle settle window (`extBiqHubIdleMs_`, default 2.5s) before stopping to IDLE!
+        // During an in-quest QuickRestart, Better-IN-Q clears `g.restartStage = 0` (`0x18001274F`) right as it clicks
+        // Depart in stage=1, leaving a ~80-300ms transient `stage=1, restartStage=0, dispState=0` gap BEFORE the new
+        // quest loading screen starts — an instant check would falsely abort QuickRestart re-recording!
+        if (restartExternalBiq_ && sawRestartLeave_ && !inQuest && !isLoading &&
+            biSt.stage == 1U && biSt.restartStage == 0) {
+            if (extBiqHubIdleSinceMs_ == 0ULL) {
+                extBiqHubIdleSinceMs_ = nowMs;
+            } else if ((nowMs - extBiqHubIdleSinceMs_) >= extBiqHubIdleMs_) {
+                std::string activeTape;
+                {
+                    std::lock_guard<std::mutex> lk(stateMx_);
+                    activeTape = tapeName_;
+                }
+                const std::uint32_t recFrames = frames_.size();
+                if (recFrames > 0U) {
+                    const bool savedOk = SaveTapeOnMainThread("");
+                    if (host_ && host_->Log) {
+                        host_->Log(selfId_,
+                                   "[tas] External BetterINQ reset to Hub (stage=1, %llums) -> %s '%s' (%uF) & stopping (IDLE).",
+                                   static_cast<unsigned long long>(nowMs - extBiqHubIdleSinceMs_),
+                                   savedOk ? "saved" : "SAVE FAILED for",
+                                   activeTape.c_str(), recFrames);
+                    }
+                    if (host_ && host_->ChatPrintfAsync) {
+                        if (savedOk) {
+                            host_->ChatPrintfAsync("[tas] BetterINQ reset to Hub -> saved '%s' (%uF) & stopped (IDLE).",
+                                                   activeTape.c_str(), recFrames);
+                        } else {
+                            host_->ChatPrintfAsync("[tas] BetterINQ reset to Hub -> ERROR saving '%s' (%uF); stopped (IDLE).",
+                                                   activeTape.c_str(), recFrames);
+                        }
+                    }
+                } else {
+                    if (host_ && host_->Log) {
+                        host_->Log(selfId_,
+                                   "[tas] External BetterINQ stayed idle in Hub (stage=1, %llums, 0F recorded) -> stopping (IDLE).",
+                                   static_cast<unsigned long long>(nowMs - extBiqHubIdleSinceMs_));
+                    }
+                    if (host_ && host_->ChatPrintAsync) {
+                        host_->ChatPrintAsync("[tas] BetterINQ returned to Hub (0F recorded) -> stopped (IDLE).");
+                    }
+                }
+                AbortRestartOnMainThread(mhMain, "EXT_BIQ_RETURNED_HUB",
+                                         "External BetterINQ returned to Hub");
+                return;
+            }
+        } else {
+            extBiqHubIdleSinceMs_ = 0ULL;
+        }
 
         // As soon as target quest is entered (even during loading fade-in), lock single-thread & 60Hz dt (#8 §2.C)
         if (inQuest && questId == restartQuestId_) {
@@ -6104,17 +7555,27 @@ void TasEngine::StepRestartStateMachine(std::uintptr_t mhMain) noexcept {
                                         lastMainCmdCtrlTick_.load(std::memory_order_acquire) <= 2ULL);
         const bool cmdAllowed        = cmdTickFresh && CheckPlayerControllableSEH(exeBase_, exeEnd_, curPl, cmdCtrl);
 
-        const bool baseReady = (!isLoading) &&
+        const bool eventDemoActive = IsEventDemoActiveSEH(exeBase_, exeEnd_, mhMain);
+        const bool loadingCleared  = restartUseEarlyCtrlAnchor_ ? (!isSolidLoading) : (!isLoading);
+
+        const bool baseReady = loadingCleared &&
+                               (!restartUseEarlyCtrlAnchor_ || !eventDemoActive) &&
                                (biSt.restartStage == 0) &&
                                inQuest &&
                                (questId == restartQuestId_) &&
                                (curPl != 0U) &&
                                (cam != 0U);
 
-        // Post-departure fresh-instance fence + rising-edge/post-load gate (#22 #1, #110 Hub-origin)
+        // Post-departure fresh-instance fence + rising-edge/post-load gate (#22 #1, #110 Hub-origin):
+        // - `f0_anchor = "ctrl"` (all new recordings & blank Restart F0): latches on the true first
+        //   controllable frame as soon as solid loading (`dispState 1/2`) & opening CG (`sEventDemo`) end,
+        //   even while black fade-out (`dispState == 3`) is still playing (~17-18F earlier, matching native MHW!).
+        // - `f0_anchor = "post_load"` (legacy .mtas compatibility): waits for `dispState == 0`.
         const bool freshInstanceProof = enterEv || leaveEv || ptrDiff || sawLoadingAfterLeave_ ||
                                         (!preRestartInQuest_ && inQuest && questId == restartQuestId_);
-        const bool risingOrPostLoad   = (!prevCmdAllowed_) || sawLoadingFallToZero_;
+        const bool risingOrPostLoad   = restartUseEarlyCtrlAnchor_
+                                          ? ((!prevCmdAllowed_) || sawSolidLoadingExit_)
+                                          : ((!prevCmdAllowed_) || sawLoadingFallToZero_);
 
         if (baseReady && cmdAllowed && freshInstanceProof && risingOrPostLoad) {
             // Anchor A reached: exact first controllable sim frame in Camp
@@ -6507,11 +7968,11 @@ void TasEngine::AdvanceVerify10Trial(std::uintptr_t mhMain) noexcept {
         return;
     }
 
-    // Kick off next restart cleanly
+    // Kick off next restart cleanly (reuse requested loadout; in-quest unchanged -> fast setId=-1)
     hasActiveInjectFrame_.store(false, std::memory_order_release);
     ApplyTurboState(mhMain, false);
     ApplyPauseRegisters(mhMain, false, 0);
-    BeginRestartSequence(restartQuestId_, PostRestartAction::Verify10);
+    BeginRestartSequence(restartQuestId_, PostRestartAction::Verify10, restartRequestedBiqSetId_);
 }
 
 void TasEngine::OnMainUpdateTiming(std::uintptr_t mhMain) noexcept {
@@ -6572,6 +8033,9 @@ void TasEngine::OnMainUpdateTiming(std::uintptr_t mhMain) noexcept {
             }
         }
     }
+
+    // 3b. Auto-restart recording if Better-IN-Q externally triggers a quest restart during Recording / PAUSED [REC]
+    CheckExternalBetterInqRestartDuringRecord(mhMain);
 
     // 4. Step Frame-0 Sync Barrier if restarting
     if (GetRestartStage() != RestartStage::None) {
@@ -6803,12 +8267,13 @@ void TasEngine::OnSMhPadMove(std::uintptr_t sMhPad) noexcept {
     // Strip MIRA `~` console / Steam Overlay / Alt-Tab `0xFFFFFFFF` pad lockout IMMEDIATELY post-orig
     // and BEFORE `!inActiveSimTick_` so it NEVER poisons next tick's `+0xE78/+0xE88` during WaitingControl,
     // Playing, Verify10, Paused, or Slow-Mo idle ticks (while preserving single-bit game/cutscene locks and
-    // leaving Idle / Recording untouched so `~` console still mutes live input while typing) (#199/#200).
-    if (curMode == EngineMode::Playing ||
-        curMode == EngineMode::Verify10 ||
-        curMode == EngineMode::Paused ||
-        ShouldBlockLiveInputDuringRestart(curMode) ||
-        (curMode == EngineMode::Restarting && GetPostRestartAction() == PostRestartAction::Pause)) {
+    // leaving Idle / Recording / Restarting(Record) untouched so `~` console still mutes live input while typing) (#199/#200/#207).
+    const bool clearOverlayLockout =
+        (curMode == EngineMode::Playing) ||
+        (curMode == EngineMode::Verify10) ||
+        (curMode == EngineMode::Paused) ||
+        (curMode == EngineMode::Restarting && GetPostRestartAction() != PostRestartAction::Record);
+    if (clearOverlayLockout) {
         ClearUnfocusedPadLockoutSEH(sMhPad);
     }
 
@@ -7012,12 +8477,16 @@ std::string TasEngine::BuildTapeBasePath(const char* nameOrNull) const {
     return tasDir_ + "\\" + clean;
 }
 
-bool TasEngine::StartRecord(const char* tapeNameOrNull, bool viaRestart, std::uint32_t questId) {
+bool TasEngine::StartRecord(const char* tapeNameOrNull,
+                            bool viaRestart,
+                            std::uint32_t questId,
+                            std::int32_t biqSetId) {
     if (!IsInitialized()) {
         if (host_ && host_->ChatPrint) host_->ChatPrint("[tas] Record failed: TAS engine not initialized.");
         return false;
     }
     PendingCmd cmd{};
+    cmd.argI32 = biqSetId;
     if (tapeNameOrNull && tapeNameOrNull[0] != '\0') {
         cmd.argStr = SanitizeTapeNameImpl(tapeNameOrNull);
     }
@@ -7033,7 +8502,10 @@ bool TasEngine::StartRecord(const char* tapeNameOrNull, bool viaRestart, std::ui
 }
 
 
-bool TasEngine::StartPlay(const char* tapeNameOrNull, bool viaRestart, std::uint32_t questId) {
+bool TasEngine::StartPlay(const char* tapeNameOrNull,
+                          bool viaRestart,
+                          std::uint32_t questId,
+                          std::int32_t biqSetId) {
     if (!IsInitialized()) {
         if (host_ && host_->ChatPrint) host_->ChatPrint("[tas] Play failed: TAS engine not initialized.");
         return false;
@@ -7056,6 +8528,7 @@ bool TasEngine::StartPlay(const char* tapeNameOrNull, bool viaRestart, std::uint
     const bool reuseInMemory = reqName.empty() || ((reqName == curTape) && (isRec || unsaved));
 
     PendingCmd cmd{};
+    cmd.argI32 = biqSetId;
     if (!reuseInMemory) {
         const std::string mtasPath = tasDir_ + "\\" + reqName + ".mtas";
         if (::GetFileAttributesA(mtasPath.c_str()) == INVALID_FILE_ATTRIBUTES) {
@@ -7220,7 +8693,8 @@ bool TasEngine::StartFastForwardRestart(const char* tapeNameOrNull,
                                         bool hasTarget,
                                         std::uint32_t targetFrame,
                                         const char* targetMarkerOrNull,
-                                        std::uint32_t questId) {
+                                        std::uint32_t questId,
+                                        std::int32_t biqSetId) {
     if (!IsInitialized()) {
         if (host_ && host_->ChatPrint) host_->ChatPrint("[tas] FF failed: TAS engine not initialized.");
         return false;
@@ -7243,6 +8717,7 @@ bool TasEngine::StartFastForwardRestart(const char* tapeNameOrNull,
     const bool reuseInMemory = reqName.empty() || ((reqName == curTape) && (isRec || unsaved));
 
     PendingCmd cmd{};
+    cmd.argI32 = biqSetId;
     if (!reuseInMemory) {
         const std::string mtasPath = tasDir_ + "\\" + reqName + ".mtas";
         if (::GetFileAttributesA(mtasPath.c_str()) == INVALID_FILE_ATTRIBUTES) {
@@ -7303,11 +8778,14 @@ bool TasEngine::SetSlowMo(std::uint32_t factor) {
 }
 
 
-bool TasEngine::RequestRestart(std::uint32_t questId, PostRestartAction postAction) {
+bool TasEngine::RequestRestart(std::uint32_t questId,
+                               PostRestartAction postAction,
+                               std::int32_t biqSetId) {
     if (!IsInitialized()) return false;
     PendingCmd cmd{};
     cmd.kind       = PendingCmdKind::Restart;
     cmd.argU32     = (questId > 0U) ? questId : addr::kQuestIdFatalis;
+    cmd.argI32     = biqSetId;
     cmd.postAction = postAction;
     EnqueuePendingCmd(cmd);
     return true;
@@ -7317,7 +8795,8 @@ bool TasEngine::RequestRestart(std::uint32_t questId, PostRestartAction postActi
 bool TasEngine::StartVerify10(const char* tapeNameOrNull,
                               std::uint32_t questId,
                               std::uint32_t trialCount,
-                              VerifyFfMode ffMode) {
+                              VerifyFfMode ffMode,
+                              std::int32_t biqSetId) {
     if (!IsInitialized()) {
         if (host_ && host_->ChatPrint) host_->ChatPrint("[tas] verify failed: TAS engine not initialized.");
         return false;
@@ -7342,6 +8821,7 @@ bool TasEngine::StartVerify10(const char* tapeNameOrNull,
     const bool reuseInMemory = reqName.empty() || ((reqName == curTape) && (isRec || unsaved));
 
     PendingCmd cmd{};
+    cmd.argI32 = biqSetId;
     if (!reuseInMemory) {
         const std::string mtasPath = tasDir_ + "\\" + reqName + ".mtas";
         if (::GetFileAttributesA(mtasPath.c_str()) == INVALID_FILE_ATTRIBUTES) {
@@ -7547,7 +9027,15 @@ TasStatusSnapshot TasEngine::GetStatusSnapshot() {
         s.firstDivergence    = firstDivergence_;
         s.latch              = latch_;
         s.tapeName           = tapeName_;
+        s.tapeF0Anchor       = tapeMeta_.f0Anchor;
+        s.tapeBiqSetId       = tapeMeta_.biqSetId;
+        s.tapeBiqEquip       = tapeMeta_.biqEquip;
+        s.tapeBiqItemStore   = tapeMeta_.biqItemStore;
+        s.tapeBiqFoodId      = tapeMeta_.biqFoodId;
+        s.tapeBiqSetName     = tapeMeta_.biqSetName;
+        s.tapeBiqFoodName    = tapeMeta_.biqFoodName;
     }
+    s.biqAppliedSetId = lastAppliedBiqSetId_;
 
     GetSweetspotSnapshot(s.sweetspotModeStr, s.sweetspotStats);
 
@@ -7731,7 +9219,10 @@ bool TasEngine::CancelStepUntil() {
     return true;
 }
 
-bool TasEngine::RerunTo(std::uint32_t targetFrame, bool useTurbo, std::uint32_t questId) {
+bool TasEngine::RerunTo(std::uint32_t targetFrame,
+                        bool useTurbo,
+                        std::uint32_t questId,
+                        std::int32_t biqSetId) {
     if (!IsInitialized()) {
         if (host_ && host_->ChatPrint) host_->ChatPrint("[tas] Rerun failed: TAS engine not initialized.");
         return false;
@@ -7744,8 +9235,85 @@ bool TasEngine::RerunTo(std::uint32_t targetFrame, bool useTurbo, std::uint32_t 
     cmd.kind     = PendingCmdKind::RerunTo;
     cmd.argU32   = (questId > 0U) ? questId : addr::kQuestIdFatalis;
     cmd.argU32_2 = targetFrame;
+    cmd.argI32   = biqSetId;
     cmd.argBool  = useTurbo;
     EnqueuePendingCmd(cmd);
+    return true;
+}
+
+bool TasEngine::GetBetterInqSetsSnapshot(std::vector<TasIpcBiqSetEntry>& outSets) noexcept {
+    outSets.clear();
+    try {
+        if (!betterInq_.IsConnected()) {
+            (void)betterInq_.EnsureConnected();
+        }
+        if (!betterInq_.IsConnected()) {
+            return false;
+        }
+        std::vector<BetterINQ_SetInfo> sets;
+        if (!betterInq_.ListSets(sets)) {
+            return false;
+        }
+        std::vector<BetterINQ_FoodInfo> foods;
+        (void)betterInq_.ListFoods(foods);
+
+        outSets.reserve(sets.size());
+        for (const auto& s : sets) {
+            TasIpcBiqSetEntry e{};
+            e.id         = s.id;
+            e.equip      = s.equip;
+            e.itemStore  = s.itemStore;
+            e.food       = s.food;
+            e.quest      = s.quest;
+            e.linkRadial = s.linkRadial ? 1U : 0U;
+            std::snprintf(e.name, sizeof(e.name), "%s", s.nameUtf8);
+            if (s.food >= 0) {
+                for (const auto& f : foods) {
+                    if (f.id == s.food) {
+                        std::snprintf(e.foodName, sizeof(e.foodName), "%s", f.nameUtf8);
+                        break;
+                    }
+                }
+            }
+            outSets.push_back(e);
+        }
+        return true;
+    } catch (...) {
+        outSets.clear();
+        return false;
+    }
+}
+
+bool TasEngine::SetTapeBiqMeta(const TasIpcSetTapeBiqReq& req, std::string* outErr) {
+    std::lock_guard<std::mutex> lk(stateMx_);
+    if (!IsHotEditAllowedLocked(outErr)) return false;
+
+    if (req.setId <= 0) {
+        tapeMeta_.biqSetId     = -1;
+        tapeMeta_.biqSetName.clear();
+        tapeMeta_.biqEquip     = 0;
+        tapeMeta_.biqItemStore = 0;
+        tapeMeta_.biqFoodId    = -1;
+        tapeMeta_.biqFoodName.clear();
+    } else {
+        char cleanSet[128]{};
+        char cleanFood[64]{};
+        std::memcpy(cleanSet, req.setName, sizeof(cleanSet) - 1U);
+        std::memcpy(cleanFood, req.foodName, sizeof(cleanFood) - 1U);
+        cleanSet[sizeof(cleanSet) - 1U]   = '\0';
+        cleanFood[sizeof(cleanFood) - 1U] = '\0';
+
+        tapeMeta_.biqSetId     = req.setId;
+        tapeMeta_.biqSetName   = cleanSet;
+        tapeMeta_.biqEquip     = (req.equip >= 0) ? req.equip : 0;
+        tapeMeta_.biqItemStore = (req.itemStore >= 0) ? req.itemStore : 0;
+        tapeMeta_.biqFoodId    = req.foodId;
+        tapeMeta_.biqFoodName  = cleanFood;
+    }
+
+    hasUnsavedEdits_.store(true, std::memory_order_release);
+    tapeEditGen_.fetch_add(1ULL, std::memory_order_release);
+    shmDirty_.store(true, std::memory_order_release);
     return true;
 }
 
@@ -8060,6 +9628,34 @@ void TasEngine::PublishShmOnMainThread(const TasTelemetrySnapshot* optFreshSnap,
             dst[n] = '\0';
         };
 
+        // Refresh Better-IN-Q live stage/activeSet for Studio (throttled; auto-connect every 2s)
+        if (!betterInq_.IsConnected()) {
+            if (lastShmBiqConnectTryMs_ == 0ULL || (nowMs - lastShmBiqConnectTryMs_) >= 2000ULL) {
+                lastShmBiqConnectTryMs_ = nowMs;
+                (void)betterInq_.EnsureConnected();
+            }
+        }
+        const RestartStage curRstStage = GetRestartStage();
+        if (betterInq_.IsConnected()) {
+            if (forcePublish || curRstStage != RestartStage::None ||
+                lastShmBiqPollMs_ == 0ULL || (nowMs - lastShmBiqPollMs_) >= 250ULL) {
+                BetterINQ_Status liveBiSt{};
+                if (betterInq_.GetStatus(liveBiSt)) {
+                    cachedShmBiqStatus_ = liveBiSt;
+                    lastShmBiqPollMs_   = nowMs;
+                    // If the player returned to Gathering Hub outside TAS restart, clear cached in-quest applied set
+                    // so the next Hub departure always applies cleanly.
+                    if (curRstStage == RestartStage::None && liveBiSt.stage == 1U) {
+                        lastAppliedBiqSetId_ = -1;
+                    }
+                }
+            }
+        } else {
+            cachedShmBiqStatus_ = BetterINQ_Status{};
+            cachedShmBiqStatus_.activeSet = -1;
+            cachedShmBiqStatus_.food      = -1;
+        }
+
         std::uint32_t flags = kShmFlagNone;
         if (paused_.load(std::memory_order_acquire))                flags |= kShmFlagPaused;
         if (turboActive_.load(std::memory_order_acquire))           flags |= kShmFlagTurbo;
@@ -8104,6 +9700,10 @@ void TasEngine::PublishShmOnMainThread(const TasTelemetrySnapshot* optFreshSnap,
         shmScratch_.hook0Health           = static_cast<std::uint8_t>(GetHook0Health());
         shmScratch_.condStepKind          = static_cast<std::uint8_t>(condStepSpec_.kind);
         shmScratch_.masterSeed            = (host_ && host_->GetMasterSeed) ? host_->GetMasterSeed() : 0ULL;
+        shmScratch_.biqStage              = betterInq_.IsConnected() ? cachedShmBiqStatus_.stage : 0U;
+        shmScratch_.biqActiveSetId        = betterInq_.IsConnected() ? cachedShmBiqStatus_.activeSet : -1;
+        shmScratch_.biqAppliedSetId       = lastAppliedBiqSetId_;
+        shmScratch_.restartSubStage       = static_cast<std::uint8_t>(curRstStage);
 
         std::uint8_t  thrCreated = 0U;
         std::uint32_t curThr     = 0U;
@@ -8111,6 +9711,37 @@ void TasEngine::PublishShmOnMainThread(const TasTelemetrySnapshot* optFreshSnap,
         const std::uintptr_t mhMain = cachedMhMain_.load(std::memory_order_acquire);
         if (ReadMainThreadFieldsSEH(mhMain, thrCreated, curThr, curReqThr)) {
             shmScratch_.liveThreadNum = curThr;
+        }
+
+        // Refresh lightweight live `mhw.thk` / `mhw.crit` status for Studio (throttled ~4Hz or immediate on dirty)
+        if (host_ && !shuttingDown_.load(std::memory_order_acquire) &&
+            (forcePublish || lastShmRngPollMs_ == 0ULL || (nowMs - lastShmRngPollMs_) >= 250ULL)) {
+            lastShmRngPollMs_  = nowMs;
+            hasCachedLiveThk_  = false;
+            hasCachedLiveCrit_ = false;
+            {
+                MhwRngServiceGuard<MhwThkServiceApi> thk(host_, kMhwThkServiceName, kMhwThkApiVersion);
+                if (thk && thk->GetConfigSnapshot) {
+                    char presetBuf[128]{};
+                    (void)thk->GetConfigSnapshot(presetBuf, sizeof(presetBuf),
+                                                 nullptr, 0U, nullptr, 0U,
+                                                 nullptr, 0U, nullptr, nullptr, 0U, nullptr);
+                    hasCachedLiveThk_    = true;
+                    cachedLiveThkPreset_ = presetBuf;
+                }
+            }
+            {
+                MhwRngServiceGuard<MhwCritServiceApi> crit(host_, kMhwCritServiceName, kMhwCritApiVersion);
+                if (crit && crit->GetConfigSnapshot) {
+                    char modeBuf[128]{};
+                    char rateBuf[32]{};
+                    if (crit->GetConfigSnapshot(modeBuf, sizeof(modeBuf), rateBuf, sizeof(rateBuf))) {
+                        hasCachedLiveCrit_  = true;
+                        cachedLiveCritMode_ = modeBuf;
+                        cachedLiveCritRate_ = (rateBuf[0] != '\0') ? rateBuf : "auto";
+                    }
+                }
+            }
         }
 
         // Zero-allocation direct POD/char copy under stateMx_ (never deep-copy TasTapeMeta!)
@@ -8135,11 +9766,29 @@ void TasEngine::PublishShmOnMainThread(const TasTelemetrySnapshot* optFreshSnap,
             shmScratch_.latch.hasCmdOverride  = latch_.hasCmdOverride ? 1U : 0U;
 
             copyStr(shmScratch_.tapeName, sizeof(shmScratch_.tapeName), tapeName_);
-            copyStr(shmScratch_.thkPreset, sizeof(shmScratch_.thkPreset), tapeMeta_.rngThkPreset);
-            copyCStr(shmScratch_.critMode, sizeof(shmScratch_.critMode),
-                     tapeMeta_.rngCritMode.empty() ? "vanilla" : tapeMeta_.rngCritMode.c_str());
-            copyCStr(shmScratch_.critRate, sizeof(shmScratch_.critRate),
-                     tapeMeta_.rngCritRate.empty() ? "auto" : tapeMeta_.rngCritRate.c_str());
+            if (hasCachedLiveThk_) {
+                copyStr(shmScratch_.thkPreset, sizeof(shmScratch_.thkPreset), cachedLiveThkPreset_);
+            } else {
+                copyStr(shmScratch_.thkPreset, sizeof(shmScratch_.thkPreset), tapeMeta_.rngThkPreset);
+            }
+            if (hasCachedLiveCrit_) {
+                copyCStr(shmScratch_.critMode, sizeof(shmScratch_.critMode),
+                         cachedLiveCritMode_.empty() ? "vanilla" : cachedLiveCritMode_.c_str());
+                copyCStr(shmScratch_.critRate, sizeof(shmScratch_.critRate),
+                         cachedLiveCritRate_.empty() ? "auto" : cachedLiveCritRate_.c_str());
+            } else {
+                copyCStr(shmScratch_.critMode, sizeof(shmScratch_.critMode),
+                         tapeMeta_.rngCritMode.empty() ? "vanilla" : tapeMeta_.rngCritMode.c_str());
+                copyCStr(shmScratch_.critRate, sizeof(shmScratch_.critRate),
+                         tapeMeta_.rngCritRate.empty() ? "auto" : tapeMeta_.rngCritRate.c_str());
+            }
+            shmScratch_.tapeBiqSetId     = tapeMeta_.biqSetId;
+            shmScratch_.tapeBiqEquip     = tapeMeta_.biqEquip;
+            shmScratch_.tapeBiqItemStore = tapeMeta_.biqItemStore;
+            shmScratch_.tapeBiqFoodId    = tapeMeta_.biqFoodId;
+            shmScratch_.tapeF0Anchor     = IsEarlyCtrlF0Anchor(tapeMeta_.f0Anchor) ? 1U : 0U;
+            copyStr(shmScratch_.tapeBiqSetName, sizeof(shmScratch_.tapeBiqSetName), tapeMeta_.biqSetName);
+            copyStr(shmScratch_.tapeBiqFoodName, sizeof(shmScratch_.tapeBiqFoodName), tapeMeta_.biqFoodName);
             shmScratch_.firstDivergence = firstDivergence_;
         }
 
@@ -8224,21 +9873,41 @@ void TasEngine::DispatchIpcRpcOnMainThread(TasIpcRpcInvocation& inv) noexcept {
         }
         case TasIpcOp::Record: {
             TasIpcRecPlayReq req{};
-            if (!readPod(&req, sizeof(req))) { setResp(TasIpcStatus::BadRequest, "bad Record payload"); break; }
+            req.biqSetId = kBiqSetAuto;
+            constexpr std::size_t kLegacyRecSz = offsetof(TasIpcRecPlayReq, biqSetId);
+            if (inv.reqPayload.size() >= sizeof(req)) {
+                std::memcpy(&req, inv.reqPayload.data(), sizeof(req));
+            } else if (inv.reqPayload.size() >= kLegacyRecSz) {
+                std::memcpy(&req, inv.reqPayload.data(), kLegacyRecSz);
+            } else {
+                setResp(TasIpcStatus::BadRequest, "bad Record payload");
+                break;
+            }
             req.tapeName[sizeof(req.tapeName) - 1U] = '\0';
             const bool ok = StartRecord(req.tapeName[0] ? req.tapeName : nullptr,
                                         req.viaRestart != 0U,
-                                        req.questId ? req.questId : addr::kQuestIdFatalis);
+                                        req.questId ? req.questId : addr::kQuestIdFatalis,
+                                        req.biqSetId);
             setResp(ok ? TasIpcStatus::Ok : TasIpcStatus::BusyOrInvalid, ok ? "record queued" : "record failed");
             break;
         }
         case TasIpcOp::Play: {
             TasIpcRecPlayReq req{};
-            if (!readPod(&req, sizeof(req))) { setResp(TasIpcStatus::BadRequest, "bad Play payload"); break; }
+            req.biqSetId = kBiqSetAuto;
+            constexpr std::size_t kLegacyPlaySz = offsetof(TasIpcRecPlayReq, biqSetId);
+            if (inv.reqPayload.size() >= sizeof(req)) {
+                std::memcpy(&req, inv.reqPayload.data(), sizeof(req));
+            } else if (inv.reqPayload.size() >= kLegacyPlaySz) {
+                std::memcpy(&req, inv.reqPayload.data(), kLegacyPlaySz);
+            } else {
+                setResp(TasIpcStatus::BadRequest, "bad Play payload");
+                break;
+            }
             req.tapeName[sizeof(req.tapeName) - 1U] = '\0';
             const bool ok = StartPlay(req.tapeName[0] ? req.tapeName : nullptr,
                                       req.viaRestart != 0U,
-                                      req.questId ? req.questId : addr::kQuestIdFatalis);
+                                      req.questId ? req.questId : addr::kQuestIdFatalis,
+                                      req.biqSetId);
             setResp(ok ? TasIpcStatus::Ok : TasIpcStatus::BusyOrInvalid, ok ? "play queued" : "play failed");
             break;
         }
@@ -8266,19 +9935,38 @@ void TasEngine::DispatchIpcRpcOnMainThread(TasIpcRpcInvocation& inv) noexcept {
         }
         case TasIpcOp::RequestRestart: {
             TasIpcRestartReq req{};
-            if (!readPod(&req, sizeof(req))) { setResp(TasIpcStatus::BadRequest, "bad RequestRestart payload"); break; }
+            req.biqSetId = kBiqSetAuto;
+            constexpr std::size_t kLegacyRstSz = offsetof(TasIpcRestartReq, biqSetId);
+            if (inv.reqPayload.size() >= sizeof(req)) {
+                std::memcpy(&req, inv.reqPayload.data(), sizeof(req));
+            } else if (inv.reqPayload.size() >= kLegacyRstSz) {
+                std::memcpy(&req, inv.reqPayload.data(), kLegacyRstSz);
+            } else {
+                setResp(TasIpcStatus::BadRequest, "bad RequestRestart payload");
+                break;
+            }
             const PostRestartAction act = (req.postAction <= static_cast<std::uint8_t>(PostRestartAction::Play))
                 ? static_cast<PostRestartAction>(req.postAction)
                 : PostRestartAction::Pause;
-            const bool ok = RequestRestart(req.questId ? req.questId : addr::kQuestIdFatalis, act);
+            const bool ok = RequestRestart(req.questId ? req.questId : addr::kQuestIdFatalis, act, req.biqSetId);
             setResp(ok ? TasIpcStatus::Ok : TasIpcStatus::BusyOrInvalid, ok ? "restart queued" : "restart failed");
             break;
         }
         case TasIpcOp::RerunTo: {
             TasIpcRerunToReq req{};
-            if (!readPod(&req, sizeof(req))) { setResp(TasIpcStatus::BadRequest, "bad RerunTo payload"); break; }
+            req.biqSetId = kBiqSetAuto;
+            constexpr std::size_t kLegacyRerunSz = offsetof(TasIpcRerunToReq, biqSetId);
+            if (inv.reqPayload.size() >= sizeof(req)) {
+                std::memcpy(&req, inv.reqPayload.data(), sizeof(req));
+            } else if (inv.reqPayload.size() >= kLegacyRerunSz) {
+                std::memcpy(&req, inv.reqPayload.data(), kLegacyRerunSz);
+            } else {
+                setResp(TasIpcStatus::BadRequest, "bad RerunTo payload");
+                break;
+            }
             const bool ok = RerunTo(req.targetFrame, req.useTurbo != 0U,
-                                    req.questId ? req.questId : addr::kQuestIdFatalis);
+                                    req.questId ? req.questId : addr::kQuestIdFatalis,
+                                    req.biqSetId);
             setResp(ok ? TasIpcStatus::Ok : TasIpcStatus::BusyOrInvalid, ok ? "rerun queued" : "rerun failed");
             break;
         }
@@ -8506,8 +10194,45 @@ void TasEngine::DispatchIpcRpcOnMainThread(TasIpcRpcInvocation& inv) noexcept {
                     hasUnsavedEdits_.store(true, std::memory_order_release);
                 }
             }
+            lastShmRngPollMs_ = 0ULL;
             shmDirty_.store(true, std::memory_order_release);
             setResp(ok ? TasIpcStatus::Ok : TasIpcStatus::BadRequest, ok ? "executed" : "command rejected");
+            break;
+        }
+        case TasIpcOp::GetBetterInqSets: {
+            std::vector<TasIpcBiqSetEntry> sets;
+            if (!GetBetterInqSetsSnapshot(sets)) {
+                setResp(TasIpcStatus::BusyOrInvalid, "BetterINQ unavailable or ListSets failed");
+                break;
+            }
+            const std::size_t bytes = sets.size() * sizeof(TasIpcBiqSetEntry);
+            inv.respData.resize(bytes);
+            if (bytes > 0U) {
+                std::memcpy(inv.respData.data(), sets.data(), bytes);
+            }
+            setResp(TasIpcStatus::Ok, "ok");
+            break;
+        }
+        case TasIpcOp::SetTapeBiqMeta: {
+            TasIpcSetTapeBiqReq req{};
+            if (!readPod(&req, sizeof(req))) { setResp(TasIpcStatus::BadRequest, "bad SetTapeBiqMeta payload"); break; }
+            req.setName[sizeof(req.setName) - 1U]   = '\0';
+            req.foodName[sizeof(req.foodName) - 1U] = '\0';
+            std::string err;
+            const bool ok = SetTapeBiqMeta(req, &err);
+            setResp(ok ? TasIpcStatus::Ok : TasIpcStatus::BusyOrInvalid,
+                    ok ? "tape loadout binding updated" : err.c_str());
+            break;
+        }
+        case TasIpcOp::ApplyTapeRng: {
+            TasIpcTextReq req{};
+            if (readPod(&req, sizeof(req))) {
+                req.text[sizeof(req.text) - 1U] = '\0';
+            }
+            std::string summary, err;
+            const bool ok = ApplyTapeRngDirectOnMainThread(req.text, &summary, &err);
+            setResp(ok ? TasIpcStatus::Ok : TasIpcStatus::BusyOrInvalid,
+                    ok ? summary.c_str() : err.c_str());
             break;
         }
         default:
