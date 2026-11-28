@@ -9558,7 +9558,157 @@ bool Test_Phase1CodeReviewRegressions() {
         EXPECT(failStep == 0, "Test 35: IPC hardening failed at step %d (%s)", failStep, failErr.c_str());
     }
 
-    std::printf("[PASS] Phase 1 Code Review Hardening Regressions verified (P0-1/P0-2/P1-2/P2-1/P2-2)!\n");
+    // 4. Restart F0 (`PostRestartAction::Pause` with loaded tape) -> `+N` Step executes tape inputs & stops at tape end
+    {
+        constexpr std::size_t kFakeImageSize = 0x05200000U;
+        auto* fakeExe = static_cast<std::uint8_t*>(
+            ::VirtualAlloc(nullptr, kFakeImageSize, MEM_RESERVE, PAGE_NOACCESS));
+        EXPECT(fakeExe != nullptr, "Test 35(4): VirtualAlloc reserve failed");
+        const auto exeBase = reinterpret_cast<std::uintptr_t>(fakeExe);
+        const auto exeEnd  = exeBase + kFakeImageSize;
+
+        struct SynthStub { std::size_t epilogueLen; std::uint8_t epilogue[8]; };
+        const SynthStub kStubs[tas::addr::kHookCount] = {
+            { 1U, { 0xC3 } }, { 6U, { 0x41, 0x5F, 0x41, 0x5E, 0x5D, 0xC3 } },
+            { 1U, { 0xC3 } }, { 1U, { 0xC3 } },
+            { 4U, { 0x41, 0x5F, 0x5D, 0xC3 } }, { 3U, { 0x5F, 0x5D, 0xC3 } },
+            { 8U, { 0x48, 0x83, 0xC4, 0x28, 0x41, 0x5F, 0x5B, 0xC3 } }, { 3U, { 0x5B, 0x5D, 0xC3 } }
+        };
+        for (std::size_t i = 0U; i < tas::addr::kHookCount; ++i) {
+            const tas::HookSpec& sp = tas::addr::kHookSpecs[i];
+            const std::uintptr_t site = exeBase + sp.rva;
+            EXPECT(::VirtualAlloc(reinterpret_cast<void*>(site & ~0xFFFULL), 4096U, MEM_COMMIT, PAGE_EXECUTE_READWRITE) != nullptr,
+                   "Test 35(4): commit hook page %zu failed", i);
+            std::memcpy(reinterpret_cast<void*>(site), sp.prologue, sp.patchLen);
+            if (i == 0U) {
+                auto* tail = reinterpret_cast<std::uint8_t*>(site + sp.patchLen);
+                tail[0] = 0xFFU; tail[1] = 0x25U; std::memset(tail + 2U, 0, 4U);
+                const std::uint64_t bodyAddr = reinterpret_cast<std::uintptr_t>(&FakeMainUpdateTimingBody15);
+                std::memcpy(tail + 6U, &bodyAddr, 8U);
+            } else {
+                std::memcpy(reinterpret_cast<void*>(site + sp.patchLen), kStubs[i].epilogue, kStubs[i].epilogueLen);
+            }
+            ::FlushInstructionCache(::GetCurrentProcess(), reinterpret_cast<void*>(site), 32U);
+        }
+
+        const std::uint32_t sPages[] = { 0x0500C000U, 0x0500E000U, 0x05013000U, 0x05123000U, 0x051C4000U, 0x051C5000U };
+        for (std::uint32_t pg : sPages) {
+            EXPECT(::VirtualAlloc(reinterpret_cast<void*>(exeBase + pg), 4096U, MEM_COMMIT, PAGE_READWRITE) != nullptr,
+                   "Test 35(4): commit singleton page 0x%X failed", pg);
+        }
+        std::vector<std::uint8_t> mhMainBuf(0xB1000U, 0U), padBuf(0x2000U, 0U), cmdBuf(0x1000U, 0U),
+                                  plBuf(0x15000U, 0U), sPlBuf(0x200U, 0U), sQuestBuf(0x14000U, 0U),
+                                  camSysBuf(0x200U, 0U), camUnitBuf(0x2000U, 0U);
+        const auto mhMainPtr  = reinterpret_cast<std::uintptr_t>(mhMainBuf.data());
+        const auto padPtr     = reinterpret_cast<std::uintptr_t>(padBuf.data());
+        const auto cmdPtr     = reinterpret_cast<std::uintptr_t>(cmdBuf.data());
+        const auto plPtr      = reinterpret_cast<std::uintptr_t>(plBuf.data());
+        const auto sPlPtr     = reinterpret_cast<std::uintptr_t>(sPlBuf.data());
+        const auto sQuestPtr  = reinterpret_cast<std::uintptr_t>(sQuestBuf.data());
+        const auto camSysPtr  = reinterpret_cast<std::uintptr_t>(camSysBuf.data());
+        const auto camUnitPtr = reinterpret_cast<std::uintptr_t>(camUnitBuf.data());
+
+        *reinterpret_cast<std::uintptr_t*>(exeBase + tas::addr::kRvaSMhMainPtr) = mhMainPtr;
+        *reinterpret_cast<std::uintptr_t*>(exeBase + tas::addr::kRvaSMhPadPtr)  = padPtr;
+        *reinterpret_cast<std::uintptr_t*>(exeBase + tas::addr::kRvaSPlayerPtr) = sPlPtr;
+        *reinterpret_cast<std::uintptr_t*>(exeBase + tas::addr::kRvaSQuestPtr)  = sQuestPtr;
+        *reinterpret_cast<std::uintptr_t*>(mhMainPtr + tas::addr::kOffMhMainCamera)        = camSysPtr;
+        *reinterpret_cast<std::uint32_t*>(mhMainPtr + tas::addr::kOffMainRequestThreadNum) = 6U;
+        *reinterpret_cast<float*>(mhMainPtr + tas::addr::kOffMainFpsLimit)                 = 60.0f;
+        *reinterpret_cast<std::uint8_t*>(camSysPtr + 0x0070U)                              = 1U;
+        *reinterpret_cast<std::uintptr_t*>(camSysPtr + tas::addr::kOffVpCameraPtr)         = camUnitPtr;
+        *reinterpret_cast<std::uint8_t*>(plPtr + tas::addr::kOffUnitAliveFlags)        = 0x0EU;
+        *reinterpret_cast<std::uint8_t*>(plPtr + tas::addr::kOffPlMainFlags)           = 0x01U;
+        *reinterpret_cast<std::uint8_t*>(plPtr + tas::addr::kOffPlCommandRestrictFlag) = 0U;
+        *reinterpret_cast<std::uint32_t*>(sPlPtr + tas::addr::kOffSPlayerGlobalCnt)    = 1U;
+        *reinterpret_cast<std::uintptr_t*>(sPlPtr + tas::addr::kOffSPlayerGlobalArr)   = plPtr;
+        *reinterpret_cast<std::uintptr_t*>(cmdPtr + tas::addr::kOffCmdCtrlOwner)       = plPtr;
+        *reinterpret_cast<std::uint32_t*>(sQuestPtr + 0x0038U) = 2U;
+        *reinterpret_cast<std::uint32_t*>(sQuestPtr + 0x004CU) = 66845U;
+        *reinterpret_cast<std::uint32_t*>(sQuestPtr + 0x0054U) = 2U;
+
+        g_mockBiq = MockBetterInqState{};
+        g_mockBiq.status.ready = 1U; g_mockBiq.status.enabled = 1U;
+        g_mockBiq.status.characterLinked = 1U; g_mockBiq.status.startupReady = 1U;
+        g_mockBiq.cmdState = BETTERINQ_CMD_COMPLETED; g_mockBiq.cmdResult = BETTERINQ_OK;
+        g_mockBiq.setStage1OnReq = true;
+        BetterINQ_ApiV1 mockBiqApi{};
+        mockBiqApi.structSize       = sizeof(BetterINQ_ApiV1);
+        mockBiqApi.version          = BETTERINQ_API_VERSION_1;
+        mockBiqApi.Release          = &MockBiq_Release;
+        mockBiqApi.GetStatus        = &MockBiq_GetStatus;
+        mockBiqApi.RequestRestart   = &MockBiq_RequestRestart;
+        mockBiqApi.GetCommandStatus = &MockBiq_GetCommandStatus;
+
+        MhwRngHostApi fakeHost{};
+        fakeHost.apiVersion      = kMhwRngApiVersion;
+        fakeHost.structSize      = sizeof(MhwRngHostApi);
+        fakeHost.exeBase         = exeBase;
+        fakeHost.exeEnd          = exeEnd;
+        fakeHost.GetSubPluginDir = &Fake_GetSubPluginDir;
+        fakeHost.Log             = &Fake_Log;
+        fakeHost.ChatPrint       = &Fake_ChatPrint;
+        fakeHost.ChatPrintf      = &Fake_ChatPrintf;
+        fakeHost.ChatPrintAsync  = &Fake_ChatPrintAsync;
+        fakeHost.ChatPrintfAsync = &Fake_ChatPrintfAsync;
+        fakeHost.SetEngineMode   = &Fake_SetEngineMode;
+        fakeHost.GetEngineMode   = &Fake_GetEngineMode;
+        fakeHost.ResetEpoch      = &Fake_ResetEpoch;
+        fakeHost.GetMasterSeed   = &Fake_GetMasterSeed;
+        fakeHost.ExecuteCommand  = &Fake_ExecuteCommand;
+
+        auto& eng = tas::TasEngine::Instance();
+        EXPECT(eng.Init(&fakeHost, 1U), "Test 35(4): Init failed");
+        eng.AttachCustomBetterInqForTest(mockBiqApi, 77ULL);
+
+        // Populate 2-frame tape in memory (`F0=Y`, `F1=B`)
+        tas::TasFrame two[2]{};
+        two[0].pad[0].on = tas::kPadBitY; two[0].flags = tas::kTasFrameFlagHasPad0;
+        two[1].pad[0].on = tas::kPadBitB; two[1].flags = tas::kTasFrameFlagHasPad0;
+        EXPECT(eng.EditSetFramesRange(0U, two, 2U), "Test 35(4): EditSetFramesRange failed");
+
+        using TickFn = void(__fastcall*)(std::uintptr_t);
+        const auto callMain = reinterpret_cast<TickFn>(exeBase + tas::addr::kRvaMainUpdateTiming);
+        const auto callPad  = reinterpret_cast<TickFn>(exeBase + tas::addr::kRvaSMhPadMove);
+        const auto callCmd  = reinterpret_cast<TickFn>(exeBase + tas::addr::kRvaPlCmdCtrlUpdate);
+
+        // Trigger `Restart F0` (`PostRestartAction::Pause`) and complete reload -> Frame-0 latch
+        EXPECT(eng.RequestRestart(66845U, tas::PostRestartAction::Pause), "Test 35(4): RequestRestart failed");
+        callMain(mhMainPtr); // IssueRequest
+        g_mockBiq.status.loading = 1U; *reinterpret_cast<std::uint32_t*>(sQuestPtr + 0x0038U) = 0U;
+        callMain(mhMainPtr); // WaitingLeave -> WaitingControl
+        g_mockBiq.status.loading = 0U; g_mockBiq.status.restartStage = 0;
+        *reinterpret_cast<std::uint32_t*>(sQuestPtr + 0x0038U) = 2U;
+        *reinterpret_cast<std::uint32_t*>(sQuestPtr + 0x004CU) = 66845U;
+        callCmd(cmdPtr);
+        callMain(mhMainPtr); // Frame-0 latch -> PAUSED @ F0 with pausedFromPlaying_=true!
+        EXPECT(eng.GetStatusSnapshot().mode == tas::EngineMode::Paused && eng.CurrentFrame() == 0U,
+               "Test 35(4): expected PAUSED @ F0 after Restart F0");
+
+        // Click `+5F` -> MUST inject F0 (`kPadBitY`), then F1 (`kPadBitB`), then auto-pause at F2 (0 overshoot)!
+        EXPECT(eng.StepFrames(5U), "Test 35(4): StepFrames(5) failed");
+        auto readPad0On = [&]() -> std::uint32_t {
+            return *reinterpret_cast<const std::uint32_t*>(padPtr + tas::addr::kOffSMhPadGame + tas::addr::kOffCPadOn);
+        };
+        callMain(mhMainPtr); callPad(padPtr);
+        EXPECT(readPad0On() == tas::kPadBitY && eng.CurrentFrame() == 1U,
+               "Test 35(4): Step #1 after Restart F0 did not inject F0=Y (pad0=0x%X curF=%u)",
+               readPad0On(), eng.CurrentFrame());
+        callMain(mhMainPtr); callPad(padPtr);
+        EXPECT(readPad0On() == tas::kPadBitB && eng.CurrentFrame() == 2U,
+               "Test 35(4): Step #2 after Restart F0 did not inject F1=B (pad0=0x%X curF=%u)",
+               readPad0On(), eng.CurrentFrame());
+        // 3rd tick must auto-pause at tape end (`idleFlag == 1`, no extra step past F2!)
+        callMain(mhMainPtr);
+        EXPECT(*reinterpret_cast<const std::uint8_t*>(mhMainPtr + tas::addr::kOffMainPausedIdleFrame) == 1U &&
+               eng.CurrentFrame() == 2U,
+               "Test 35(4): Step past tape end did not auto-pause cleanly at F2");
+
+        eng.Shutdown();
+        ::VirtualFree(fakeExe, 0U, MEM_RELEASE);
+    }
+
+    std::printf("[PASS] Phase 1 Code Review Hardening Regressions verified (P0-1/P0-2/P1-2/P2-1/P2-2/RestartF0-Step)!\n");
     return true;
 }
 

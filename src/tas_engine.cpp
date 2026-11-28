@@ -2001,6 +2001,7 @@ bool TasEngine::ShouldBlockLiveInputDuringRestart(EngineMode curMode) const noex
     if (curMode == EngineMode::Restarting) {
         const PostRestartAction post = GetPostRestartAction();
         return post == PostRestartAction::Play ||
+               (post == PostRestartAction::Pause && !frames_.empty()) ||
                post == PostRestartAction::Verify10 ||
                post == PostRestartAction::AutoVerifyWarmup;
     }
@@ -5225,6 +5226,7 @@ void TasEngine::ExecuteFrame0SyncBarrier(std::uintptr_t mhMain) noexcept {
     EnsureRngTakeoverEnabled(true);
     const PostRestartAction barrierPostAct = GetPostRestartAction();
     if (barrierPostAct == PostRestartAction::Play ||
+        (barrierPostAct == PostRestartAction::Pause && !frames_.empty()) ||
         (barrierPostAct == PostRestartAction::Verify10 && !frames_.empty())) {
         const bool warnOnce = !verify10Active_.load(std::memory_order_acquire) ||
                               (verify10Trial_.load(std::memory_order_acquire) == 0U);
@@ -5299,15 +5301,27 @@ void TasEngine::ExecuteFrame0SyncBarrier(std::uintptr_t mhMain) noexcept {
     // 4. Enter requested post-restart mode
     switch (GetPostRestartAction()) {
         case PostRestartAction::Pause: {
+            const bool hasTape = !frames_.empty();
+            if (hasTape) {
+                ApplyTapeInitialUiState();
+            }
             ApplyTurboState(mhMain, false);
             ApplyPauseRegisters(mhMain, true, 0);
             paused_.store(true, std::memory_order_release);
+            pausedFromPlaying_.store(hasTape, std::memory_order_release);
             mode_.store(static_cast<std::uint8_t>(EngineMode::Paused), std::memory_order_release);
+            shmDirty_.store(true, std::memory_order_release);
             if (host_ && host_->Log) {
-                host_->Log(selfId_, "[tas] Frame-0 Sync Barrier latched (Q%u, PAUSED @ F0)", restartQuestId_);
+                host_->Log(selfId_, "[tas] Frame-0 Sync Barrier latched (Q%u, PAUSED @ F0, tape=%s, %uF)",
+                           restartQuestId_, hasTape ? activeTape.c_str() : "none", frames_.size());
             }
             if (host_ && host_->ChatPrintfAsync) {
-                host_->ChatPrintfAsync("[tas] Frame-0 Sync Barrier latched (Q%u, PAUSED @ F0).", restartQuestId_);
+                if (hasTape) {
+                    host_->ChatPrintfAsync("[tas] Frame-0 latched -> PAUSED @ F0 ('%s', %uF ready for +1F/+5F/Resume).",
+                                           activeTape.c_str(), frames_.size());
+                } else {
+                    host_->ChatPrintfAsync("[tas] Frame-0 Sync Barrier latched (Q%u, PAUSED @ F0).", restartQuestId_);
+                }
             }
             break;
         }
@@ -6629,7 +6643,11 @@ void TasEngine::OnMainUpdateTiming(std::uintptr_t mhMain) noexcept {
             lastActiveFrame_    = curF;
             lastTickWasPlaying_ = true;
             hasActiveInjectFrame_.store(true, std::memory_order_release);
-            curFrame_.store(curF + 1U, std::memory_order_release);
+            const std::uint32_t nextF = curF + 1U;
+            curFrame_.store(nextF, std::memory_order_release);
+            if (nextF >= frames_.size()) {
+                pendingAutoPause_ = true;
+            }
         } else if (pausedFromRecording_.load(std::memory_order_acquire)) {
             lastActiveFrame_      = curF;
             lastTickWasRecording_ = true;
