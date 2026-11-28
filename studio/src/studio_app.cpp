@@ -1509,12 +1509,30 @@ void TasStudioApp::TickAndRender() {
 }
 
 void TasStudioApp::RenderMenuAndToolbar() {
-    const float uiScale     = std::max(0.75f, ImGui::GetFontSize() / 16.0f);
-    const bool conn         = ipc_.IsConnected();
-    const bool paused       = conn && hasShm_ && ((shm_.flags & tas::kShmFlagPaused) != 0U);
-    const bool turbo        = conn && hasShm_ && ((shm_.flags & tas::kShmFlagTurbo) != 0U);
-    const bool dirty        = conn ? (hasShm_ && ((shm_.flags & tas::kShmFlagHasUnsavedRec) != 0U)) : offlineDirty_;
-    const bool isRestarting = conn && hasShm_ && (shm_.mode == 4U || shm_.mode == 5U);
+    const float uiScale         = std::max(0.75f, ImGui::GetFontSize() / 16.0f);
+    const bool conn             = ipc_.IsConnected();
+    const bool paused           = conn && hasShm_ && ((shm_.flags & tas::kShmFlagPaused) != 0U);
+    const bool turbo            = conn && hasShm_ && ((shm_.flags & tas::kShmFlagTurbo) != 0U);
+    const bool renderSkipActive = conn && hasShm_ &&
+        ((shm_.renderSkipActive != 0U) || ((shm_.flags & tas::kShmFlagRenderSkipActive) != 0U));
+    const std::uint8_t activeFfMode = (conn && hasShm_)
+        ? ((shm_.ffMode == static_cast<std::uint8_t>(tas::TasFfMode::Render))
+            ? static_cast<std::uint8_t>(tas::TasFfMode::Render)
+            : static_cast<std::uint8_t>(tas::TasFfMode::RenderSkip))
+        : static_cast<std::uint8_t>(tas::TasFfMode::RenderSkip);
+    const bool isSkipMode       = (activeFfMode == static_cast<std::uint8_t>(tas::TasFfMode::RenderSkip));
+    const std::uint16_t activePreviewMs =
+        (conn && hasShm_ && shm_.ffPreviewMs >= tas::kTasFfPreviewMinMs && shm_.ffPreviewMs <= tas::kTasFfPreviewMaxMs)
+            ? shm_.ffPreviewMs
+            : tas::kTasFfPreviewDefaultMs;
+    const float activeTargetFps = (conn && hasShm_ && shm_.targetFps >= 30.0f && shm_.targetFps <= 240.0f)
+        ? shm_.targetFps
+        : 60.0f;
+    const float liveSimFps      = (conn && hasShm_ && shm_.liveSimFps > 0.0f && std::isfinite(shm_.liveSimFps))
+        ? shm_.liveSimFps
+        : 0.0f;
+    const bool dirty            = conn ? (hasShm_ && ((shm_.flags & tas::kShmFlagHasUnsavedRec) != 0U)) : offlineDirty_;
+    const bool isRestarting     = conn && hasShm_ && (shm_.mode == 4U || shm_.mode == 5U);
 
     // Responsive group wrap helper: stays on the same line with optional `|` separator if enough
     // horizontal space remains; otherwise starts a new row so nothing clips past the right edge.
@@ -1569,7 +1587,7 @@ void TasStudioApp::RenderMenuAndToolbar() {
         ImGui::Checkbox("Auto", &autoConnect_);
     }
 
-    sameLineOrWrap(240.0f * uiScale);
+    sameLineOrWrap((renderSkipActive || turbo) ? (300.0f * uiScale) : (240.0f * uiScale));
 
     if (conn && hasShm_) {
         const bool pausedRec  = paused && ((shm_.flags & tas::kShmFlagPausedFromRec) != 0U);
@@ -1586,17 +1604,61 @@ void TasStudioApp::RenderMenuAndToolbar() {
             }
         }
         ImGui::TextColored(modeCol, "%s%s", modeTxt, turbo ? " [TURBO]" : "");
+        if (renderSkipActive) {
+            ImGui::SameLine(0.0f, 6.0f * uiScale);
+            const ImVec2 p0 = ImGui::GetCursorScreenPos();
+            const char* skipLbl = "SKIP";
+            const ImVec2 txtSz = ImGui::CalcTextSize(skipLbl);
+            const float padBx = 5.0f * uiScale;
+            const float padBy = 1.0f * uiScale;
+            const ImVec2 rectMin(p0.x, p0.y - padBy);
+            const ImVec2 rectMax(p0.x + txtSz.x + 2.0f * padBx, p0.y + txtSz.y + padBy);
+            ImDrawList* dl = ImGui::GetWindowDrawList();
+            dl->AddRectFilled(rectMin, rectMax, IM_COL32(14, 92, 104, 240), 3.0f * uiScale);
+            dl->AddRect(rectMin, rectMax, IM_COL32(46, 242, 235, 255), 3.0f * uiScale, 0, 1.0f);
+            ImGui::Dummy(ImVec2(txtSz.x + 2.0f * padBx, txtSz.y));
+            dl->AddText(ImVec2(p0.x + padBx, p0.y), IM_COL32(195, 255, 252, 255), skipLbl);
+            if (ImGui::IsItemHovered()) {
+                ImGui::SetTooltip("Turbo Tier-2 Render-Skip ACTIVE (preview every %ums).\n"
+                                  "Simulation runs full-speed while GPU Draw/Present is skipped between previews.",
+                                  static_cast<unsigned>(activePreviewMs));
+            }
+        }
         ImGui::SameLine();
         ImGui::Text("F %u / %u", shm_.curFrame, shm_.totalFrames);
         ImGui::SameLine();
         char qbuf[32]{};
         FormatQuestTimer(shm_.telemetry.hasQuestTimer ? shm_.telemetry.questElapsedSec : -1.0, qbuf, sizeof(qbuf));
         ImGui::TextColored(ImVec4(0.55f, 0.85f, 1.0f, 1.0f), "QT %s", qbuf);
+
+        const bool isSimActive = (shm_.mode == 1U || shm_.mode == 2U || shm_.mode == 5U);
+        if ((turbo || renderSkipActive || isSimActive) && liveSimFps > 0.5f) {
+            const float speedMul = liveSimFps / activeTargetFps;
+            char simFpsBuf[48]{};
+            std::snprintf(simFpsBuf, sizeof(simFpsBuf), "%.0f FPS (%.1fx)",
+                          static_cast<double>(liveSimFps), static_cast<double>(speedMul));
+            sameLineOrWrap(ImGui::CalcTextSize(simFpsBuf).x + 8.0f * uiScale, /*drawSeparator=*/false);
+            const ImVec4 simCol = renderSkipActive
+                ? ImVec4(0.18f, 0.96f, 0.92f, 1.0f)
+                : (turbo ? ImVec4(1.00f, 0.82f, 0.25f, 1.0f)
+                         : ImVec4(0.68f, 0.84f, 0.74f, 1.0f));
+            ImGui::TextColored(simCol, "%s", simFpsBuf);
+            if (ImGui::IsItemHovered()) {
+                ImGui::SetTooltip("Live wall-clock simulation speed: %.1f FPS (%.2fx of %.0f FPS target)\n"
+                                  "FF Mode: %s | Render-Skip: %s | Preview: %ums",
+                                  static_cast<double>(liveSimFps),
+                                  static_cast<double>(speedMul),
+                                  static_cast<double>(activeTargetFps),
+                                  isSkipMode ? "Skip (Tier-2)" : "Render (Tier-1)",
+                                  renderSkipActive ? "ACTIVE" : "idle",
+                                  static_cast<unsigned>(activePreviewMs));
+            }
+        }
     } else {
         ImGui::TextDisabled("Frames: %zu", frames_.size());
     }
 
-    sameLineOrWrap(430.0f * uiScale);
+    sameLineOrWrap(480.0f * uiScale);
 
     ImGui::Text("Tape:");
     ImGui::SameLine();
@@ -1891,8 +1953,12 @@ void TasStudioApp::RenderMenuAndToolbar() {
     if (rerunOffset_ < 0) rerunOffset_ = 0;
     ImGui::SameLine();
     ImGui::Checkbox("Turbo", &rerunTurbo_);
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+        ImGui::SetTooltip("Fast-forward during Re-run using the selected FF Mode (%s).",
+                          isSkipMode ? "Tier-2 Render-Skip" : "Tier-1 Full Render");
+    }
 
-    sameLineOrWrap(250.0f * uiScale);
+    sameLineOrWrap(145.0f * uiScale);
 
     ImGui::Text("Slow 1/");
     ImGui::SameLine();
@@ -1907,17 +1973,102 @@ void TasStudioApp::RenderMenuAndToolbar() {
         SetStatusBanner(ok ? msg : ipc_.LastError(), !ok);
     }
 
-    ImGui::SameLine();
-    ImGui::SetNextItemWidth(64.0f * uiScale);
+    const char* ffModePreview = isSkipMode ? "FF:Skip" : "FF:Render";
+    char prevLbl[24]{};
+    std::snprintf(prevLbl, sizeof(prevLbl), "%ums", static_cast<unsigned>(activePreviewMs));
+    const float comboChromeW = ImGui::GetFrameHeight() + ImGui::GetStyle().FramePadding.x * 2.0f + 4.0f * uiScale;
+    const float ffModeComboW = std::max(ImGui::CalcTextSize("FF:Render").x, ImGui::CalcTextSize(ffModePreview).x) + comboChromeW;
+    const float ffPrevComboW = std::max(ImGui::CalcTextSize("500ms").x, ImGui::CalcTextSize(prevLbl).x) + comboChromeW;
+    const float ffGroupNeedW = (60.0f + 56.0f) * uiScale + ffModeComboW + (isSkipMode ? (ffPrevComboW + 8.0f * uiScale) : 0.0f) + 24.0f * uiScale;
+    sameLineOrWrap(ffGroupNeedW);
+
+    ImGui::SetNextItemWidth(60.0f * uiScale);
     ImGui::InputInt("##FfTgt", &ffTargetInput_, 0, 0);
     if (ffTargetInput_ < 0) ffTargetInput_ = 0;
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+        ImGui::SetTooltip("Optional FF stop target frame (0 = fast-forward until end of tape)");
+    }
     ImGui::SameLine();
+    if (turbo) {
+        ImGui::PushStyleColor(ImGuiCol_Button,
+                              renderSkipActive ? ImVec4(0.10f, 0.56f, 0.58f, 1.0f)
+                                               : ImVec4(0.72f, 0.50f, 0.12f, 1.0f));
+    }
     if (ImGui::SmallButton(turbo ? "FF Off" : "FF To")) {
         std::string msg;
         const bool ok = turbo
             ? ipc_.SetFastForward(false, false, 0U, nullptr, &msg)
             : ipc_.SetFastForward(true, ffTargetInput_ > 0, static_cast<std::uint32_t>(ffTargetInput_), nullptr, &msg);
         SetStatusBanner(ok ? msg : ipc_.LastError(), !ok);
+    }
+    if (turbo) {
+        ImGui::PopStyleColor();
+    }
+
+    // Compact Turbo Tier-2 (Render-Skip) vs Tier-1 (Render) Mode Selector
+    ImGui::SameLine();
+    const ImVec4 ffModeCol = renderSkipActive
+        ? ImVec4(0.18f, 0.96f, 0.92f, 1.0f)
+        : ImVec4(0.55f, 0.92f, 0.95f, 1.0f);
+    if (isSkipMode) ImGui::PushStyleColor(ImGuiCol_Text, ffModeCol);
+    ImGui::SetNextItemWidth(ffModeComboW);
+    if (ImGui::BeginCombo("##FfMode", ffModePreview)) {
+        if (isSkipMode) ImGui::PopStyleColor();
+        if (ImGui::Selectable("Skip (Tier-2 Render-Skip)", isSkipMode)) {
+            std::string msg;
+            const bool ok = ipc_.SetFfMode(static_cast<std::uint8_t>(tas::TasFfMode::RenderSkip),
+                                           activePreviewMs, &msg);
+            SetStatusBanner(ok ? (msg.empty() ? "FF Mode -> Skip (Tier-2)" : msg) : ipc_.LastError(), !ok);
+        }
+        if (isSkipMode) ImGui::SetItemDefaultFocus();
+
+        if (ImGui::Selectable("Render (Tier-1 Full)", !isSkipMode)) {
+            std::string msg;
+            const bool ok = ipc_.SetFfMode(static_cast<std::uint8_t>(tas::TasFfMode::Render),
+                                           0U, &msg);
+            SetStatusBanner(ok ? (msg.empty() ? "FF Mode -> Render (Tier-1)" : msg) : ipc_.LastError(), !ok);
+        }
+        if (!isSkipMode) ImGui::SetItemDefaultFocus();
+        ImGui::EndCombo();
+        if (isSkipMode) ImGui::PushStyleColor(ImGuiCol_Text, ffModeCol);
+    }
+    if (isSkipMode) ImGui::PopStyleColor();
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+        ImGui::SetTooltip("Turbo Fast-Forward Mode (persisted in mhw_tas.ini):\n"
+                          "- Skip (Tier-2, default): Skips GPU Draw/Present between preview frames for max sim FPS (0-ULP safe).\n"
+                          "- Render (Tier-1): Renders every frame with VSync/FPS limit unlocked.");
+    }
+
+    // Compact Preview Interval Selector (shown when in Skip mode)
+    if (isSkipMode) {
+        ImGui::SameLine();
+        ImGui::SetNextItemWidth(ffPrevComboW);
+        if (ImGui::BeginCombo("##FfPreviewMs", prevLbl)) {
+            static constexpr std::uint16_t kPreviewPresets[] = { 50U, 100U, 200U, 500U };
+            for (const std::uint16_t ms : kPreviewPresets) {
+                char itemLbl[32]{};
+                std::snprintf(itemLbl, sizeof(itemLbl), "%ums%s",
+                              static_cast<unsigned>(ms),
+                              (ms == tas::kTasFfPreviewDefaultMs) ? " (default)" : "");
+                const bool sel = (activePreviewMs == ms);
+                if (ImGui::Selectable(itemLbl, sel)) {
+                    std::string msg;
+                    const bool ok = ipc_.SetFfMode(static_cast<std::uint8_t>(tas::TasFfMode::RenderSkip),
+                                                   ms, &msg);
+                    SetStatusBanner(ok ? (msg.empty() ? ("FF Preview -> " + std::to_string(ms) + "ms") : msg)
+                                       : ipc_.LastError(), !ok);
+                }
+                if (sel) ImGui::SetItemDefaultFocus();
+            }
+            ImGui::EndCombo();
+        }
+        if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+            ImGui::SetTooltip("Render-Skip preview refresh interval (current: %ums, range %u..%ums).\n"
+                              "Lower = smoother preview; Higher = faster FF simulation speed.",
+                              static_cast<unsigned>(activePreviewMs),
+                              static_cast<unsigned>(tas::kTasFfPreviewMinMs),
+                              static_cast<unsigned>(tas::kTasFfPreviewMaxMs));
+        }
     }
     ImGui::EndDisabled();
 
@@ -2574,8 +2725,22 @@ void TasStudioApp::RenderTelemetryPanel() {
 
     // ---- Engine Health Footer ----
     if (ImGui::CollapsingHeader("Runtime Diagnostics", 0)) {
-        ImGui::Text("Hooks Mask : 0x%02X | Hook0 Health: %u", shm_.installedHookMask, static_cast<unsigned>(shm_.hook0Health));
+        ImGui::Text("Hooks Mask : 0x%03X | Hook0 Health: %u", shm_.installedHookMask, static_cast<unsigned>(shm_.hook0Health));
         ImGui::Text("ThreadNum  : %u | SimTicks: %llu", shm_.liveThreadNum, static_cast<unsigned long long>(shm_.simTickCounter));
+        const bool diagSkipMode   = (shm_.ffMode != static_cast<std::uint8_t>(tas::TasFfMode::Render));
+        const bool diagSkipActive = (shm_.renderSkipActive != 0U) || ((shm_.flags & tas::kShmFlagRenderSkipActive) != 0U);
+        const float diagSimFps    = (shm_.liveSimFps > 0.0f && std::isfinite(shm_.liveSimFps)) ? shm_.liveSimFps : 0.0f;
+        const float diagMul       = (activeFps > 0.5f) ? (diagSimFps / activeFps) : 0.0f;
+        const std::uint16_t diagPrevMs =
+            (shm_.ffPreviewMs >= tas::kTasFfPreviewMinMs && shm_.ffPreviewMs <= tas::kTasFfPreviewMaxMs)
+                ? shm_.ffPreviewMs
+                : tas::kTasFfPreviewDefaultMs;
+        ImGui::Text("FF Mode    : %s (%ums) | Skip: %s | Sim: %.1f FPS (%.2fx)",
+                    diagSkipMode ? "Skip" : "Render",
+                    static_cast<unsigned>(diagPrevMs),
+                    diagSkipActive ? "ACTIVE" : "idle",
+                    static_cast<double>(diagSimFps),
+                    static_cast<double>(diagMul));
         ImGui::Text("FP Rec/Ref : %u / %u | Better-IN-Q: %s",
                     shm_.recFpCount, shm_.refFpCount,
                     (shm_.flags & tas::kShmFlagBiqConnected) ? "ON" : "off");

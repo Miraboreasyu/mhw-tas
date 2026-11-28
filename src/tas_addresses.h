@@ -1,7 +1,7 @@
 #pragma once
 // ============================================================================
 //  MHW:I 15.23 (Steam Build 15539686, ImageBase 0x140000000) Verified RVAs,
-//  8-Hook Prologues & Struct Offsets for `rng_tas.dll`
+//  9-Hook Prologues & Struct Offsets for `rng_tas.dll`
 //  Every hook prologue verified byte-for-byte against `text_1523.bin`.
 // ============================================================================
 #include "tas_hook.h"
@@ -12,7 +12,7 @@
 namespace tas::addr {
 
 // ============================================================================
-//  1. Verified 8-Hook Specifications (ALL 16B-aligned, ZERO RIP-rel bytes)
+//  1. Verified 9-Hook Specifications (ALL 16B-aligned, ZERO RIP-rel bytes)
 // ============================================================================
 enum HookIndex : std::size_t {
     kHookMainUpdateTiming      = 0,
@@ -23,7 +23,8 @@ enum HookIndex : std::size_t {
     kHookCameraMove            = 5,
     kHookMouseMove             = 6,
     kHookObjColConsumeContacts = 7,
-    kHookCount                 = 8
+    kHookDispatchRenderWorkers = 8,
+    kHookCount                 = 9
 };
 
 constexpr std::uint32_t kRvaMainUpdateTiming      = 0x0225F9F0U; // sMain::updateTiming(sMain*)
@@ -34,6 +35,7 @@ constexpr std::uint32_t kRvaPlCmdCtrlUpdate       = 0x01230BB0U; // cPlayerComma
 constexpr std::uint32_t kRvaCameraMove            = 0x01FA37E0U; // uMhCamera::move(uMhCamera*)
 constexpr std::uint32_t kRvaSMhMouseMove          = 0x00489800U; // sMhMouse::move(sMhMouse*)
 constexpr std::uint32_t kRvaObjColConsumeContacts = 0x012DEF10U; // cpObjCollision::consumeContacts(cpObjCollision*)
+constexpr std::uint32_t kRvaDispatchRenderWorkers = 0x0229CD20U; // sRender::dispatchRenderWorkers(sMhRender*)
 
 inline constexpr tas::HookSpec kHookSpecs[kHookCount] = {
     // 0: sMain::updateTiming (patchLen=5: mov [rsp+0x10], rbx)
@@ -91,6 +93,13 @@ inline constexpr tas::HookSpec kHookSpecs[kHookCount] = {
         kRvaObjColConsumeContacts,
         5U,
         { 0x4C, 0x8B, 0xDC, 0x55, 0x53, 0x49, 0x8D, 0xAB, 0xC8, 0xF9, 0xFF, 0xFF, 0x48, 0x81, 0xEC, 0x28 }
+    },
+    // 8: sRender::dispatchRenderWorkers (patchLen=5: mov [rsp+0x10], rbx)
+    {
+        "sRender::dispatchRenderWorkers",
+        kRvaDispatchRenderWorkers,
+        5U,
+        { 0x48, 0x89, 0x5C, 0x24, 0x10, 0x57, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x8B, 0xF9, 0xE8, 0xFE, 0xC8 }
     }
 };
 
@@ -136,6 +145,18 @@ constexpr std::uint32_t kRvaSQuestPtr                  = 0x0500ED30U; // sQuest*
 constexpr std::uint32_t kRvaSMhAreaPtr                 = 0x051C42B8U; // sMhArea*
 constexpr std::uint32_t kRvaSTimePtr                   = 0x05013830U; // sTime*
 constexpr std::uint32_t kRvaSUserDataPtr               = 0x05013950U; // sUserData::Instance
+constexpr std::uint32_t kRvaIsD3D12Flag                = 0x051CC080U; // uint8_t sRender::IsD3D12 (0x1424E9630)
+
+// Static 3-dword-stride `.rdata` drawPass/subKey table read by sub_142585410 @ 0x142585410:
+//   drawPass = table[idx] & 0x1F, subKey = table[idx + 1] & 0x07FFFFFF
+//   sortKey  = (drawPass << 27) | subKey (verified @ 0x1423C9A6B..0x1423C9AA8)
+// Indices 0x60 / 0x9F / 0xC3 are 100% unique to nPrim_post1 @ 0x14268E770; 0x15 is sPrimitive_postMove @ 0x1424F0357.
+constexpr std::uint32_t kRvaDrawPassKeyTable           = 0x0354CB70U; // uint32_t[] in .rdata
+constexpr std::uint32_t kDrawPassIdxPrimPostMove       = 0x0015U;     // 7 * 3
+constexpr std::uint32_t kDrawPassIdxNPrimUpdate        = 0x0060U;     // 32 * 3 (FENCE_ZPREPASS_START)
+constexpr std::uint32_t kDrawPassIdxNPrimReflPass      = 0x009FU;     // 53 * 3 (CSUpdateParticle_ReflectionPass)
+constexpr std::uint32_t kDrawPassIdxNPrimLightPass     = 0x00C3U;     // 65 * 3 (CSUpdateParticle_LightingPass)
+constexpr std::uint32_t kDrawPassTableMinDwords        = 0x00C5U;     // highest accessed dword = 0xC3 + 1 = 0xC4
 
 // ============================================================================
 //  4. `sMhMain` & `sMhRender` Timing / Threading / VSync Offsets
@@ -173,7 +194,18 @@ constexpr std::size_t kOffEventDemoMiniState           = 0x049CU; // uint32_t ==
 constexpr std::size_t kOffEventDemoMiniSkipReq         = 0x04A8U; // uint8_t == 0 (Path B unskipped)
 constexpr std::size_t kOffEventDemoMiniObj             = 0x04B0U; // uintptr_t ([+0xC] & 0x0E) != 0 (Path B obj)
 
-constexpr std::size_t kOffRenderSwapInterval           = 0x1F51CU; // uint32_t mSwapInterval (0=VSync OFF)
+// sMhRender offsets (verified against sRender::beginFrame @ 0x142293280,
+// sRender::dispatchRenderWorkers @ 0x14229CD20, 0x14229CEE0, 0x14229D000).
+// NEVER mutate mParallelRendering (+0x93) or mQueryFrameCount (+0x1F4F8)!
+constexpr std::size_t kOffRenderBusy                   = 0x00090U; // uint8_t  mRenderingBusy (guards +0x1F200 flip)
+constexpr std::size_t kOffRenderParallel               = 0x00093U; // uint8_t  mParallelRendering (read-only!)
+constexpr std::size_t kOffRenderDrawBufParity          = 0x1F200U; // uint32_t mDrawBufParity (0/1, flipped @ 0x142293305)
+constexpr std::size_t kOffRenderDrawEntries            = 0x1F3B0U; // uintptr_t[2] DX11 per-parity DrawCmdEntry* arrays
+constexpr std::size_t kOffRenderDrawEntryCount         = 0x1F3C0U; // uint32_t[2]  DX11 per-parity entry counts
+constexpr std::size_t kOffRenderTotalDrawItems         = 0x1F3CCU; // uint32_t     snapshotted total draw items
+constexpr std::size_t kOffRenderSwapInterval           = 0x1F51CU; // uint32_t     mSwapInterval (0=VSync OFF)
+constexpr std::size_t kOffRenderDx12FlatEntries        = 0x7AF18U; // uintptr_t    DX12 flattened DrawCmdEntry* array
+constexpr std::size_t kOffRenderDx12FlatCount          = 0x7AF28U; // uint32_t     DX12 flattened DrawCmdEntry count
 
 // ============================================================================
 //  5. Input Offsets (`sMhPad`, `sMhKeyboard`, `sMouse`, `sMhMouse`, `cmdCtrl`)

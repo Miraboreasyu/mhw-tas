@@ -22,6 +22,7 @@
 #include "tas_condstep.h"
 #include "tas_hook.h"
 #include "tas_ipc.h"
+#include "tas_renderskip.h"
 #include "tas_sweetspot.h"
 #include "tas_tape.h"
 #include "tas_telemetry.h"
@@ -90,6 +91,10 @@ struct TasStatusSnapshot {
     EngineMode           mode                 = EngineMode::Idle;
     bool                 paused               = false;
     bool                 turboActive          = false;
+    TasFfMode            ffMode               = TasFfMode::RenderSkip;
+    std::uint16_t        ffPreviewMs          = kTasFfPreviewDefaultMs;
+    bool                 renderSkipActive     = false;
+    float                liveSimFps           = 0.0f;
     bool                 hasFfTarget          = false;
     std::uint32_t        ffTargetFrame        = 0U;
     std::uint32_t        slowFactor           = 1U;
@@ -138,6 +143,8 @@ struct TasStatusSnapshot {
 };
 
 struct TasRngProfile {
+    bool            hasMasterSeed = false;
+    std::uint64_t   masterSeed    = 0ULL;
     bool            hasThk = false;
     std::string     thkPreset;
     std::string     thkSha256;
@@ -218,6 +225,12 @@ public:
                                  std::uint32_t questId = addr::kQuestIdFatalis,
                                  std::int32_t biqSetId = kBiqSetAuto);
     bool DisableFastForward();
+    // Turbo Tier-2 (Render-Skip) mode & preview interval (16..1000ms, persisted in mhw_tas.ini)
+    TasFfMode     GetFfMode() const noexcept { return static_cast<TasFfMode>(ffMode_.load(std::memory_order_acquire)); }
+    std::uint16_t GetFfPreviewMs() const noexcept { return ffPreviewMs_.load(std::memory_order_acquire); }
+    bool          IsRenderSkipActive() const noexcept { return renderSkipActive_.load(std::memory_order_acquire); }
+    float         GetLiveSimFps() const noexcept { return liveSimFps_.load(std::memory_order_acquire); }
+    bool          SetFfMode(TasFfMode mode, std::uint32_t previewMs = 0U, std::string* outErr = nullptr);
     // Exact-fixed-FPS 1/N slow-motion cadence (`1` = normal 1.0x, `2..60` = 1/N speed)
     bool SetSlowMo(std::uint32_t factor);
     // Configurable deterministic fixed target FPS (30..240, e.g. 60, 90, 120, 144, 165, 240)
@@ -289,7 +302,7 @@ private:
     TasEngine(const TasEngine&) = delete;
     TasEngine& operator=(const TasEngine&) = delete;
 
-    // 8 Static Hook Trampolines + MIRA RNG Condition Hook
+    // 9 Static Hook Trampolines + MIRA RNG Condition Hook
     static void __fastcall Hook_MainUpdateTiming(std::uintptr_t mhMain);
     static void __fastcall Hook_UnitSortMoveLine(std::uintptr_t moveLine,
                                                  std::uintptr_t outJobArray,
@@ -300,6 +313,7 @@ private:
     static void __fastcall Hook_CameraMove(std::uintptr_t camUnit);
     static void __fastcall Hook_SMhMouseMove(std::uintptr_t sMhMouse);
     static void __fastcall Hook_ObjColConsumeContacts(std::uintptr_t cpObjCol);
+    static void __fastcall Hook_DispatchRenderWorkers(std::uintptr_t sMhRender);
     static void __fastcall OnObjColTieBreakRngPre(const MhwRngDrawContext* ctx,
                                                   MhwRngHookDecision*      ioDecision,
                                                   void*                    userData);
@@ -311,6 +325,10 @@ private:
     void OnPlCmdCtrlUpdate(std::uintptr_t cmdCtrl) noexcept;
     void OnCameraMove(std::uintptr_t camUnit) noexcept;
     void OnSMhMouseMove(std::uintptr_t sMhMouse) noexcept;
+    void UpdateRenderSkipForTick(bool activeSim,
+                                 EngineMode curMode,
+                                 bool approachingStop) noexcept;
+    void UpdateLiveSimFpsOnMainThread(bool activeSim) noexcept;
     bool IsActiveTasSimTickForHooks() const noexcept;
 
     // Engine state helpers (main thread only)
@@ -507,6 +525,10 @@ private:
     std::atomic<bool>          pausedFromRecording_{ false };
     std::atomic<bool>          pausedFromPlaying_{ false };
     std::atomic<bool>          turboActive_{ false };
+    std::atomic<std::uint8_t>  ffMode_{ static_cast<std::uint8_t>(TasFfMode::RenderSkip) };
+    std::atomic<std::uint16_t> ffPreviewMs_{ kTasFfPreviewDefaultMs };
+    std::atomic<bool>          renderSkipActive_{ false };
+    std::atomic<float>         liveSimFps_{ 0.0f };
     std::atomic<bool>          hasFfTarget_{ false };
     std::atomic<std::uint32_t> ffTargetFrame_{ 0U };
     std::atomic<std::uint32_t> slowFactor_{ 1U };
@@ -636,6 +658,12 @@ private:
     bool                        postRestartTurbo_      = false;
     bool                        postRestartHasFfTarget_= false;
     bool                        verify10TrialUsedTurbo_= false;
+    TasFfMode                   verify10TrialFfMode_   = TasFfMode::RenderSkip;
+    std::uint64_t               verify10TrialSkipBase_ = 0ULL;
+    RenderSkipController        renderSkipCtrl_{};
+    PreserveComputeKeySet       preserveComputeKeys_{};
+    std::uint64_t               simFpsWindowStartMs_   = 0ULL;
+    std::uint32_t               simFpsWindowFrames_    = 0U;
     bool                        pendingAutoPause_      = false;
     bool                        lastTickWasActiveSim_  = false;
     bool                        lastTickWasRecording_  = false;

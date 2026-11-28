@@ -30,7 +30,7 @@ const MhwRngPluginDescriptor g_descriptor = {
     "tas",
     "MHW:I 15.23 Deterministic TAS Core",
     "0.1.0",
-    "8-hook deterministic TAS core (Pad + full KBM/Mouse + F1-F4/1-8, Frame-0 sync, verify10, telemetry)"
+    "9-hook deterministic TAS core (Pad + full KBM/Mouse + F1-F4/1-8, GPU-safe Turbo Tier-2 Scene-Skip, Frame-0 sync, verify10, telemetry)"
 };
 
 bool StrIEq(const char* a, const char* b) noexcept {
@@ -219,7 +219,7 @@ void PrintHelp(const MhwRngHostApi* host) {
         host->ChatPrint("[tas] Commands ($rng tas <cmd>):");
         host->ChatPrint("  status | probe | fps [30|60|90|120|144|165|240] | config [auto_skip_cg on|off] | help");
         host->ChatPrint("  record [-r] [name] | play [-r] [name] | takeover [slowN|paused] | stop | abort");
-        host->ChatPrint("  pause | resume | step [N] | stepuntil <cond> [arg] [maxF] | ff [-r <name>] [frame|marker|off] | slow <N>");
+        host->ChatPrint("  pause | resume | step [N] | stepuntil <cond> [arg] [maxF] | ff [-r <name>] [frame|marker|off] | ffmode [render|skip] [preview_ms] | slow <N>");
         host->ChatPrint("  restart [questId] [pause|rec|play] | rerun <frame> [1x|turbo] [questId] | verify [N] [name] [--ff|--ff-all] | rebaseline");
         host->ChatPrint("  marker [list|add <name> [frame]|del <name>]");
         host->ChatPrint("  latch status|clear | latch btn <Y+B> [pulse|hold]");
@@ -231,7 +231,7 @@ void PrintHelp(const MhwRngHostApi* host) {
         host->ChatPrint(u8"[tas] 指令列表 ($rng tas <指令>):");
         host->ChatPrint(u8"  status (状态) | probe (Phase0探测) | fps [30|60|90|120|144|165|240] | config [auto_skip_cg on|off] | help (帮助)");
         host->ChatPrint(u8"  record [-r] [名] | play [-r] [名] | takeover [慢放N|paused] (接管续录) | stop (停止) | abort (放弃录制不覆盖)");
-        host->ChatPrint(u8"  pause | resume | step [N] | stepuntil <条件> [参数] [最大帧] | ff [-r <录像名>] [目标帧|标记|off] | slow <N>");
+        host->ChatPrint(u8"  pause | resume | step [N] | stepuntil <条件> [参数] [最大帧] | ff [-r <录像名>] [目标帧|标记|off] | ffmode [render|skip] [预览ms] | slow <N>");
         host->ChatPrint(u8"  restart [任务ID] [pause|rec|play] | rerun <目标帧> [1x|turbo] [任务ID] | verify [次数] [名] [--ff|--ff-all] | rebaseline (更新基准)");
         host->ChatPrint(u8"  marker [list|add <名> [帧]|del <名>]");
         host->ChatPrint(u8"  latch status|clear | latch btn <Y+B> [pulse|hold]");
@@ -248,15 +248,19 @@ void PrintStatus(const MhwRngHostApi* host) {
     const bool en = MhwRng_HostIsEnglish(host);
 
     host->ChatPrintf(
-        en ? "[tas] Mode=%s%s | Tape='%s' F=%u/%u (%.0fFPS, F0=%s) | FF=%s(tgt=%s%u) | Slow=1/%u | Hooks=0x%02X(H0=%s,ticks=%llu,rech=%u) | thr=%s%u | RNG=%s"
-           : u8"[tas] 模式=%s%s | 录像='%s' 帧=%u/%u (%.0fFPS, F0=%s) | 加速=%s(目标=%s%u) | 慢放=1/%u | Hooks=0x%02X(H0=%s,ticks=%llu,rech=%u) | 线程=%s%u | RNG=%s",
+        en ? "[tas] Mode=%s%s | Tape='%s' F=%u/%u (%.0fFPS, Sim=%.1fFPS, F0=%s) | FF=%s[%s/%ums%s](tgt=%s%u) | Slow=1/%u | Hooks=0x%03X(H0=%s,ticks=%llu,rech=%u) | thr=%s%u | RNG=%s"
+           : u8"[tas] 模式=%s%s | 录像='%s' 帧=%u/%u (%.0fFPS, 实时=%.1fFPS, F0=%s) | 加速=%s[%s/%ums%s](目标=%s%u) | 慢放=1/%u | Hooks=0x%03X(H0=%s,ticks=%llu,rech=%u) | 线程=%s%u | RNG=%s",
         tas::TasEngine::ModeName(st.mode),
         st.paused ? " (PAUSED)" : "",
         st.tapeName.c_str(),
         st.curFrame, st.totalFrames,
         static_cast<double>(st.targetFps),
+        static_cast<double>(st.liveSimFps),
         st.tapeF0Anchor.empty() ? "post_load" : st.tapeF0Anchor.c_str(),
         st.turboActive ? "ON" : "OFF",
+        tas::FfModeName(st.ffMode),
+        static_cast<unsigned>(st.ffPreviewMs),
+        st.renderSkipActive ? "/SKIP" : "",
         st.hasFfTarget ? "F" : "none/",
         st.hasFfTarget ? st.ffTargetFrame : 0U,
         st.slowFactor,
@@ -653,7 +657,7 @@ void __fastcall Cmd_Tas(int argc, const char* const* argv, const char* /*rawArgS
     if (StrIEq(sub, "ff") || StrIEq(sub, "turbo")) {
         if (argc >= 2 && StrIEq(argv[1], "off")) {
             if (eng.DisableFastForward()) {
-                ChatPrintSafe(host, "[tas] Turbo Tier-1 fast-forward disabled.");
+                ChatPrintSafe(host, "[tas] Turbo fast-forward disabled.");
                 WarnIfHook0Stalled(host, eng, "ff");
             } else {
                 ChatPrintSafe(host, "[tas] FF failed: TAS engine not initialized.");
@@ -734,6 +738,55 @@ void __fastcall Cmd_Tas(int argc, const char* const* argv, const char* /*rawArgS
                 ChatPrintSafe(host, "[tas] Toggled Turbo Tier-1 fast-forward.");
                 WarnIfHook0Stalled(host, eng, "ff");
             }
+        }
+        return;
+    }
+
+    if (StrIEq(sub, "ffmode") || StrIEq(sub, "ff_mode") || StrIEq(sub, "turbomode")) {
+        if (argc < 2 || StrIEq(argv[1], "status")) {
+            ChatPrintfSafe(host,
+                           "[tas] FF Mode=%s | preview=%ums | renderSkipActive=%s | liveSimFps=%.1f (usage: $rng tas ffmode [render|skip] [16..1000])",
+                           tas::FfModeName(eng.GetFfMode()),
+                           static_cast<unsigned>(eng.GetFfPreviewMs()),
+                           eng.IsRenderSkipActive() ? "ON" : "OFF",
+                           static_cast<double>(eng.GetLiveSimFps()));
+            return;
+        }
+        tas::TasFfMode reqMode = eng.GetFfMode();
+        std::uint32_t  reqPrev = 0U;
+        int            nextArg = 1;
+        if (StrIEq(argv[1], "render") || StrIEq(argv[1], "tier1") || StrIEq(argv[1], "0")) {
+            reqMode = tas::TasFfMode::Render;
+            nextArg = 2;
+        } else if (StrIEq(argv[1], "skip") || StrIEq(argv[1], "renderskip") ||
+                   StrIEq(argv[1], "render_skip") || StrIEq(argv[1], "tier2") || StrIEq(argv[1], "1")) {
+            reqMode = tas::TasFfMode::RenderSkip;
+            nextArg = 2;
+        } else {
+            std::uint32_t parsedMs = 0U;
+            if (ParseU32(argv[1], parsedMs) && parsedMs > 0U) {
+                reqPrev = parsedMs;
+                nextArg = 2;
+            } else {
+                ChatPrintfSafe(host, "[tas] Invalid ffmode '%s' (expected render|skip [preview_ms 16..1000]).", argv[1]);
+                return;
+            }
+        }
+        if (argc > nextArg) {
+            std::uint32_t parsedMs = 0U;
+            if (!ParseU32(argv[nextArg], parsedMs) || parsedMs == 0U) {
+                ChatPrintfSafe(host, "[tas] Invalid preview_ms '%s' (expected 16..1000).", argv[nextArg]);
+                return;
+            }
+            reqPrev = parsedMs;
+        }
+        std::string err;
+        if (eng.SetFfMode(reqMode, reqPrev, &err)) {
+            ChatPrintfSafe(host, "[tas] FF Mode -> %s (preview=%ums, saved to mhw_tas.ini).",
+                           tas::FfModeName(eng.GetFfMode()),
+                           static_cast<unsigned>(eng.GetFfPreviewMs()));
+        } else {
+            ChatPrintfSafe(host, "[tas] FF Mode update failed: %s", err.empty() ? "not initialized" : err.c_str());
         }
         return;
     }
@@ -1034,8 +1087,11 @@ void __fastcall Cmd_Tas(int argc, const char* const* argv, const char* /*rawArgS
 
     if (StrIEq(sub, "config") || StrIEq(sub, "cfg")) {
         if (argc < 2) {
-            ChatPrintfSafe(host, "[tas] Config: auto_skip_cg=%s (%s\\mhw_tas.ini)",
+            ChatPrintfSafe(host, "[tas] Config: auto_skip_cg=%s | target_fps=%.2f | ff_mode=%s | ff_preview_ms=%u (%s\\mhw_tas.ini)",
                            eng.GetAutoSkipCg() ? "ON" : "OFF",
+                           static_cast<double>(eng.GetTargetFps()),
+                           tas::FfModeName(eng.GetFfMode()),
+                           static_cast<unsigned>(eng.GetFfPreviewMs()),
                            eng.GetTasDirectory().c_str());
             return;
         }
@@ -1111,7 +1167,7 @@ void __fastcall Complete_Tas(const char* /*subcmd*/,
     if (!addCand) return;
     if (argc <= 0) {
         static constexpr const char* kTop[] = {
-            "status", "record", "takeover", "stop", "abort", "play", "ff", "slow", "fps", "pause", "resume",
+            "status", "record", "takeover", "stop", "abort", "play", "ff", "ffmode", "slow", "fps", "pause", "resume",
             "step", "stepuntil", "rerun", "marker", "restart", "verify", "verify10", "rebaseline",
             "sweetspot", "config", "probe", "latch", "save", "load", "help"
         };
@@ -1159,6 +1215,10 @@ void __fastcall Complete_Tas(const char* /*subcmd*/,
         } else if (StrIEq(argv[0], "ff") || StrIEq(argv[0], "turbo")) {
             addCand("-r", sinkCtx);
             addCand("off", sinkCtx);
+        } else if (StrIEq(argv[0], "ffmode") || StrIEq(argv[0], "ff_mode") || StrIEq(argv[0], "turbomode")) {
+            addCand("status", sinkCtx);
+            addCand("skip", sinkCtx);
+            addCand("render", sinkCtx);
         } else if (StrIEq(argv[0], "config") || StrIEq(argv[0], "cfg")) {
             addCand("auto_skip_cg", sinkCtx);
         } else if (StrIEq(argv[0], "record") || StrIEq(argv[0], "play")) {
@@ -1186,6 +1246,14 @@ void __fastcall Complete_Tas(const char* /*subcmd*/,
             "any", "p1", "p2", "p3", "p4", "p5", "p6", "p7", "p8"
         };
         for (const char* c : kParts) addCand(c, sinkCtx);
+        return;
+    }
+
+    if (argc == 2 && argv && argv[0] && argv[1] &&
+        (StrIEq(argv[0], "ffmode") || StrIEq(argv[0], "ff_mode") || StrIEq(argv[0], "turbomode")) &&
+        (StrIEq(argv[1], "skip") || StrIEq(argv[1], "render"))) {
+        static constexpr const char* kPreviewMs[] = { "50", "100", "200", "500" };
+        for (const char* c : kPreviewMs) addCand(c, sinkCtx);
         return;
     }
 
@@ -1264,8 +1332,8 @@ MHW_RNG_PLUGIN_EXPORT bool __cdecl MhwRngPlugin_Init(const MhwRngHostApi* host, 
         host, selfId,
         u8"MHW:I 15.23 确定性 TAS 内核",
         "MHW:I 15.23 Deterministic TAS Core",
-        u8"8-Hook 确定性 TAS 运行时（支持手柄 + 完整键鼠/F1-F4/1-8 快捷栏、自动 RNG Takeover、Frame-0 同步与 verify10）",
-        "8-hook deterministic TAS runtime (Pad + full KBM/Mouse/F1-F4/1-8, auto RNG takeover, Frame-0 sync & verify10)");
+        u8"9-Hook 确定性 TAS 运行时（支持手柄 + 完整键鼠/F1-F4/1-8 快捷栏、GPU 安全 Turbo Tier-2 跳场景渲染、自动 RNG Takeover、Frame-0 同步与 verify10）",
+        "9-hook deterministic TAS runtime (Pad + full KBM/Mouse/F1-F4/1-8, GPU-safe Turbo Tier-2 Scene-Skip, auto RNG takeover, Frame-0 sync & verify10)");
 
     if (!tas::TasEngine::Instance().Init(host, selfId)) {
         g_host   = nullptr;
@@ -1283,9 +1351,9 @@ MHW_RNG_PLUGIN_EXPORT bool __cdecl MhwRngPlugin_Init(const MhwRngHostApi* host, 
     MhwRng_RegisterSubcommandBi(
         host, selfId,
         "tas",
-        "tas <status|record|play|takeover|stop|pause|resume|step|stepuntil|rerun|ff|slow|restart|marker|verify|verify10|sweetspot|config|probe|latch|save|load|help>",
-        u8"确定性 TAS 控制（录制/回放/帧进/刃中运/快捷栏锁存/BetterINQ Frame-0 重开/自动跳CG/verify）",
-        "Deterministic TAS control (record/play/step/sweetspot/latch/BetterINQ Frame-0 restart/auto-skip CG/verify)",
+        "tas <status|record|play|takeover|stop|pause|resume|step|stepuntil|rerun|ff|ffmode|slow|restart|marker|verify|verify10|sweetspot|config|probe|latch|save|load|help>",
+        u8"确定性 TAS 控制（录制/回放/帧进/跳渲染加速/刃中运/快捷栏锁存/BetterINQ Frame-0 重开/自动跳CG/verify）",
+        "Deterministic TAS control (record/play/step/render-skip FF/sweetspot/latch/BetterINQ Frame-0 restart/auto-skip CG/verify)",
         &Cmd_Tas, nullptr);
 
     MhwRng_RegisterSubcommandCompleter(host, selfId, "tas", &Complete_Tas, nullptr);

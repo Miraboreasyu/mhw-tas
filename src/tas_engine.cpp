@@ -85,6 +85,7 @@ using SMhMouseMoveFn     = void(__fastcall*)(std::uintptr_t sMhMouse);
 using PlCmdCtrlUpdateFn        = void(__fastcall*)(std::uintptr_t cmdCtrl);
 using CameraMoveFn             = void(__fastcall*)(std::uintptr_t camUnit);
 using ObjColConsumeContactsFn  = void(__fastcall*)(std::uintptr_t cpObjCol);
+using DispatchRenderWorkersFn  = void(__fastcall*)(std::uintptr_t sMhRender);
 using IsCommandAllowedFn       = std::uint8_t(__fastcall*)(std::uintptr_t cmdCtrl, std::int32_t cmdId);
 
 inline bool HostSupportsEngineMode(const MhwRngHostApi* host) noexcept {
@@ -92,6 +93,12 @@ inline bool HostSupportsEngineMode(const MhwRngHostApi* host) noexcept {
            host->structSize >= (offsetof(MhwRngHostApi, GetEngineMode) + sizeof(host->GetEngineMode)) &&
            host->SetEngineMode != nullptr &&
            host->GetEngineMode != nullptr;
+}
+
+inline bool HostSupportsSetMasterSeed(const MhwRngHostApi* host) noexcept {
+    return host != nullptr &&
+           host->structSize >= (offsetof(MhwRngHostApi, SetMasterSeed) + sizeof(host->SetMasterSeed)) &&
+           host->SetMasterSeed != nullptr;
 }
 
 inline bool IsUserPtr(std::uintptr_t p) noexcept {
@@ -2577,6 +2584,8 @@ bool TasEngine::SetAutoSkipCg(bool enable) {
 void TasEngine::LoadConfigIni() noexcept {
     autoSkipCg_.store(true, std::memory_order_release); // Default ON per #138
     targetFps_.store(kFixedFps, std::memory_order_release);
+    ffMode_.store(static_cast<std::uint8_t>(TasFfMode::RenderSkip), std::memory_order_release);
+    ffPreviewMs_.store(kTasFfPreviewDefaultMs, std::memory_order_release);
     try {
         const std::string cfgPath = tasDir_ + "\\mhw_tas.ini";
         std::string content;
@@ -2605,13 +2614,28 @@ void TasEngine::LoadConfigIni() noexcept {
                     parsed >= kMinTargetFps && parsed <= kMaxTargetFps) {
                     targetFps_.store(parsed, std::memory_order_release);
                 }
+            } else if (StrIEqAscii(key, "ff_mode")) {
+                if (StrIEqAscii(val, "render") || StrIEqAscii(val, "tier1") || val == "0") {
+                    ffMode_.store(static_cast<std::uint8_t>(TasFfMode::Render), std::memory_order_release);
+                } else if (StrIEqAscii(val, "skip") || StrIEqAscii(val, "renderskip") ||
+                           StrIEqAscii(val, "render_skip") || StrIEqAscii(val, "tier2") || val == "1") {
+                    ffMode_.store(static_cast<std::uint8_t>(TasFfMode::RenderSkip), std::memory_order_release);
+                }
+            } else if (StrIEqAscii(key, "ff_preview_ms")) {
+                char* endp = nullptr;
+                const unsigned long parsed = std::strtoul(val.c_str(), &endp, 10);
+                if (endp && endp != val.c_str() && parsed > 0UL) {
+                    ffPreviewMs_.store(ClampFfPreviewMs(static_cast<std::uint32_t>(parsed)), std::memory_order_release);
+                }
             }
         }
         if (host_ && host_->Log) {
-            host_->Log(selfId_, "[tas] Loaded %s (auto_skip_cg=%d, target_fps=%.1f)",
+            host_->Log(selfId_, "[tas] Loaded %s (auto_skip_cg=%d, target_fps=%.1f, ff_mode=%s, ff_preview_ms=%u)",
                        cfgPath.c_str(),
                        autoSkipCg_.load(std::memory_order_acquire) ? 1 : 0,
-                       static_cast<double>(GetTargetFps()));
+                       static_cast<double>(GetTargetFps()),
+                       FfModeName(GetFfMode()),
+                       static_cast<unsigned>(GetFfPreviewMs()));
         }
     } catch (...) {
     }
@@ -2622,14 +2646,18 @@ bool TasEngine::SaveConfigIni() const noexcept {
         if (tasDir_.empty()) return false;
         MakeDirectoryRecursiveA(tasDir_);
         const std::string cfgPath = tasDir_ + "\\mhw_tas.ini";
-        char buf[320]{};
+        char buf[384]{};
         std::snprintf(buf, sizeof(buf),
                       "# MHW:I 15.23 rng_tas persistent config\n"
                       "[tas]\n"
                       "auto_skip_cg = %d\n"
-                      "target_fps = %.2f\n",
+                      "target_fps = %.2f\n"
+                      "ff_mode = %s\n"
+                      "ff_preview_ms = %u\n",
                       autoSkipCg_.load(std::memory_order_acquire) ? 1 : 0,
-                      static_cast<double>(GetTargetFps()));
+                      static_cast<double>(GetTargetFps()),
+                      FfModeName(GetFfMode()),
+                      static_cast<unsigned>(GetFfPreviewMs()));
         return WriteTextFileAtomic(cfgPath, buf);
     } catch (...) {
         return false;
@@ -2936,6 +2964,10 @@ Hook0Health TasEngine::GetHook0Health(std::uint8_t outLiveBytes[8], bool* outHas
     return Hook0Health::Orphaned;
 }
 
+bool ReadPreserveComputeKeysSEH(std::uintptr_t exeBase,
+                                std::uintptr_t exeEnd,
+                                PreserveComputeKeySet& outKeys) noexcept;
+
 bool TasEngine::Init(const MhwRngHostApi* host, MhwRngPluginId selfId) noexcept {
     if (initialized_.load(std::memory_order_acquire)) return true;
     if (!host || !host->exeBase || host->exeEnd <= host->exeBase) return false;
@@ -2959,6 +2991,8 @@ bool TasEngine::Init(const MhwRngHostApi* host, MhwRngPluginId selfId) noexcept 
     pausedFromRecording_.store(false, std::memory_order_release);
     pausedFromPlaying_.store(false, std::memory_order_release);
     turboActive_.store(false, std::memory_order_release);
+    renderSkipActive_.store(false, std::memory_order_release);
+    liveSimFps_.store(0.0f, std::memory_order_release);
     hasFfTarget_.store(false, std::memory_order_release);
     ffTargetFrame_.store(0U, std::memory_order_release);
     slowFactor_.store(1U, std::memory_order_release);
@@ -3032,6 +3066,12 @@ bool TasEngine::Init(const MhwRngHostApi* host, MhwRngPluginId selfId) noexcept 
     verify10CurHasArena_           = false;
     verify10FfMode_                = VerifyFfMode::Off;
     verify10TrialUsedTurbo_        = false;
+    verify10TrialFfMode_           = TasFfMode::RenderSkip;
+    verify10TrialSkipBase_         = 0ULL;
+    renderSkipCtrl_.Reset();
+    preserveComputeKeys_.Clear();
+    simFpsWindowStartMs_           = 0ULL;
+    simFpsWindowFrames_            = 0U;
     verify10TrialStartMs_          = 0ULL;
     verify10RefFpStatus_           = RefFpStatus::None;
     verify10RefFpCheckActive_      = false;
@@ -3164,7 +3204,11 @@ bool TasEngine::Init(const MhwRngHostApi* host, MhwRngPluginId selfId) noexcept 
     // Prewarm 2 frame pages (8,192 frames ~ 2.27 min) for zero-alloc recording start
     frames_.prewarmPages(2U);
 
-    // Install all 8 verified hooks atomically; rollback cleanly on any failure
+    // Snapshot the 4 immutable `.rdata` `nPrim_post1`/`sPrimitive_postMove` compute sortKeys
+    // once BEFORE installing Hook #8 (graceful empty fallback if page unmapped in offline tests).
+    (void)ReadPreserveComputeKeysSEH(exeBase_, exeEnd_, preserveComputeKeys_);
+
+    // Install all 9 verified hooks atomically; rollback cleanly on any failure
     const void* hookFns[addr::kHookCount] = {
         reinterpret_cast<const void*>(&TasEngine::Hook_MainUpdateTiming),
         reinterpret_cast<const void*>(&TasEngine::Hook_UnitSortMoveLine),
@@ -3173,7 +3217,8 @@ bool TasEngine::Init(const MhwRngHostApi* host, MhwRngPluginId selfId) noexcept 
         reinterpret_cast<const void*>(&TasEngine::Hook_PlCmdCtrlUpdate),
         reinterpret_cast<const void*>(&TasEngine::Hook_CameraMove),
         reinterpret_cast<const void*>(&TasEngine::Hook_SMhMouseMove),
-        reinterpret_cast<const void*>(&TasEngine::Hook_ObjColConsumeContacts)
+        reinterpret_cast<const void*>(&TasEngine::Hook_ObjColConsumeContacts),
+        reinterpret_cast<const void*>(&TasEngine::Hook_DispatchRenderWorkers)
     };
 
     // Pre-reserve ONE 64KB (16 x isolated 4KB W^X pages) arena inside the common +/-2GB
@@ -3274,9 +3319,12 @@ void TasEngine::Shutdown() noexcept {
     if (!initialized_.exchange(false, std::memory_order_acq_rel)) return;
 
     shuttingDown_.store(true, std::memory_order_release);
+    renderSkipCtrl_.ClearPendingSkips();
+    renderSkipActive_.store(false, std::memory_order_release);
+    liveSimFps_.store(0.0f, std::memory_order_release);
     CancelCondStepInternal();
     // Signal IPC pipe thread to stop early (non-blocking); join/unmap SHM ONLY AFTER
-    // watchdog & all 8 hooks have quiescence-drained so no callback touches shmView_!
+    // watchdog & all 9 hooks have quiescence-drained so no callback touches shmView_!
     ipcServer_.SignalStop();
     autoVerifyArmed_.store(false, std::memory_order_release);
     autoVerifyExitOnComplete_     = false;
@@ -3682,6 +3730,134 @@ void __fastcall TasEngine::Hook_ObjColConsumeContacts(std::uintptr_t cpObjCol) {
     orig(cpObjCol);
 }
 
+bool ReadPreserveComputeKeysSEH(std::uintptr_t exeBase,
+                                std::uintptr_t exeEnd,
+                                PreserveComputeKeySet& outKeys) noexcept {
+    outKeys.Clear();
+    constexpr std::uint32_t kIndices[kMaxPreserveComputeKeys] = {
+        addr::kDrawPassIdxPrimPostMove,
+        addr::kDrawPassIdxNPrimUpdate,
+        addr::kDrawPassIdxNPrimReflPass,
+        addr::kDrawPassIdxNPrimLightPass
+    };
+    const std::size_t tableBytes = static_cast<std::size_t>(addr::kDrawPassTableMinDwords) * sizeof(std::uint32_t);
+    if (!exeBase || exeBase + addr::kRvaDrawPassKeyTable + tableBytes > exeEnd) return false;
+    __try {
+        const auto* table = reinterpret_cast<const std::uint32_t*>(exeBase + addr::kRvaDrawPassKeyTable);
+        for (std::uint32_t idx : kIndices) {
+            const std::uint32_t drawPass = table[idx];
+            const std::uint32_t subKey   = table[idx + 1U];
+            outKeys.Add(PreserveComputeKeySet::PackSortKey(drawPass, subKey));
+        }
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        outKeys.Clear();
+        return false;
+    }
+}
+
+bool ReadRenderParityAndBusySEH(std::uintptr_t exeBase,
+                                std::uintptr_t exeEnd,
+                                std::uint32_t& outParity,
+                                bool& outBusy) noexcept {
+    outParity = 0U;
+    outBusy   = false;
+    if (!exeBase || exeBase + addr::kRvaSMhRenderPtr + sizeof(std::uintptr_t) > exeEnd) return false;
+    __try {
+        const std::uintptr_t sMhRender = *reinterpret_cast<const std::uintptr_t*>(exeBase + addr::kRvaSMhRenderPtr);
+        if (!IsUserPtr(sMhRender)) return false;
+        outParity = *reinterpret_cast<const std::uint32_t*>(sMhRender + addr::kOffRenderDrawBufParity) & 1U;
+        outBusy   = (*reinterpret_cast<const std::uint8_t*>(sMhRender + addr::kOffRenderBusy) != 0U);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        outParity = 0U;
+        outBusy   = false;
+        return false;
+    }
+}
+
+bool ReadRenderDispatchMetaSEH(std::uintptr_t exeBase,
+                               std::uintptr_t exeEnd,
+                               std::uintptr_t sMhRender,
+                               std::uint32_t& outCurParity,
+                               bool& outParallel,
+                               bool& outIsD3D12) noexcept {
+    outCurParity = 0U;
+    outParallel  = true;
+    outIsD3D12   = false;
+    if (!IsUserPtr(sMhRender)) return false;
+    if (!exeBase || exeBase + addr::kRvaIsD3D12Flag + 1U > exeEnd) return false;
+    __try {
+        outCurParity = *reinterpret_cast<const std::uint32_t*>(sMhRender + addr::kOffRenderDrawBufParity) & 1U;
+        outParallel  = (*reinterpret_cast<const std::uint8_t*>(sMhRender + addr::kOffRenderParallel) != 0U);
+        outIsD3D12   = (*reinterpret_cast<const std::uint8_t*>(exeBase + addr::kRvaIsD3D12Flag) != 0U);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+bool NeutralizeRenderDrawListsSEH(std::uintptr_t sMhRender,
+                                  std::uint32_t readParity,
+                                  bool isD3D12,
+                                  const PreserveComputeKeySet* preserveComputeKeys,
+                                  DrawNeutralizeStats& outStats) noexcept {
+    outStats = DrawNeutralizeStats{};
+    if (!IsUserPtr(sMhRender)) return false;
+    __try {
+        if (isD3D12) {
+            const std::uintptr_t flatPtr = *reinterpret_cast<const std::uintptr_t*>(
+                sMhRender + addr::kOffRenderDx12FlatEntries);
+            const std::uint32_t flatCnt = *reinterpret_cast<const std::uint32_t*>(
+                sMhRender + addr::kOffRenderDx12FlatCount);
+            if (IsUserPtr(flatPtr) && flatCnt > 0U) {
+                outStats = NeutralizeDrawEntriesDx12(
+                    reinterpret_cast<DrawCmdEntry*>(flatPtr), flatCnt, &IsUserPtr, preserveComputeKeys);
+            }
+        } else {
+            const std::size_t p = static_cast<std::size_t>(readParity & 1U);
+            const std::uintptr_t listPtr = *reinterpret_cast<const std::uintptr_t*>(
+                sMhRender + addr::kOffRenderDrawEntries + p * sizeof(std::uintptr_t));
+            const std::uint32_t listCnt = *reinterpret_cast<const std::uint32_t*>(
+                sMhRender + addr::kOffRenderDrawEntryCount + p * sizeof(std::uint32_t));
+            if (IsUserPtr(listPtr) && listCnt > 0U) {
+                outStats = NeutralizeDrawEntriesDx11(
+                    reinterpret_cast<DrawCmdEntry*>(listPtr), listCnt, &IsUserPtr, preserveComputeKeys);
+            }
+        }
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+void __fastcall TasEngine::Hook_DispatchRenderWorkers(std::uintptr_t sMhRender) {
+    TasEngine& self = Instance();
+    AtomicDetour& d = self.hooks_[addr::kHookDispatchRenderWorkers];
+    AtomicDetour::ScopedCall callGuard(d);
+    const auto orig = d.Original<DispatchRenderWorkersFn>();
+    if (!orig) return;
+
+    if (!d.IsShuttingDown() &&
+        !self.shuttingDown_.load(std::memory_order_acquire) &&
+        IsUserPtr(sMhRender)) {
+        std::uint32_t curParity = 0U;
+        bool parallel = true;
+        bool isD3D12  = false;
+        if (ReadRenderDispatchMetaSEH(self.exeBase_, self.exeEnd_, sMhRender,
+                                      curParity, parallel, isD3D12) &&
+            self.renderSkipCtrl_.ConsumeDispatchSkip(curParity, parallel)) {
+            const std::uint32_t readParity = RenderSkipController::ComputeReadParity(curParity, parallel);
+            DrawNeutralizeStats stats{};
+            (void)NeutralizeRenderDrawListsSEH(sMhRender, readParity, isD3D12, &self.preserveComputeKeys_, stats);
+        }
+    }
+
+    // ALWAYS forward to orig(sMhRender): DX12 workers/barriers/cmdList closes, DX11 executor,
+    // System_CopyToBackBuffer (sortKey == 0x8FFFFFFF), and SPL/ImGui run 100% vanilla.
+    orig(sMhRender);
+}
+
 bool TasEngine::IsActiveTasSimTickForHooks() const noexcept {
     if (!inActiveSimTick_.load(std::memory_order_acquire)) return false;
     const EngineMode curMode = static_cast<EngineMode>(mode_.load(std::memory_order_acquire));
@@ -3932,6 +4108,11 @@ bool TasEngine::SnapshotLiveRngProfile(TasRngProfile& outProfile) const noexcept
     }
     if (!host_ || shuttingDown_.load(std::memory_order_acquire)) return true;
 
+    if (host_->GetMasterSeed) {
+        outProfile.hasMasterSeed = true;
+        outProfile.masterSeed    = host_->GetMasterSeed();
+    }
+
     try {
         // Two-pass probe of optional `mhw.thk` v1 service (NEVER holds stateMx_!)
         {
@@ -4012,7 +4193,6 @@ void TasEngine::SnapshotLiveRngProfileIntoMeta(bool isFrame0Latch) noexcept {
     try {
         TasRngProfile prof{};
         (void)SnapshotLiveRngProfile(prof);
-        const std::uint64_t seed = (host_ && host_->GetMasterSeed) ? host_->GetMasterSeed() : 0ULL;
         const std::string swspStr = FormatSweetspotModeSpec(prof.sweetspot);
 
         std::vector<std::string> customCmds;
@@ -4040,8 +4220,9 @@ void TasEngine::SnapshotLiveRngProfileIntoMeta(bool isFrame0Latch) noexcept {
         const std::size_t cmdCount  = customCmds.size();
         {
             std::lock_guard<std::mutex> lk(stateMx_);
-            if (host_ && host_->GetMasterSeed) {
-                tapeMeta_.rngMasterSeed = seed;
+            if (prof.hasMasterSeed) {
+                tapeMeta_.rngMasterSeed    = prof.masterSeed;
+                tapeMeta_.hasRngMasterSeed = true;
             }
             if (prof.hasThk) {
                 tapeMeta_.rngThkPreset       = prof.thkPreset;
@@ -4069,8 +4250,9 @@ void TasEngine::SnapshotLiveRngProfileIntoMeta(bool isFrame0Latch) noexcept {
 
         if (host_ && host_->Log) {
             host_->Log(selfId_,
-                       "[tas] Captured %s RNG profile: thk='%s'(body=%zuB,cmds=%zu,has=%d) crit='%s'(rate=%s,has=%d) sweetspot='%s'",
+                       "[tas] Captured %s RNG profile: seed=0x%llX(has=%d) thk='%s'(body=%zuB,cmds=%zu,has=%d) crit='%s'(rate=%s,has=%d) sweetspot='%s'",
                        isFrame0Latch ? "F0" : "live",
+                       static_cast<unsigned long long>(prof.masterSeed), prof.hasMasterSeed ? 1 : 0,
                        prof.thkPreset.c_str(), bodyBytes, cmdCount, prof.hasThk ? 1 : 0,
                        prof.critMode.c_str(), prof.critRate.c_str(), prof.hasCrit ? 1 : 0,
                        swspStr.c_str());
@@ -4086,7 +4268,9 @@ void TasEngine::SaveUserRngProfileIfNeeded() noexcept {
     if (host_ && host_->Log) {
         const std::string swsp = FormatSweetspotModeSpec(savedUserRngProfile_.sweetspot);
         host_->Log(selfId_,
-                   "[tas] Saved user RNG profile before playback: thk='%s'(has=%d) crit='%s'(rate=%s,has=%d) sweetspot='%s'",
+                   "[tas] Saved user RNG profile before playback: seed=0x%llX(has=%d) thk='%s'(has=%d) crit='%s'(rate=%s,has=%d) sweetspot='%s'",
+                   static_cast<unsigned long long>(savedUserRngProfile_.masterSeed),
+                   savedUserRngProfile_.hasMasterSeed ? 1 : 0,
                    savedUserRngProfile_.thkPreset.c_str(), savedUserRngProfile_.hasThk ? 1 : 0,
                    savedUserRngProfile_.critMode.c_str(), savedUserRngProfile_.critRate.c_str(),
                    savedUserRngProfile_.hasCrit ? 1 : 0, swsp.c_str());
@@ -4115,6 +4299,9 @@ bool TasEngine::ApplyRngMetaToLivePluginsOnMainThread(const TasTapeMeta& meta,
     if (onlyFillDefaults) {
         (void)SnapshotLiveRngProfile(live);
     }
+
+    const bool metaHasSeed = meta.hasRngMasterSeed || (meta.rngMasterSeed != 0ULL);
+    const bool applySeed   = (!onlyFillDefaults) && metaHasSeed;
 
     const bool metaHasThk = !meta.rngThkPreset.empty() || !meta.rngThkPresetBody.empty() ||
                             !meta.rngThkCustomCmds.empty();
@@ -4147,6 +4334,25 @@ bool TasEngine::ApplyRngMetaToLivePluginsOnMainThread(const TasTapeMeta& meta,
         } catch (...) {
         }
     };
+
+    // 0. Apply tape MasterSeed FIRST (before `mhw.thk` / `mhw.crit` ApplyConfig because
+    //    `SetMasterSeed(..., true)` resets the MIRA RNG epoch and notifies plugins).
+    //    Skipped when `onlyFillDefaults == true` so pre-record fallback never clobbers the user's chosen seed.
+    if (applySeed && host_ && !shuttingDown_.load(std::memory_order_acquire) &&
+        HostSupportsSetMasterSeed(host_)) {
+        const std::uint64_t prevSeed = host_->GetMasterSeed ? host_->GetMasterSeed() : 0ULL;
+        host_->SetMasterSeed(meta.rngMasterSeed, /*resetEpoch=*/true);
+        appliedAny = true;
+        char seedBuf[40]{};
+        std::snprintf(seedBuf, sizeof(seedBuf), "seed=0x%llX",
+                      static_cast<unsigned long long>(meta.rngMasterSeed));
+        appendSummary(seedBuf);
+        if (host_->Log) {
+            host_->Log(selfId_, "[tas] Applied tape MasterSeed: 0x%016llX (prev=0x%016llX)",
+                       static_cast<unsigned long long>(meta.rngMasterSeed),
+                       static_cast<unsigned long long>(prevSeed));
+        }
+    }
 
     // 1. Apply `mhw.thk` config (or fall back to `thk reset` if service unavailable & !onlyFillDefaults)
     if (applyThk) {
@@ -4424,6 +4630,9 @@ void TasEngine::RestoreUserRngProfileIfSaved() noexcept {
     shmDirty_.store(true, std::memory_order_release);
 
     if (host_) {
+        if (saved.hasMasterSeed && HostSupportsSetMasterSeed(host_)) {
+            host_->SetMasterSeed(saved.masterSeed, /*resetEpoch=*/true);
+        }
         if (saved.hasThk) {
             MhwRngServiceGuard<MhwThkServiceApi> thk(host_, kMhwThkServiceName, kMhwThkApiVersion);
             if (thk && thk->ApplyConfig) {
@@ -4452,7 +4661,8 @@ void TasEngine::RestoreUserRngProfileIfSaved() noexcept {
         }
         if (host_->Log) {
             host_->Log(selfId_,
-                       "[tas] Restored user RNG profile: thk='%s'(has=%d) crit='%s'(rate=%s,has=%d) sweetspot='%s'",
+                       "[tas] Restored user RNG profile: seed=0x%llX(has=%d) thk='%s'(has=%d) crit='%s'(rate=%s,has=%d) sweetspot='%s'",
+                       static_cast<unsigned long long>(saved.masterSeed), saved.hasMasterSeed ? 1 : 0,
                        saved.thkPreset.c_str(), saved.hasThk ? 1 : 0,
                        saved.critMode.c_str(), saved.critRate.c_str(), saved.hasCrit ? 1 : 0,
                        FormatSweetspotModeSpec(saved.sweetspot).c_str());
@@ -4576,6 +4786,8 @@ void TasEngine::ApplyPauseRegisters(std::uintptr_t mhMain, bool freeze, std::int
 }
 
 void TasEngine::RestoreAllEngineOverrides(std::uintptr_t mhMain) noexcept {
+    renderSkipCtrl_.Reset();
+    renderSkipActive_.store(false, std::memory_order_release);
     StopPadVibrationViaExeSEH(exeBase_, exeEnd_, true);
     ClearPreRestartInputBlockSEH(exeBase_, exeEnd_);
     if (IsUserPtr(mhMain)) {
@@ -4641,8 +4853,9 @@ void TasEngine::AutoSaveRecordedTapeOnMainThread(const char* reasonTag) noexcept
             std::lock_guard<std::mutex> lk(stateMx_);
             tapeMeta_.fps = meta.fps;
         }
-        if (host_ && host_->GetMasterSeed) {
-            meta.rngMasterSeed = host_->GetMasterSeed();
+        if (host_ && host_->GetMasterSeed && (!rngProfileCapturedAtF0_ || !meta.hasRngMasterSeed)) {
+            meta.rngMasterSeed    = host_->GetMasterSeed();
+            meta.hasRngMasterSeed = true;
         }
 
         std::string bkStem;
@@ -4737,8 +4950,9 @@ bool TasEngine::SaveTapeOnMainThread(const std::string& cleanNameOrEmpty) noexce
             std::lock_guard<std::mutex> lk(stateMx_);
             tapeMeta_.fps = meta.fps;
         }
-        if (host_ && host_->GetMasterSeed) {
-            meta.rngMasterSeed = host_->GetMasterSeed();
+        if (host_ && host_->GetMasterSeed && (isMidQuestRecSave || !meta.hasRngMasterSeed)) {
+            meta.rngMasterSeed    = host_->GetMasterSeed();
+            meta.hasRngMasterSeed = true;
         }
 
         std::string bkStem;
@@ -4968,6 +5182,8 @@ void TasEngine::WriteVerify10ReportFile(bool announceToChat, const char* statusL
                       "target_fps = %.2f\n"
                       "target_frames = %u\n"
                       "ff_mode = %s\n"
+                      "turbo_ff_mode = %s\n"
+                      "turbo_preview_ms = %u\n"
                       "trials_completed = %u / %u\n"
                       "trials_passed = %u / %u\n"
                       "ref_fp_status = %s\n"
@@ -4979,6 +5195,8 @@ void TasEngine::WriteVerify10ReportFile(bool announceToChat, const char* statusL
                       statusStr, curName.c_str(), restartQuestId_,
                       static_cast<double>(GetTargetFps()), verify10TargetFrames_,
                       VerifyFfModeName(verify10FfMode_),
+                      FfModeName(GetFfMode()),
+                      static_cast<unsigned>(GetFfPreviewMs()),
                       curTrial, totalTrials, passedCnt, curTrial,
                       refFpStatStr, verify10RefFpMatchedFrames_, verify10RefFpTotalFrames_,
                       verify10RequireRefFp_ ? 1 : 0,
@@ -6535,17 +6753,22 @@ void TasEngine::ExecuteFrame0SyncBarrier(std::uintptr_t mhMain) noexcept {
             verify10CurArenaFrame_ = 0xFFFFFFFFU;
             ApplyPauseRegisters(mhMain, false, 0);
             paused_.store(false, std::memory_order_release);
-            // Engage Turbo Tier-1 ONLY AFTER Frame-0 latches & start wall-clock timer (#129)
+            // Engage Turbo ONLY AFTER Frame-0 latches & start wall-clock timer (#129)
             const std::uint32_t curTrial = verify10Trial_.load(std::memory_order_acquire);
             const bool useTurbo    = ShouldUseTurboForVerifyTrial(curTrial);
             verify10TrialUsedTurbo_ = useTurbo;
+            verify10TrialFfMode_    = GetFfMode();
+            verify10TrialSkipBase_  = renderSkipCtrl_.SkippedFrameCount();
             verify10TrialStartMs_   = ::GetTickCount64();
             ApplyTurboState(mhMain, useTurbo);
             mode_.store(static_cast<std::uint8_t>(EngineMode::Verify10), std::memory_order_release);
             if (host_ && host_->Log) {
+                const char* mTag = useTurbo
+                    ? ((verify10TrialFfMode_ == TasFfMode::RenderSkip) ? "TURBO_SKIP" : "TURBO_RENDER")
+                    : "1x";
                 host_->Log(selfId_, "[tas] verify10 trial %u/%u Frame-0 latched (Q%u, mode=%s, anchor=%s, dispState=%u, qTicks=%d)",
                            curTrial + 1U, verify10TotalTrials_.load(std::memory_order_acquire),
-                           restartQuestId_, useTurbo ? "TURBO" : "1x",
+                           restartQuestId_, mTag,
                            anchorTag, f0DispState, f0QuestTicks);
             }
             break;
@@ -7332,8 +7555,10 @@ void TasEngine::StepRestartStateMachine(std::uintptr_t mhMain) noexcept {
         EnsureRngTakeoverEnabled(true);
 
         // Smoking Gun #2 (#77/#79/#80/#91, #282): restore tape's initial shortcut_page, GUI input mode,
-        // and RNG (`mhw.thk` / `mhw.crit` / sweetspot) BEFORE Better-IN-Q reloads the quest!
-        if (postAct == PostRestartAction::Play || postAct == PostRestartAction::Verify10) {
+        // and RNG (`MasterSeed` / `mhw.thk` / `mhw.crit` / sweetspot) BEFORE Better-IN-Q reloads the quest!
+        if (postAct == PostRestartAction::Play ||
+            postAct == PostRestartAction::Verify10 ||
+            (postAct == PostRestartAction::Pause && !frames_.empty())) {
             ApplyTapeInitialUiState();
             if (postAct == PostRestartAction::Play || !frames_.empty()) {
                 ApplyTapeRngProfileOnMainThread(/*emitChatWarnings=*/false);
@@ -7974,10 +8199,16 @@ void TasEngine::StepRestartStateMachine(std::uintptr_t mhMain) noexcept {
 }
 
 void TasEngine::AdvanceVerify10Trial(std::uintptr_t mhMain) noexcept {
-    // Disable Turbo IMMEDIATELY on trial completion BEFORE reporting / next restart (#129)
-    const std::uint64_t endMs = ::GetTickCount64();
-    const bool trialUsedTurbo = verify10TrialUsedTurbo_;
+    // Disable Turbo & restore Render-Skip IMMEDIATELY on trial completion BEFORE reporting / next restart (#129)
+    const std::uint64_t endMs          = ::GetTickCount64();
+    const bool          trialUsedTurbo = verify10TrialUsedTurbo_;
+    const TasFfMode     trialFfMode    = verify10TrialFfMode_;
+    const std::uint64_t trialSkipped   = (renderSkipCtrl_.SkippedFrameCount() >= verify10TrialSkipBase_)
+                                           ? (renderSkipCtrl_.SkippedFrameCount() - verify10TrialSkipBase_)
+                                           : 0ULL;
     ApplyTurboState(mhMain, false);
+    renderSkipCtrl_.OnMainTick(RenderSkipTickInput{});
+    renderSkipActive_.store(false, std::memory_order_release);
 
     const std::uint64_t rawElapsedMs = (verify10TrialStartMs_ > 0ULL && endMs >= verify10TrialStartMs_)
                                          ? (endMs - verify10TrialStartMs_)
@@ -7986,8 +8217,17 @@ void TasEngine::AdvanceVerify10Trial(std::uintptr_t mhMain) noexcept {
     const std::size_t   curFrames    = verify10CurStream_.size();
     const double        realFps      = (static_cast<double>(curFrames) * 1000.0) / static_cast<double>(elapsedMs);
     const double        speedup      = realFps / static_cast<double>(GetTargetFps());
-    const char*         modeTag      = trialUsedTurbo ? "TURBO" : "1x";
-    const char*         chatModeTag  = trialUsedTurbo ? "Turbo" : "1x";
+    const char*         modeTag      = trialUsedTurbo
+                                         ? ((trialFfMode == TasFfMode::RenderSkip) ? "TURBO_SKIP" : "TURBO_RENDER")
+                                         : "1x";
+    const char*         chatModeTag  = trialUsedTurbo
+                                         ? ((trialFfMode == TasFfMode::RenderSkip) ? "Turbo-Skip" : "Turbo-Render")
+                                         : "1x";
+    if (host_ && host_->Log && trialUsedTurbo) {
+        host_->Log(selfId_, "[tas] verify trial %u turbo stats: mode=%s skipped=%llu/%zuF simFps=%.1f speedup=%.2fx",
+                   verify10Trial_.load(std::memory_order_acquire) + 1U,
+                   modeTag, static_cast<unsigned long long>(trialSkipped), curFrames, realFps, speedup);
+    }
 
     const std::uint32_t curTrial    = verify10Trial_.load(std::memory_order_acquire);
     const std::uint32_t totalTrials = verify10TotalTrials_.load(std::memory_order_acquire);
@@ -8531,6 +8771,9 @@ void TasEngine::OnMainUpdateTiming(std::uintptr_t mhMain) noexcept {
     }
 
     inActiveSimTick_.store(activeSim, std::memory_order_release);
+    UpdateLiveSimFpsOnMainThread(activeSim);
+
+    bool approachingStop = false;
 
     if (!activeSim) {
         hasActiveInjectFrame_.store(false, std::memory_order_release);
@@ -8539,107 +8782,160 @@ void TasEngine::OnMainUpdateTiming(std::uintptr_t mhMain) noexcept {
             SuppressLiveMouseAndKbCamSEH(exeBase_, false);
         }
         PublishShmOnMainThread(nullptr, nullptr, false);
-        return;
-    }
+    } else {
+        // Active simulation tick started
+        simTickCounter_.fetch_add(1ULL, std::memory_order_acq_rel);
+        lastTickWasActiveSim_ = true;
+        lastTickWasRecording_ = false;
+        lastTickWasPlaying_   = false;
+        lastTickWasLatchStep_ = false;
+        recTickFrame_         = TasFrame{};
+        hasActiveInjectFrame_.store(false, std::memory_order_release);
 
-    // Active simulation tick started
-    simTickCounter_.fetch_add(1ULL, std::memory_order_acq_rel);
-    lastTickWasActiveSim_ = true;
-    lastTickWasRecording_ = false;
-    lastTickWasPlaying_   = false;
-    lastTickWasLatchStep_ = false;
-    recTickFrame_         = TasFrame{};
-    hasActiveInjectFrame_.store(false, std::memory_order_release);
+        const std::uint32_t curF = curFrame_.load(std::memory_order_acquire);
 
-    const std::uint32_t curF = curFrame_.load(std::memory_order_acquire);
-
-    if (curMode == EngineMode::Recording) {
-        lastActiveFrame_      = curF;
-        lastTickWasRecording_ = true;
-        return;
-    }
-
-    if (curMode == EngineMode::Playing) {
-        if (curF < frames_.size()) {
-            activeInjectFrame_    = frames_[curF];
+        if (curMode == EngineMode::Recording) {
             lastActiveFrame_      = curF;
-            lastTickWasPlaying_   = true;
-            hasActiveInjectFrame_.store(true, std::memory_order_release);
-            const std::uint32_t nextF = curF + 1U;
-            curFrame_.store(nextF, std::memory_order_release);
-
-            if (nextF >= frames_.size() ||
-                (hasFfTarget_.load(std::memory_order_acquire) &&
-                 nextF >= ffTargetFrame_.load(std::memory_order_acquire))) {
-                pendingAutoPause_ = true;
-            }
-        } else {
-            pendingAutoPause_ = true;
-        }
-        return;
-    }
-
-    if (curMode == EngineMode::Verify10 &&
-        GetRestartStage() == RestartStage::None &&
-        verify10Active_.load(std::memory_order_acquire)) {
-        if (curF < verify10TargetFrames_) {
+            lastTickWasRecording_ = true;
+        } else if (curMode == EngineMode::Playing) {
             if (curF < frames_.size()) {
-                activeInjectFrame_ = frames_[curF];
-            } else {
-                activeInjectFrame_ = TasFrame{}; // Neutral deterministic hold
-                activeInjectFrame_.flags = static_cast<std::uint8_t>(
-                    kTasFrameFlagHasPad0 | kTasFrameFlagHasPad1 | kTasFrameFlagHasCmdCtrl);
-            }
-            lastActiveFrame_    = curF;
-            lastTickWasPlaying_ = true;
-            hasActiveInjectFrame_.store(true, std::memory_order_release);
-            curFrame_.store(curF + 1U, std::memory_order_release);
-        }
-        return;
-    }
+                activeInjectFrame_    = frames_[curF];
+                lastActiveFrame_      = curF;
+                lastTickWasPlaying_   = true;
+                hasActiveInjectFrame_.store(true, std::memory_order_release);
+                const std::uint32_t nextF = curF + 1U;
+                curFrame_.store(nextF, std::memory_order_release);
 
-    if (curMode == EngineMode::Paused) {
-        // Stepped frame while paused! Check if Pause-Time Input Latch (or trailing 1F release) is active
-        bool latchArmed = false;
-        {
-            std::lock_guard<std::mutex> lk(stateMx_);
-            latchArmed = latch_.armed;
-        }
-        const bool releasePend = latchReleasePending_.load(std::memory_order_acquire);
-        if (latchArmed || releasePend) {
-            const bool wasReleaseOnly = (!latchArmed && releasePend);
-            latchReleasePending_.store(false, std::memory_order_release);
-            BuildLatchFrame(activeInjectFrame_);
-            if (wasReleaseOnly) {
-                // Guarantee kbmHotbarRel / padRel injection & unfocused neutralization on the release frame
-                activeInjectFrame_.flags |= kTasFrameFlagHasKbm;
+                if (nextF >= frames_.size() ||
+                    (hasFfTarget_.load(std::memory_order_acquire) &&
+                     nextF >= ffTargetFrame_.load(std::memory_order_acquire))) {
+                    pendingAutoPause_ = true;
+                    approachingStop   = true;
+                }
+            } else {
+                pendingAutoPause_ = true;
+                approachingStop   = true;
             }
-            lastTickWasLatchStep_ = true;
-            hasActiveInjectFrame_.store(true, std::memory_order_release);
-            if (pausedFromRecording_.load(std::memory_order_acquire)) {
-                recTickFrame_         = activeInjectFrame_;
+        } else if (curMode == EngineMode::Verify10 &&
+                   GetRestartStage() == RestartStage::None &&
+                   verify10Active_.load(std::memory_order_acquire)) {
+            if (curF < verify10TargetFrames_) {
+                if (curF < frames_.size()) {
+                    activeInjectFrame_ = frames_[curF];
+                } else {
+                    activeInjectFrame_ = TasFrame{}; // Neutral deterministic hold
+                    activeInjectFrame_.flags = static_cast<std::uint8_t>(
+                        kTasFrameFlagHasPad0 | kTasFrameFlagHasPad1 | kTasFrameFlagHasCmdCtrl);
+                }
+                lastActiveFrame_    = curF;
+                lastTickWasPlaying_ = true;
+                hasActiveInjectFrame_.store(true, std::memory_order_release);
+                const std::uint32_t nextF = curF + 1U;
+                curFrame_.store(nextF, std::memory_order_release);
+                if (nextF >= verify10TargetFrames_) {
+                    approachingStop = true;
+                }
+            } else {
+                approachingStop = true;
+            }
+        } else if (curMode == EngineMode::Paused) {
+            // Stepped frame while paused! Check if Pause-Time Input Latch (or trailing 1F release) is active
+            bool latchArmed = false;
+            {
+                std::lock_guard<std::mutex> lk(stateMx_);
+                latchArmed = latch_.armed;
+            }
+            const bool releasePend = latchReleasePending_.load(std::memory_order_acquire);
+            if (latchArmed || releasePend) {
+                const bool wasReleaseOnly = (!latchArmed && releasePend);
+                latchReleasePending_.store(false, std::memory_order_release);
+                BuildLatchFrame(activeInjectFrame_);
+                if (wasReleaseOnly) {
+                    // Guarantee kbmHotbarRel / padRel injection & unfocused neutralization on the release frame
+                    activeInjectFrame_.flags |= kTasFrameFlagHasKbm;
+                }
+                lastTickWasLatchStep_ = true;
+                hasActiveInjectFrame_.store(true, std::memory_order_release);
+                if (pausedFromRecording_.load(std::memory_order_acquire)) {
+                    recTickFrame_         = activeInjectFrame_;
+                    lastActiveFrame_      = curF;
+                    lastTickWasRecording_ = true;
+                }
+            } else if (pausedFromPlaying_.load(std::memory_order_acquire) && curF < frames_.size()) {
+                activeInjectFrame_  = frames_[curF];
+                lastActiveFrame_    = curF;
+                lastTickWasPlaying_ = true;
+                hasActiveInjectFrame_.store(true, std::memory_order_release);
+                const std::uint32_t nextF = curF + 1U;
+                curFrame_.store(nextF, std::memory_order_release);
+                if (nextF >= frames_.size()) {
+                    pendingAutoPause_ = true;
+                }
+            } else if (pausedFromRecording_.load(std::memory_order_acquire)) {
                 lastActiveFrame_      = curF;
                 lastTickWasRecording_ = true;
             }
-        } else if (pausedFromPlaying_.load(std::memory_order_acquire) && curF < frames_.size()) {
-            activeInjectFrame_  = frames_[curF];
-            lastActiveFrame_    = curF;
-            lastTickWasPlaying_ = true;
-            hasActiveInjectFrame_.store(true, std::memory_order_release);
-            const std::uint32_t nextF = curF + 1U;
-            curFrame_.store(nextF, std::memory_order_release);
-            if (nextF >= frames_.size()) {
-                pendingAutoPause_ = true;
-            }
-        } else if (pausedFromRecording_.load(std::memory_order_acquire)) {
-            lastActiveFrame_      = curF;
-            lastTickWasRecording_ = true;
+        } else {
+            // Idle / Restarting live telemetry refresh (throttled ~60Hz inside PublishShmOnMainThread)
+            PublishShmOnMainThread(nullptr, nullptr, false);
         }
-        return;
     }
 
-    // Idle / Restarting live telemetry refresh (throttled ~60Hz inside PublishShmOnMainThread)
-    PublishShmOnMainThread(nullptr, nullptr, false);
+    // Evaluate GPU-safe Turbo Tier-2 (Backend cDraw Neutralizer) once per frame before `sRender::beginFrame`
+    UpdateRenderSkipForTick(activeSim, curMode, approachingStop);
+}
+
+void TasEngine::UpdateLiveSimFpsOnMainThread(bool activeSim) noexcept {
+    const std::uint64_t nowMs = ::GetTickCount64();
+    if (activeSim) {
+        ++simFpsWindowFrames_;
+    }
+    if (simFpsWindowStartMs_ == 0ULL || nowMs < simFpsWindowStartMs_) {
+        simFpsWindowStartMs_ = nowMs;
+        simFpsWindowFrames_  = activeSim ? 1U : 0U;
+        return;
+    }
+    const std::uint64_t elapsedMs = nowMs - simFpsWindowStartMs_;
+    if (elapsedMs >= 250ULL) {
+        const float fps = static_cast<float>(
+            (static_cast<double>(simFpsWindowFrames_) * 1000.0) / static_cast<double>(elapsedMs));
+        liveSimFps_.store(fps, std::memory_order_release);
+        simFpsWindowStartMs_ = nowMs;
+        simFpsWindowFrames_  = 0U;
+    }
+}
+
+void TasEngine::UpdateRenderSkipForTick(bool activeSim,
+                                        EngineMode curMode,
+                                        bool approachingStop) noexcept {
+    RenderSkipTickInput in{};
+    in.ffMode            = GetFfMode();
+    in.turboActive       = turboActive_.load(std::memory_order_acquire);
+    const RestartStage rstStage = GetRestartStage();
+    in.modeAllowsSkip    = (curMode == EngineMode::Playing) ||
+                           (curMode == EngineMode::Verify10 && rstStage == RestartStage::None &&
+                            verify10Active_.load(std::memory_order_acquire));
+    in.isActiveSimTick   = activeSim;
+    in.isPaused          = paused_.load(std::memory_order_acquire);
+    in.pendingAutoPause  = pendingAutoPause_;
+    in.approachingStop   = approachingStop;
+    in.nowMs             = ::GetTickCount64();
+    in.previewIntervalMs = GetFfPreviewMs();
+
+    bool nativeLoading = false;
+    (void)ReadNativeLoadingStateSEH(exeBase_, exeEnd_, nativeLoading);
+    in.isRestartOrLoad = (rstStage != RestartStage::None) ||
+                         restartInProgress_.load(std::memory_order_acquire) ||
+                         nativeLoading;
+
+    std::uint32_t drawBufParity = 0U;
+    bool renderingBusy = false;
+    (void)ReadRenderParityAndBusySEH(exeBase_, exeEnd_, drawBufParity, renderingBusy);
+    in.drawBufParity = drawBufParity;
+    in.renderingBusy = renderingBusy;
+
+    renderSkipCtrl_.OnMainTick(in);
+    renderSkipActive_.store(renderSkipCtrl_.IsActive(), std::memory_order_release);
 }
 
 // ============================================================================
@@ -9194,6 +9490,28 @@ bool TasEngine::DisableFastForward() {
     return true;
 }
 
+bool TasEngine::SetFfMode(TasFfMode mode, std::uint32_t previewMs, std::string* outErr) {
+    if (mode != TasFfMode::Render && mode != TasFfMode::RenderSkip) {
+        if (outErr) *outErr = "Invalid FF mode (expected 0=Render or 1=RenderSkip)";
+        return false;
+    }
+    ffMode_.store(static_cast<std::uint8_t>(mode), std::memory_order_release);
+    if (mode == TasFfMode::Render) {
+        renderSkipCtrl_.ClearPendingSkips();
+    }
+    if (previewMs != 0U) {
+        const std::uint16_t clamped = ClampFfPreviewMs(previewMs, GetFfPreviewMs());
+        ffPreviewMs_.store(clamped, std::memory_order_release);
+    }
+    (void)SaveConfigIni();
+    shmDirty_.store(true, std::memory_order_release);
+    if (host_ && host_->Log) {
+        host_->Log(selfId_, "[tas] FF mode updated: mode=%s preview_ms=%u",
+                   FfModeName(GetFfMode()), static_cast<unsigned>(GetFfPreviewMs()));
+    }
+    return true;
+}
+
 
 bool TasEngine::SetSlowMo(std::uint32_t factor) {
     if (!IsInitialized()) return false;
@@ -9449,6 +9767,10 @@ TasStatusSnapshot TasEngine::GetStatusSnapshot() {
     s.mode                = static_cast<EngineMode>(mode_.load(std::memory_order_acquire));
     s.paused              = paused_.load(std::memory_order_acquire);
     s.turboActive         = turboActive_.load(std::memory_order_acquire);
+    s.ffMode              = GetFfMode();
+    s.ffPreviewMs         = GetFfPreviewMs();
+    s.renderSkipActive    = IsRenderSkipActive();
+    s.liveSimFps          = GetLiveSimFps();
     s.hasFfTarget         = hasFfTarget_.load(std::memory_order_acquire);
     s.ffTargetFrame       = ffTargetFrame_.load(std::memory_order_acquire);
     s.slowFactor          = slowFactor_.load(std::memory_order_acquire);
@@ -9563,9 +9885,9 @@ bool TasEngine::RunPhase0Probe(std::string& outReport) {
     std::uint32_t curReqThr  = 0U;
     (void)ReadMainThreadFieldsSEH(mhMain, thrCreated, curThr, curReqThr);
 
-    char extra[960]{};
+    char extra[1152]{};
     std::snprintf(extra, sizeof(extra),
-                  "\n[Runtime] hooks=0x%02X ticks=%llu hook0=%s(rechains=%u live=%02X %02X %02X %02X %02X) mhMain=0x%llX thr=%u(req=%u,cr=%u) fixFr=%u fpsLim=%.1f swapInt=%u pNext=%u pIdle=%u cmdCtrl=0x%llX cmdOk=%d(gameLock=0x%X restrict=%u) rngMode=%s shortcutPage=%s%u guiMode=%s%u",
+                  "\n[Runtime] hooks=0x%03X ticks=%llu hook0=%s(rechains=%u live=%02X %02X %02X %02X %02X) mhMain=0x%llX thr=%u(req=%u,cr=%u) fixFr=%u fpsLim=%.1f swapInt=%u pNext=%u pIdle=%u cmdCtrl=0x%llX cmdOk=%d(gameLock=0x%X restrict=%u) rngMode=%s shortcutPage=%s%u guiMode=%s%u ffMode=%s/%ums(skipAct=%u,simFps=%.1f,skipped=%llu)",
                   installedHookMask_.load(std::memory_order_acquire),
                   static_cast<unsigned long long>(ticks),
                   Hook0HealthName(h0Health), rech,
@@ -9577,7 +9899,10 @@ bool TasEngine::RunPhase0Probe(std::string& outReport) {
                   static_cast<unsigned long long>(cmdCtrl), cmdOk ? 1 : 0,
                   gameLock, static_cast<unsigned>(restrictFlag), rngStr,
                   hasShortcutPage ? "" : "N/A/", curShortcutPage,
-                  hasGuiMode ? "" : "N/A/", curGuiMode);
+                  hasGuiMode ? "" : "N/A/", curGuiMode,
+                  FfModeName(GetFfMode()), static_cast<unsigned>(GetFfPreviewMs()),
+                  IsRenderSkipActive() ? 1U : 0U, static_cast<double>(GetLiveSimFps()),
+                  static_cast<unsigned long long>(renderSkipCtrl_.SkippedFrameCount()));
     outReport += extra;
     return ok;
 }
@@ -10139,6 +10464,8 @@ void TasEngine::PublishShmOnMainThread(const TasTelemetrySnapshot* optFreshSnap,
         if (condStepTriggered_)                                     flags |= kShmFlagCondStepTriggered;
         if (condStepTimedOut_)                                      flags |= kShmFlagCondStepTimedOut;
         if (externalPauseWarned_.load(std::memory_order_acquire))   flags |= kShmFlagExternalPauseWarn;
+        const bool skipActNow = IsRenderSkipActive();
+        if (skipActNow)                                             flags |= kShmFlagRenderSkipActive;
 
         shmScratch_.pid                   = static_cast<std::uint32_t>(::GetCurrentProcessId());
         shmScratch_.flags                 = flags;
@@ -10252,8 +10579,13 @@ void TasEngine::PublishShmOnMainThread(const TasTelemetrySnapshot* optFreshSnap,
             shmScratch_.tapeBiqItemStore = tapeMeta_.biqItemStore;
             shmScratch_.tapeBiqFoodId    = tapeMeta_.biqFoodId;
             shmScratch_.tapeF0Anchor     = IsEarlyCtrlF0Anchor(tapeMeta_.f0Anchor) ? 1U : 0U;
+            shmScratch_.ffMode           = static_cast<std::uint8_t>(GetFfMode());
+            shmScratch_.renderSkipActive = skipActNow ? 1U : 0U;
             shmScratch_.targetFps        = GetTargetFps();
             shmScratch_.tapeFps          = SanitizeTargetFps(tapeMeta_.fps);
+            shmScratch_.liveSimFps       = GetLiveSimFps();
+            shmScratch_.ffPreviewMs      = GetFfPreviewMs();
+            shmScratch_.ffPad            = 0U;
             copyStr(shmScratch_.tapeBiqSetName, sizeof(shmScratch_.tapeBiqSetName), tapeMeta_.biqSetName);
             copyStr(shmScratch_.tapeBiqFoodName, sizeof(shmScratch_.tapeBiqFoodName), tapeMeta_.biqFoodName);
             shmScratch_.firstDivergence = firstDivergence_;
@@ -10480,6 +10812,22 @@ void TasEngine::DispatchIpcRpcOnMainThread(TasIpcRpcInvocation& inv) noexcept {
                     ok ? okMsg.c_str() : (errMsg.empty() ? "re-baseline failed" : errMsg.c_str()));
             break;
         }
+        case TasIpcOp::SetFfMode: {
+            TasIpcSetFfModeReq req{};
+            if (!readPod(&req, sizeof(req))) { setResp(TasIpcStatus::BadRequest, "bad SetFfMode payload"); break; }
+            if (req.ffMode > static_cast<std::uint32_t>(TasFfMode::RenderSkip)) {
+                setResp(TasIpcStatus::OutOfRange, "invalid ffMode (expected 0=Render or 1=RenderSkip)");
+                break;
+            }
+            std::string err;
+            const bool ok = SetFfMode(static_cast<TasFfMode>(req.ffMode), req.previewMs, &err);
+            char okBuf[96]{};
+            std::snprintf(okBuf, sizeof(okBuf), "ffMode=%s previewMs=%u",
+                          FfModeName(GetFfMode()), static_cast<unsigned>(GetFfPreviewMs()));
+            setResp(ok ? TasIpcStatus::Ok : TasIpcStatus::BadRequest,
+                    ok ? okBuf : (err.empty() ? "failed to set ffMode" : err.c_str()));
+            break;
+        }
         case TasIpcOp::SetLatch: {
             TasShmLatchPod pod{};
             if (!readPod(&pod, sizeof(pod))) { setResp(TasIpcStatus::BadRequest, "bad SetLatch payload"); break; }
@@ -10674,7 +11022,8 @@ void TasEngine::DispatchIpcRpcOnMainThread(TasIpcRpcInvocation& inv) noexcept {
             }
             const bool ok = host_->ExecuteCommand(req.text);
             if (ok && !frames_.empty() &&
-                (low.rfind("thk ", 0U) == 0U || low.rfind("crit ", 0U) == 0U)) {
+                (low.rfind("thk ", 0U) == 0U || low.rfind("crit ", 0U) == 0U ||
+                 low.rfind("seed ", 0U) == 0U)) {
                 bool canPin = false;
                 {
                     std::lock_guard<std::mutex> lk(stateMx_);

@@ -62,6 +62,7 @@ public:
     bool StartPlay(const char* tapeName, bool viaRestart, std::uint32_t questId,
                    std::string* outMsg = nullptr, std::int32_t biqSetId = tas::kBiqSetAuto);
     bool SetFastForward(bool enable, bool hasTarget, std::uint32_t targetFrame, const char* markerOrNull, std::string* outMsg = nullptr);
+    bool SetFfMode(std::uint8_t mode, std::uint16_t previewMs, std::string* outMsg = nullptr);
     bool SetSlowMo(std::uint32_t factor, std::string* outMsg = nullptr);
     bool RequestRestart(std::uint32_t questId, std::uint8_t postAction,
                         std::string* outMsg = nullptr, std::int32_t biqSetId = tas::kBiqSetAuto);

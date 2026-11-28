@@ -37,7 +37,8 @@ struct TasTapeMeta {
     bool          biqPalicoDeploy = false;
 
     // [rng]
-    std::uint64_t            rngMasterSeed   = 0ULL;
+    bool                     hasRngMasterSeed = false; // True when `master_seed` was captured or parsed (even if 0)
+    std::uint64_t            rngMasterSeed    = 0ULL;
     std::string              rngThkPreset;
     std::string              rngThkPresetSha256;
     std::string              rngThkDisabledTags;

@@ -23,9 +23,18 @@ namespace tas {
 // ============================================================================
 
 constexpr std::uint32_t kTasShmMagic    = 0x5341544DU; // 'MTAS'
-constexpr std::uint32_t kTasShmVersion  = 1U;
+constexpr std::uint32_t kTasShmVersion  = 2U;
 constexpr std::size_t   kTasShmSize     = 65536U;      // Exactly 64 KB
 constexpr std::size_t   kTasShmFpRingSz = 256U;        // 256 * 64B = 16 KB
+
+enum class TasFfMode : std::uint8_t {
+    Render     = 0, // Turbo Tier-1: full frame rendering (VSync/FPS limit unlocked)
+    RenderSkip = 1  // Turbo Tier-2: safe synchronous render-skip with periodic preview frames
+};
+
+constexpr std::uint16_t kTasFfPreviewMinMs     = 16U;
+constexpr std::uint16_t kTasFfPreviewMaxMs     = 1000U;
+constexpr std::uint16_t kTasFfPreviewDefaultMs = 100U;
 
 enum TasShmFlags : std::uint32_t {
     kShmFlagNone               = 0U,
@@ -44,7 +53,8 @@ enum TasShmFlags : std::uint32_t {
     kShmFlagSweetspotActive    = 1U << 12,
     kShmFlagCondStepTriggered  = 1U << 13,
     kShmFlagCondStepTimedOut   = 1U << 14,
-    kShmFlagExternalPauseWarn  = 1U << 15
+    kShmFlagExternalPauseWarn  = 1U << 15,
+    kShmFlagRenderSkipActive   = 1U << 16
 };
 
 // Pure POD mirror of `TasLatchState` with explicit layout (no `bool` ABI drift)
@@ -121,9 +131,13 @@ struct alignas(8) TasShmBody {
     std::int32_t         tapeBiqFoodId;       // Loaded/recorded tape [betterinq] food_id (-1=none)
     std::uint8_t         restartSubStage;     // TasEngine::RestartStage (0..7)
     std::uint8_t         tapeF0Anchor;        // 0 = post_load (legacy), 1 = ctrl (early first controllable frame)
-    std::uint8_t         biqPad[2];
+    std::uint8_t         ffMode;              // TasFfMode: 0 = Render (Tier-1), 1 = RenderSkip (Tier-2)
+    std::uint8_t         renderSkipActive;    // 1 while Turbo Tier-2 render-skip is engaged (DrainingToSync/SyncActive)
     float                targetFps;           // Active deterministic target FPS (e.g. 60.0f, 90.0f, 120.0f)
     float                tapeFps;             // Loaded/active tape [meta] fps
+    float                liveSimFps;          // Rolling wall-clock simulation FPS (updated ~every 250ms)
+    std::uint16_t        ffPreviewMs;         // Turbo Tier-2 preview frame interval in ms (16..1000, default 100)
+    std::uint16_t        ffPad;               // Explicit padding
     char                 tapeBiqSetName[128]; // Loaded/recorded tape [betterinq] set_name
     char                 tapeBiqFoodName[64]; // Loaded/recorded tape [betterinq] food_name
 
@@ -180,6 +194,7 @@ enum class TasIpcOp : std::uint16_t {
     SetTargetFps    = 23,
     AbortRecord     = 24,
     RebaselineFp    = 25,
+    SetFfMode       = 26,
 
     // Input Latch
     SetLatch        = 30,
@@ -333,6 +348,12 @@ struct TasIpcFpsReq {
     float targetFps;           // 30.0f..240.0f (e.g. 60.0f, 90.0f, 120.0f)
 };
 static_assert(sizeof(TasIpcFpsReq) == 4, "TasIpcFpsReq must be 4 bytes");
+
+struct TasIpcSetFfModeReq {
+    std::uint32_t ffMode;      // TasFfMode: 0 = Render (Tier-1), 1 = RenderSkip (Tier-2)
+    std::uint32_t previewMs;   // 0 = keep current, else clamped to [16, 1000]
+};
+static_assert(sizeof(TasIpcSetFfModeReq) == 8, "TasIpcSetFfModeReq must be 8 bytes");
 
 struct TasIpcTapeNameReq {
     char tapeName[64];

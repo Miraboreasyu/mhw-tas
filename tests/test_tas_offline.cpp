@@ -12,6 +12,7 @@
 #include "tas_betterinq.h"
 #include "tas_engine.h"
 #include "tas_hook.h"
+#include "tas_renderskip.h"
 #include "tas_tape.h"
 #include "tas_telemetry.h"
 #include "tas_types.h"
@@ -64,10 +65,20 @@ std::string LocateText1523Bin() {
     return {};
 }
 
-// ---- Test 1: Exact 7-Hook Prologue Byte Verification against `text_1523.bin` ----
+// ---- Test 1: Exact 9-Hook Prologue Byte Verification against `text_1523.bin` ----
 bool Test_HookProloguesAgainstTextBin() {
-    static_assert(tas::addr::kHookCount == 8U, "Expected 8 verified hooks (incl. sMhMouse::move & cpObjCollision::consumeContacts)");
+    static_assert(tas::addr::kHookCount == 9U, "Expected 9 verified hooks (incl. sRender::dispatchRenderWorkers Hook #8)");
     static_assert(sizeof(tas::TasFrame) == 280U, "TasFrame expected size 280 bytes");
+    static_assert(tas::addr::kHookDispatchRenderWorkers == 8U &&
+                  tas::addr::kRvaDispatchRenderWorkers == 0x0229CD20U,
+                  "Turbo Tier-2 sRender::dispatchRenderWorkers Hook #8 RVA mismatch");
+    // Guarantee ZERO overlap with cD3DRender::present (RVA 0x023AA290U) so mhw_hfi / mhw_rng Present hooks never conflict
+    constexpr std::uint32_t kRvaD3DRenderPresent = 0x023AA290U;
+    for (std::size_t i = 0; i < tas::addr::kHookCount; ++i) {
+        const std::uint32_t rva = tas::addr::kHookSpecs[i].rva;
+        EXPECT(rva + tas::addr::kHookSpecs[i].patchLen <= kRvaD3DRenderPresent || rva >= kRvaD3DRenderPresent + 16U,
+               "Hook %zu (%s) overlaps cD3DRender::present!", i, tas::addr::kHookSpecs[i].name);
+    }
     const std::string textPath = LocateText1523Bin();
     EXPECT(!textPath.empty(), "Could not locate text_1523.bin (set MHW_TEXT_BIN)");
 
@@ -1147,7 +1158,8 @@ bool Test_TasEngineAutoSaveAndRngMode() {
         { 4U, { 0x41, 0x5F, 0x5D, 0xC3 } },                               // 4: cPlayerCommandController::update (6B -> pop r15/rbp; ret)
         { 3U, { 0x5F, 0x5D, 0xC3 } },                                     // 5: uMhCamera::move (5B -> pop rdi/rbp; ret)
         { 8U, { 0x48, 0x83, 0xC4, 0x28, 0x41, 0x5F, 0x5B, 0xC3 } },       // 6: sMhMouse::move (8B push rbx/r15; sub rsp,28h -> undo/ret)
-        { 3U, { 0x5B, 0x5D, 0xC3 } }                                      // 7: cpObjCollision::consumeContacts (5B -> pop rbx/rbp; ret)
+        { 3U, { 0x5B, 0x5D, 0xC3 } },                                     // 7: cpObjCollision::consumeContacts (5B -> pop rbx/rbp; ret)
+        { 1U, { 0xC3 } }                                                  // 8: sRender::dispatchRenderWorkers (5B mov [rsp+10],rbx -> ret)
     };
 
     for (std::size_t i = 0U; i < tas::addr::kHookCount; ++i) {
@@ -1230,7 +1242,7 @@ bool Test_TasEngineAutoSaveAndRngMode() {
     EXPECT(eng.Init(&fakeHost, 1U), "TasEngine::Init failed on 8 synthetic hooks");
 
     const auto stInit = eng.GetStatusSnapshot();
-    EXPECT(stInit.installedHookMask == 0xFFU, "Expected 8 hooks mask 0xFF, got 0x%X", stInit.installedHookMask);
+    EXPECT(stInit.installedHookMask == 0x1FFU, "Expected 9 hooks mask 0x1FF, got 0x%X", stInit.installedHookMask);
     EXPECT(stInit.hasRngMode && stInit.rngMode == kMhwRngModeSelective, "Initial RNG mode should be SELECTIVE");
 
     using TickFn = void(__fastcall*)(std::uintptr_t);
@@ -1444,7 +1456,8 @@ bool Test_RecordRestartVerify10AndWatchdogRechain() {
         { 4U, { 0x41, 0x5F, 0x5D, 0xC3 } },
         { 3U, { 0x5F, 0x5D, 0xC3 } },
         { 8U, { 0x48, 0x83, 0xC4, 0x28, 0x41, 0x5F, 0x5B, 0xC3 } },
-        { 3U, { 0x5B, 0x5D, 0xC3 } }
+        { 3U, { 0x5B, 0x5D, 0xC3 } },
+        { 1U, { 0xC3 } }
     };
 
     for (std::size_t i = 0U; i < tas::addr::kHookCount; ++i) {
@@ -1837,7 +1850,8 @@ bool Test_Phase0Fixes_CritShortcutVerifyAndDesync() {
         { 4U, { 0x41, 0x5F, 0x5D, 0xC3 } },
         { 3U, { 0x5F, 0x5D, 0xC3 } },
         { 8U, { 0x48, 0x83, 0xC4, 0x28, 0x41, 0x5F, 0x5B, 0xC3 } },
-        { 3U, { 0x5B, 0x5D, 0xC3 } }
+        { 3U, { 0x5B, 0x5D, 0xC3 } },
+        { 1U, { 0xC3 } }
     };
     for (std::size_t i = 0U; i < tas::addr::kHookCount; ++i) {
         const tas::HookSpec& sp = tas::addr::kHookSpecs[i];
@@ -2224,7 +2238,8 @@ bool Test_TrueSingleThreadLockAndPadRumble() {
         { 4U, { 0x41, 0x5F, 0x5D, 0xC3 } },
         { 3U, { 0x5F, 0x5D, 0xC3 } },
         { 8U, { 0x48, 0x83, 0xC4, 0x28, 0x41, 0x5F, 0x5B, 0xC3 } },
-        { 3U, { 0x5B, 0x5D, 0xC3 } }
+        { 3U, { 0x5B, 0x5D, 0xC3 } },
+        { 1U, { 0xC3 } }
     };
     for (std::size_t i = 0U; i < tas::addr::kHookCount; ++i) {
         const tas::HookSpec& sp = tas::addr::kHookSpecs[i];
@@ -2491,7 +2506,8 @@ bool Test_BetterInqSetIdOverrideAndAsyncRetries() {
         { 4U, { 0x41, 0x5F, 0x5D, 0xC3 } },
         { 3U, { 0x5F, 0x5D, 0xC3 } },
         { 8U, { 0x48, 0x83, 0xC4, 0x28, 0x41, 0x5F, 0x5B, 0xC3 } },
-        { 3U, { 0x5B, 0x5D, 0xC3 } }
+        { 3U, { 0x5B, 0x5D, 0xC3 } },
+        { 1U, { 0xC3 } }
     };
     for (std::size_t i = 0U; i < tas::addr::kHookCount; ++i) {
         const tas::HookSpec& sp = tas::addr::kHookSpecs[i];
@@ -2773,7 +2789,8 @@ bool Test_EmoteCamDiagAndVerifyGameplaySummary() {
         { 4U, { 0x41, 0x5F, 0x5D, 0xC3 } },
         { 3U, { 0x5F, 0x5D, 0xC3 } },
         { 8U, { 0x48, 0x83, 0xC4, 0x28, 0x41, 0x5F, 0x5B, 0xC3 } },
-        { 3U, { 0x5B, 0x5D, 0xC3 } }
+        { 3U, { 0x5B, 0x5D, 0xC3 } },
+        { 1U, { 0xC3 } }
     };
     for (std::size_t i = 0U; i < tas::addr::kHookCount; ++i) {
         const tas::HookSpec& sp = tas::addr::kHookSpecs[i];
@@ -3134,7 +3151,8 @@ bool Test_Frame0CameraSpringAndWallProbeReset() {
         { 4U, { 0x41, 0x5F, 0x5D, 0xC3 } },
         { 3U, { 0x5F, 0x5D, 0xC3 } },
         { 8U, { 0x48, 0x83, 0xC4, 0x28, 0x41, 0x5F, 0x5B, 0xC3 } },
-        { 3U, { 0x5B, 0x5D, 0xC3 } }
+        { 3U, { 0x5B, 0x5D, 0xC3 } },
+        { 1U, { 0xC3 } }
     };
     for (std::size_t i = 0U; i < tas::addr::kHookCount; ++i) {
         const tas::HookSpec& sp = tas::addr::kHookSpecs[i];
@@ -3440,7 +3458,8 @@ bool Test_FastForwardRestartAndVerifyFfModes() {
         { 4U, { 0x41, 0x5F, 0x5D, 0xC3 } },
         { 3U, { 0x5F, 0x5D, 0xC3 } },
         { 8U, { 0x48, 0x83, 0xC4, 0x28, 0x41, 0x5F, 0x5B, 0xC3 } },
-        { 3U, { 0x5B, 0x5D, 0xC3 } }
+        { 3U, { 0x5B, 0x5D, 0xC3 } },
+        { 1U, { 0xC3 } }
     };
     for (std::size_t i = 0U; i < tas::addr::kHookCount; ++i) {
         const tas::HookSpec& sp = tas::addr::kHookSpecs[i];
@@ -3737,11 +3756,12 @@ bool Test_FastForwardRestartAndVerifyFfModes() {
     EXPECT(ReadTextFileToString("build\\test_tas_engine_tmp\\tas\\verify10_report.txt", repFf),
            "Test 15(c): verify10_report.txt missing");
     EXPECT(repFf.find("ff_mode = --ff (1x vs TURBO)") != std::string::npos &&
+           repFf.find("turbo_ff_mode = skip") != std::string::npos &&
            repFf.find("[trial 1/2] BASELINE 5F mode=1x wall_ms=") != std::string::npos &&
-           repFf.find("[trial 2/2] PASS 0-diff across 5F mode=TURBO wall_ms=") != std::string::npos &&
+           repFf.find("[trial 2/2] PASS 0-diff across 5F mode=TURBO_SKIP wall_ms=") != std::string::npos &&
            repFf.find("fps=") != std::string::npos &&
            repFf.find("speedup=") != std::string::npos,
-           "Test 15(c): verify10_report.txt missing mode=1x/mode=TURBO or fps/speedup telemetry:\n%s",
+           "Test 15(c): verify10_report.txt missing mode=1x/mode=TURBO_SKIP or fps/speedup telemetry:\n%s",
            repFf.c_str());
 
     // --- (d) `verify 2 ff15 --ff-all` (BOTH trials @ TURBO post-Frame-0, OFF during restarts!) ---
@@ -3829,7 +3849,8 @@ bool Test_AutoSkipCgAndUnattendedAutoVerify() {
         { 4U, { 0x41, 0x5F, 0x5D, 0xC3 } },
         { 3U, { 0x5F, 0x5D, 0xC3 } },
         { 8U, { 0x48, 0x83, 0xC4, 0x28, 0x41, 0x5F, 0x5B, 0xC3 } },
-        { 3U, { 0x5B, 0x5D, 0xC3 } }
+        { 3U, { 0x5B, 0x5D, 0xC3 } },
+        { 1U, { 0xC3 } }
     };
     for (std::size_t i = 0U; i < tas::addr::kHookCount; ++i) {
         const tas::HookSpec& sp = tas::addr::kHookSpecs[i];
@@ -4363,7 +4384,8 @@ bool Test_InputIsolationAndPreFrame0Blocking() {
         { 4U, { 0x41, 0x5F, 0x5D, 0xC3 } },
         { 3U, { 0x5F, 0x5D, 0xC3 } },
         { 8U, { 0x48, 0x83, 0xC4, 0x28, 0x41, 0x5F, 0x5B, 0xC3 } },
-        { 3U, { 0x5B, 0x5D, 0xC3 } }
+        { 3U, { 0x5B, 0x5D, 0xC3 } },
+        { 1U, { 0xC3 } }
     };
     for (std::size_t i = 0U; i < tas::addr::kHookCount; ++i) {
         const tas::HookSpec& sp = tas::addr::kHookSpecs[i];
@@ -4873,7 +4895,8 @@ bool Test_CodeReviewHardening() {
         { 4U, { 0x41, 0x5F, 0x5D, 0xC3 } },
         { 3U, { 0x5F, 0x5D, 0xC3 } },
         { 8U, { 0x48, 0x83, 0xC4, 0x28, 0x41, 0x5F, 0x5B, 0xC3 } },
-        { 3U, { 0x5B, 0x5D, 0xC3 } }
+        { 3U, { 0x5B, 0x5D, 0xC3 } },
+        { 1U, { 0xC3 } }
     };
     for (std::size_t i = 0U; i < tas::addr::kHookCount; ++i) {
         const tas::HookSpec& sp = tas::addr::kHookSpecs[i];
@@ -5228,7 +5251,8 @@ bool Test_SyncNativeLoadingAndColdHubParity() {
         { 4U, { 0x41, 0x5F, 0x5D, 0xC3 } },
         { 3U, { 0x5F, 0x5D, 0xC3 } },
         { 8U, { 0x48, 0x83, 0xC4, 0x28, 0x41, 0x5F, 0x5B, 0xC3 } },
-        { 3U, { 0x5B, 0x5D, 0xC3 } }
+        { 3U, { 0x5B, 0x5D, 0xC3 } },
+        { 1U, { 0xC3 } }
     };
     for (std::size_t i = 0U; i < tas::addr::kHookCount; ++i) {
         const tas::HookSpec& sp = tas::addr::kHookSpecs[i];
@@ -5557,7 +5581,8 @@ bool Test_OverlayConsoleOpenDuringVerifyAndPause() {
         { 4U, { 0x41, 0x5F, 0x5D, 0xC3 } },
         { 3U, { 0x5F, 0x5D, 0xC3 } },
         { 8U, { 0x48, 0x83, 0xC4, 0x28, 0x41, 0x5F, 0x5B, 0xC3 } },
-        { 3U, { 0x5B, 0x5D, 0xC3 } }
+        { 3U, { 0x5B, 0x5D, 0xC3 } },
+        { 1U, { 0xC3 } }
     };
     for (std::size_t i = 0U; i < tas::addr::kHookCount; ++i) {
         const tas::HookSpec& sp = tas::addr::kHookSpecs[i];
@@ -6120,7 +6145,8 @@ bool Test_CameraPreOrigPreservationAndF0VelReset() {
         { 4U, { 0x41, 0x5F, 0x5D, 0xC3 } },
         { 3U, { 0x5F, 0x5D, 0xC3 } },
         { 8U, { 0x48, 0x83, 0xC4, 0x28, 0x41, 0x5F, 0x5B, 0xC3 } },
-        { 3U, { 0x5B, 0x5D, 0xC3 } }
+        { 3U, { 0x5B, 0x5D, 0xC3 } },
+        { 1U, { 0xC3 } }
     };
     for (std::size_t i = 0U; i < tas::addr::kHookCount; ++i) {
         const tas::HookSpec& sp = tas::addr::kHookSpecs[i];
@@ -6392,7 +6418,8 @@ bool Test_VerifyTrial1RefFpCheckAndAutoVerifyGate() {
         { 4U, { 0x41, 0x5F, 0x5D, 0xC3 } },
         { 3U, { 0x5F, 0x5D, 0xC3 } },
         { 8U, { 0x48, 0x83, 0xC4, 0x28, 0x41, 0x5F, 0x5B, 0xC3 } },
-        { 3U, { 0x5B, 0x5D, 0xC3 } }
+        { 3U, { 0x5B, 0x5D, 0xC3 } },
+        { 1U, { 0xC3 } }
     };
     for (std::size_t i = 0U; i < tas::addr::kHookCount; ++i) {
         const tas::HookSpec& sp = tas::addr::kHookSpecs[i];
@@ -6807,7 +6834,8 @@ bool Test_Frame0CameraLerpProxResetAndDiagFields() {
         { 4U, { 0x41, 0x5F, 0x5D, 0xC3 } },
         { 3U, { 0x5F, 0x5D, 0xC3 } },
         { 8U, { 0x48, 0x83, 0xC4, 0x28, 0x41, 0x5F, 0x5B, 0xC3 } },
-        { 3U, { 0x5B, 0x5D, 0xC3 } }
+        { 3U, { 0x5B, 0x5D, 0xC3 } },
+        { 1U, { 0xC3 } }
     };
     for (std::size_t i = 0U; i < tas::addr::kHookCount; ++i) {
         const tas::HookSpec& sp = tas::addr::kHookSpecs[i];
@@ -7218,7 +7246,7 @@ void __fastcall FakeConsumeContactsBody25(std::uintptr_t /*cpObjCol*/) {
 }
 
 bool Test_F7548SweetspotFixes_TurboScopeRngCondAndContactCanon() {
-    static_assert(tas::addr::kHookCount == 8U &&
+    static_assert(tas::addr::kHookCount == 9U &&
                   tas::addr::kHookObjColConsumeContacts == 7U &&
                   tas::addr::kRvaObjColConsumeContacts == 0x012DEF10U &&
                   tas::addr::kRvaObjColTieBreakRng == 0x012DF4E9U &&
@@ -7253,7 +7281,8 @@ bool Test_F7548SweetspotFixes_TurboScopeRngCondAndContactCanon() {
         { 4U, { 0x41, 0x5F, 0x5D, 0xC3 } },
         { 3U, { 0x5F, 0x5D, 0xC3 } },
         { 8U, { 0x48, 0x83, 0xC4, 0x28, 0x41, 0x5F, 0x5B, 0xC3 } },
-        { 3U, { 0x5B, 0x5D, 0xC3 } }
+        { 3U, { 0x5B, 0x5D, 0xC3 } },
+        { 1U, { 0xC3 } }
     };
     for (std::size_t i = 0U; i < tas::addr::kHookCount; ++i) {
         const tas::HookSpec& sp = tas::addr::kHookSpecs[i];
@@ -7610,7 +7639,8 @@ bool Test_Frame0PurgeLazyWeaponAndPlayerCollNodes() {
         { 4U, { 0x41, 0x5F, 0x5D, 0xC3 } },
         { 3U, { 0x5F, 0x5D, 0xC3 } },
         { 8U, { 0x48, 0x83, 0xC4, 0x28, 0x41, 0x5F, 0x5B, 0xC3 } },
-        { 3U, { 0x5B, 0x5D, 0xC3 } }
+        { 3U, { 0x5B, 0x5D, 0xC3 } },
+        { 1U, { 0xC3 } }
     };
     for (std::size_t i = 0U; i < tas::addr::kHookCount; ++i) {
         const tas::HookSpec& sp = tas::addr::kHookSpecs[i];
@@ -8243,7 +8273,8 @@ bool Test_SweetspotConsumeContactsStackAndCollNodePlReader() {
         { 4U, { 0x41, 0x5F, 0x5D, 0xC3 } },
         { 3U, { 0x5F, 0x5D, 0xC3 } },
         { 8U, { 0x48, 0x83, 0xC4, 0x28, 0x41, 0x5F, 0x5B, 0xC3 } },
-        { 3U, { 0x5B, 0x5D, 0xC3 } }
+        { 3U, { 0x5B, 0x5D, 0xC3 } },
+        { 1U, { 0xC3 } }
     };
     for (std::size_t i = 0U; i < tas::addr::kHookCount; ++i) {
         const tas::HookSpec& sp = tas::addr::kHookSpecs[i];
@@ -8645,7 +8676,8 @@ bool Test_ThkCritSweetspotCapturePlayRestoreLifecycle() {
         { 4U, { 0x41, 0x5F, 0x5D, 0xC3 } },
         { 3U, { 0x5F, 0x5D, 0xC3 } },
         { 8U, { 0x48, 0x83, 0xC4, 0x28, 0x41, 0x5F, 0x5B, 0xC3 } },
-        { 3U, { 0x5B, 0x5D, 0xC3 } }
+        { 3U, { 0x5B, 0x5D, 0xC3 } },
+        { 1U, { 0xC3 } }
     };
     for (std::size_t i = 0U; i < tas::addr::kHookCount; ++i) {
         const tas::HookSpec& sp = tas::addr::kHookSpecs[i];
@@ -9226,7 +9258,8 @@ bool Test_StudioIpcClientFullRoundTrip() {
         { 4U, { 0x41, 0x5F, 0x5D, 0xC3 } },
         { 3U, { 0x5F, 0x5D, 0xC3 } },
         { 8U, { 0x48, 0x83, 0xC4, 0x28, 0x41, 0x5F, 0x5B, 0xC3 } },
-        { 3U, { 0x5B, 0x5D, 0xC3 } }
+        { 3U, { 0x5B, 0x5D, 0xC3 } },
+        { 1U, { 0xC3 } }
     };
     for (std::size_t i = 0U; i < tas::addr::kHookCount; ++i) {
         const tas::HookSpec& sp = tas::addr::kHookSpecs[i];
@@ -9517,7 +9550,8 @@ bool Test_Phase1CodeReviewRegressions() {
             { 1U, { 0xC3 } }, { 6U, { 0x41, 0x5F, 0x41, 0x5E, 0x5D, 0xC3 } },
             { 1U, { 0xC3 } }, { 1U, { 0xC3 } },
             { 4U, { 0x41, 0x5F, 0x5D, 0xC3 } }, { 3U, { 0x5F, 0x5D, 0xC3 } },
-            { 8U, { 0x48, 0x83, 0xC4, 0x28, 0x41, 0x5F, 0x5B, 0xC3 } }, { 3U, { 0x5B, 0x5D, 0xC3 } }
+            { 8U, { 0x48, 0x83, 0xC4, 0x28, 0x41, 0x5F, 0x5B, 0xC3 } }, { 3U, { 0x5B, 0x5D, 0xC3 } },
+            { 1U, { 0xC3 } }
         };
         for (std::size_t i = 0U; i < tas::addr::kHookCount; ++i) {
             const tas::HookSpec& sp = tas::addr::kHookSpecs[i];
@@ -9618,7 +9652,8 @@ bool Test_Phase1CodeReviewRegressions() {
             { 1U, { 0xC3 } }, { 6U, { 0x41, 0x5F, 0x41, 0x5E, 0x5D, 0xC3 } },
             { 1U, { 0xC3 } }, { 1U, { 0xC3 } },
             { 4U, { 0x41, 0x5F, 0x5D, 0xC3 } }, { 3U, { 0x5F, 0x5D, 0xC3 } },
-            { 8U, { 0x48, 0x83, 0xC4, 0x28, 0x41, 0x5F, 0x5B, 0xC3 } }, { 3U, { 0x5B, 0x5D, 0xC3 } }
+            { 8U, { 0x48, 0x83, 0xC4, 0x28, 0x41, 0x5F, 0x5B, 0xC3 } }, { 3U, { 0x5B, 0x5D, 0xC3 } },
+            { 1U, { 0xC3 } }
         };
         for (std::size_t i = 0U; i < tas::addr::kHookCount; ++i) {
             const tas::HookSpec& sp = tas::addr::kHookSpecs[i];
@@ -9823,7 +9858,8 @@ bool Test_Option1_TakeOverSpliceHeadAimAndHeaderOnly() {
             { 1U, { 0xC3 } }, { 6U, { 0x41, 0x5F, 0x41, 0x5E, 0x5D, 0xC3 } },
             { 1U, { 0xC3 } }, { 1U, { 0xC3 } },
             { 4U, { 0x41, 0x5F, 0x5D, 0xC3 } }, { 3U, { 0x5F, 0x5D, 0xC3 } },
-            { 8U, { 0x48, 0x83, 0xC4, 0x28, 0x41, 0x5F, 0x5B, 0xC3 } }, { 3U, { 0x5B, 0x5D, 0xC3 } }
+            { 8U, { 0x48, 0x83, 0xC4, 0x28, 0x41, 0x5F, 0x5B, 0xC3 } }, { 3U, { 0x5B, 0x5D, 0xC3 } },
+            { 1U, { 0xC3 } }
         };
         for (std::size_t i = 0U; i < tas::addr::kHookCount; ++i) {
             const tas::HookSpec& sp = tas::addr::kHookSpecs[i];
@@ -10177,7 +10213,8 @@ bool Test_BetterInqLoadoutSwitchingAndCrossUserMtas() {
         { 1U, { 0xC3 } }, { 6U, { 0x41, 0x5F, 0x41, 0x5E, 0x5D, 0xC3 } },
         { 1U, { 0xC3 } }, { 1U, { 0xC3 } },
         { 4U, { 0x41, 0x5F, 0x5D, 0xC3 } }, { 3U, { 0x5F, 0x5D, 0xC3 } },
-        { 8U, { 0x48, 0x83, 0xC4, 0x28, 0x41, 0x5F, 0x5B, 0xC3 } }, { 3U, { 0x5B, 0x5D, 0xC3 } }
+        { 8U, { 0x48, 0x83, 0xC4, 0x28, 0x41, 0x5F, 0x5B, 0xC3 } }, { 3U, { 0x5B, 0x5D, 0xC3 } },
+        { 1U, { 0xC3 } }
     };
     for (std::size_t i = 0U; i < tas::addr::kHookCount; ++i) {
         const tas::HookSpec& sp = tas::addr::kHookSpecs[i];
@@ -10559,7 +10596,8 @@ bool Test_ExternalBetterInqRestartRestartsRecording() {
         { 1U, { 0xC3 } }, { 6U, { 0x41, 0x5F, 0x41, 0x5E, 0x5D, 0xC3 } },
         { 1U, { 0xC3 } }, { 1U, { 0xC3 } },
         { 4U, { 0x41, 0x5F, 0x5D, 0xC3 } }, { 3U, { 0x5F, 0x5D, 0xC3 } },
-        { 8U, { 0x48, 0x83, 0xC4, 0x28, 0x41, 0x5F, 0x5B, 0xC3 } }, { 3U, { 0x5B, 0x5D, 0xC3 } }
+        { 8U, { 0x48, 0x83, 0xC4, 0x28, 0x41, 0x5F, 0x5B, 0xC3 } }, { 3U, { 0x5B, 0x5D, 0xC3 } },
+        { 1U, { 0xC3 } }
     };
     for (std::size_t i = 0U; i < tas::addr::kHookCount; ++i) {
         const tas::HookSpec& sp = tas::addr::kHookSpecs[i];
@@ -10943,7 +10981,8 @@ bool Test_EarlyCtrlF0AnchorAndLegacyCompat() {
         { 1U, { 0xC3 } }, { 6U, { 0x41, 0x5F, 0x41, 0x5E, 0x5D, 0xC3 } },
         { 1U, { 0xC3 } }, { 1U, { 0xC3 } },
         { 4U, { 0x41, 0x5F, 0x5D, 0xC3 } }, { 3U, { 0x5F, 0x5D, 0xC3 } },
-        { 8U, { 0x48, 0x83, 0xC4, 0x28, 0x41, 0x5F, 0x5B, 0xC3 } }, { 3U, { 0x5B, 0x5D, 0xC3 } }
+        { 8U, { 0x48, 0x83, 0xC4, 0x28, 0x41, 0x5F, 0x5B, 0xC3 } }, { 3U, { 0x5B, 0x5D, 0xC3 } },
+        { 1U, { 0xC3 } }
     };
     for (std::size_t i = 0U; i < tas::addr::kHookCount; ++i) {
         const tas::HookSpec& sp = tas::addr::kHookSpecs[i];
@@ -11324,7 +11363,8 @@ bool Test_TapeRngAutoApplyBeforeRecordAndDirectRpc() {
         { 1U, { 0xC3 } }, { 6U, { 0x41, 0x5F, 0x41, 0x5E, 0x5D, 0xC3 } },
         { 1U, { 0xC3 } }, { 1U, { 0xC3 } },
         { 4U, { 0x41, 0x5F, 0x5D, 0xC3 } }, { 3U, { 0x5F, 0x5D, 0xC3 } },
-        { 8U, { 0x48, 0x83, 0xC4, 0x28, 0x41, 0x5F, 0x5B, 0xC3 } }, { 3U, { 0x5B, 0x5D, 0xC3 } }
+        { 8U, { 0x48, 0x83, 0xC4, 0x28, 0x41, 0x5F, 0x5B, 0xC3 } }, { 3U, { 0x5B, 0x5D, 0xC3 } },
+        { 1U, { 0xC3 } }
     };
     for (std::size_t i = 0U; i < tas::addr::kHookCount; ++i) {
         const tas::HookSpec& sp = tas::addr::kHookSpecs[i];
@@ -11571,7 +11611,8 @@ bool Test_Frame0SkeletonIirResetRestartGuardAndNonMhCamera() {
         { 1U, { 0xC3 } }, { 6U, { 0x41, 0x5F, 0x41, 0x5E, 0x5D, 0xC3 } },
         { 1U, { 0xC3 } }, { 1U, { 0xC3 } },
         { 4U, { 0x41, 0x5F, 0x5D, 0xC3 } }, { 3U, { 0x5F, 0x5D, 0xC3 } },
-        { 8U, { 0x48, 0x83, 0xC4, 0x28, 0x41, 0x5F, 0x5B, 0xC3 } }, { 3U, { 0x5B, 0x5D, 0xC3 } }
+        { 8U, { 0x48, 0x83, 0xC4, 0x28, 0x41, 0x5F, 0x5B, 0xC3 } }, { 3U, { 0x5B, 0x5D, 0xC3 } },
+        { 1U, { 0xC3 } }
     };
     for (std::size_t i = 0U; i < tas::addr::kHookCount; ++i) {
         const tas::HookSpec& sp = tas::addr::kHookSpecs[i];
@@ -12086,7 +12127,8 @@ bool Test_GranularCancelHitstopFatalisAndMultiFps90() {
         { 1U, { 0xC3 } }, { 6U, { 0x41, 0x5F, 0x41, 0x5E, 0x5D, 0xC3 } },
         { 1U, { 0xC3 } }, { 1U, { 0xC3 } },
         { 4U, { 0x41, 0x5F, 0x5D, 0xC3 } }, { 3U, { 0x5F, 0x5D, 0xC3 } },
-        { 8U, { 0x48, 0x83, 0xC4, 0x28, 0x41, 0x5F, 0x5B, 0xC3 } }, { 3U, { 0x5B, 0x5D, 0xC3 } }
+        { 8U, { 0x48, 0x83, 0xC4, 0x28, 0x41, 0x5F, 0x5B, 0xC3 } }, { 3U, { 0x5B, 0x5D, 0xC3 } },
+        { 1U, { 0xC3 } }
     };
     for (std::size_t i = 0U; i < tas::addr::kHookCount; ++i) {
         const tas::HookSpec& sp = tas::addr::kHookSpecs[i];
@@ -12699,7 +12741,8 @@ bool Test_AutoBackupAbortRecordAndRebaselineFp() {
         { 1U, { 0xC3 } }, { 6U, { 0x41, 0x5F, 0x41, 0x5E, 0x5D, 0xC3 } },
         { 1U, { 0xC3 } }, { 1U, { 0xC3 } },
         { 4U, { 0x41, 0x5F, 0x5D, 0xC3 } }, { 3U, { 0x5F, 0x5D, 0xC3 } },
-        { 8U, { 0x48, 0x83, 0xC4, 0x28, 0x41, 0x5F, 0x5B, 0xC3 } }, { 3U, { 0x5B, 0x5D, 0xC3 } }
+        { 8U, { 0x48, 0x83, 0xC4, 0x28, 0x41, 0x5F, 0x5B, 0xC3 } }, { 3U, { 0x5B, 0x5D, 0xC3 } },
+        { 1U, { 0xC3 } }
     };
     for (std::size_t i = 0U; i < tas::addr::kHookCount; ++i) {
         const tas::HookSpec& sp = tas::addr::kHookSpecs[i];
@@ -12982,6 +13025,1369 @@ bool Test_AutoBackupAbortRecordAndRebaselineFp() {
     return true;
 }
 
+// ---- Test 44: Turbo Tier-2 Backend `cDraw` Neutralizer (`sRender::dispatchRenderWorkers`),
+//               `RenderSkipController`, DX11/DX12 Neutralizers, Parity Handoff,
+//               9-Hook Integration, Zero-D3D-Mutation Guard, IPC SetFfMode & INI Persistence ----
+struct MockDispatchRender44 {
+    std::uint32_t  origCalls        = 0U;
+    std::uintptr_t lastSMhRender    = 0U;
+};
+
+MockDispatchRender44 g_mockDispatch44{};
+
+void __fastcall FakeDispatchRenderOrig44(std::uintptr_t sMhRender) {
+    ++g_mockDispatch44.origCalls;
+    g_mockDispatch44.lastSMhRender = sMhRender;
+}
+
+bool Test_TurboTier2RenderSkip_StateMachineHooksIpcAndIni() {
+    std::printf("[TEST 44] Turbo Tier-2 Backend cDraw Neutralizer (sRender::dispatchRenderWorkers Hook #8, DX11/DX12, IPC & INI)...\n");
+
+    // --- Part A: Pure `RenderSkipController`, Parity Handoff & DX11/DX12 `cDraw` Neutralizer Unit Tests ---
+    {
+        EXPECT(tas::ClampFfPreviewMs(0U, 250U) == 250U, "Test 44(A0): ClampFfPreviewMs(0) must keep current");
+        EXPECT(tas::ClampFfPreviewMs(1U) == tas::kTasFfPreviewMinMs, "Test 44(A0): ClampFfPreviewMs(1) -> 16");
+        EXPECT(tas::ClampFfPreviewMs(9999U) == tas::kTasFfPreviewMaxMs, "Test 44(A0): ClampFfPreviewMs(9999) -> 1000");
+        EXPECT(tas::ClampFfPreviewMs(200U) == 200U, "Test 44(A0): ClampFfPreviewMs(200) -> 200");
+        EXPECT(std::strcmp(tas::FfModeName(tas::TasFfMode::Render), "render") == 0 &&
+               std::strcmp(tas::FfModeName(tas::TasFfMode::RenderSkip), "skip") == 0,
+               "Test 44(A0): FfModeName mismatch");
+
+        // A1. Guard rejections
+        tas::RenderSkipTickInput baseIn{};
+        baseIn.ffMode            = tas::TasFfMode::RenderSkip;
+        baseIn.turboActive       = true;
+        baseIn.modeAllowsSkip    = true;
+        baseIn.isActiveSimTick   = true;
+        baseIn.isRestartOrLoad   = false;
+        baseIn.isPaused          = false;
+        baseIn.pendingAutoPause  = false;
+        baseIn.approachingStop   = false;
+        baseIn.previewIntervalMs = 100U;
+        baseIn.nowMs             = 0ULL;
+        baseIn.drawBufParity     = 0U;
+        baseIn.renderingBusy     = false;
+
+        EXPECT(tas::RenderSkipController::EvaluateWantRenderSkip(baseIn), "Test 44(A1): baseIn should want skip");
+        { auto t = baseIn; t.ffMode = tas::TasFfMode::Render;   EXPECT(!tas::RenderSkipController::EvaluateWantRenderSkip(t), "Test 44(A1): Render mode rejected"); }
+        { auto t = baseIn; t.turboActive = false;               EXPECT(!tas::RenderSkipController::EvaluateWantRenderSkip(t), "Test 44(A1): !turbo rejected"); }
+        { auto t = baseIn; t.modeAllowsSkip = false;            EXPECT(!tas::RenderSkipController::EvaluateWantRenderSkip(t), "Test 44(A1): Idle/Rec/Restart rejected"); }
+        { auto t = baseIn; t.isActiveSimTick = false;           EXPECT(!tas::RenderSkipController::EvaluateWantRenderSkip(t), "Test 44(A1): idle sim tick rejected"); }
+        { auto t = baseIn; t.isRestartOrLoad = true;            EXPECT(!tas::RenderSkipController::EvaluateWantRenderSkip(t), "Test 44(A1): restart/load rejected"); }
+        { auto t = baseIn; t.isPaused = true;                   EXPECT(!tas::RenderSkipController::EvaluateWantRenderSkip(t), "Test 44(A1): paused rejected"); }
+
+        // A2. Preview cadence, nowMs == 0 edge case, clock wrap & exit boundaries (sync mParallelRendering=0)
+        tas::RenderSkipController ctrl{};
+        EXPECT(!ctrl.IsActive() && !ctrl.ShouldSkipQueuedThisTick() && !ctrl.ConsumeDispatchSkip(0U, false),
+               "Test 44(A2): Fresh controller must be inactive and pass through");
+
+        // First active tick (even at nowMs == 0ULL!) MUST render a full 3D preview frame
+        auto in = baseIn;
+        in.nowMs         = 0ULL;
+        in.drawBufParity = 0U; // beginFrame flips 0 -> 1
+        ctrl.OnMainTick(in);
+        EXPECT(ctrl.IsActive() && !ctrl.ShouldSkipQueuedThisTick() &&
+               !ctrl.ConsumeDispatchSkip(/*curParity=*/1U, /*parallel=*/false) &&
+               ctrl.PreviewFrameCount() == 1ULL && ctrl.SkippedFrameCount() == 0ULL,
+               "Test 44(A2): First tick (nowMs=0) must render preview (act=%d skip=%d prev=%llu)",
+               ctrl.IsActive() ? 1 : 0, ctrl.ShouldSkipQueuedThisTick() ? 1 : 0,
+               static_cast<unsigned long long>(ctrl.PreviewFrameCount()));
+
+        // Next 5 ticks within 100ms window MUST skip; second ConsumeDispatchSkip in same parity returns false!
+        std::uint32_t parity = 1U;
+        for (std::uint64_t t = 15ULL; t <= 75ULL; t += 15ULL) {
+            in.nowMs         = t;
+            in.drawBufParity = parity;
+            ctrl.OnMainTick(in);
+            parity ^= 1U; // beginFrame flip
+            EXPECT(ctrl.IsActive() && ctrl.ShouldSkipQueuedThisTick(),
+                   "Test 44(A2 t=%llu): Expected skip queued inside preview interval", static_cast<unsigned long long>(t));
+            EXPECT(ctrl.ConsumeDispatchSkip(parity, /*parallel=*/false) &&
+                   !ctrl.ConsumeDispatchSkip(parity, /*parallel=*/false),
+                   "Test 44(A2 t=%llu): ConsumeDispatchSkip must consume exactly once", static_cast<unsigned long long>(t));
+        }
+        EXPECT(ctrl.SkippedFrameCount() == 5ULL && ctrl.PreviewFrameCount() == 1ULL,
+               "Test 44(A2): Expected 5 skipped frames and 1 preview, got %llu/%llu",
+               static_cast<unsigned long long>(ctrl.SkippedFrameCount()),
+               static_cast<unsigned long long>(ctrl.PreviewFrameCount()));
+
+        // At t = 100ms: preview due -> full 3D preview frame
+        in.nowMs         = 100ULL;
+        in.drawBufParity = parity;
+        ctrl.OnMainTick(in);
+        parity ^= 1U;
+        EXPECT(ctrl.IsActive() && !ctrl.ShouldSkipQueuedThisTick() &&
+               !ctrl.ConsumeDispatchSkip(parity, false) &&
+               ctrl.PreviewFrameCount() == 2ULL && ctrl.LastPreviewMs() == 100ULL,
+               "Test 44(A2): Preview interval boundary must render full 3D frame");
+
+        // Clock rollback (nowMs < lastPreviewMs) safely forces preview
+        in.nowMs         = 50ULL;
+        in.drawBufParity = parity;
+        ctrl.OnMainTick(in);
+        parity ^= 1U;
+        EXPECT(ctrl.IsActive() && !ctrl.ShouldSkipQueuedThisTick() &&
+               !ctrl.ConsumeDispatchSkip(parity, false) &&
+               ctrl.PreviewFrameCount() == 3ULL && ctrl.LastPreviewMs() == 50ULL,
+               "Test 44(A2): Clock rollback must safely force preview");
+
+        // Exit boundaries: approachingStop, pendingAutoPause, !turboActive, isRestartOrLoad, isPaused
+        // MUST clear BOTH parity slots so even an in-flight parallel frame renders cleanly!
+        for (int kind = 0; kind < 5; ++kind) {
+            const std::uint64_t tBase = 60ULL + static_cast<std::uint64_t>(kind) * 20ULL;
+            in = baseIn;
+            in.nowMs         = tBase; // within 100ms of previous preview -> arms slot 1
+            in.drawBufParity = 0U;
+            ctrl.OnMainTick(in);
+            EXPECT(ctrl.PeekParitySlotForTest(1U) == 1U, "Test 44(A2 exit %d): Expected slot 1 armed", kind);
+            if (kind == 0) in.approachingStop  = true;
+            if (kind == 1) in.pendingAutoPause = true;
+            if (kind == 2) in.turboActive      = false;
+            if (kind == 3) in.isRestartOrLoad  = true;
+            if (kind == 4) in.isPaused         = true;
+            in.nowMs         = tBase + 5ULL;
+            in.drawBufParity = 1U;
+            ctrl.OnMainTick(in);
+            EXPECT(!ctrl.IsActive() && !ctrl.ShouldSkipQueuedThisTick() &&
+                   ctrl.PeekParitySlotForTest(0U) == 0U && ctrl.PeekParitySlotForTest(1U) == 0U &&
+                   !ctrl.ConsumeDispatchSkip(0U, true) && !ctrl.ConsumeDispatchSkip(1U, true),
+                   "Test 44(A2 exit %d): Exit boundary must clear BOTH parity slots", kind);
+            // Re-entry after exit MUST start fresh with a preview frame (sets lastPreviewMs = tBase + 10)
+            in = baseIn;
+            in.nowMs         = tBase + 10ULL;
+            in.drawBufParity = 0U;
+            ctrl.OnMainTick(in);
+            EXPECT(ctrl.IsActive() && !ctrl.ShouldSkipQueuedThisTick(),
+                   "Test 44(A2 re-entry %d): Re-entry after exit must force initial preview", kind);
+        }
+
+        ctrl.ResetCounters();
+        EXPECT(ctrl.SkippedFrameCount() == 0ULL && ctrl.PreviewFrameCount() == 0ULL && ctrl.IsActive(),
+               "Test 44(A2): ResetCounters must zero counters without clearing active state");
+        ctrl.Reset();
+        EXPECT(!ctrl.IsActive() && !ctrl.ShouldSkipQueuedThisTick(),
+               "Test 44(A2): Reset must deactivate cleanly");
+
+        // A3. Exact Parallel (`mParallelRendering=1`) vs Sync (`mParallelRendering=0`) & `renderingBusy=1` Parity Handoff
+        {
+            EXPECT(tas::RenderSkipController::ComputeTargetWriteParity(0U, false) == 1U &&
+                   tas::RenderSkipController::ComputeTargetWriteParity(1U, false) == 0U &&
+                   tas::RenderSkipController::ComputeTargetWriteParity(0U, true)  == 0U &&
+                   tas::RenderSkipController::ComputeTargetWriteParity(1U, true)  == 1U,
+                   "Test 44(A3): ComputeTargetWriteParity mismatch");
+            EXPECT(tas::RenderSkipController::ComputeReadParity(0U, true)  == 1U &&
+                   tas::RenderSkipController::ComputeReadParity(1U, true)  == 0U &&
+                   tas::RenderSkipController::ComputeReadParity(0U, false) == 0U &&
+                   tas::RenderSkipController::ComputeReadParity(1U, false) == 1U,
+                   "Test 44(A3): ComputeReadParity mismatch");
+
+            // Simulate 10 real parallel frames (N=0..9):
+            //   Frame 0 (t=0):   preview -> skip[0]=false
+            //   Frame 1..4 (t=10..40): skip -> skip[1..4]=true
+            //   Frame 5 (t=100): preview -> skip[5]=false
+            //   Frame 6..9 (t=110..140): skip -> skip[6..9]=true
+            // In parallel mode, beginFrame on Tick N flips parity and wakes RenderingThread for Frame N-1!
+            tas::RenderSkipController pCtrl{};
+            std::uint32_t hwParity = 0U;
+            const std::uint64_t times[10]    = { 0, 10, 20, 30, 40, 100, 110, 120, 130, 140 };
+            const bool          expSkip[10]  = { false, true, true, true, true, false, true, true, true, true };
+            for (int n = 0; n < 10; ++n) {
+                tas::RenderSkipTickInput tin = baseIn;
+                tin.nowMs         = times[n];
+                tin.drawBufParity = hwParity;
+                tin.renderingBusy = false;
+                pCtrl.OnMainTick(tin);
+
+                // beginFrame flips hwParity and wakes RenderingThread to consume Frame N-1
+                hwParity ^= 1U;
+                const bool dispatchedSkip = pCtrl.ConsumeDispatchSkip(hwParity, /*parallel=*/true);
+                const bool wantDispatched = (n == 0) ? false : expSkip[n - 1];
+                EXPECT(dispatchedSkip == wantDispatched,
+                       "Test 44(A3 parallel N=%d): RenderingThread saw skip=%d expected %d (off-by-1 parity bug!)",
+                       n, dispatchedSkip ? 1 : 0, wantDispatched ? 1 : 0);
+            }
+            // Final frame (N=9) executes on next tick's beginFrame
+            hwParity ^= 1U;
+            EXPECT(pCtrl.ConsumeDispatchSkip(hwParity, /*parallel=*/true) == expSkip[9],
+                   "Test 44(A3 parallel flush): Final frame N=9 skip mismatch");
+
+            // Verify renderingBusy=1 does NOT clobber RenderingThread's active readParity slot (curParity ^ 1)!
+            pCtrl.Reset();
+            tas::RenderSkipTickInput bin = baseIn;
+            bin.nowMs = 0ULL; bin.drawBufParity = 0U; bin.renderingBusy = false;
+            pCtrl.OnMainTick(bin); // Preview (writes slot 1 = 0)
+            bin.nowMs = 10ULL; bin.drawBufParity = 1U; bin.renderingBusy = false;
+            pCtrl.OnMainTick(bin); // Skip (writes slot 0 = 1)
+            // Now hwParity = 0 (RenderingThread busy reading slot 1; busy == true, so write targets slot 0)
+            bin.nowMs = 200ULL; bin.drawBufParity = 0U; bin.renderingBusy = true;
+            pCtrl.OnMainTick(bin); // Preview writes slot 0 = 0; slot 1 untouched!
+            EXPECT(pCtrl.PeekParitySlotForTest(0U) == 0U && pCtrl.PeekParitySlotForTest(1U) == 0U,
+                   "Test 44(A3 busy): Unexpected slot state when renderingBusy=1");
+            // Arm slot 1 while busy on hwParity=0 -> write goes to slot 0, leaving slot 1 intact!
+            bin.nowMs = 210ULL; bin.drawBufParity = 0U; bin.renderingBusy = true;
+            pCtrl.OnMainTick(bin); // Skip writes slot 0 = 1, slot 1 stays 0
+            EXPECT(pCtrl.PeekParitySlotForTest(0U) == 1U && pCtrl.PeekParitySlotForTest(1U) == 0U,
+                   "Test 44(A3 busy): busy=1 must write curParity (0) without clobbering curParity^1 (1)");
+        }
+
+        // A4. Pure `NeutralizeDrawEntriesDx12` Unit Tests (barriers, no-barriers, 0x8FFFFFFF, sMhGUI,
+        //     unified PreserveComputeKeySet + unmatched op 0x16 mode=2 regression [#32], invalid ptrs)
+        {
+            struct alignas(16) FakeCmd64 { std::uint8_t b[0x60]{}; };
+            auto makeCmd = [](FakeCmd64& c, std::uint32_t op, std::uint32_t upperBits,
+                              std::uintptr_t barrierPtr, std::uint32_t countOrMode = 7U) {
+                std::memset(&c, 0, sizeof(c));
+                *reinterpret_cast<std::uint32_t*>(c.b + 0x00U) = (upperBits & ~tas::kDrawOpMask) | (op & tas::kDrawOpMask);
+                *reinterpret_cast<std::uintptr_t*>(c.b + tas::kDrawCmdOffBarrierPtr) = barrierPtr;
+                if (op == tas::kDrawOpBarrierSync) {
+                    *reinterpret_cast<std::uint64_t*>(c.b + 0x10U) = 0ULL;
+                    *reinterpret_cast<std::uint32_t*>(c.b + 0x18U) = countOrMode;
+                } else {
+                    *reinterpret_cast<std::uint32_t*>(c.b + tas::kDrawCmdOffOp0BCount) = countOrMode;
+                }
+            };
+            auto readOp    = [](const FakeCmd64& c) { return (*reinterpret_cast<const std::uint32_t*>(c.b)) & tas::kDrawOpMask; };
+            auto readUpper = [](const FakeCmd64& c) { return (*reinterpret_cast<const std::uint32_t*>(c.b)) & ~tas::kDrawOpMask; };
+            auto readBar   = [](const FakeCmd64& c) { return *reinterpret_cast<const std::uintptr_t*>(c.b + tas::kDrawCmdOffBarrierPtr); };
+            auto readCnt   = [](const FakeCmd64& c) { return *reinterpret_cast<const std::uint32_t*>(c.b + tas::kDrawCmdOffOp0BCount); };
+
+            constexpr std::uint32_t kPass0Key       = tas::PreserveComputeKeySet::PackSortKey(0x00U, 0x000010U);
+            constexpr std::uint32_t kPass3PostFxKey = tas::PreserveComputeKeySet::PackSortKey(0x03U, 0x000020U);
+            constexpr std::uint32_t kNPrimUpdKey    = tas::PreserveComputeKeySet::PackSortKey(0x02U, 0x000060U);
+            constexpr std::uint32_t kNPrimReflKey   = tas::PreserveComputeKeySet::PackSortKey(0x05U, 0x00009FU);
+            constexpr std::uint32_t kNPrimLightKey  = tas::PreserveComputeKeySet::PackSortKey(0x06U, 0x0000C3U);
+            constexpr std::uint32_t kPrimPostKey    = tas::PreserveComputeKeySet::PackSortKey(0x01U, 0x000015U);
+            constexpr std::uint32_t kPassHudKey     = tas::PreserveComputeKeySet::PackSortKey(0x11U, 0x000005U);
+            constexpr std::uint32_t kCopyBbKey      = tas::kDrawCopyToBackBufferSortKey; // 0x8FFFFFFF
+            constexpr std::uintptr_t kFakeBar       = 0x0000000077770010ULL;
+
+            tas::PreserveComputeKeySet keepCs{};
+            keepCs.Add(kPrimPostKey);
+            keepCs.Add(kNPrimUpdKey);
+            keepCs.Add(kNPrimReflKey);
+            keepCs.Add(kNPrimLightKey);
+            keepCs.Add(kNPrimUpdKey); // duplicate ignored
+            EXPECT(keepCs.count == 4U && keepCs.Contains(kNPrimUpdKey) &&
+                   keepCs.Contains(kNPrimReflKey) && keepCs.Contains(kNPrimLightKey) &&
+                   keepCs.Contains(kPrimPostKey) && !keepCs.Contains(kPass3PostFxKey),
+                   "Test 44(A4): PreserveComputeKeySet dedup/lookup mismatch");
+
+            FakeCmd64 cmds[21]{};
+            // 0..8: all 9 graphics/clear/blit/DLSS ops (alternating no-barrier / with-barrier)
+            const std::uint32_t gfxOps[9] = { 0x00U, 0x01U, 0x02U, 0x03U, 0x04U, 0x05U, 0x08U, 0x0AU, 0x17U };
+            for (int i = 0; i < 9; ++i) {
+                makeCmd(cmds[i], gfxOps[i], 0xABC00000U, (i & 1) ? kFakeBar : 0U, 99U);
+            }
+            // 9: sMhGUI HUD draw (drawPass==0x11, sortKey!=0x8FFFFFFF, with barrier) -> MUST neutralize!
+            makeCmd(cmds[9], 0x01U, 0x12300000U, kFakeBar, 5U);
+            // 10: System_CopyToBackBuffer Draw (sortKey == 0x8FFFFFFF) -> MUST preserve!
+            makeCmd(cmds[10], 0x00U, 0x55500000U, kFakeBar, 3U);
+            // 11: System_CopyToBackBuffer ClearRT (sortKey == 0x8FFFFFFF) -> MUST preserve!
+            makeCmd(cmds[11], 0x08U, 0x66600000U, 0U, 4U);
+            // 12: drawPass==0 compute (0x06) -> MUST preserve (skinning)
+            makeCmd(cmds[12], 0x06U, 0x00000000U, kFakeBar, 8U);
+            // 13: UNMATCHED op 0x16 (mode=2, NO mode=3! Default DX12 +0xA2==1, +0xA4==0 [#32 b1]) -> MUST preserve op 0x16
+            //     AND must NOT leak into neutralizing subsequent post-FX compute!
+            makeCmd(cmds[13], tas::kDrawOpBarrierSync, 0x00000000U, 0U, 2U);
+            // 14: nPrim_update compute (0x07, kNPrimUpdKey) -> MUST preserve!
+            makeCmd(cmds[14], 0x07U, 0x00000000U, kFakeBar, 12U);
+            // 15: nPrim_update ClearUAV (0x09, kNPrimUpdKey) -> MUST preserve!
+            makeCmd(cmds[15], 0x09U, 0x00000000U, 0U, 13U);
+            // 16: nPrim Pass 2 ReflectionPass (0x06, kNPrimReflKey) -> MUST preserve!
+            makeCmd(cmds[16], 0x06U, 0x00000000U, kFakeBar, 14U);
+            // 17: nPrim Pass 3 LightingPass (0x06, kNPrimLightKey) -> MUST preserve!
+            makeCmd(cmds[17], 0x06U, 0x00000000U, 0U, 15U);
+            // 18: Post-FX 4K compute (0x06 TAA/TSAO, kPass3PostFxKey) AFTER unmatched op 0x16 mode=2, with barrier -> MUST neutralize to 0x0B+0!
+            makeCmd(cmds[18], 0x06U, 0x77700000U, kFakeBar, 42U);
+            // 19: Post-FX ClearUAV (0x09, kPass3PostFxKey), no barrier -> MUST neutralize to 0x11!
+            makeCmd(cmds[19], 0x09U, 0x88800000U, 0U, 43U);
+            // 20: UpdateSubresource / CopyBuffer (op 0x0D) -> MUST preserve!
+            makeCmd(cmds[20], 0x0DU, 0x99900000U, kFakeBar, 55U);
+
+            tas::DrawCmdEntry entries[23]{};
+            for (int i = 0; i < 9; ++i) entries[i] = { kPass3PostFxKey, 0U, &cmds[i] };
+            entries[9]  = { kPassHudKey,     0U, &cmds[9] };
+            entries[10] = { kCopyBbKey,      0U, &cmds[10] };
+            entries[11] = { kCopyBbKey,      0U, &cmds[11] };
+            entries[12] = { kPass0Key,       0U, &cmds[12] };
+            entries[13] = { kNPrimUpdKey,    0U, &cmds[13] };
+            entries[14] = { kNPrimUpdKey,    0U, &cmds[14] };
+            entries[15] = { kNPrimUpdKey,    0U, &cmds[15] };
+            entries[16] = { kNPrimReflKey,   0U, &cmds[16] };
+            entries[17] = { kNPrimLightKey,  0U, &cmds[17] };
+            entries[18] = { kPass3PostFxKey, 0U, &cmds[18] };
+            entries[19] = { kPass3PostFxKey, 0U, &cmds[19] };
+            entries[20] = { kPass3PostFxKey, 0U, &cmds[20] };
+            entries[21] = { kPass3PostFxKey, 0U, nullptr }; // NULL cmd
+            entries[22] = { kPass3PostFxKey, 0U, reinterpret_cast<void*>(0x123ULL) }; // invalid ptr
+
+            auto validPtr = [](std::uintptr_t p) noexcept {
+                return p >= 0x10000ULL && p < 0x00007FFFFFFFFFFFULL && ((p & 0x7ULL) == 0ULL);
+            };
+            const auto st = tas::NeutralizeDrawEntriesDx12(entries, 23U, validPtr, &keepCs);
+            EXPECT(st.visited == 23U && st.skippedInvalidPtr == 2U && !st.hitSafetyCap &&
+                   st.preservedCopyToBb == 2U && st.preservedCompute == 5U && st.preservedOther == 2U &&
+                   st.neutralizedToNop == 6U && st.neutralizedBarrier == 6U,
+                   "Test 44(A4): Unexpected DX12 stats (vis=%u nop=%u bar=%u bb=%u cmp=%u oth=%u inv=%u)",
+                   st.visited, st.neutralizedToNop, st.neutralizedBarrier,
+                   st.preservedCopyToBb, st.preservedCompute, st.preservedOther, st.skippedInvalidPtr);
+
+            for (int i = 0; i < 9; ++i) {
+                EXPECT(readUpper(cmds[i]) == 0xABC00000U, "Test 44(A4): Upper header bits clobbered on cmd %d", i);
+                if (i & 1) {
+                    EXPECT(readOp(cmds[i]) == tas::kDrawOpBindCb && readCnt(cmds[i]) == 0U && readBar(cmds[i]) == kFakeBar,
+                           "Test 44(A4): With-barrier cmd %d must become op 0x0B + count=0 preserving barrier ptr", i);
+                } else {
+                    EXPECT(readOp(cmds[i]) == tas::kDrawOpNop && readCnt(cmds[i]) == 99U,
+                           "Test 44(A4): No-barrier cmd %d must become op 0x11 NOP", i);
+                }
+            }
+            EXPECT(readOp(cmds[9]) == tas::kDrawOpBindCb && readCnt(cmds[9]) == 0U && readBar(cmds[9]) == kFakeBar,
+                   "Test 44(A4): sMhGUI HUD draw must be neutralized to prevent 4K HDR alpha overdraw");
+            EXPECT(readOp(cmds[10]) == 0x00U && readCnt(cmds[10]) == 3U &&
+                   readOp(cmds[11]) == 0x08U && readCnt(cmds[11]) == 4U,
+                   "Test 44(A4): System_CopyToBackBuffer (0x8FFFFFFF) must be preserved 100%%");
+            EXPECT(readOp(cmds[12]) == 0x06U && readOp(cmds[13]) == tas::kDrawOpBarrierSync &&
+                   readOp(cmds[14]) == 0x07U && readOp(cmds[15]) == 0x09U &&
+                   readOp(cmds[16]) == 0x06U && readOp(cmds[17]) == 0x06U,
+                   "Test 44(A4): drawPass==0, op 0x16, and all nPrim_post1 compute keys must be preserved");
+            EXPECT(readOp(cmds[18]) == tas::kDrawOpBindCb && readCnt(cmds[18]) == 0U &&
+                   readOp(cmds[19]) == tas::kDrawOpNop,
+                   "Test 44(A4): Post-FX compute after unmatched op 0x16 mode=2 MUST be neutralized [#32 b1]");
+            EXPECT(readOp(cmds[20]) == 0x0DU && readCnt(cmds[20]) == 55U,
+                   "Test 44(A4): op 0x0D (CopyBuffer/UpdateSubresource) must be preserved");
+
+            // Safety cap test
+            const auto capSt = tas::NeutralizeDrawEntriesDx12(entries, 23U, validPtr, &keepCs, /*maxEntries=*/4U);
+            EXPECT(capSt.visited == 4U && capSt.hitSafetyCap, "Test 44(A4): maxEntries safety cap not enforced");
+        }
+
+        // A5. Pure `NeutralizeDrawEntriesDx11` Unit Tests (nested op 0x12 sub-lists, unified nPrim key preservation, depth & cycle guards)
+        {
+            struct alignas(16) FakeCmd64 { std::uint8_t b[0x40]{}; };
+            auto setOp = [](FakeCmd64& c, std::uint32_t op) {
+                std::memset(&c, 0, sizeof(c));
+                *reinterpret_cast<std::uint32_t*>(c.b) = 0xDE000000U | (op & tas::kDrawOpMask);
+            };
+            auto setSub = [](FakeCmd64& c, tas::DrawCmdEntry* sub, std::uint32_t cnt) {
+                std::memset(&c, 0, sizeof(c));
+                *reinterpret_cast<std::uint32_t*>(c.b) = tas::kDrawOpSubList;
+                *reinterpret_cast<tas::DrawCmdEntry**>(c.b + tas::kDrawSubListOffEntries) = sub;
+                *reinterpret_cast<std::uint32_t*>(c.b + tas::kDrawSubListOffCount)        = cnt;
+            };
+            auto getOp = [](const FakeCmd64& c) { return (*reinterpret_cast<const std::uint32_t*>(c.b)) & tas::kDrawOpMask; };
+
+            constexpr std::uint32_t kDx11NPrimKey = tas::PreserveComputeKeySet::PackSortKey(0x04U, 0x00009FU);
+            tas::PreserveComputeKeySet keepCs{};
+            keepCs.Add(kDx11NPrimKey);
+
+            FakeCmd64 cRootDraw{}, cSub1{}, cSub2{}, cLeafDraw{}, cLeafHud{}, cLeafCopy{},
+                      cLeafPass0Cs{}, cLeafNPrimCs{}, cLeafPostCs{}, cBbDraw{};
+            setOp(cRootDraw, 0x01U);
+            setOp(cLeafDraw, 0x03U);
+            setOp(cLeafHud,  0x00U);
+            setOp(cLeafCopy, 0x0DU);
+            setOp(cLeafPass0Cs, 0x06U);
+            setOp(cLeafNPrimCs, 0x07U); // nPrim DispatchIndirect inside DX11 nested sub-list [#32 b3]
+            setOp(cLeafPostCs,  0x06U);
+            setOp(cBbDraw,   0x00U);
+
+            tas::DrawCmdEntry level2[5] = {
+                { (0x04U << 27U) | 1U, 0U, &cLeafDraw },
+                { (0x11U << 27U) | 2U, 0U, &cLeafHud },  // sMhGUI HUD
+                { (0x00U << 27U) | 3U, 0U, &cLeafPass0Cs },
+                { kDx11NPrimKey,       0U, &cLeafNPrimCs },
+                { (0x05U << 27U) | 4U, 0U, &cLeafPostCs }
+            };
+            setSub(cSub2, level2, 5U);
+
+            tas::DrawCmdEntry level1[2] = {
+                { (0x02U << 27U) | 1U, 0U, &cSub2 },
+                { (0x02U << 27U) | 2U, 0U, &cLeafCopy }
+            };
+            setSub(cSub1, level1, 2U);
+
+            tas::DrawCmdEntry root[3] = {
+                { (0x01U << 27U) | 1U, 0U, &cRootDraw },
+                { (0x01U << 27U) | 2U, 0U, &cSub1 },
+                { tas::kDrawCopyToBackBufferSortKey, 0U, &cBbDraw }
+            };
+
+            auto validPtr = [](std::uintptr_t p) noexcept {
+                return p >= 0x10000ULL && p < 0x00007FFFFFFFFFFFULL && ((p & 0x7ULL) == 0ULL);
+            };
+            const auto st = tas::NeutralizeDrawEntriesDx11(root, 3U, validPtr, &keepCs);
+            EXPECT(st.visited == 10U && st.subListsDescended == 2U && !st.hitSafetyCap &&
+                   st.neutralizedToNop == 4U && st.preservedCopyToBb == 1U &&
+                   st.preservedCompute == 2U && st.preservedOther == 3U,
+                   "Test 44(A5): Unexpected DX11 stats (vis=%u sub=%u nop=%u bb=%u cmp=%u oth=%u)",
+                   st.visited, st.subListsDescended, st.neutralizedToNop,
+                   st.preservedCopyToBb, st.preservedCompute, st.preservedOther);
+            EXPECT(getOp(cRootDraw) == tas::kDrawOpNop && getOp(cLeafDraw) == tas::kDrawOpNop &&
+                   getOp(cLeafHud) == tas::kDrawOpNop && getOp(cLeafPostCs) == tas::kDrawOpNop &&
+                   getOp(cSub1) == tas::kDrawOpSubList && getOp(cSub2) == tas::kDrawOpSubList &&
+                   getOp(cLeafCopy) == 0x0DU && getOp(cLeafPass0Cs) == 0x06U &&
+                   getOp(cLeafNPrimCs) == 0x07U && getOp(cBbDraw) == 0x00U,
+                   "Test 44(A5): DX11 nested op 0x12 neutralization / nPrim key preservation mismatch");
+
+            // Self-referencing cyclic op 0x12 MUST terminate safely via depth/visit cap!
+            FakeCmd64 cCycle{};
+            tas::DrawCmdEntry cycleArr[1] = { { 0x10000000U, 0U, &cCycle } };
+            setSub(cCycle, cycleArr, 1U);
+            const auto cycSt = tas::NeutralizeDrawEntriesDx11(cycleArr, 1U, validPtr, &keepCs, /*maxVisited=*/64U);
+            EXPECT(cycSt.hitSafetyCap && cycSt.visited <= 64U,
+                   "Test 44(A5): Cyclic op 0x12 failed to trip safety cap (vis=%u cap=%d)",
+                   cycSt.visited, cycSt.hitSafetyCap ? 1 : 0);
+
+            // Invalid sub-list pointer rejected safely
+            FakeCmd64 cBadSub{};
+            setSub(cBadSub, reinterpret_cast<tas::DrawCmdEntry*>(0x123ULL), 5U);
+            tas::DrawCmdEntry badArr[1] = { { 0x10000000U, 0U, &cBadSub } };
+            const auto badSt = tas::NeutralizeDrawEntriesDx11(badArr, 1U, validPtr, &keepCs);
+            EXPECT(badSt.skippedInvalidPtr == 1U && badSt.subListsDescended == 0U,
+                   "Test 44(A5): Invalid op 0x12 sub-list pointer not rejected");
+        }
+    }
+
+    // --- Part B: Live 9-Hook `TasEngine` Integration (`Hook_DispatchRenderWorkers @ 0x0229CD20U`,
+    //             DX12 & DX11 Live Neutralization, Zero-D3D-Mutation Guard, IPC `SetFfMode`,
+    //             SHM v2, `mhw_tas.ini` Persistence & Hot-Reload `Shutdown()`) ---
+    {
+        constexpr std::size_t kFakeExeSize = 0x05200000U;
+        void* fakeExe = ::VirtualAlloc(nullptr, kFakeExeSize, MEM_RESERVE, PAGE_NOACCESS);
+        EXPECT(fakeExe != nullptr, "Test 44(B): VirtualAlloc reserve failed");
+        if (!fakeExe) return false;
+
+        const auto exeBase = reinterpret_cast<std::uintptr_t>(fakeExe);
+        const auto exeEnd  = exeBase + kFakeExeSize;
+
+        struct SynthStub { std::size_t epilogueLen; std::uint8_t epilogue[8]; };
+        const SynthStub kStubs[tas::addr::kHookCount] = {
+            { 1U, { 0xC3 } }, { 6U, { 0x41, 0x5F, 0x41, 0x5E, 0x5D, 0xC3 } },
+            { 1U, { 0xC3 } }, { 1U, { 0xC3 } },
+            { 4U, { 0x41, 0x5F, 0x5D, 0xC3 } }, { 3U, { 0x5F, 0x5D, 0xC3 } },
+            { 8U, { 0x48, 0x83, 0xC4, 0x28, 0x41, 0x5F, 0x5B, 0xC3 } }, { 3U, { 0x5B, 0x5D, 0xC3 } },
+            { 1U, { 0xC3 } }
+        };
+
+        auto emitAbsJmp = [](std::uintptr_t at, std::uintptr_t target) {
+            auto* p = reinterpret_cast<std::uint8_t*>(at);
+            p[0] = 0xFFU; p[1] = 0x25U;
+            std::memset(p + 2U, 0, 4U);
+            const std::uint64_t addr64 = static_cast<std::uint64_t>(target);
+            std::memcpy(p + 6U, &addr64, 8U);
+        };
+
+        for (std::size_t i = 0U; i < tas::addr::kHookCount; ++i) {
+            const tas::HookSpec& sp = tas::addr::kHookSpecs[i];
+            const std::uintptr_t site = exeBase + sp.rva;
+            EXPECT(::VirtualAlloc(reinterpret_cast<void*>(site & ~0xFFFULL), 4096U, MEM_COMMIT, PAGE_EXECUTE_READWRITE) != nullptr,
+                   "Test 44(B): commit hook page %zu failed", i);
+            std::memcpy(reinterpret_cast<void*>(site), sp.prologue, sp.patchLen);
+            if (i == 0U) {
+                emitAbsJmp(site + sp.patchLen, reinterpret_cast<std::uintptr_t>(&FakeMainUpdateTimingBody15));
+            } else if (i == tas::addr::kHookDispatchRenderWorkers) {
+                emitAbsJmp(site + sp.patchLen, reinterpret_cast<std::uintptr_t>(&FakeDispatchRenderOrig44));
+            } else {
+                std::memcpy(reinterpret_cast<void*>(site + sp.patchLen), kStubs[i].epilogue, kStubs[i].epilogueLen);
+            }
+            ::FlushInstructionCache(::GetCurrentProcess(), reinterpret_cast<void*>(site), 64U);
+        }
+
+        const std::uintptr_t rvas[] = {
+            tas::addr::kRvaSMhMainPtr, tas::addr::kRvaSMhRenderPtr,
+            tas::addr::kRvaSMhPadPtr, tas::addr::kRvaSMhGuiPtr,
+            tas::addr::kRvaSMhKeyboardPtr, tas::addr::kRvaSMhMousePtr, tas::addr::kRvaSMousePtr,
+            tas::addr::kRvaSPlayerPtr, tas::addr::kRvaSQuestPtr, tas::addr::kRvaIsD3D12Flag,
+            tas::addr::kRvaDrawPassKeyTable
+        };
+        for (std::uintptr_t rva : rvas) {
+            EXPECT(::VirtualAlloc(reinterpret_cast<void*>((exeBase + rva) & ~0xFFFULL), 4096U, MEM_COMMIT, PAGE_READWRITE) != nullptr,
+                   "Test 44(B): commit singleton page failed");
+        }
+
+        // Seed synthetic `.rdata` drawPass/subKey table at `kRvaDrawPassKeyTable` (0x0354CB70U)
+        auto* fakePassTable = reinterpret_cast<std::uint32_t*>(exeBase + tas::addr::kRvaDrawPassKeyTable);
+        fakePassTable[tas::addr::kDrawPassIdxPrimPostMove]       = 0x01U;
+        fakePassTable[tas::addr::kDrawPassIdxPrimPostMove + 1U]  = 0x000150U;
+        fakePassTable[tas::addr::kDrawPassIdxNPrimUpdate]        = 0x02U;
+        fakePassTable[tas::addr::kDrawPassIdxNPrimUpdate + 1U]   = 0x000600U;
+        fakePassTable[tas::addr::kDrawPassIdxNPrimReflPass]      = 0x05U;
+        fakePassTable[tas::addr::kDrawPassIdxNPrimReflPass + 1U] = 0x0009F0U;
+        fakePassTable[tas::addr::kDrawPassIdxNPrimLightPass]     = 0x06U;
+        fakePassTable[tas::addr::kDrawPassIdxNPrimLightPass + 1U]= 0x000C30U;
+        const std::uint32_t kLiveNPrimUpdKey  = tas::PreserveComputeKeySet::PackSortKey(0x02U, 0x000600U);
+        const std::uint32_t kLiveNPrimReflKey = tas::PreserveComputeKeySet::PackSortKey(0x05U, 0x0009F0U);
+        const std::uint32_t kLivePostFxCsKey  = tas::PreserveComputeKeySet::PackSortKey(0x07U, 0x000EE0U);
+
+        alignas(16) std::vector<std::uint8_t> fakeMhMain(0x0B1000U, 0U);
+        alignas(16) std::vector<std::uint8_t> fakeMhRender(0x80000U, 0U);
+        alignas(16) std::vector<std::uint8_t> fakePad(0x2000U, 0U);
+        alignas(16) std::vector<std::uint8_t> fakeKb(0x4000U, 0U);
+        alignas(16) std::vector<std::uint8_t> fakeMouse(0x2000U, 0U);
+        alignas(16) std::vector<std::uint8_t> fakeSMouse(0x200U, 0U);
+        alignas(16) std::vector<std::uint8_t> fakeSPlayer(0xB000U, 0U);
+        alignas(16) std::vector<std::uint8_t> fakePlayer(0x16000U, 0U);
+        alignas(16) std::vector<std::uint8_t> fakeSQuest(0x2B000U, 0U);
+        alignas(16) std::vector<std::uint8_t> fakeGuiObj(0x15000U, 0U);
+
+        const auto mhMainPtr   = reinterpret_cast<std::uintptr_t>(fakeMhMain.data());
+        const auto mhRenderPtr = reinterpret_cast<std::uintptr_t>(fakeMhRender.data());
+        const auto padPtr      = reinterpret_cast<std::uintptr_t>(fakePad.data());
+        const auto kbPtr       = reinterpret_cast<std::uintptr_t>(fakeKb.data());
+        const auto mousePtr    = reinterpret_cast<std::uintptr_t>(fakeMouse.data());
+        const auto sMousePtr   = reinterpret_cast<std::uintptr_t>(fakeSMouse.data());
+        const auto sPlayerPtr  = reinterpret_cast<std::uintptr_t>(fakeSPlayer.data());
+        const auto plPtr       = reinterpret_cast<std::uintptr_t>(fakePlayer.data());
+        const auto sQuestPtr   = reinterpret_cast<std::uintptr_t>(fakeSQuest.data());
+
+        *reinterpret_cast<std::uintptr_t*>(exeBase + tas::addr::kRvaSMhMainPtr)     = mhMainPtr;
+        *reinterpret_cast<std::uintptr_t*>(exeBase + tas::addr::kRvaSMhRenderPtr)   = mhRenderPtr;
+        *reinterpret_cast<std::uintptr_t*>(exeBase + tas::addr::kRvaSMhPadPtr)      = padPtr;
+        *reinterpret_cast<std::uintptr_t*>(exeBase + tas::addr::kRvaSMhGuiPtr)      = reinterpret_cast<std::uintptr_t>(fakeGuiObj.data());
+        *reinterpret_cast<std::uintptr_t*>(exeBase + tas::addr::kRvaSMhKeyboardPtr) = kbPtr;
+        *reinterpret_cast<std::uintptr_t*>(exeBase + tas::addr::kRvaSMhMousePtr)    = mousePtr;
+        *reinterpret_cast<std::uintptr_t*>(exeBase + tas::addr::kRvaSMousePtr)      = sMousePtr;
+        *reinterpret_cast<std::uintptr_t*>(exeBase + tas::addr::kRvaSPlayerPtr)     = sPlayerPtr;
+        *reinterpret_cast<std::uintptr_t*>(exeBase + tas::addr::kRvaSQuestPtr)      = sQuestPtr;
+        *reinterpret_cast<std::uint8_t*>(exeBase + tas::addr::kRvaIsD3D12Flag)      = 1U; // Start in DX12 mode
+
+        *reinterpret_cast<std::uint32_t*>(mhMainPtr + tas::addr::kOffMainRequestThreadNum) = 1U;
+        *reinterpret_cast<std::uint32_t*>(mhMainPtr + tas::addr::kOffMainThreadNum)        = 1U;
+        *reinterpret_cast<float*>(mhMainPtr + tas::addr::kOffMainTargetFps)                = 60.0f;
+        *reinterpret_cast<float*>(mhMainPtr + tas::addr::kOffMainFpsLimit)                 = 60.0f;
+        *reinterpret_cast<std::uint8_t*>(plPtr + tas::addr::kOffUnitAliveFlags)            = 0x0EU;
+        *reinterpret_cast<std::uint8_t*>(plPtr + tas::addr::kOffPlMainFlags)               = 0x01U;
+        *reinterpret_cast<std::uint32_t*>(sPlayerPtr + tas::addr::kOffSPlayerGlobalCnt)    = 1U;
+        *reinterpret_cast<std::uintptr_t*>(sPlayerPtr + tas::addr::kOffSPlayerGlobalArr)   = plPtr;
+        *reinterpret_cast<std::uint32_t*>(sQuestPtr + 0x0038U)                             = 2U;
+        *reinterpret_cast<std::uint32_t*>(sQuestPtr + 0x004CU)                             = 66845U;
+        *reinterpret_cast<std::uint32_t*>(sQuestPtr + 0x0054U)                             = 2U;
+
+        // Sentinel `sMhRender` D3D/threading registers: MUST NEVER BE MUTATED by `rng_tas.dll`!
+        constexpr std::size_t kOffQueryCntSentinel = 0x1F4F8U;
+        *reinterpret_cast<std::uint8_t*>(mhRenderPtr + tas::addr::kOffRenderBusy)          = 0U;
+        *reinterpret_cast<std::uint8_t*>(mhRenderPtr + tas::addr::kOffRenderParallel)      = 1U;
+        *reinterpret_cast<std::uint32_t*>(mhRenderPtr + tas::addr::kOffRenderDrawBufParity)= 0U;
+        *reinterpret_cast<std::uint64_t*>(mhRenderPtr + kOffQueryCntSentinel)              = 77ULL;
+        *reinterpret_cast<std::uint32_t*>(mhRenderPtr + tas::addr::kOffRenderSwapInterval) = 1U;
+
+        // Live per-frame mock command buffers (re-seeded before every dispatch)
+        struct alignas(16) LiveCmd { std::uint8_t b[0x60]{}; };
+        LiveCmd liveDx12Cmds[7]{};
+        tas::DrawCmdEntry liveDx12List[7]{};
+        LiveCmd liveDx11Cmds[4]{};
+        tas::DrawCmdEntry liveDx11List[2][4]{};
+        constexpr std::uintptr_t kLiveFakeBar = 0x0000000055551000ULL;
+
+        auto resetLiveCmds = [&]() {
+            std::memset(liveDx12Cmds, 0, sizeof(liveDx12Cmds));
+            // 0: 3D draw no-barrier (0x01)
+            *reinterpret_cast<std::uint32_t*>(liveDx12Cmds[0].b) = 0x01U;
+            // 1: 3D draw with-barrier (0x03)
+            *reinterpret_cast<std::uint32_t*>(liveDx12Cmds[1].b) = 0x03U;
+            *reinterpret_cast<std::uintptr_t*>(liveDx12Cmds[1].b + tas::kDrawCmdOffBarrierPtr) = kLiveFakeBar;
+            *reinterpret_cast<std::uint32_t*>(liveDx12Cmds[1].b + tas::kDrawCmdOffOp0BCount)   = 11U;
+            // 2: sMhGUI HUD draw (0x01, drawPass 0x11, != 0x8FFFFFFF)
+            *reinterpret_cast<std::uint32_t*>(liveDx12Cmds[2].b) = 0x01U;
+            // 3: UNMATCHED op 0x16 mode=2 (DX12 default +0xA2=1, +0xA4=0) -> preserved, must NOT disable post-FX compute neutralization!
+            *reinterpret_cast<std::uint32_t*>(liveDx12Cmds[3].b) = tas::kDrawOpBarrierSync;
+            *reinterpret_cast<std::uint32_t*>(liveDx12Cmds[3].b + 0x18U) = 2U;
+            // 4: nPrim_post1 compute (0x06, kLiveNPrimUpdKey) -> MUST preserve via `.rdata` table!
+            *reinterpret_cast<std::uint32_t*>(liveDx12Cmds[4].b) = 0x06U;
+            // 5: 4K post-FX compute (0x06, kLivePostFxCsKey) AFTER unmatched op 0x16 -> MUST neutralize!
+            *reinterpret_cast<std::uint32_t*>(liveDx12Cmds[5].b) = 0x06U;
+            // 6: System_CopyToBackBuffer (0x00, 0x8FFFFFFF) -> MUST preserve!
+            *reinterpret_cast<std::uint32_t*>(liveDx12Cmds[6].b) = 0x00U;
+
+            liveDx12List[0] = { (0x02U << 27U) | 1U, 0U, &liveDx12Cmds[0] };
+            liveDx12List[1] = { (0x02U << 27U) | 2U, 0U, &liveDx12Cmds[1] };
+            liveDx12List[2] = { (0x11U << 27U) | 3U, 0U, &liveDx12Cmds[2] };
+            liveDx12List[3] = { kLiveNPrimUpdKey,    0U, &liveDx12Cmds[3] };
+            liveDx12List[4] = { kLiveNPrimUpdKey,    0U, &liveDx12Cmds[4] };
+            liveDx12List[5] = { kLivePostFxCsKey,    0U, &liveDx12Cmds[5] };
+            liveDx12List[6] = { tas::kDrawCopyToBackBufferSortKey, 0U, &liveDx12Cmds[6] };
+
+            *reinterpret_cast<std::uintptr_t*>(mhRenderPtr + tas::addr::kOffRenderDx12FlatEntries) =
+                reinterpret_cast<std::uintptr_t>(liveDx12List);
+            *reinterpret_cast<std::uint32_t*>(mhRenderPtr + tas::addr::kOffRenderDx12FlatCount) = 7U;
+
+            std::memset(liveDx11Cmds, 0, sizeof(liveDx11Cmds));
+            *reinterpret_cast<std::uint32_t*>(liveDx11Cmds[0].b) = 0x01U; // 3D draw -> neutralize
+            *reinterpret_cast<std::uint32_t*>(liveDx11Cmds[1].b) = 0x06U; // nPrim_post1 compute -> preserve!
+            *reinterpret_cast<std::uint32_t*>(liveDx11Cmds[2].b) = 0x06U; // Post-FX compute -> neutralize!
+            *reinterpret_cast<std::uint32_t*>(liveDx11Cmds[3].b) = 0x00U; // CopyToBackBuffer -> preserve!
+            for (int p = 0; p < 2; ++p) {
+                liveDx11List[p][0] = { (0x02U << 27U) | 1U, 0U, &liveDx11Cmds[0] };
+                liveDx11List[p][1] = { kLiveNPrimReflKey,   0U, &liveDx11Cmds[1] };
+                liveDx11List[p][2] = { kLivePostFxCsKey,    0U, &liveDx11Cmds[2] };
+                liveDx11List[p][3] = { tas::kDrawCopyToBackBufferSortKey, 0U, &liveDx11Cmds[3] };
+                *reinterpret_cast<std::uintptr_t*>(mhRenderPtr + tas::addr::kOffRenderDrawEntries +
+                                                   static_cast<std::size_t>(p) * sizeof(std::uintptr_t)) =
+                    reinterpret_cast<std::uintptr_t>(liveDx11List[p]);
+                *reinterpret_cast<std::uint32_t*>(mhRenderPtr + tas::addr::kOffRenderDrawEntryCount +
+                                                  static_cast<std::size_t>(p) * sizeof(std::uint32_t)) = 4U;
+            }
+        };
+        resetLiveCmds();
+
+        MhwRngHostApi host{};
+        host.apiVersion      = kMhwRngApiVersion;
+        host.structSize      = sizeof(MhwRngHostApi);
+        host.exeBase         = exeBase;
+        host.exeEnd          = exeEnd;
+        host.GetSubPluginDir = &Fake_GetSubPluginDir;
+        host.Log             = &Fake_Log;
+        host.ChatPrint       = &Fake_ChatPrint;
+        host.ChatPrintf      = &Fake_ChatPrintf;
+        host.ChatPrintAsync  = &Fake_ChatPrintAsync;
+        host.ChatPrintfAsync = &Fake_ChatPrintfAsync;
+        host.SetEngineMode   = &Fake_SetEngineMode;
+        host.GetEngineMode   = &Fake_GetEngineMode;
+        host.ResetEpoch      = &Fake_ResetEpoch;
+        host.GetMasterSeed   = &Fake_GetMasterSeed;
+
+        ::CreateDirectoryA("build\\test_tas_engine_tmp", nullptr);
+        ::CreateDirectoryA("build\\test_tas_engine_tmp\\tas", nullptr);
+        const std::string iniPath  = "build\\test_tas_engine_tmp\\tas\\mhw_tas.ini";
+        const std::string tapePath = "build\\test_tas_engine_tmp\\tas\\ut44_rskip.mtas";
+        const std::string fpPath   = "build\\test_tas_engine_tmp\\tas\\ut44_rskip.fp.bin";
+        ::DeleteFileA(iniPath.c_str());
+        ::DeleteFileA(tapePath.c_str());
+        ::DeleteFileA(fpPath.c_str());
+
+        {
+            tas::PagedFrameBuffer buf;
+            for (int f = 0; f < 30; ++f) {
+                tas::TasFrame fr{};
+                fr.flags = tas::kTasFrameFlagHasPad0;
+                fr.pad[0].on = tas::kPadBitRB;
+                EXPECT(buf.pushBack(fr), "Test 44(B): seed pushBack failed");
+            }
+            tas::TasTapeMeta meta{};
+            meta.questId = 66845U;
+            meta.fps     = 60.0f;
+            std::vector<tas::TasTapeMarker> mks;
+            std::string err;
+            EXPECT(tas::SaveTapeMtas(tapePath.c_str(), buf, meta, mks, &err),
+                   "Test 44(B): SaveTapeMtas failed: %s", err.c_str());
+        }
+
+        auto& eng = tas::TasEngine::Instance();
+        struct Cleanup44 {
+            tas::TasEngine& e;
+            std::string ini, tp, fp;
+            void* exeMem;
+            ~Cleanup44() {
+                e.Shutdown();
+                ::DeleteFileA(ini.c_str());
+                ::DeleteFileA(tp.c_str());
+                ::DeleteFileA(fp.c_str());
+                if (exeMem) ::VirtualFree(exeMem, 0U, MEM_RELEASE);
+            }
+        } cleanup44{ eng, iniPath, tapePath, fpPath, fakeExe };
+
+        EXPECT(eng.Init(&host, 1U), "Test 44(B1): Init failed on 9 hooks");
+        EXPECT(eng.GetStatusSnapshot().installedHookMask == 0x1FFU,
+               "Test 44(B1): Expected installedHookMask 0x1FF, got 0x%X", eng.GetStatusSnapshot().installedHookMask);
+        EXPECT(eng.GetFfMode() == tas::TasFfMode::RenderSkip && eng.GetFfPreviewMs() == 100U && !eng.IsRenderSkipActive(),
+               "Test 44(B1): Default ffMode should be RenderSkip/100ms/inactive");
+
+        using TickFn     = void(__fastcall*)(std::uintptr_t);
+        using DispatchFn = void(__fastcall*)(std::uintptr_t);
+        const auto callMain     = reinterpret_cast<TickFn>(exeBase + tas::addr::kRvaMainUpdateTiming);
+        const auto callDispatch = reinterpret_cast<DispatchFn>(exeBase + tas::addr::kRvaDispatchRenderWorkers);
+
+        // Emulate real MHW frame order:
+        //   1. sMain::updateTiming (Hook #0 -> UpdateRenderSkipForTick writes targetWriteParity)
+        //   2. sRender::beginFrame flips sMhRender+0x1F200 (when mRenderingBusy == 0)
+        //   3. sRender::dispatchRenderWorkers (Hook #8 -> consumes readParity, neutralizes if skip, ALWAYS calls orig!)
+        auto runFrame = [&]() {
+            resetLiveCmds();
+            callMain(mhMainPtr);
+            auto* parityPtr = reinterpret_cast<std::uint32_t*>(mhRenderPtr + tas::addr::kOffRenderDrawBufParity);
+            *parityPtr ^= 1U;
+            callDispatch(mhRenderPtr);
+        };
+
+        // B2. IPC `SetFfMode` + SHM v2 + `mhw_tas.ini` persistence & reload
+        {
+            std::atomic<bool> pumpRun{ true };
+            std::thread pumper([&]() {
+                while (pumpRun.load(std::memory_order_acquire)) {
+                    runFrame();
+                    ::Sleep(4U);
+                }
+            });
+            studio::StudioIpcClient cli;
+            struct Guard44 {
+                std::atomic<bool>& r; std::thread& t; studio::StudioIpcClient& c;
+                ~Guard44() { c.Disconnect(); r.store(false, std::memory_order_release); if (t.joinable()) t.join(); }
+            } guard{ pumpRun, pumper, cli };
+
+            EXPECT(cli.Connect(::GetCurrentProcessId()), "Test 44(B2): IPC connect failed: %s", cli.LastError().c_str());
+            std::string rpcMsg;
+            EXPECT(!cli.SetFfMode(9U, 100U, &rpcMsg), "Test 44(B2): Out-of-range ffMode=9 must be rejected");
+            EXPECT(cli.SetFfMode(static_cast<std::uint8_t>(tas::TasFfMode::Render), 250U, &rpcMsg),
+                   "Test 44(B2): IPC SetFfMode(Render, 250) failed: %s", cli.LastError().c_str());
+            ::Sleep(20U);
+            tas::TasShmBody shm{};
+            EXPECT(cli.PollShm(shm) &&
+                   shm.ffMode == static_cast<std::uint8_t>(tas::TasFfMode::Render) &&
+                   shm.ffPreviewMs == 250U &&
+                   shm.renderSkipActive == 0U,
+                   "Test 44(B2): SHM v2 mismatch after SetFfMode(Render, 250) (mode=%u ms=%u act=%u)",
+                   static_cast<unsigned>(shm.ffMode), static_cast<unsigned>(shm.ffPreviewMs),
+                   static_cast<unsigned>(shm.renderSkipActive));
+
+            EXPECT(cli.SetFfMode(static_cast<std::uint8_t>(tas::TasFfMode::RenderSkip), 500U, &rpcMsg),
+                   "Test 44(B2): IPC SetFfMode(RenderSkip, 500) failed: %s", cli.LastError().c_str());
+            ::Sleep(20U);
+            EXPECT(cli.PollShm(shm) &&
+                   shm.ffMode == static_cast<std::uint8_t>(tas::TasFfMode::RenderSkip) &&
+                   shm.ffPreviewMs == 500U,
+                   "Test 44(B2): SHM v2 mismatch after SetFfMode(RenderSkip, 500)");
+        }
+
+        std::string iniText;
+        EXPECT(ReadTextFileToString(iniPath.c_str(), iniText) &&
+               iniText.find("ff_mode = skip") != std::string::npos &&
+               iniText.find("ff_preview_ms = 500") != std::string::npos,
+               "Test 44(B2): mhw_tas.ini missing ff_mode/ff_preview_ms:\n%s", iniText.c_str());
+
+        eng.Shutdown();
+        EXPECT(eng.Init(&host, 1U), "Test 44(B2): Re-Init failed");
+        EXPECT(eng.GetFfMode() == tas::TasFfMode::RenderSkip && eng.GetFfPreviewMs() == 500U,
+               "Test 44(B2): Re-Init did not restore ff_mode=skip / ff_preview_ms=500 from mhw_tas.ini");
+
+        // B3. Recording mode MUST NEVER neutralize commands (and MUST forward orig verbatim)
+        g_mockDispatch44 = MockDispatchRender44{};
+        EXPECT(eng.StartRecord("ut44_rskip", false), "Test 44(B3): StartRecord failed");
+        runFrame();
+        runFrame();
+        EXPECT(!eng.IsRenderSkipActive() &&
+               g_mockDispatch44.origCalls == 2U &&
+               g_mockDispatch44.lastSMhRender == mhRenderPtr &&
+               (*reinterpret_cast<const std::uint32_t*>(liveDx12Cmds[0].b) & tas::kDrawOpMask) == 0x01U &&
+               (*reinterpret_cast<const std::uint32_t*>(liveDx12Cmds[1].b) & tas::kDrawOpMask) == 0x03U,
+               "Test 44(B3): Recording must pass commands through unmodified (act=%d calls=%u)",
+               eng.IsRenderSkipActive() ? 1 : 0, g_mockDispatch44.origCalls);
+        EXPECT(eng.AbortRecord(), "Test 44(B3): AbortRecord failed");
+        runFrame();
+
+        // B4. Live `Playing + Turbo + RenderSkip (500ms)` in DX12 parallel mode (`mParallelRendering=1`):
+        //   - Frame 0: initial preview queued -> NOT neutralized
+        //   - Frame 1: skip queued into parity P1; RenderingThread executes Frame 0 (NOT neutralized!)
+        //   - Frame 2: skip queued into parity P0; RenderingThread executes Frame 1 -> NEUTRALIZED!
+        EXPECT(eng.StartPlay("ut44_rskip", false), "Test 44(B4): StartPlay failed");
+        runFrame(); // Processes StartPlay -> Playing (F0)
+        EXPECT(eng.SetFastForward(false, 0xFFFFFFFFU), "Test 44(B4): SetFastForward failed");
+
+        g_mockDispatch44 = MockDispatchRender44{};
+        runFrame(); // Tick 0: initial preview queued; RenderingThread runs pre-FF frame (not neutralized)
+        EXPECT(eng.IsRenderSkipActive() && g_mockDispatch44.origCalls == 1U &&
+               (*reinterpret_cast<const std::uint32_t*>(liveDx12Cmds[0].b) & tas::kDrawOpMask) == 0x01U,
+               "Test 44(B4 T0): Initial preview tick must NOT neutralize");
+
+        runFrame(); // Tick 1: skip queued; RenderingThread runs Tick 0 (initial preview -> NOT neutralized!)
+        EXPECT(eng.IsRenderSkipActive() && g_mockDispatch44.origCalls == 2U &&
+               (*reinterpret_cast<const std::uint32_t*>(liveDx12Cmds[0].b) & tas::kDrawOpMask) == 0x01U,
+               "Test 44(B4 T1): RenderingThread executing Tick 0 preview must NOT neutralize");
+
+        // Tick 2..5: RenderingThread executes Tick 1..4 -> ALL MUST neutralize DX12 commands,
+        // preserve nPrim_post1 compute (via `.rdata` table), neutralize post-FX compute even after
+        // unmatched op 0x16 mode=2, and preserve 0x8FFFFFFF!
+        for (int f = 0; f < 4; ++f) {
+            runFrame();
+            EXPECT(eng.IsRenderSkipActive() &&
+                   (*reinterpret_cast<const std::uint32_t*>(liveDx12Cmds[0].b) & tas::kDrawOpMask) == tas::kDrawOpNop &&
+                   (*reinterpret_cast<const std::uint32_t*>(liveDx12Cmds[1].b) & tas::kDrawOpMask) == tas::kDrawOpBindCb &&
+                   *reinterpret_cast<const std::uint32_t*>(liveDx12Cmds[1].b + tas::kDrawCmdOffOp0BCount) == 0U &&
+                   *reinterpret_cast<const std::uintptr_t*>(liveDx12Cmds[1].b + tas::kDrawCmdOffBarrierPtr) == kLiveFakeBar &&
+                   (*reinterpret_cast<const std::uint32_t*>(liveDx12Cmds[2].b) & tas::kDrawOpMask) == tas::kDrawOpNop &&
+                   (*reinterpret_cast<const std::uint32_t*>(liveDx12Cmds[3].b) & tas::kDrawOpMask) == tas::kDrawOpBarrierSync &&
+                   (*reinterpret_cast<const std::uint32_t*>(liveDx12Cmds[4].b) & tas::kDrawOpMask) == 0x06U &&
+                   (*reinterpret_cast<const std::uint32_t*>(liveDx12Cmds[5].b) & tas::kDrawOpMask) == tas::kDrawOpNop &&
+                   (*reinterpret_cast<const std::uint32_t*>(liveDx12Cmds[6].b) & tas::kDrawOpMask) == 0x00U,
+                   "Test 44(B4 DX12 f=%d): Neutralization check failed (op0..6=0x%X,0x%X,0x%X,0x%X,0x%X,0x%X,0x%X)",
+                   f,
+                   (*reinterpret_cast<const std::uint32_t*>(liveDx12Cmds[0].b) & tas::kDrawOpMask),
+                   (*reinterpret_cast<const std::uint32_t*>(liveDx12Cmds[1].b) & tas::kDrawOpMask),
+                   (*reinterpret_cast<const std::uint32_t*>(liveDx12Cmds[2].b) & tas::kDrawOpMask),
+                   (*reinterpret_cast<const std::uint32_t*>(liveDx12Cmds[3].b) & tas::kDrawOpMask),
+                   (*reinterpret_cast<const std::uint32_t*>(liveDx12Cmds[4].b) & tas::kDrawOpMask),
+                   (*reinterpret_cast<const std::uint32_t*>(liveDx12Cmds[5].b) & tas::kDrawOpMask),
+                   (*reinterpret_cast<const std::uint32_t*>(liveDx12Cmds[6].b) & tas::kDrawOpMask));
+        }
+        EXPECT(g_mockDispatch44.origCalls == 6U,
+               "Test 44(B4 DX12): orig(sMhRender) must ALWAYS be called (got %u)", g_mockDispatch44.origCalls);
+        EXPECT(*reinterpret_cast<const std::uint8_t*>(mhRenderPtr + tas::addr::kOffRenderParallel) == 1U &&
+               *reinterpret_cast<const std::uint64_t*>(mhRenderPtr + kOffQueryCntSentinel) == 77ULL,
+               "Test 44(B4): Zero-D3D-mutation guard violated (sMhRender+0x93 or +0x1F4F8 changed!)");
+
+        // B4b. Switch to DX11 (`IsD3D12=0`, sync `mParallelRendering=0`) mid-burst -> must neutralize DX11 draw & post-FX compute
+        //      while preserving nPrim_post1 compute (kLiveNPrimReflKey) and 0x8FFFFFFF!
+        *reinterpret_cast<std::uint8_t*>(exeBase + tas::addr::kRvaIsD3D12Flag)         = 0U;
+        *reinterpret_cast<std::uint8_t*>(mhRenderPtr + tas::addr::kOffRenderParallel)  = 0U;
+        runFrame();
+        EXPECT((*reinterpret_cast<const std::uint32_t*>(liveDx11Cmds[0].b) & tas::kDrawOpMask) == tas::kDrawOpNop &&
+               (*reinterpret_cast<const std::uint32_t*>(liveDx11Cmds[1].b) & tas::kDrawOpMask) == 0x06U &&
+               (*reinterpret_cast<const std::uint32_t*>(liveDx11Cmds[2].b) & tas::kDrawOpMask) == tas::kDrawOpNop &&
+               (*reinterpret_cast<const std::uint32_t*>(liveDx11Cmds[3].b) & tas::kDrawOpMask) == 0x00U,
+               "Test 44(B4b DX11): DX11 draw & post-FX compute must neutralize while preserving nPrim compute & 0x8FFFFFFF");
+
+        // Restore DX12 parallel sentinel for remaining checks
+        *reinterpret_cast<std::uint8_t*>(exeBase + tas::addr::kRvaIsD3D12Flag)         = 1U;
+        *reinterpret_cast<std::uint8_t*>(mhRenderPtr + tas::addr::kOffRenderParallel)  = 1U;
+
+        // Live toggle `ff_mode` -> `Render` mid-burst must immediately clear pending skips & pass through!
+        EXPECT(eng.SetFfMode(tas::TasFfMode::Render, 0U, nullptr), "Test 44(B4): SetFfMode(Render) failed");
+        runFrame();
+        EXPECT(!eng.IsRenderSkipActive() &&
+               (*reinterpret_cast<const std::uint32_t*>(liveDx12Cmds[0].b) & tas::kDrawOpMask) == 0x01U,
+               "Test 44(B4 Render): Switching to Render mode must immediately stop neutralizing");
+
+        // Switch back to RenderSkip + Pause mid-burst -> Pause MUST immediately clear BOTH parity slots!
+        EXPECT(eng.SetFfMode(tas::TasFfMode::RenderSkip, 500U, nullptr), "Test 44(B4): SetFfMode(RenderSkip) failed");
+        runFrame(); // Preview queued
+        runFrame(); // Skip queued
+        EXPECT(eng.IsRenderSkipActive(), "Test 44(B4 re-skip): Expected active skip after re-enabling RenderSkip");
+        EXPECT(eng.Pause(), "Test 44(B4): Pause failed");
+        runFrame();
+        EXPECT(!eng.IsRenderSkipActive() &&
+               (*reinterpret_cast<const std::uint32_t*>(liveDx12Cmds[0].b) & tas::kDrawOpMask) == 0x01U,
+               "Test 44(B4 Pause): Pause must immediately disable skip and render full 3D frame");
+
+        // Resume + FF to end of 30-frame tape -> final frame (`approachingStop`) MUST clear both slots & render!
+        EXPECT(eng.Resume(), "Test 44(B4): Resume failed");
+        runFrame();
+        EXPECT(eng.SetFastForward(false, 0xFFFFFFFFU), "Test 44(B4): Re-enable FF failed");
+        for (int f = 0; f < 30; ++f) {
+            runFrame();
+            if (eng.GetStatusSnapshot().mode == tas::EngineMode::Paused) break;
+        }
+        EXPECT(eng.GetStatusSnapshot().mode == tas::EngineMode::Paused &&
+               !eng.IsRenderSkipActive() &&
+               (*reinterpret_cast<const std::uint32_t*>(liveDx12Cmds[0].b) & tas::kDrawOpMask) == 0x01U,
+               "Test 44(B4 End): Final frame did not render full 3D preview & exit cleanly (mode=%u act=%d)",
+               static_cast<unsigned>(eng.GetStatusSnapshot().mode),
+               eng.IsRenderSkipActive() ? 1 : 0);
+
+        // B5. Concurrent hot-reload `Shutdown()` while Backend cDraw Neutralizer is actively skipping
+        EXPECT(eng.StartPlay("ut44_rskip", false), "Test 44(B5): StartPlay #2 failed");
+        runFrame();
+        EXPECT(eng.SetFastForward(false, 0xFFFFFFFFU), "Test 44(B5): SetFastForward #2 failed");
+        runFrame(); // initial preview
+        runFrame(); // skipping
+        EXPECT(eng.IsRenderSkipActive(), "Test 44(B5): Expected active skip before Shutdown");
+
+        std::atomic<bool> stopPump{ false };
+        std::thread mainLoop([&]() {
+            while (!stopPump.load(std::memory_order_acquire)) {
+                runFrame();
+                ::Sleep(2U);
+            }
+        });
+        eng.Shutdown(); // Quiesces and unpatches all 9 hooks cleanly
+        stopPump.store(true, std::memory_order_release);
+        mainLoop.join();
+
+        EXPECT(!eng.IsRenderSkipActive() &&
+               *reinterpret_cast<const std::uint8_t*>(mhRenderPtr + tas::addr::kOffRenderParallel) == 1U &&
+               *reinterpret_cast<const std::uint64_t*>(mhRenderPtr + kOffQueryCntSentinel) == 77ULL,
+               "Test 44(B5): Shutdown() must leave skip inactive and D3D registers untouched");
+        for (std::size_t i = 0U; i < tas::addr::kHookCount; ++i) {
+            const tas::HookSpec& sp = tas::addr::kHookSpecs[i];
+            const std::uintptr_t site = exeBase + sp.rva;
+            EXPECT(std::memcmp(reinterpret_cast<const void*>(site), sp.prologue, sp.patchLen) == 0,
+                   "Test 44(B5): Hook %zu (%s) prologue not restored after Shutdown!", i, sp.name);
+        }
+    }
+
+    std::printf("[PASS] Turbo Tier-2 Backend cDraw Neutralizer (sRender::dispatchRenderWorkers, DX11/DX12, Parity, IPC & INI) verified!\n");
+    return true;
+}
+
+// ---- Test 45: Automatic `MasterSeed` Save / Play / F0 / `applyrng` / Restore Lifecycle ----
+struct MockSeedState45 {
+    std::uint64_t liveSeed           = 0x1122334455667788ULL;
+    std::uint32_t setSeedCalls       = 0U;
+    std::uint32_t resetEpochCalls    = 0U;
+    bool          lastResetEpoch     = false;
+    std::uint64_t lastSetSeed        = 0ULL;
+    std::uint32_t seqCounter         = 0U;
+    std::uint32_t lastSetSeedSeq     = 0U;
+    std::uint32_t lastRestartReqSeq  = 0U;
+    std::uint64_t seedAtRestartReq   = 0ULL;
+    std::uint32_t biqRestartStage    = 0U;
+    std::uint32_t biqLoading         = 0U;
+};
+
+MockSeedState45 g_mockSeed45{};
+
+std::uint64_t __fastcall Fake45_GetMasterSeed() {
+    return g_mockSeed45.liveSeed;
+}
+
+void __fastcall Fake45_SetMasterSeed(std::uint64_t seed, bool resetEpoch) {
+    g_mockSeed45.liveSeed       = seed;
+    g_mockSeed45.lastSetSeed    = seed;
+    g_mockSeed45.lastResetEpoch = resetEpoch;
+    ++g_mockSeed45.setSeedCalls;
+    g_mockSeed45.lastSetSeedSeq = ++g_mockSeed45.seqCounter;
+    if (resetEpoch) {
+        ++g_mockSeed45.resetEpochCalls;
+    }
+}
+
+std::uint64_t __fastcall Fake45_ResetEpoch() {
+    return ++g_mockSeed45.resetEpochCalls;
+}
+
+std::int32_t __cdecl MockBiq45_GetStatus(BetterINQ_Session, BetterINQ_Status* outStatus) {
+    if (!outStatus) return BETTERINQ_ERR_INVALID_ARG;
+    std::memset(outStatus, 0, sizeof(*outStatus));
+    outStatus->structSize      = sizeof(*outStatus);
+    outStatus->apiVersion      = BETTERINQ_API_VERSION_1;
+    outStatus->ready           = 1U;
+    outStatus->enabled         = 1U;
+    outStatus->characterLinked = 1U;
+    outStatus->startupReady    = 1U;
+    outStatus->loading         = static_cast<std::uint8_t>(g_mockSeed45.biqLoading);
+    outStatus->stage           = 2U;
+    outStatus->questId         = 66845;
+    outStatus->activeSet       = -1;
+    outStatus->food            = -1;
+    outStatus->restartStage    = static_cast<std::int32_t>(g_mockSeed45.biqRestartStage);
+    return BETTERINQ_OK;
+}
+
+std::int32_t __cdecl MockBiq45_RequestRestart(BetterINQ_Session,
+                                              const BetterINQ_RestartParams*,
+                                              std::uint64_t* outRequestId) {
+    g_mockSeed45.lastRestartReqSeq = ++g_mockSeed45.seqCounter;
+    g_mockSeed45.seedAtRestartReq  = g_mockSeed45.liveSeed;
+    if (outRequestId) *outRequestId = 4501ULL;
+    return BETTERINQ_OK;
+}
+
+std::int32_t __cdecl MockBiq45_GetCommandStatus(BetterINQ_Session,
+                                                std::uint64_t,
+                                                BetterINQ_CommandStatus* outStatus) {
+    if (!outStatus) return BETTERINQ_ERR_INVALID_ARG;
+    outStatus->structSize = sizeof(*outStatus);
+    outStatus->state      = BETTERINQ_CMD_COMPLETED;
+    outStatus->result     = BETTERINQ_OK;
+    outStatus->reserved   = 0U;
+    return BETTERINQ_OK;
+}
+
+bool Test_MasterSeedTapeRoundTripPlayF0ApplyAndRestore() {
+    std::printf("[TEST 45] Automatic MasterSeed save/play/F0/applyrng/restore & legacy header compat...\n");
+
+    // --- Part A: Pure `.mtas` serialization & parsing (`ParseTapeMtas` + `LoadTapeMtasHeaderOnly`) ---
+    {
+        tas::PagedFrameBuffer buf;
+        tas::TasFrame f{};
+        f.flags = tas::kTasFrameFlagHasPad0;
+        buf.pushBack(f);
+        std::vector<tas::TasTapeMarker> mks;
+        std::string txt, err;
+
+        // A1. Non-default seed 0xDEADBEEFCAFEBABE round-trip
+        tas::TasTapeMeta m1{};
+        m1.hasRngMasterSeed = true;
+        m1.rngMasterSeed    = 0xDEADBEEFCAFEBABEULL;
+        EXPECT(tas::SerializeTapeMtas(buf, m1, mks, txt, &err) &&
+               txt.find("master_seed = 0xDEADBEEFCAFEBABE") != std::string::npos,
+               "Test 45(A1): Serialize missing 0xDEADBEEFCAFEBABE");
+        tas::PagedFrameBuffer outBuf;
+        tas::TasTapeMeta outMeta{};
+        std::vector<tas::TasTapeMarker> outMks;
+        EXPECT(tas::ParseTapeMtas(txt, outBuf, outMeta, outMks, &err) &&
+               outMeta.hasRngMasterSeed && outMeta.rngMasterSeed == 0xDEADBEEFCAFEBABEULL,
+               "Test 45(A1): Parse mismatch (has=%d seed=0x%llX)",
+               outMeta.hasRngMasterSeed ? 1 : 0, static_cast<unsigned long long>(outMeta.rngMasterSeed));
+
+        // A2. Explicit zero seed (`hasRngMasterSeed = true, rngMasterSeed = 0`) MUST emit and parse back with `hasRngMasterSeed = true`!
+        tas::TasTapeMeta mZero{};
+        mZero.hasRngMasterSeed = true;
+        mZero.rngMasterSeed    = 0ULL;
+        EXPECT(tas::SerializeTapeMtas(buf, mZero, mks, txt, &err) &&
+               txt.find("master_seed = 0x0000000000000000") != std::string::npos,
+               "Test 45(A2): Explicit zero seed must emit master_seed = 0x0000000000000000");
+        EXPECT(tas::ParseTapeMtas(txt, outBuf, outMeta, outMks, &err) &&
+               outMeta.hasRngMasterSeed && outMeta.rngMasterSeed == 0ULL,
+               "Test 45(A2): Explicit zero seed must parse with hasRngMasterSeed=true");
+
+        // A3. Legacy `.mtas` omitting `master_seed` completely MUST parse with `hasRngMasterSeed = false`!
+        const std::string legacyTxt =
+            "[meta]\nformat_version = 1\nquest_id = 66845\nfps = 60.0000\n\n"
+            "[rng]\nthk_preset = \"\"\ncrit_mode = \"vanilla\"\ncrit_rate = \"auto\"\n\n"
+            "[inputs]\n    2 | NONE | L(0,0) | = | =\n";
+        EXPECT(tas::ParseTapeMtas(legacyTxt, outBuf, outMeta, outMks, &err) &&
+               !outMeta.hasRngMasterSeed && outMeta.rngMasterSeed == 0ULL,
+               "Test 45(A3): Legacy tape omitting master_seed must parse with hasRngMasterSeed=false");
+
+        // A4. Verify `LoadTapeMtasHeaderOnly` honors `hasRngMasterSeed` for both explicit-0 and legacy-omitted!
+        ::CreateDirectoryA("build\\test_tas_engine_tmp", nullptr);
+        const char* zeroPath   = "build\\test_tas_engine_tmp\\ut45_zero.mtas";
+        const char* legacyPath = "build\\test_tas_engine_tmp\\ut45_legacy.mtas";
+        EXPECT(tas::SaveTapeMtas(zeroPath, buf, mZero, mks, &err), "Test 45(A4): Save zeroPath failed");
+        {
+            FILE* lf = nullptr;
+            EXPECT(fopen_s(&lf, legacyPath, "wb") == 0 && lf != nullptr, "Test 45(A4): open legacyPath failed");
+            std::fwrite(legacyTxt.data(), 1U, legacyTxt.size(), lf);
+            std::fclose(lf);
+        }
+        tas::TasTapeMeta hdrZero{}, hdrLegacy{};
+        std::vector<tas::TasTapeMarker> hdrMks;
+        EXPECT(tas::LoadTapeMtasHeaderOnly(zeroPath, hdrZero, hdrMks, &err) &&
+               hdrZero.hasRngMasterSeed && hdrZero.rngMasterSeed == 0ULL,
+               "Test 45(A4): HeaderOnly explicit zero seed mismatch");
+        EXPECT(tas::LoadTapeMtasHeaderOnly(legacyPath, hdrLegacy, hdrMks, &err) &&
+               !hdrLegacy.hasRngMasterSeed && hdrLegacy.rngMasterSeed == 0ULL,
+               "Test 45(A4): HeaderOnly legacy omitted seed mismatch");
+        ::DeleteFileA(zeroPath);
+        ::DeleteFileA(legacyPath);
+    }
+
+    // --- Part B: Live `TasEngine` Record / Play / Restart-F0 / Legacy / Zero / `ApplyTapeRng` / Restore ---
+    {
+        constexpr std::size_t kFakeExeSize = 0x05200000U;
+        void* fakeExe = ::VirtualAlloc(nullptr, kFakeExeSize, MEM_RESERVE, PAGE_NOACCESS);
+        EXPECT(fakeExe != nullptr, "Test 45(B): VirtualAlloc failed");
+        if (!fakeExe) return false;
+        const auto exeBase = reinterpret_cast<std::uintptr_t>(fakeExe);
+        const auto exeEnd  = exeBase + kFakeExeSize;
+
+        struct SynthStub { std::size_t epilogueLen; std::uint8_t epilogue[8]; };
+        const SynthStub kStubs[tas::addr::kHookCount] = {
+            { 1U, { 0xC3 } }, { 6U, { 0x41, 0x5F, 0x41, 0x5E, 0x5D, 0xC3 } },
+            { 1U, { 0xC3 } }, { 1U, { 0xC3 } },
+            { 4U, { 0x41, 0x5F, 0x5D, 0xC3 } }, { 3U, { 0x5F, 0x5D, 0xC3 } },
+            { 8U, { 0x48, 0x83, 0xC4, 0x28, 0x41, 0x5F, 0x5B, 0xC3 } }, { 3U, { 0x5B, 0x5D, 0xC3 } },
+            { 1U, { 0xC3 } }
+        };
+        auto emitAbsJmp = [](std::uintptr_t at, std::uintptr_t target) {
+            auto* p = reinterpret_cast<std::uint8_t*>(at);
+            p[0] = 0xFFU; p[1] = 0x25U;
+            std::memset(p + 2U, 0, 4U);
+            const std::uint64_t addr64 = static_cast<std::uint64_t>(target);
+            std::memcpy(p + 6U, &addr64, 8U);
+        };
+        for (std::size_t i = 0U; i < tas::addr::kHookCount; ++i) {
+            const tas::HookSpec& sp = tas::addr::kHookSpecs[i];
+            const std::uintptr_t site = exeBase + sp.rva;
+            EXPECT(::VirtualAlloc(reinterpret_cast<void*>(site & ~0xFFFULL), 4096U, MEM_COMMIT, PAGE_EXECUTE_READWRITE) != nullptr,
+                   "Test 45(B): commit hook page %zu failed", i);
+            std::memcpy(reinterpret_cast<void*>(site), sp.prologue, sp.patchLen);
+            if (i == 0U) {
+                emitAbsJmp(site + sp.patchLen, reinterpret_cast<std::uintptr_t>(&FakeMainUpdateTimingBody15));
+            } else {
+                std::memcpy(reinterpret_cast<void*>(site + sp.patchLen), kStubs[i].epilogue, kStubs[i].epilogueLen);
+            }
+            ::FlushInstructionCache(::GetCurrentProcess(), reinterpret_cast<void*>(site), 64U);
+        }
+
+        const std::uintptr_t rvas[] = {
+            tas::addr::kRvaSMhMainPtr, tas::addr::kRvaSMhRenderPtr,
+            tas::addr::kRvaSPlayerPtr, tas::addr::kRvaSQuestPtr,
+            tas::addr::kRvaSMhGuiPtr, tas::addr::kRvaSMhPadPtr,
+            tas::addr::kRvaIsCommandAllowedA
+        };
+        for (std::uintptr_t rva : rvas) {
+            const DWORD prot = (rva == tas::addr::kRvaIsCommandAllowedA) ? PAGE_EXECUTE_READWRITE : PAGE_READWRITE;
+            EXPECT(::VirtualAlloc(reinterpret_cast<void*>((exeBase + rva) & ~0xFFFULL), 4096U, MEM_COMMIT, prot) != nullptr,
+                   "Test 45(B): commit singleton page failed");
+        }
+        // Stub IsCommandAllowedA -> return 1 (mov al, 1; ret)
+        {
+            auto* fn = reinterpret_cast<std::uint8_t*>(exeBase + tas::addr::kRvaIsCommandAllowedA);
+            fn[0] = 0xB0U; fn[1] = 0x01U; fn[2] = 0xC3U;
+            ::FlushInstructionCache(::GetCurrentProcess(), fn, 16U);
+        }
+
+        alignas(16) std::vector<std::uint8_t> fakeMhMain(0x0B1000U, 0U);
+        alignas(16) std::vector<std::uint8_t> fakeRender(0x20000U, 0U);
+        alignas(16) std::vector<std::uint8_t> fakeSPlayer(0xB000U, 0U);
+        alignas(16) std::vector<std::uint8_t> fakePlayer(0x16000U, 0U);
+        alignas(16) std::vector<std::uint8_t> fakeSQuest(0x2B000U, 0U);
+        alignas(16) std::vector<std::uint8_t> fakeGui(0x15000U, 0U);
+        alignas(16) std::vector<std::uint8_t> fakePad(0x2000U, 0U);
+        alignas(16) std::vector<std::uint8_t> fakeCmdCtrl(0x1000U, 0U);
+        alignas(16) std::vector<std::uint8_t> fakeSCam(0x1000U, 0U);
+        alignas(16) std::vector<std::uint8_t> fakeCamUnit(0x2000U, 0U);
+        const auto mhMainPtr  = reinterpret_cast<std::uintptr_t>(fakeMhMain.data());
+        const auto sPlayerPtr = reinterpret_cast<std::uintptr_t>(fakeSPlayer.data());
+        const auto plPtr      = reinterpret_cast<std::uintptr_t>(fakePlayer.data());
+        const auto sQuestPtr  = reinterpret_cast<std::uintptr_t>(fakeSQuest.data());
+        const auto cmdCtrlPtr = reinterpret_cast<std::uintptr_t>(fakeCmdCtrl.data());
+        const auto sCamPtr    = reinterpret_cast<std::uintptr_t>(fakeSCam.data());
+        const auto camUnitPtr = reinterpret_cast<std::uintptr_t>(fakeCamUnit.data());
+        *reinterpret_cast<std::uintptr_t*>(cmdCtrlPtr + tas::addr::kOffCmdCtrlOwner) = plPtr;
+        *reinterpret_cast<std::uintptr_t*>(mhMainPtr + tas::addr::kOffMhMainCamera)  = sCamPtr;
+        *reinterpret_cast<std::uintptr_t*>(sCamPtr + tas::addr::kOffVpCameraPtr)     = camUnitPtr;
+        *reinterpret_cast<std::uint8_t*>(sCamPtr + 0x0070U)                          = 1U;
+        *reinterpret_cast<std::uint8_t*>(camUnitPtr + tas::addr::kOffUnitAliveFlags) = 0x0EU;
+
+        *reinterpret_cast<std::uintptr_t*>(exeBase + tas::addr::kRvaSMhMainPtr)   = mhMainPtr;
+        *reinterpret_cast<std::uintptr_t*>(exeBase + tas::addr::kRvaSMhRenderPtr) = reinterpret_cast<std::uintptr_t>(fakeRender.data());
+        *reinterpret_cast<std::uintptr_t*>(exeBase + tas::addr::kRvaSPlayerPtr)   = sPlayerPtr;
+        *reinterpret_cast<std::uintptr_t*>(exeBase + tas::addr::kRvaSQuestPtr)    = sQuestPtr;
+        *reinterpret_cast<std::uintptr_t*>(exeBase + tas::addr::kRvaSMhGuiPtr)    = reinterpret_cast<std::uintptr_t>(fakeGui.data());
+        *reinterpret_cast<std::uintptr_t*>(exeBase + tas::addr::kRvaSMhPadPtr)    = reinterpret_cast<std::uintptr_t>(fakePad.data());
+
+        *reinterpret_cast<std::uint8_t*>(mhMainPtr + tas::addr::kOffMainThreadsCreated)    = 1U;
+        *reinterpret_cast<std::uint32_t*>(mhMainPtr + tas::addr::kOffMainThreadNum)        = 1U;
+        *reinterpret_cast<std::uint32_t*>(mhMainPtr + tas::addr::kOffMainRequestThreadNum) = 1U;
+        *reinterpret_cast<float*>(mhMainPtr + tas::addr::kOffMainTargetFps)                = 60.0f;
+        *reinterpret_cast<float*>(mhMainPtr + tas::addr::kOffMainFpsLimit)                 = 60.0f;
+        *reinterpret_cast<std::uint32_t*>(sPlayerPtr + tas::addr::kOffSPlayerGlobalCnt)    = 1U;
+        *reinterpret_cast<std::uintptr_t*>(sPlayerPtr + tas::addr::kOffSPlayerGlobalArr)   = plPtr;
+        *reinterpret_cast<std::uint8_t*>(plPtr + tas::addr::kOffUnitAliveFlags)            = 0x0EU;
+        *reinterpret_cast<std::uint8_t*>(plPtr + tas::addr::kOffPlMainFlags)               = 0x01U;
+        *reinterpret_cast<std::uint32_t*>(sQuestPtr + tas::addr::kOffQuestState)           = 2U;
+        *reinterpret_cast<std::uint32_t*>(sQuestPtr + tas::addr::kOffQuestId)              = 66845U;
+        *reinterpret_cast<std::uint32_t*>(sQuestPtr + tas::addr::kOffQuestCategory)        = 2U;
+
+        g_mockSeed45  = MockSeedState45{};
+        g_mockSvc30   = MockThkCritState30{};
+        g_fakeRngMode = kMhwRngModeSelective;
+
+        BetterINQ_ApiV1 biqApi{};
+        biqApi.structSize       = sizeof(biqApi);
+        biqApi.version          = BETTERINQ_API_VERSION_1;
+        biqApi.GetStatus        = &MockBiq45_GetStatus;
+        biqApi.RequestRestart   = &MockBiq45_RequestRestart;
+        biqApi.GetCommandStatus = &MockBiq45_GetCommandStatus;
+
+        MhwRngHostApi host{};
+        host.apiVersion      = kMhwRngApiVersion;
+        host.structSize      = sizeof(MhwRngHostApi);
+        host.exeBase         = exeBase;
+        host.exeEnd          = exeEnd;
+        host.GetSubPluginDir = &Fake_GetSubPluginDir;
+        host.Log             = &Fake_Log;
+        host.ChatPrint       = &Fake_ChatPrint;
+        host.ChatPrintf      = &Fake_ChatPrintf;
+        host.ChatPrintAsync  = &Fake_ChatPrintAsync;
+        host.ChatPrintfAsync = &Fake_ChatPrintfAsync;
+        host.SetEngineMode   = &Fake_SetEngineMode;
+        host.GetEngineMode   = &Fake_GetEngineMode;
+        host.SetMasterSeed   = &Fake45_SetMasterSeed;
+        host.GetMasterSeed   = &Fake45_GetMasterSeed;
+        host.ResetEpoch      = &Fake45_ResetEpoch;
+        host.ExecuteCommand  = &Fake_ExecuteCommand;
+        host.AcquireService  = &Fake_AcquireService30;
+        host.ReleaseService  = &Fake_ReleaseService30;
+
+        ::CreateDirectoryA("build\\test_tas_engine_tmp", nullptr);
+        ::CreateDirectoryA("build\\test_tas_engine_tmp\\tas", nullptr);
+        const char* pSeed45   = "build\\test_tas_engine_tmp\\tas\\seed45.mtas";
+        const char* pSeed45Fp = "build\\test_tas_engine_tmp\\tas\\seed45.fp.bin";
+        const char* pSeed45Cp = "build\\test_tas_engine_tmp\\tas\\seed45_copy.mtas";
+        const char* pSeed45CF = "build\\test_tas_engine_tmp\\tas\\seed45_copy.fp.bin";
+        const char* pZero45   = "build\\test_tas_engine_tmp\\tas\\zero45.mtas";
+        const char* pLegacy45 = "build\\test_tas_engine_tmp\\tas\\legacy45.mtas";
+        ::DeleteFileA(pSeed45); ::DeleteFileA(pSeed45Fp); ::DeleteFileA(pSeed45Cp); ::DeleteFileA(pSeed45CF);
+        ::DeleteFileA(pZero45); ::DeleteFileA(pLegacy45);
+
+        auto& eng = tas::TasEngine::Instance();
+        struct Cleanup45 {
+            tas::TasEngine& e; void* mem;
+            const char *a, *b, *c, *d, *f, *g;
+            ~Cleanup45() {
+                e.Shutdown();
+                ::DeleteFileA(a); ::DeleteFileA(b); ::DeleteFileA(c); ::DeleteFileA(d); ::DeleteFileA(f); ::DeleteFileA(g);
+                if (mem) ::VirtualFree(mem, 0U, MEM_RELEASE);
+            }
+        } cl45{ eng, fakeExe, pSeed45, pSeed45Fp, pSeed45Cp, pSeed45CF, pZero45, pLegacy45 };
+
+        EXPECT(eng.Init(&host, 1U), "Test 45(B): Init failed");
+        eng.AttachCustomBetterInqForTest(biqApi, 450ULL);
+        using TickFn = void(__fastcall*)(std::uintptr_t);
+        const auto callMain = reinterpret_cast<TickFn>(exeBase + tas::addr::kRvaMainUpdateTiming);
+        const auto callCmd  = reinterpret_cast<TickFn>(exeBase + tas::addr::kRvaPlCmdCtrlUpdate);
+
+        // B1. Record with live seed 0xDEADBEEFCAFEBABE -> Stop auto-saves with exact seed & hasRngMasterSeed=true
+        g_mockSeed45.liveSeed = 0xDEADBEEFCAFEBABEULL;
+        g_mockSvc30.thkPreset = "seed_test_thk";
+        EXPECT(eng.StartRecord("seed45", false), "Test 45(B1): StartRecord failed");
+        callMain(mhMainPtr);
+        callMain(mhMainPtr);
+        callMain(mhMainPtr);
+        EXPECT(eng.Stop(), "Test 45(B1): Stop failed");
+        callMain(mhMainPtr);
+
+        {
+            tas::PagedFrameBuffer fb; tas::TasTapeMeta m{}; std::vector<tas::TasTapeMarker> mks; std::string err;
+            EXPECT(tas::LoadTapeMtas(pSeed45, fb, m, mks, &err) &&
+                   m.hasRngMasterSeed && m.rngMasterSeed == 0xDEADBEEFCAFEBABEULL,
+                   "Test 45(B1): Saved tape missing captured MasterSeed (has=%d seed=0x%llX)",
+                   m.hasRngMasterSeed ? 1 : 0, static_cast<unsigned long long>(m.rngMasterSeed));
+        }
+
+        // B2. Non-restart Play: user has distinct seed 0x1122334455667788 -> Play switches to 0xDEADBEEFCAFEBABE -> Stop restores 0x1122334455667788!
+        g_mockSeed45.liveSeed     = 0x1122334455667788ULL;
+        g_mockSeed45.setSeedCalls = 0U;
+        g_mockSvc30.thkPreset     = "user_thk";
+        EXPECT(eng.StartPlay("seed45", false), "Test 45(B2): StartPlay failed");
+        callMain(mhMainPtr);
+        EXPECT(g_mockSeed45.liveSeed == 0xDEADBEEFCAFEBABEULL &&
+               g_mockSeed45.setSeedCalls == 1U && g_mockSeed45.lastResetEpoch,
+               "Test 45(B2): StartPlay must call SetMasterSeed(0xDEADBEEFCAFEBABE, true) (live=0x%llX calls=%u)",
+               static_cast<unsigned long long>(g_mockSeed45.liveSeed), g_mockSeed45.setSeedCalls);
+        EXPECT(eng.Stop(), "Test 45(B2): Stop failed");
+        callMain(mhMainPtr);
+        EXPECT(g_mockSeed45.liveSeed == 0x1122334455667788ULL &&
+               g_mockSeed45.setSeedCalls == 2U && g_mockSeed45.lastResetEpoch,
+               "Test 45(B2): Stop must restore user MasterSeed 0x1122334455667788 (got 0x%llX)",
+               static_cast<unsigned long long>(g_mockSeed45.liveSeed));
+
+        // B3. Restart-Play (`viaRestart=true`): SetMasterSeed MUST run BEFORE BetterINQ RequestRestart AND at Frame-0 Sync Barrier,
+        //     and Stop MUST restore user MasterSeed!
+        g_mockSeed45.liveSeed          = 0x1122334455667788ULL;
+        g_mockSeed45.setSeedCalls      = 0U;
+        g_mockSeed45.lastSetSeedSeq    = 0U;
+        g_mockSeed45.lastRestartReqSeq = 0U;
+        g_mockSeed45.seedAtRestartReq  = 0ULL;
+        EXPECT(eng.StartPlay("seed45", /*viaRestart=*/true), "Test 45(B3): StartPlay -r failed");
+        callMain(mhMainPtr); // Enters Restarting -> IssueRequest -> ApplyTapeRngProfile (PRE-reload) -> RequestRestart!
+        EXPECT(g_mockSeed45.lastRestartReqSeq > 0U &&
+               g_mockSeed45.lastSetSeedSeq > 0U &&
+               g_mockSeed45.lastSetSeedSeq < g_mockSeed45.lastRestartReqSeq &&
+               g_mockSeed45.seedAtRestartReq == 0xDEADBEEFCAFEBABEULL,
+               "Test 45(B3): SetMasterSeed must run BEFORE BetterINQ RequestRestart (seedSeq=%u reqSeq=%u seedAtReq=0x%llX)",
+               g_mockSeed45.lastSetSeedSeq, g_mockSeed45.lastRestartReqSeq,
+               static_cast<unsigned long long>(g_mockSeed45.seedAtRestartReq));
+
+        // Simulate quest leave -> loading -> return -> Frame-0 Sync Barrier
+        const std::uint32_t callsBeforeF0 = g_mockSeed45.setSeedCalls;
+        *reinterpret_cast<std::uint32_t*>(sQuestPtr + tas::addr::kOffQuestState)    = 0U;
+        *reinterpret_cast<std::uint32_t*>(sQuestPtr + tas::addr::kOffQuestId)       = 0U;
+        *reinterpret_cast<std::uint32_t*>(sQuestPtr + tas::addr::kOffQuestCategory) = 0U;
+        g_mockSeed45.biqLoading = 1U;
+        callMain(mhMainPtr); // WaitingLeave -> WaitingControl
+        *reinterpret_cast<std::uint32_t*>(sQuestPtr + tas::addr::kOffQuestState)    = 2U;
+        *reinterpret_cast<std::uint32_t*>(sQuestPtr + tas::addr::kOffQuestId)       = 66845U;
+        *reinterpret_cast<std::uint32_t*>(sQuestPtr + tas::addr::kOffQuestCategory) = 2U;
+        g_mockSeed45.biqLoading = 0U;
+        callCmd(cmdCtrlPtr); // Caches local player's cPlayerCommandController
+        callMain(mhMainPtr); // WaitingControl -> ExecuteFrame0SyncBarrier!
+        EXPECT(eng.GetStatusSnapshot().mode == tas::EngineMode::Playing &&
+               g_mockSeed45.setSeedCalls > callsBeforeF0 &&
+               g_mockSeed45.liveSeed == 0xDEADBEEFCAFEBABEULL &&
+               g_mockSeed45.lastResetEpoch,
+               "Test 45(B3 F0): ExecuteFrame0SyncBarrier must re-apply tape MasterSeed with resetEpoch=true (mode=%u calls=%u/%u)",
+               static_cast<unsigned>(eng.GetStatusSnapshot().mode), g_mockSeed45.setSeedCalls, callsBeforeF0);
+        EXPECT(eng.Stop(), "Test 45(B3): Stop failed");
+        callMain(mhMainPtr);
+        EXPECT(g_mockSeed45.liveSeed == 0x1122334455667788ULL,
+               "Test 45(B3): Stop after Restart-Play must restore user MasterSeed (got 0x%llX)",
+               static_cast<unsigned long long>(g_mockSeed45.liveSeed));
+
+        // B4. Explicit zero-seed tape (`master_seed = 0x0000000000000000`) -> Play applies 0ULL -> Stop restores user seed!
+        {
+            tas::PagedFrameBuffer zb; tas::TasFrame zf{}; zf.flags = tas::kTasFrameFlagHasPad0; zb.pushBack(zf); zb.pushBack(zf);
+            tas::TasTapeMeta zm{}; zm.hasRngMasterSeed = true; zm.rngMasterSeed = 0ULL;
+            std::vector<tas::TasTapeMarker> zmks; std::string zerr;
+            EXPECT(tas::SaveTapeMtas(pZero45, zb, zm, zmks, &zerr), "Test 45(B4): Save zero45 failed");
+        }
+        g_mockSeed45.liveSeed = 0x1122334455667788ULL;
+        EXPECT(eng.StartPlay("zero45", false), "Test 45(B4): StartPlay(zero45) failed");
+        callMain(mhMainPtr);
+        EXPECT(g_mockSeed45.liveSeed == 0ULL,
+               "Test 45(B4): Explicit zero-seed tape must set live MasterSeed to 0 (got 0x%llX)",
+               static_cast<unsigned long long>(g_mockSeed45.liveSeed));
+        EXPECT(eng.Stop(), "Test 45(B4): Stop(zero45) failed");
+        callMain(mhMainPtr);
+        EXPECT(g_mockSeed45.liveSeed == 0x1122334455667788ULL,
+               "Test 45(B4): Stop(zero45) must restore user MasterSeed");
+
+        // B5. Legacy tape omitting `master_seed` -> Play MUST NOT overwrite user's live MasterSeed with 0!
+        {
+            FILE* lf = nullptr;
+            EXPECT(fopen_s(&lf, pLegacy45, "wb") == 0 && lf != nullptr, "Test 45(B5): open legacy45 failed");
+            const char* kLeg =
+                "[meta]\nformat_version = 1\nquest_id = 66845\nfps = 60.0000\n\n"
+                "[rng]\nthk_preset = \"\"\ncrit_mode = \"vanilla\"\ncrit_rate = \"auto\"\n\n"
+                "[inputs]\n    2 | NONE | L(0,0) | = | =\n";
+            std::fwrite(kLeg, 1U, std::strlen(kLeg), lf);
+            std::fclose(lf);
+        }
+        g_mockSeed45.liveSeed     = 0x1122334455667788ULL;
+        g_mockSeed45.setSeedCalls = 0U;
+        EXPECT(eng.StartPlay("legacy45", false), "Test 45(B5): StartPlay(legacy45) failed");
+        callMain(mhMainPtr);
+        EXPECT(g_mockSeed45.liveSeed == 0x1122334455667788ULL && g_mockSeed45.setSeedCalls == 0U,
+               "Test 45(B5): Legacy tape omitting master_seed MUST NOT overwrite live seed (live=0x%llX calls=%u)",
+               static_cast<unsigned long long>(g_mockSeed45.liveSeed), g_mockSeed45.setSeedCalls);
+        EXPECT(eng.Stop(), "Test 45(B5): Stop(legacy45) failed");
+        callMain(mhMainPtr);
+        EXPECT(g_mockSeed45.liveSeed == 0x1122334455667788ULL, "Test 45(B5): Live seed altered on Stop");
+
+        // B6. Direct IPC `ApplyTapeRng("seed45")` -> applies MasterSeed, includes `seed=0xDEADBEEFCAFEBABE` in summary, updates SHM!
+        {
+            std::atomic<bool> pumpRun{ true };
+            std::thread pumper([&]() {
+                while (pumpRun.load(std::memory_order_acquire)) {
+                    callMain(mhMainPtr);
+                    ::Sleep(4U);
+                }
+            });
+            studio::StudioIpcClient cli;
+            struct Guard45 {
+                std::atomic<bool>& r; std::thread& t; studio::StudioIpcClient& c;
+                ~Guard45() { c.Disconnect(); r.store(false, std::memory_order_release); if (t.joinable()) t.join(); }
+            } g45{ pumpRun, pumper, cli };
+
+            g_mockSeed45.liveSeed = 0x1122334455667788ULL;
+            EXPECT(cli.Connect(::GetCurrentProcessId()), "Test 45(B6): IPC connect failed");
+            std::string applyMsg;
+            EXPECT(cli.ApplyTapeRng("seed45", &applyMsg) &&
+                   applyMsg.find("seed=0xDEADBEEFCAFEBABE") != std::string::npos,
+                   "Test 45(B6): ApplyTapeRng failed or missing seed in summary ('%s')", applyMsg.c_str());
+            ::Sleep(25U);
+            tas::TasShmBody shm{};
+            EXPECT(cli.PollShm(shm) &&
+                   g_mockSeed45.liveSeed == 0xDEADBEEFCAFEBABEULL &&
+                   shm.masterSeed == 0xDEADBEEFCAFEBABEULL,
+                   "Test 45(B6): Live/SHM MasterSeed mismatch after ApplyTapeRng (live=0x%llX shm=0x%llX)",
+                   static_cast<unsigned long long>(g_mockSeed45.liveSeed),
+                   static_cast<unsigned long long>(shm.masterSeed));
+        }
+
+        // B7. Pre-record fallback (`StartRecord -r`, `onlyFillDefaults=true`) MUST NOT clobber user's chosen seed!
+        g_mockSeed45.liveSeed = 0x9988776655443322ULL;
+        g_mockSvc30.thkPreset.clear();
+        EXPECT(eng.StartRecord("seed45", /*viaRestart=*/true), "Test 45(B7): StartRecord -r failed");
+        callMain(mhMainPtr);
+        EXPECT(g_mockSeed45.liveSeed == 0x9988776655443322ULL,
+               "Test 45(B7): Pre-record fallback must NOT overwrite user's live MasterSeed (got 0x%llX)",
+               static_cast<unsigned long long>(g_mockSeed45.liveSeed));
+        EXPECT(eng.Stop(), "Test 45(B7): Stop failed");
+        callMain(mhMainPtr);
+
+        // B8. Saving an edited loaded tape while Idle with a different live seed MUST preserve the tape's seed!
+        EXPECT(eng.LoadTape("seed45"), "Test 45(B8): LoadTape failed");
+        callMain(mhMainPtr);
+        g_mockSeed45.liveSeed = 0x7777777777777777ULL;
+        EXPECT(eng.SaveTape("seed45_copy"), "Test 45(B8): SaveTape failed");
+        callMain(mhMainPtr);
+        {
+            tas::PagedFrameBuffer fb; tas::TasTapeMeta m{}; std::vector<tas::TasTapeMarker> mks; std::string err;
+            EXPECT(tas::LoadTapeMtas(pSeed45Cp, fb, m, mks, &err) &&
+                   m.hasRngMasterSeed && m.rngMasterSeed == 0xDEADBEEFCAFEBABEULL,
+                   "Test 45(B8): SaveTape while Idle corrupted tape MasterSeed (got 0x%llX)",
+                   static_cast<unsigned long long>(m.rngMasterSeed));
+        }
+    }
+
+    std::printf("[PASS] Automatic MasterSeed capture, .mtas round-trip (non-zero/zero/legacy), Play/F0/applyrng & Stop restore verified!\n");
+    return true;
+}
+
 } // namespace
 
 int main() {
@@ -13031,11 +14437,13 @@ int main() {
     ok &= Test_Frame0SkeletonIirResetRestartGuardAndNonMhCamera();
     ok &= Test_GranularCancelHitstopFatalisAndMultiFps90();
     ok &= Test_AutoBackupAbortRecordAndRebaselineFp();
+    ok &= Test_TurboTier2RenderSkip_StateMachineHooksIpcAndIni();
+    ok &= Test_MasterSeedTapeRoundTripPlayF0ApplyAndRestore();
 
     if (!ok || g_failed > 0) {
         std::printf("=== FAILED (%d failures) ===\n", g_failed);
         return 1;
     }
-    std::printf("=== ALL 43 OFFLINE TEST SUITES PASSED ===\n");
+    std::printf("=== ALL 45 OFFLINE TEST SUITES PASSED ===\n");
     return 0;
 }

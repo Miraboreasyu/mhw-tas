@@ -487,6 +487,16 @@ bool StudioIpcClient::SetFastForward(bool enable, bool hasTarget, std::uint32_t 
     return ok;
 }
 
+bool StudioIpcClient::SetFfMode(std::uint8_t mode, std::uint16_t previewMs, std::string* outMsg) {
+    tas::TasIpcSetFfModeReq req{};
+    req.ffMode    = static_cast<std::uint32_t>(mode);
+    req.previewMs = static_cast<std::uint32_t>(previewMs);
+    tas::TasIpcRespHeader resp{};
+    const bool ok = CallRpc(tas::TasIpcOp::SetFfMode, &req, sizeof(req), resp);
+    if (outMsg) *outMsg = resp.message;
+    return ok;
+}
+
 bool StudioIpcClient::SetSlowMo(std::uint32_t factor, std::string* outMsg) {
     tas::TasIpcSlowMoReq req{ factor };
     tas::TasIpcRespHeader resp{};

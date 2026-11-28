@@ -1001,7 +1001,9 @@ bool SerializeTapeMtas(const PagedFrameBuffer& frames,
     AppendFmt(outText, "palico_deploy = %s\n", meta.biqPalicoDeploy ? "true" : "false");
 
     AppendFmt(outText, "\n[rng]\n");
-    AppendFmt(outText, "master_seed = 0x%016llX\n", static_cast<unsigned long long>(meta.rngMasterSeed));
+    if (meta.hasRngMasterSeed || meta.rngMasterSeed != 0ULL) {
+        AppendFmt(outText, "master_seed = 0x%016llX\n", static_cast<unsigned long long>(meta.rngMasterSeed));
+    }
     AppendFmt(outText, "thk_preset = %s\n", QuoteString(meta.rngThkPreset).c_str());
     if (!meta.rngThkPresetSha256.empty()) {
         AppendFmt(outText, "thk_preset_sha256 = %s\n", QuoteString(meta.rngThkPresetSha256).c_str());
@@ -1305,7 +1307,10 @@ bool ParseTapeMtasImpl(const std::string& text,
             } else if (sec == Section::Rng) {
                 std::uint64_t u64 = 0ULL;
                 if (keyLow == "master_seed") {
-                    if (ParseStrictU64Auto(val, u64)) tmpMeta.rngMasterSeed = u64;
+                    if (ParseStrictU64Auto(val, u64)) {
+                        tmpMeta.rngMasterSeed    = u64;
+                        tmpMeta.hasRngMasterSeed = true;
+                    }
                 } else if (keyLow == "thk_preset") {
                     tmpMeta.rngThkPreset = Unquote(val);
                 } else if (keyLow == "thk_preset_sha256") {
