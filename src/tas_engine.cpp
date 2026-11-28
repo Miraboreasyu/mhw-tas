@@ -22,7 +22,40 @@ namespace {
 constexpr float         kFixedFps               = 60.0f;
 constexpr float         kFixedDeltaTime         = 1.0f;
 constexpr float         kFixedDeltaSec          = 1.0f / 60.0f;
+constexpr float         kMinTargetFps           = 30.0f;
+constexpr float         kMaxTargetFps           = 240.0f;
 constexpr float         kTurboFpsLimit          = 1000000.0f; // Never 0.0f (div-by-zero hang in updateTiming)
+
+inline float SanitizeTargetFps(float fps) noexcept {
+    if (!std::isfinite(fps) || fps < kMinTargetFps) return kFixedFps;
+    if (fps > kMaxTargetFps) return kMaxTargetFps;
+    return fps;
+}
+
+inline bool IsLegacyFixed60Fps(float fps) noexcept {
+    return std::fabs(fps - 60.0f) < 0.01f;
+}
+
+inline float ComputeFixedDt60(float targetFps) noexcept {
+    const float safeFps = SanitizeTargetFps(targetFps);
+    return IsLegacyFixed60Fps(safeFps) ? kFixedDeltaTime : (60.0f / safeFps);
+}
+
+inline float ComputeFixedDtSec(float targetFps) noexcept {
+    const float safeFps = SanitizeTargetFps(targetFps);
+    return IsLegacyFixed60Fps(safeFps) ? kFixedDeltaSec : ((60.0f / safeFps) / 60.0f);
+}
+
+inline std::uint64_t ComputeVirtualClockMs(std::uint64_t baseMs,
+                                           std::uint64_t simFrames,
+                                           float targetFps) noexcept {
+    const float safeFps = SanitizeTargetFps(targetFps);
+    if (IsLegacyFixed60Fps(safeFps)) {
+        return baseMs + (simFrames * 1000ULL) / 60ULL;
+    }
+    return baseMs + static_cast<std::uint64_t>(
+        (static_cast<double>(simFrames) * 1000.0) / static_cast<double>(safeFps));
+}
 constexpr std::uint32_t kDefaultVerify10Frames  = 120U;       // 2.0s neutral check when no tape loaded
 constexpr std::uint64_t kRestartTimeoutMs       = 45000ULL;   // Outer safety net for cold Hub load + retries (#110)
 // Canonical monotonic phase alignment (#103): 420000 = 7 * 60000 is divisible by
@@ -246,19 +279,26 @@ bool ReadSwapIntervalSEH(std::uintptr_t exeBase, std::uint32_t& outSwapInterval)
     }
 }
 
-bool EnforceFixed60HzAndVirtualClockSEH(std::uintptr_t mhMain,
-                                        std::uint64_t  virtualMs,
-                                        std::uint32_t  virtualWallFrame) noexcept {
+bool EnforceFixedFpsAndVirtualClockSEH(std::uintptr_t mhMain,
+                                       float          targetFps,
+                                       std::uint64_t  virtualMs,
+                                       std::uint32_t  virtualWallFrame) noexcept {
     if (!IsUserPtr(mhMain)) return false;
+    const float        safeFps = SanitizeTargetFps(targetFps);
+    const std::uint8_t fixReg  = IsLegacyFixed60Fps(safeFps) ? 1U : 0U;
+    const float        dt60    = ComputeFixedDt60(safeFps);
+    const float        dtSec   = ComputeFixedDtSec(safeFps);
     __try {
-        // Restore +0x5C=60.0f / +0x60=1U immediately post-orig (#236/#237) so FUN_14248D760 (0x14248D785)
+        // Restore deterministic FPS/delta immediately post-orig (#236/#237) so FUN_14248D760 (0x14248D785)
         // and all sMain::move/render subsystems see 100% bit-identical sMhMain in 1x, RECORD, and TURBO!
-        *reinterpret_cast<volatile float*>(mhMain + addr::kOffMainFpsLimit)              = kFixedFps;
-        *reinterpret_cast<volatile std::uint8_t*>(mhMain + addr::kOffMainFixedFrameRate) = 1U;
-        *reinterpret_cast<volatile float*>(mhMain + addr::kOffMainAvgFps)                = kFixedFps;
-        *reinterpret_cast<volatile float*>(mhMain + addr::kOffMainInstFps)               = kFixedFps;
-        *reinterpret_cast<volatile float*>(mhMain + addr::kOffMainDeltaTime)             = kFixedDeltaTime;
-        *reinterpret_cast<volatile float*>(mhMain + addr::kOffMainDeltaSec)              = kFixedDeltaSec;
+        // Note: +0x58 (`mTargetFps`) stays 60.0f (engine base tick unit); +0x5C = safeFps,
+        // +0x60 = 1U at 60 FPS (bit-exact legacy) or 0U at non-60 FPS (e.g. 90 FPS -> dt60 = 60/90).
+        *reinterpret_cast<volatile float*>(mhMain + addr::kOffMainFpsLimit)              = safeFps;
+        *reinterpret_cast<volatile std::uint8_t*>(mhMain + addr::kOffMainFixedFrameRate) = fixReg;
+        *reinterpret_cast<volatile float*>(mhMain + addr::kOffMainAvgFps)                = safeFps;
+        *reinterpret_cast<volatile float*>(mhMain + addr::kOffMainInstFps)               = safeFps;
+        *reinterpret_cast<volatile float*>(mhMain + addr::kOffMainDeltaTime)             = dt60;
+        *reinterpret_cast<volatile float*>(mhMain + addr::kOffMainDeltaSec)              = dtSec;
         *reinterpret_cast<volatile float*>(mhMain + addr::kOffMainGlobalSpeed)           = 1.0f;
         *reinterpret_cast<volatile float*>(mhMain + addr::kOffMainDeltaAccum)            = 0.0f;
         *reinterpret_cast<volatile std::uint64_t*>(mhMain + addr::kOffMainWallMs)        = virtualMs;
@@ -522,7 +562,8 @@ bool InjectPadChannelsSEH(std::uintptr_t exeBase,
                           std::uintptr_t exeEnd,
                           std::uintptr_t sMhPad,
                           const TasFrame& frame,
-                          float holdSec[2][32]) noexcept {
+                          float holdSec[2][32],
+                          float dtSec) noexcept {
     if (!IsUserPtr(sMhPad)) return false;
     __try {
         // Note: unfocused/overlay 0xFFFFFFFF lockout on +0xE58/+0xE68 is cleared post-orig in
@@ -547,7 +588,7 @@ bool InjectPadChannelsSEH(std::uintptr_t exeBase,
             auto* pHold = reinterpret_cast<volatile float*>(p + addr::kOffCPadHoldSec);
             for (std::uint32_t b = 0U; b < 32U; ++b) {
                 if (((src.on >> b) & 1U) != 0U) {
-                    holdSec[ch][b] += kFixedDeltaSec;
+                    holdSec[ch][b] += dtSec;
                 } else {
                     holdSec[ch][b] = 0.0f;
                 }
@@ -671,7 +712,8 @@ bool InjectKeyboardFullSEH(std::uintptr_t exeBase,
                            std::uintptr_t exeEnd,
                            std::uintptr_t sMhKb,
                            const TasFrame& frame,
-                           float kbmHoldSec[addr::kKbActionHoldCount]) noexcept {
+                           float kbmHoldSec[addr::kKbActionHoldCount],
+                           float dtSec) noexcept {
     if (!IsUserPtr(sMhKb)) return false;
     __try {
         // Also ensure unfocused lockout on sMhPad doesn't reject sMhKeyboard getters or close shortcut bar
@@ -745,7 +787,7 @@ bool InjectKeyboardFullSEH(std::uintptr_t exeBase,
             const std::uint32_t word = plOn[id >> 5U];
             const std::uint32_t bit  = id & 31U;
             if (((word >> bit) & 1U) != 0U) {
-                kbmHoldSec[id] += kFixedDeltaSec;
+                kbmHoldSec[id] += dtSec;
             } else {
                 kbmHoldSec[id] = 0.0f;
             }
@@ -1060,13 +1102,13 @@ bool ResetCameraAutoFramingSpringSEH(std::uintptr_t camUnit) noexcept {
     }
 }
 
-bool ResetCameraDtRingSEH(std::uintptr_t camUnit) noexcept {
+bool ResetCameraDtRingSEH(std::uintptr_t camUnit, float dtSec = kFixedDeltaSec) noexcept {
     if (!IsUserPtr(camUnit)) return false;
     __try {
-        // Exact ctor 0x141F9CF7D (`0x3C888889` = 1/60.0f) 50-frame dt ring buffer (#176 Bug B)
+        // 50-frame dt ring buffer (#176 Bug B; ctor 0x141F9CF7D = 1/60s, scaled to active fixed FPS)
         auto* dtRing = reinterpret_cast<volatile float*>(camUnit + addr::kOffCamDtRing);
         for (std::uint32_t i = 0U; i < addr::kCamDtRingCount; ++i) {
-            dtRing[i] = kFixedDeltaSec;
+            dtRing[i] = dtSec;
         }
         *reinterpret_cast<volatile std::uint32_t*>(camUnit + addr::kOffCamDtRingIdx)   = 0U;
         *reinterpret_cast<volatile std::uint8_t*>(camUnit + addr::kOffCamDtSpikeFlag)  = 0U;
@@ -1530,6 +1572,7 @@ void FlushCmdCtrlAndCameraSEH(std::uintptr_t exeBase,
                               std::uintptr_t uPlayer,
                               std::uintptr_t cmdCtrl,
                               std::uintptr_t camUnit,
+                              float          dtSec                      = kFixedDeltaSec,
                               bool* outWallProbeReset           = nullptr,
                               bool* outCamSpringReset           = nullptr,
                               bool* outCamDtRingReset           = nullptr,
@@ -1592,7 +1635,7 @@ void FlushCmdCtrlAndCameraSEH(std::uintptr_t exeBase,
     // and persistent skeleton constraint IIR / look-at / pendulum state across QuickReset!
     wpReset         = ResetHumanControllerWallProbeSEH(uPlayer);
     spReset         = ResetCameraAutoFramingSpringSEH(camUnit);
-    dtReset         = ResetCameraDtRingSEH(camUnit);
+    dtReset         = ResetCameraDtRingSEH(camUnit, dtSec);
     shReset         = ResetCameraShoulderOffsetSEH(camUnit);
     emReset         = ResetPlayerEmoteIdSEH(uPlayer);
     clReset         = ResetCameraLerpAndOffsetsSEH(camUnit);
@@ -1818,6 +1861,132 @@ void MakeDirectoryRecursiveA(const std::string& path) {
         }
     }
     ::CreateDirectoryA(cur.c_str(), nullptr);
+}
+
+bool FileExistsNonEmptyA(const std::string& path) noexcept {
+    WIN32_FILE_ATTRIBUTE_DATA fad{};
+    if (!::GetFileAttributesExA(path.c_str(), GetFileExInfoStandard, &fad)) return false;
+    if ((fad.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0U) return false;
+    return (fad.nFileSizeHigh != 0U) || (fad.nFileSizeLow != 0U);
+}
+
+bool IsBackupTimestampSuffix(const std::string& stem, const std::string& cleanName) noexcept {
+    // Expects `<cleanName>_YYYYMMDD_HHMMSS` optionally followed by `_<digits>`
+    const std::size_t prefLen = cleanName.size() + 1U;
+    if (stem.size() < prefLen + 15U) return false;
+    if (stem.compare(0U, cleanName.size(), cleanName) != 0 || stem[cleanName.size()] != '_') return false;
+    auto isDig = [](char c) noexcept { return c >= '0' && c <= '9'; };
+    for (std::size_t i = 0U; i < 8U; ++i) {
+        if (!isDig(stem[prefLen + i])) return false;
+    }
+    if (stem[prefLen + 8U] != '_') return false;
+    for (std::size_t i = 0U; i < 6U; ++i) {
+        if (!isDig(stem[prefLen + 9U + i])) return false;
+    }
+    if (stem.size() > prefLen + 15U) {
+        if (stem[prefLen + 15U] != '_') return false;
+        if (stem.size() == prefLen + 16U) return false;
+        for (std::size_t i = prefLen + 16U; i < stem.size(); ++i) {
+            if (!isDig(stem[i])) return false;
+        }
+    }
+    return true;
+}
+
+// Archives any existing `<cleanName>.mtas` / `<cleanName>.fp.bin` into `<tasDir>\backups\`
+// before an overwrite, retaining the newest `kMaxBackupsPerTape` snapshots per tape.
+bool BackupExistingTapeFilesA(const std::string& tasDir,
+                              const std::string& cleanName,
+                              bool backupMtas,
+                              bool backupFp,
+                              std::string* outBackupStem = nullptr) noexcept {
+    constexpr std::size_t kMaxBackupsPerTape = 20U;
+    if (outBackupStem) outBackupStem->clear();
+    if (tasDir.empty() || cleanName.empty()) return false;
+    try {
+        const std::string basePath = tasDir + "\\" + cleanName;
+        const std::string mtasPath = basePath + ".mtas";
+        const std::string fpPath   = basePath + ".fp.bin";
+        const bool hasMtas = backupMtas && FileExistsNonEmptyA(mtasPath);
+        const bool hasFp   = backupFp   && FileExistsNonEmptyA(fpPath);
+        if (!hasMtas && !hasFp) return false;
+
+        const std::string bkDir = tasDir + "\\backups";
+        MakeDirectoryRecursiveA(bkDir);
+
+        SYSTEMTIME st{};
+        ::GetLocalTime(&st);
+        char tsBuf[32]{};
+        std::snprintf(tsBuf, sizeof(tsBuf), "%04u%02u%02u_%02u%02u%02u",
+                      static_cast<unsigned>(st.wYear), static_cast<unsigned>(st.wMonth),
+                      static_cast<unsigned>(st.wDay), static_cast<unsigned>(st.wHour),
+                      static_cast<unsigned>(st.wMinute), static_cast<unsigned>(st.wSecond));
+
+        std::string bkStem = cleanName + "_" + tsBuf;
+        for (int suffix = 1; suffix <= 99; ++suffix) {
+            const std::string candMtas = bkDir + "\\" + bkStem + ".mtas";
+            const std::string candFp   = bkDir + "\\" + bkStem + ".fp.bin";
+            if (::GetFileAttributesA(candMtas.c_str()) == INVALID_FILE_ATTRIBUTES &&
+                ::GetFileAttributesA(candFp.c_str()) == INVALID_FILE_ATTRIBUTES) {
+                break;
+            }
+            char sbuf[16]{};
+            std::snprintf(sbuf, sizeof(sbuf), "_%02d", suffix);
+            bkStem = cleanName + "_" + tsBuf + sbuf;
+        }
+
+        bool copiedAny = false;
+        if (hasMtas) {
+            if (::CopyFileA(mtasPath.c_str(), (bkDir + "\\" + bkStem + ".mtas").c_str(), FALSE) != 0) {
+                copiedAny = true;
+            }
+        }
+        if (hasFp) {
+            if (::CopyFileA(fpPath.c_str(), (bkDir + "\\" + bkStem + ".fp.bin").c_str(), FALSE) != 0) {
+                copiedAny = true;
+            }
+        }
+        if (!copiedAny) return false;
+        if (outBackupStem) *outBackupStem = bkStem;
+
+        // Rolling prune: keep newest kMaxBackupsPerTape backups for this exact `cleanName`
+        std::vector<std::string> stems;
+        const std::string pattern = bkDir + "\\" + cleanName + "_*.mtas";
+        WIN32_FIND_DATAA fd{};
+        HANDLE hFind = ::FindFirstFileA(pattern.c_str(), &fd);
+        if (hFind != INVALID_HANDLE_VALUE) {
+            do {
+                if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0U) continue;
+                std::string fn(fd.cFileName);
+                if (fn.size() > 5U) {
+                    const std::string stem = fn.substr(0U, fn.size() - 5U);
+                    if (IsBackupTimestampSuffix(stem, cleanName)) {
+                        stems.push_back(stem);
+                    }
+                }
+            } while (::FindNextFileA(hFind, &fd) != 0);
+            ::FindClose(hFind);
+        }
+        for (std::size_t i = 1U; i < stems.size(); ++i) {
+            std::string key = std::move(stems[i]);
+            std::size_t j = i;
+            while (j > 0U && stems[j - 1U] > key) {
+                stems[j] = std::move(stems[j - 1U]);
+                --j;
+            }
+            stems[j] = std::move(key);
+        }
+        if (stems.size() > kMaxBackupsPerTape) {
+            const std::size_t toDel = stems.size() - kMaxBackupsPerTape;
+            for (std::size_t i = 0U; i < toDel; ++i) {
+                ::DeleteFileA((bkDir + "\\" + stems[i] + ".mtas").c_str());
+                ::DeleteFileA((bkDir + "\\" + stems[i] + ".fp.bin").c_str());
+            }
+        }
+        return true;
+    } catch (...) {
+        return false;
+    }
 }
 
 bool IsReservedWin32DeviceName(const std::string& name) noexcept {
@@ -2407,6 +2576,7 @@ bool TasEngine::SetAutoSkipCg(bool enable) {
 
 void TasEngine::LoadConfigIni() noexcept {
     autoSkipCg_.store(true, std::memory_order_release); // Default ON per #138
+    targetFps_.store(kFixedFps, std::memory_order_release);
     try {
         const std::string cfgPath = tasDir_ + "\\mhw_tas.ini";
         std::string content;
@@ -2428,11 +2598,20 @@ void TasEngine::LoadConfigIni() noexcept {
             const std::string val = TrimAscii(line.substr(eq + 1U));
             if (StrIEqAscii(key, "auto_skip_cg")) {
                 autoSkipCg_.store(ParseIniBoolVal(val, true), std::memory_order_release);
+            } else if (StrIEqAscii(key, "target_fps")) {
+                char* endp = nullptr;
+                const float parsed = std::strtof(val.c_str(), &endp);
+                if (endp && endp != val.c_str() && std::isfinite(parsed) &&
+                    parsed >= kMinTargetFps && parsed <= kMaxTargetFps) {
+                    targetFps_.store(parsed, std::memory_order_release);
+                }
             }
         }
         if (host_ && host_->Log) {
-            host_->Log(selfId_, "[tas] Loaded %s (auto_skip_cg=%d)",
-                       cfgPath.c_str(), autoSkipCg_.load(std::memory_order_acquire) ? 1 : 0);
+            host_->Log(selfId_, "[tas] Loaded %s (auto_skip_cg=%d, target_fps=%.1f)",
+                       cfgPath.c_str(),
+                       autoSkipCg_.load(std::memory_order_acquire) ? 1 : 0,
+                       static_cast<double>(GetTargetFps()));
         }
     } catch (...) {
     }
@@ -2443,12 +2622,14 @@ bool TasEngine::SaveConfigIni() const noexcept {
         if (tasDir_.empty()) return false;
         MakeDirectoryRecursiveA(tasDir_);
         const std::string cfgPath = tasDir_ + "\\mhw_tas.ini";
-        char buf[256]{};
+        char buf[320]{};
         std::snprintf(buf, sizeof(buf),
                       "# MHW:I 15.23 rng_tas persistent config\n"
                       "[tas]\n"
-                      "auto_skip_cg = %d\n",
-                      autoSkipCg_.load(std::memory_order_acquire) ? 1 : 0);
+                      "auto_skip_cg = %d\n"
+                      "target_fps = %.2f\n",
+                      autoSkipCg_.load(std::memory_order_acquire) ? 1 : 0,
+                      static_cast<double>(GetTargetFps()));
         return WriteTextFileAtomic(cfgPath, buf);
     } catch (...) {
         return false;
@@ -4454,10 +4635,22 @@ void TasEngine::AutoSaveRecordedTapeOnMainThread(const char* reasonTag) noexcept
         const std::string mtasPath = basePath + ".mtas";
         const std::string fpPath   = basePath + ".fp.bin";
 
-        meta.fps         = kFixedFps;
+        meta.fps         = GetTargetFps();
         meta.totalFrames = frames_.size();
+        {
+            std::lock_guard<std::mutex> lk(stateMx_);
+            tapeMeta_.fps = meta.fps;
+        }
         if (host_ && host_->GetMasterSeed) {
             meta.rngMasterSeed = host_->GetMasterSeed();
+        }
+
+        std::string bkStem;
+        if (BackupExistingTapeFilesA(tasDir_, curName, /*backupMtas=*/true, /*backupFp=*/true, &bkStem)) {
+            if (host_ && host_->Log) {
+                host_->Log(selfId_, "[tas] Auto-backed up previous '%s' -> backups\\%s.mtas",
+                           curName.c_str(), bkStem.c_str());
+            }
         }
 
         const TasInputCoverageStats cov = ComputeInputCoverageStats(frames_);
@@ -4538,10 +4731,22 @@ bool TasEngine::SaveTapeOnMainThread(const std::string& cleanNameOrEmpty) noexce
         const std::string mtasPath = basePath + ".mtas";
         const std::string fpPath   = basePath + ".fp.bin";
 
-        meta.fps         = kFixedFps;
+        meta.fps         = GetTargetFps();
         meta.totalFrames = frames_.size();
+        {
+            std::lock_guard<std::mutex> lk(stateMx_);
+            tapeMeta_.fps = meta.fps;
+        }
         if (host_ && host_->GetMasterSeed) {
             meta.rngMasterSeed = host_->GetMasterSeed();
+        }
+
+        std::string bkStem;
+        if (BackupExistingTapeFilesA(tasDir_, curName, /*backupMtas=*/true, /*backupFp=*/true, &bkStem)) {
+            if (host_ && host_->Log) {
+                host_->Log(selfId_, "[tas] Backed up previous '%s' -> backups\\%s.mtas",
+                           curName.c_str(), bkStem.c_str());
+            }
         }
 
         std::string err;
@@ -4565,6 +4770,11 @@ bool TasEngine::SaveTapeOnMainThread(const std::string& cleanNameOrEmpty) noexce
             (void)SaveFingerprintsBin(fpPath.c_str(), recFingerprints_.data(), recFingerprints_.size(), &fpErr);
             refFingerprints_ = recFingerprints_;
             refFpCount_.store(static_cast<std::uint32_t>(refFingerprints_.size()), std::memory_order_release);
+            {
+                std::lock_guard<std::mutex> lk(stateMx_);
+                firstDivergence_ = TasFingerprintDiff{};
+                hasFirstDivergence_.store(false, std::memory_order_release);
+            }
         }
         if (!recSnaps_.empty() && recSnaps_.size() == frames_.size()) {
             refSnaps_ = recSnaps_;
@@ -4594,6 +4804,86 @@ bool TasEngine::SaveTapeOnMainThread(const std::string& cleanNameOrEmpty) noexce
     }
 }
 
+bool TasEngine::RebaselineFpOnMainThread(std::string* outMsg, std::string* outErr) noexcept {
+    if (outMsg) outMsg->clear();
+    if (outErr) outErr->clear();
+    try {
+        if (frames_.empty()) {
+            if (outErr) *outErr = "No frames loaded in memory.";
+            return false;
+        }
+        const std::vector<TasDesyncFingerprint>* srcFps = nullptr;
+        const std::vector<TasTelemetrySnapshot>* srcSnaps = nullptr;
+        const char* srcTag = "replay";
+        if (!recFingerprints_.empty() && recFingerprints_.size() == frames_.size()) {
+            srcFps = &recFingerprints_;
+            if (recSnaps_.size() == frames_.size()) srcSnaps = &recSnaps_;
+        } else if (!verify10RefStream_.empty() &&
+                   verify10RefStream_.size() == frames_.size() &&
+                   verify10TotalTrials_.load(std::memory_order_acquire) > 0U &&
+                   verify10Passed_.load(std::memory_order_acquire) >=
+                       verify10TotalTrials_.load(std::memory_order_acquire)) {
+            srcFps = &verify10RefStream_;
+            if (verify10RefSnaps_.size() == frames_.size()) srcSnaps = &verify10RefSnaps_;
+            srcTag = "verify";
+        }
+        if (!srcFps) {
+            char errBuf[160]{};
+            std::snprintf(errBuf, sizeof(errBuf),
+                          "Need a full replay first (captured %zu/%uF; run Play -r or FF -r to end)",
+                          recFingerprints_.size(), frames_.size());
+            if (outErr) *outErr = errBuf;
+            return false;
+        }
+
+        std::string curName;
+        {
+            std::lock_guard<std::mutex> lk(stateMx_);
+            curName = tapeName_.empty() ? std::string("default") : tapeName_;
+        }
+        MakeDirectoryRecursiveA(tasDir_);
+        std::string bkStem;
+        (void)BackupExistingTapeFilesA(tasDir_, curName, /*backupMtas=*/false, /*backupFp=*/true, &bkStem);
+
+        const std::string fpPath = tasDir_ + "\\" + curName + ".fp.bin";
+        std::string fpErr;
+        if (!SaveFingerprintsBin(fpPath.c_str(), srcFps->data(), srcFps->size(), &fpErr)) {
+            if (outErr) *outErr = fpErr.empty() ? "Failed to write .fp.bin" : fpErr;
+            return false;
+        }
+
+        refFingerprints_ = *srcFps;
+        refFpCount_.store(static_cast<std::uint32_t>(refFingerprints_.size()), std::memory_order_release);
+        if (srcSnaps) {
+            refSnaps_ = *srcSnaps;
+        }
+        {
+            std::lock_guard<std::mutex> lk(stateMx_);
+            firstDivergence_ = TasFingerprintDiff{};
+            hasFirstDivergence_.store(false, std::memory_order_release);
+        }
+        shmDirty_.store(true, std::memory_order_release);
+
+        char okBuf[192]{};
+        std::snprintf(okBuf, sizeof(okBuf),
+                      "Updated baseline '%s.fp.bin' (%zuF from %s; desync cleared)",
+                      curName.c_str(), refFingerprints_.size(), srcTag);
+        if (outMsg) *outMsg = okBuf;
+        if (host_ && host_->Log) {
+            host_->Log(selfId_, "[tas] %s%s%s", okBuf,
+                       bkStem.empty() ? "" : " | prev backed up -> backups\\",
+                       bkStem.empty() ? "" : (bkStem + ".fp.bin").c_str());
+        }
+        if (host_ && host_->ChatPrintfAsync) {
+            host_->ChatPrintfAsync("[tas] %s", okBuf);
+        }
+        return true;
+    } catch (...) {
+        if (outErr) *outErr = "Out of memory during re-baseline";
+        return false;
+    }
+}
+
 bool TasEngine::LoadTapeOnMainThread(const std::string& cleanName, std::string* outErr) noexcept {
     try {
         const std::string basePath = tasDir_ + "\\" + cleanName;
@@ -4607,6 +4897,9 @@ bool TasEngine::LoadTapeOnMainThread(const std::string& cleanName, std::string* 
         }
 
         frameCount_.store(frames_.size(), std::memory_order_release);
+        const float loadedFps = SanitizeTargetFps(meta.fps);
+        meta.fps = loadedFps;
+        targetFps_.store(loadedFps, std::memory_order_release);
         {
             std::lock_guard<std::mutex> lk(stateMx_);
             tapeName_        = cleanName;
@@ -4672,6 +4965,7 @@ void TasEngine::WriteVerify10ReportFile(bool announceToChat, const char* statusL
                       "status = %s\n"
                       "tape = %s\n"
                       "quest_id = %u\n"
+                      "target_fps = %.2f\n"
                       "target_frames = %u\n"
                       "ff_mode = %s\n"
                       "trials_completed = %u / %u\n"
@@ -4682,7 +4976,8 @@ void TasEngine::WriteVerify10ReportFile(bool announceToChat, const char* statusL
                       "rng_mode = %s\n"
                       "master_seed = 0x%016llX\n"
                       "input_coverage = total:%u pad:%u cmd:%u kbm:%u hotbar:%u mouse:%u cam:%u\n",
-                      statusStr, curName.c_str(), restartQuestId_, verify10TargetFrames_,
+                      statusStr, curName.c_str(), restartQuestId_,
+                      static_cast<double>(GetTargetFps()), verify10TargetFrames_,
                       VerifyFfModeName(verify10FfMode_),
                       curTrial, totalTrials, passedCnt, curTrial,
                       refFpStatStr, verify10RefFpMatchedFrames_, verify10RefFpTotalFrames_,
@@ -5044,7 +5339,7 @@ void TasEngine::FinalizePreviousActiveSimTick() noexcept {
         std::uint16_t liveThkSeq  = 0U;
         std::uint16_t liveCritSeq = 0U;
         QueryLiveThkCritSeq(liveThkSeq, liveCritSeq);
-        const bool gotSnap = CaptureFingerprintSEH(exeBase_, exeEnd_, lastActiveFrame_, liveThkSeq, liveCritSeq, fp, &snap);
+        const bool gotSnap = CaptureFingerprintSEH(exeBase_, exeEnd_, lastActiveFrame_, liveThkSeq, liveCritSeq, fp, &snap, GetTargetFps());
         if (gotSnap) {
             try {
                 recFingerprints_.push_back(fp);
@@ -5069,7 +5364,7 @@ void TasEngine::FinalizePreviousActiveSimTick() noexcept {
         std::uint16_t liveThkSeq  = 0U;
         std::uint16_t liveCritSeq = 0U;
         QueryLiveThkCritSeq(liveThkSeq, liveCritSeq);
-        const bool gotFp = CaptureFingerprintSEH(exeBase_, exeEnd_, lastActiveFrame_, liveThkSeq, liveCritSeq, fp, &snap);
+        const bool gotFp = CaptureFingerprintSEH(exeBase_, exeEnd_, lastActiveFrame_, liveThkSeq, liveCritSeq, fp, &snap, GetTargetFps());
 
         if (curMode == EngineMode::Verify10 &&
             verify10Active_.load(std::memory_order_acquire) &&
@@ -5192,7 +5487,7 @@ void TasEngine::FinalizePreviousActiveSimTick() noexcept {
         std::uint16_t liveCritSeq = 0U;
         QueryLiveThkCritSeq(liveThkSeq, liveCritSeq);
         const std::uint32_t fNow = curFrame_.load(std::memory_order_acquire);
-        const bool gotSnap = CollectTelemetrySEH(exeBase_, exeEnd_, fNow, liveThkSeq, liveCritSeq, snap);
+        const bool gotSnap = CollectTelemetrySEH(exeBase_, exeEnd_, fNow, liveThkSeq, liveCritSeq, snap, GetTargetFps());
         if (condStepActive_.load(std::memory_order_acquire)) {
             EvaluateCondStepAfterTick(snap, curMode);
         }
@@ -5251,6 +5546,61 @@ void TasEngine::ProcessPendingActionOnMainThread(std::uintptr_t mhMain) noexcept
             mode_.store(static_cast<std::uint8_t>(EngineMode::Idle), std::memory_order_release);
             if (host_ && host_->ChatPrintAsync) {
                 host_->ChatPrintAsync(MhwRng_HostIsEnglish(host_) ? "[tas] Stopped (IDLE)." : u8"[tas] 已停止 (IDLE)。");
+            }
+            break;
+        }
+        case PendingCmdKind::AbortRecord: {
+            CancelCondStepInternal();
+            // Discard ALL unsaved recording/in-flight state WITHOUT overwriting disk `.mtas` / `.fp.bin`!
+            hasUnsavedRecording_.store(false, std::memory_order_release);
+            hasUnsavedEdits_.store(false, std::memory_order_release);
+            splicedRecording_       = false;
+            lastTickWasActiveSim_   = false;
+            lastTickWasRecording_   = false;
+            lastTickWasPlaying_     = false;
+            lastTickWasLatchStep_   = false;
+            recTickFrame_           = TasFrame{};
+            verify10Active_.store(false, std::memory_order_release);
+            clearManualAutoVerify();
+            restartExternalBiq_     = false;
+            prevRecBiqRestartStage_ = -1;
+            SetRestartStage(RestartStage::None);
+            latchReleasePending_.store(false, std::memory_order_release);
+            hasPrevPlaySnap_        = false;
+            hasActiveInjectFrame_.store(false, std::memory_order_release);
+            RestoreAllEngineOverrides(mhMain);
+            mode_.store(static_cast<std::uint8_t>(EngineMode::Idle), std::memory_order_release);
+
+            const std::string curName = copyTapeNameLocked();
+            bool reloaded = false;
+            const std::string diskPath = tasDir_ + "\\" + curName + ".mtas";
+            if (!curName.empty() && FileExistsNonEmptyA(diskPath)) {
+                reloaded = LoadTapeOnMainThread(curName, nullptr);
+            } else {
+                frames_.clear();
+                frameCount_.store(0U, std::memory_order_release);
+                recFingerprints_.clear();
+                recFpCount_.store(0U, std::memory_order_release);
+                recSnaps_.clear();
+                tapeEditGen_.fetch_add(1ULL, std::memory_order_acq_rel);
+            }
+            shmDirty_.store(true, std::memory_order_release);
+            if (host_ && host_->Log) {
+                host_->Log(selfId_, "[tas] Aborted recording (discarded unsaved frames; disk '%s' untouched%s).",
+                           curName.c_str(), reloaded ? ", reloaded original" : "");
+            }
+            if (host_ && host_->ChatPrintfAsync) {
+                host_->ChatPrintfAsync("[tas] Aborted recording (discarded unsaved frames; disk '%s' untouched%s).",
+                                       curName.c_str(), reloaded ? ", reloaded original" : "");
+            }
+            break;
+        }
+        case PendingCmdKind::RebaselineFp: {
+            std::string okMsg, errMsg;
+            if (!RebaselineFpOnMainThread(&okMsg, &errMsg)) {
+                if (host_ && host_->ChatPrintfAsync) {
+                    host_->ChatPrintfAsync("[tas] Re-baseline failed: %s", errMsg.c_str());
+                }
             }
             break;
         }
@@ -5339,6 +5689,7 @@ void TasEngine::ProcessPendingActionOnMainThread(std::uintptr_t mhMain) noexcept
                     tapeName_ = cmd.argStr;
                 }
                 activeName       = tapeName_;
+                tapeMeta_.fps    = GetTargetFps();
                 firstDivergence_ = TasFingerprintDiff{};
                 hasFirstDivergence_.store(false, std::memory_order_release);
             }
@@ -5432,6 +5783,7 @@ void TasEngine::ProcessPendingActionOnMainThread(std::uintptr_t mhMain) noexcept
             slowCadenceTick_  = 0ULL;
             {
                 std::lock_guard<std::mutex> lk(stateMx_);
+                targetFps_.store(SanitizeTargetFps(tapeMeta_.fps), std::memory_order_release);
                 firstDivergence_ = TasFingerprintDiff{};
                 hasFirstDivergence_.store(false, std::memory_order_release);
             }
@@ -5720,7 +6072,7 @@ void TasEngine::ProcessPendingActionOnMainThread(std::uintptr_t mhMain) noexcept
             std::uint16_t liveCritSeq = 0U;
             QueryLiveThkCritSeq(liveThkSeq, liveCritSeq);
             const std::uint32_t fNow = curFrame_.load(std::memory_order_acquire);
-            (void)CollectTelemetrySEH(exeBase_, exeEnd_, fNow, liveThkSeq, liveCritSeq, startSnap);
+            (void)CollectTelemetrySEH(exeBase_, exeEnd_, fNow, liveThkSeq, liveCritSeq, startSnap, GetTargetFps());
 
             condStepSpec_             = cmd.condSpec;
             condStepSpec_.maxFrames   = ClampCondStepMaxFrames(condStepSpec_.maxFrames);
@@ -5840,6 +6192,7 @@ void TasEngine::ProcessPendingActionOnMainThread(std::uintptr_t mhMain) noexcept
                 ++tapeMeta_.rerecords;
                 newRerec         = tapeMeta_.rerecords;
                 activeName       = tapeName_;
+                tapeMeta_.fps    = GetTargetFps();
                 firstDivergence_ = TasFingerprintDiff{};
                 hasFirstDivergence_.store(false, std::memory_order_release);
             }
@@ -5948,7 +6301,22 @@ void TasEngine::ExecuteFrame0SyncBarrier(std::uintptr_t mhMain) noexcept {
     bool ubaReset                = false;
     std::uint32_t ubaJoints      = 0U;
     bool pendulumReset           = false;
-    FlushCmdCtrlAndCameraSEH(exeBase_, uPlayer, cmdCtrl, camUnit,
+    // Sync targetFps_ before Frame-0 camera dt-ring reset:
+    //   - Record: keep user-selected targetFps_ and stamp into tapeMeta_.fps
+    //   - Play / Verify10 / Pause(with tape): lock targetFps_ to loaded tapeMeta_.fps
+    {
+        const PostRestartAction postAct = GetPostRestartAction();
+        std::lock_guard<std::mutex> lk(stateMx_);
+        if (postAct == PostRestartAction::Record) {
+            tapeMeta_.fps = GetTargetFps();
+        } else if (postAct == PostRestartAction::Play || postAct == PostRestartAction::Verify10 || !frames_.empty()) {
+            const float tfps = SanitizeTargetFps(tapeMeta_.fps);
+            tapeMeta_.fps = tfps;
+            targetFps_.store(tfps, std::memory_order_release);
+        }
+    }
+    const float f0DtSec = ComputeFixedDtSec(GetTargetFps());
+    FlushCmdCtrlAndCameraSEH(exeBase_, uPlayer, cmdCtrl, camUnit, f0DtSec,
                              &wallProbeReset, &camSpringReset, &camDtRingReset,
                              &camShoulderReset, &emoteReset, &camLerpReset, &hmProxReset,
                              &purgedCollNodes,
@@ -6655,12 +7023,24 @@ void TasEngine::CheckExternalBetterInqRestartDuringRecord(std::uintptr_t mhMain)
     }
 
     // External Better-IN-Q restart/reset triggered while Recording / PAUSED [REC]:
+    // Runs BEFORE `FinalizePreviousActiveSimTick()` so any in-flight tick during which Better-IN-Q
+    // began tearing down `sQuest` (mutating quest timer / state on the reset-hotkey frame!) is
+    // cleanly discarded rather than committed as a contaminated tail frame/fingerprint.
     // Stop capturing new frames immediately (no junk frames during reset transition),
     // unfreeze sMain, lock pre-F0 input isolation & RNG, and ride Better-IN-Q's active
     // transition through WaitingLeave -> WaitingControl:
     //   - QuickRestart -> re-enters quest -> ExecuteFrame0SyncBarrier discards failed run & starts fresh Recording @ F0!
     //   - Reset-Only to Hub -> settles idle in Hub -> auto-saves recorded tape (.mtas + .fp.bin) & stops to IDLE!
     // Therefore keep `frames_`, `recFingerprints_`, `hasUnsavedRecording_`, and `splicedRecording_` intact here!
+    const bool          droppedInFlightRec = (lastTickWasActiveSim_ && lastTickWasRecording_);
+    const std::uint32_t droppedFrameIdx    = lastActiveFrame_;
+    if (droppedInFlightRec) {
+        lastTickWasActiveSim_ = false;
+        lastTickWasRecording_ = false;
+        lastTickWasPlaying_   = false;
+        lastTickWasLatchStep_ = false;
+        recTickFrame_         = TasFrame{};
+    }
     CancelCondStepInternal();
     bool           inQuestNow = false;
     std::uint32_t  questIdNow = 0U;
@@ -6722,9 +7102,16 @@ void TasEngine::CheckExternalBetterInqRestartDuringRecord(std::uintptr_t mhMain)
         activeTape = tapeName_;
     }
     if (host_ && host_->Log) {
-        host_->Log(selfId_,
-                   "[tas] Detected external BetterINQ restart during recording (biqStage=%d, Q%u, preInQ=%d, set=%d) -> WaitingLeave to re-record '%s' @ F0",
-                   biSt.restartStage, targetQid, preRestartInQuest_ ? 1 : 0, effSetId, activeTape.c_str());
+        if (droppedInFlightRec) {
+            host_->Log(selfId_,
+                       "[tas] Detected external BetterINQ restart during recording (biqStage=%d, Q%u, preInQ=%d, set=%d, dropped reset-tick F%u, clean=%uF) -> WaitingLeave to re-record '%s' @ F0",
+                       biSt.restartStage, targetQid, preRestartInQuest_ ? 1 : 0, effSetId,
+                       droppedFrameIdx, frames_.size(), activeTape.c_str());
+        } else {
+            host_->Log(selfId_,
+                       "[tas] Detected external BetterINQ restart during recording (biqStage=%d, Q%u, preInQ=%d, set=%d) -> WaitingLeave to re-record '%s' @ F0",
+                       biSt.restartStage, targetQid, preRestartInQuest_ ? 1 : 0, effSetId, activeTape.c_str());
+        }
     }
     if (host_ && host_->ChatPrintfAsync) {
         host_->ChatPrintfAsync("[tas] BetterINQ restart detected -> will restart recording '%s' @ F0.",
@@ -7598,7 +7985,7 @@ void TasEngine::AdvanceVerify10Trial(std::uintptr_t mhMain) noexcept {
     const std::uint64_t elapsedMs    = (rawElapsedMs > 0ULL) ? rawElapsedMs : 1ULL;
     const std::size_t   curFrames    = verify10CurStream_.size();
     const double        realFps      = (static_cast<double>(curFrames) * 1000.0) / static_cast<double>(elapsedMs);
-    const double        speedup      = realFps / 60.0;
+    const double        speedup      = realFps / static_cast<double>(GetTargetFps());
     const char*         modeTag      = trialUsedTurbo ? "TURBO" : "1x";
     const char*         chatModeTag  = trialUsedTurbo ? "Turbo" : "1x";
 
@@ -7948,6 +8335,14 @@ void TasEngine::AdvanceVerify10Trial(std::uintptr_t mhMain) noexcept {
         const bool reqRef             = verify10RequireRefFp_;
         verify10Active_.store(false, std::memory_order_release);
         hasActiveInjectFrame_.store(false, std::memory_order_release);
+        if (trialsAllPassed && !verify10RefStream_.empty() && verify10RefStream_.size() == frames_.size()) {
+            try {
+                recFingerprints_ = verify10RefStream_;
+                recFpCount_.store(static_cast<std::uint32_t>(recFingerprints_.size()), std::memory_order_release);
+                if (verify10RefSnaps_.size() == frames_.size()) recSnaps_ = verify10RefSnaps_;
+            } catch (...) {
+            }
+        }
         RestoreAllEngineOverrides(mhMain);
         mode_.store(static_cast<std::uint8_t>(EngineMode::Idle), std::memory_order_release);
         if (host_ && host_->Log) {
@@ -7980,6 +8375,10 @@ void TasEngine::OnMainUpdateTiming(std::uintptr_t mhMain) noexcept {
     cachedMhMain_.store(mhMain, std::memory_order_release);
     const auto orig = hooks_[addr::kHookMainUpdateTiming].Original<MainUpdateTimingFn>();
     if (!orig) return;
+
+    // 0. Check external Better-IN-Q restart/reset BEFORE finalizing the previous recording tick so
+    //    the frame during which the reset hotkey initiated quest teardown is never committed/fingerprinted.
+    CheckExternalBetterInqRestartDuringRecord(mhMain);
 
     // 1. Finalize the simulation frame that just finished (commit recorded frame / check fingerprint)
     FinalizePreviousActiveSimTick();
@@ -8034,9 +8433,6 @@ void TasEngine::OnMainUpdateTiming(std::uintptr_t mhMain) noexcept {
         }
     }
 
-    // 3b. Auto-restart recording if Better-IN-Q externally triggers a quest restart during Recording / PAUSED [REC]
-    CheckExternalBetterInqRestartDuringRecord(mhMain);
-
     // 4. Step Frame-0 Sync Barrier if restarting
     if (GetRestartStage() != RestartStage::None) {
         StepRestartStateMachine(mhMain);
@@ -8082,15 +8478,24 @@ void TasEngine::OnMainUpdateTiming(std::uintptr_t mhMain) noexcept {
         }
     }
 
-    // 7. Re-assert true single-thread (+0xCC=1 & +0xD0=1) & Turbo Tier-1 registers right before orig while active
+    // 7. Re-assert true single-thread (+0xCC=1 & +0xD0=1) & FPS/Turbo Tier-1 registers right before orig while active
     //    (serializes BOTH vanilla MHW jobs & cpuopt parallel_contacts/job_order cleanly via sMain::executeJob!)
-    if (determinismActive_.load(std::memory_order_acquire)) {
+    const bool  detActive = determinismActive_.load(std::memory_order_acquire);
+    const float activeFps = GetTargetFps();
+    if (detActive) {
         EnsureSingleThreadEnabled(mhMain);
         SaveUserTurboSettingsIfNeeded(mhMain);
     }
     if (isTurboNow) {
         // Scope +0x60=0 / +0x5C=1e6f strictly inside orig(mhMain) (#236/#237)
         WriteMainTurboRegsSEH(exeBase_, mhMain, 0U, kTurboFpsLimit, 0U);
+    } else if (detActive) {
+        // Pace 1x at exact deterministic activeFps:
+        //   60 FPS     -> (+0x60=1, +0x5C=60.0f) [bit-exact legacy]
+        //   Non-60 FPS -> (+0x60=0, +0x5C=activeFps, VSync off above 60Hz so display VSync cannot cap 90/120 FPS!)
+        const std::uint8_t  fixReg  = IsLegacyFixed60Fps(activeFps) ? 1U : 0U;
+        const std::uint32_t swapInt = (activeFps > 60.5f) ? 0U : savedSwapInterval_;
+        WriteMainTurboRegsSEH(exeBase_, mhMain, fixReg, activeFps, swapInt);
     }
 
     // 8. Invoke vanilla `sMain::updateTiming`
@@ -8101,8 +8506,8 @@ void TasEngine::OnMainUpdateTiming(std::uintptr_t mhMain) noexcept {
     (void)ReadPausedIdleFlagSEH(mhMain, idleFlag);
     const bool activeSim = (idleFlag == 0U);
 
-    // Enforce fixed 60Hz delta, +0x5C=60.0f/+0x60=1U & virtualized wall-clock whenever TAS determinism is engaged
-    if (determinismActive_.load(std::memory_order_acquire)) {
+    // Enforce fixed activeFps delta & virtualized wall-clock whenever TAS determinism is engaged
+    if (detActive) {
         if (!virtualClockAnchored_) {
             std::uint64_t wallMs = 0ULL;
             std::uint32_t wallF  = 0U;
@@ -8120,9 +8525,9 @@ void TasEngine::OnMainUpdateTiming(std::uintptr_t mhMain) noexcept {
         if (activeSim) {
             ++virtualSimFrames_;
         }
-        const std::uint64_t vMs = virtualBaseMs_ + (virtualSimFrames_ * 1000ULL) / 60ULL;
+        const std::uint64_t vMs = ComputeVirtualClockMs(virtualBaseMs_, virtualSimFrames_, activeFps);
         const std::uint32_t vWf = virtualBaseWallFrame_ + static_cast<std::uint32_t>(virtualSimFrames_);
-        EnforceFixed60HzAndVirtualClockSEH(mhMain, vMs, vWf);
+        EnforceFixedFpsAndVirtualClockSEH(mhMain, activeFps, vMs, vWf);
     }
 
     inActiveSimTick_.store(activeSim, std::memory_order_release);
@@ -8283,7 +8688,8 @@ void TasEngine::OnSMhPadMove(std::uintptr_t sMhPad) noexcept {
     lastPadTick_ = tick;
 
     if (hasActiveInjectFrame_.load(std::memory_order_acquire)) {
-        InjectPadChannelsSEH(exeBase_, exeEnd_, sMhPad, activeInjectFrame_, padHoldSec_);
+        InjectPadChannelsSEH(exeBase_, exeEnd_, sMhPad, activeInjectFrame_, padHoldSec_,
+                             ComputeFixedDtSec(GetTargetFps()));
         return;
     }
 
@@ -8375,7 +8781,8 @@ void TasEngine::OnSMhKeyboardMove(std::uintptr_t sMhKb) noexcept {
     // POST-orig: inject full 102-action PL + 64-bit UI + F1..F4/1..8 + activeDevice
     // (survives unfocused window AND never clobbered by +0x2C24!)
     if (injecting) {
-        InjectKeyboardFullSEH(exeBase_, exeEnd_, sMhKb, activeInjectFrame_, kbmHoldSec_);
+        InjectKeyboardFullSEH(exeBase_, exeEnd_, sMhKb, activeInjectFrame_, kbmHoldSec_,
+                              ComputeFixedDtSec(GetTargetFps()));
         return;
     }
 
@@ -8571,6 +8978,28 @@ bool TasEngine::Stop() {
     }
     PendingCmd cmd{};
     cmd.kind = PendingCmdKind::Stop;
+    EnqueuePendingCmd(cmd);
+    return true;
+}
+
+bool TasEngine::AbortRecord() {
+    if (!IsInitialized()) {
+        if (host_ && host_->ChatPrint) host_->ChatPrint("[tas] Abort failed: TAS engine not initialized.");
+        return false;
+    }
+    PendingCmd cmd{};
+    cmd.kind = PendingCmdKind::AbortRecord;
+    EnqueuePendingCmd(cmd);
+    return true;
+}
+
+bool TasEngine::RebaselineFp() {
+    if (!IsInitialized()) {
+        if (host_ && host_->ChatPrint) host_->ChatPrint("[tas] Re-baseline failed: TAS engine not initialized.");
+        return false;
+    }
+    PendingCmd cmd{};
+    cmd.kind = PendingCmdKind::RebaselineFp;
     EnqueuePendingCmd(cmd);
     return true;
 }
@@ -8774,6 +9203,39 @@ bool TasEngine::SetSlowMo(std::uint32_t factor) {
     cmd.kind   = PendingCmdKind::SetSlowMo;
     cmd.argU32 = factor;
     EnqueuePendingCmd(cmd);
+    return true;
+}
+
+float TasEngine::GetTargetFps() const noexcept {
+    return SanitizeTargetFps(targetFps_.load(std::memory_order_acquire));
+}
+
+bool TasEngine::SetTargetFps(float fps, std::string* outErr) {
+    if (!std::isfinite(fps) || fps < kMinTargetFps || fps > kMaxTargetFps) {
+        if (outErr) *outErr = "Target FPS must be between 30 and 240 (e.g. 60, 90, 120)";
+        return false;
+    }
+    const EngineMode curM = static_cast<EngineMode>(mode_.load(std::memory_order_acquire));
+    if ((curM != EngineMode::Idle && curM != EngineMode::Paused) ||
+        GetRestartStage() != RestartStage::None ||
+        verify10Active_.load(std::memory_order_acquire)) {
+        if (outErr) *outErr = "Stop or pause before changing target FPS";
+        return false;
+    }
+    const float clamped = SanitizeTargetFps(fps);
+    targetFps_.store(clamped, std::memory_order_release);
+    if (curM == EngineMode::Idle && frames_.empty()) {
+        std::lock_guard<std::mutex> lk(stateMx_);
+        tapeMeta_.fps = clamped;
+    }
+    (void)SaveConfigIni();
+    shmDirty_.store(true, std::memory_order_release);
+    if (host_ && host_->Log) {
+        host_->Log(selfId_, "[tas] Target deterministic FPS set to %.2f (dt60=%.6f, dtSec=%.6f)",
+                   static_cast<double>(clamped),
+                   static_cast<double>(ComputeFixedDt60(clamped)),
+                   static_cast<double>(ComputeFixedDtSec(clamped)));
+    }
     return true;
 }
 
@@ -9020,6 +9482,7 @@ TasStatusSnapshot TasEngine::GetStatusSnapshot() {
     s.verify10Passed      = verify10Passed_.load(std::memory_order_acquire);
     s.autoSkipCg          = autoSkipCg_.load(std::memory_order_acquire);
     s.autoVerifyArmed     = autoVerifyArmed_.load(std::memory_order_acquire);
+    s.targetFps           = GetTargetFps();
 
     {
         std::lock_guard<std::mutex> lk(stateMx_);
@@ -9028,6 +9491,7 @@ TasStatusSnapshot TasEngine::GetStatusSnapshot() {
         s.latch              = latch_;
         s.tapeName           = tapeName_;
         s.tapeF0Anchor       = tapeMeta_.f0Anchor;
+        s.tapeFps            = SanitizeTargetFps(tapeMeta_.fps);
         s.tapeBiqSetId       = tapeMeta_.biqSetId;
         s.tapeBiqEquip       = tapeMeta_.biqEquip;
         s.tapeBiqItemStore   = tapeMeta_.biqItemStore;
@@ -9052,7 +9516,7 @@ TasStatusSnapshot TasEngine::GetStatusSnapshot() {
         std::uint16_t liveThkSeq  = 0U;
         std::uint16_t liveCritSeq = 0U;
         QueryLiveThkCritSeq(liveThkSeq, liveCritSeq);
-        s.hasTelemetry = CollectTelemetrySEH(exeBase_, exeEnd_, s.curFrame, liveThkSeq, liveCritSeq, s.telemetry);
+        s.hasTelemetry = CollectTelemetrySEH(exeBase_, exeEnd_, s.curFrame, liveThkSeq, liveCritSeq, s.telemetry, s.targetFps);
     }
     return s;
 }
@@ -9145,7 +9609,8 @@ void TasEngine::EvaluateCondStepAfterTick(const TasTelemetrySnapshot& curSnap,
         condStepPrevSnap_,
         curSnap,
         condStepSawHitstop_,
-        condStepElapsed_);
+        condStepElapsed_,
+        GetTargetFps());
     condStepPrevSnap_ = curSnap;
 
     if (res.triggered || res.timedOut) {
@@ -9604,7 +10069,7 @@ void TasEngine::PublishShmOnMainThread(const TasTelemetrySnapshot* optFreshSnap,
             QueryLiveThkCritSeq(liveThkSeq, liveCritSeq);
             TasTelemetrySnapshot liveSnap{};
             const std::uint32_t curF = curFrame_.load(std::memory_order_acquire);
-            if (CollectTelemetrySEH(exeBase_, exeEnd_, curF, liveThkSeq, liveCritSeq, liveSnap)) {
+            if (CollectTelemetrySEH(exeBase_, exeEnd_, curF, liveThkSeq, liveCritSeq, liveSnap, GetTargetFps())) {
                 lastPublishedSnap_    = liveSnap;
                 hasLastPublishedSnap_ = true;
             }
@@ -9787,6 +10252,8 @@ void TasEngine::PublishShmOnMainThread(const TasTelemetrySnapshot* optFreshSnap,
             shmScratch_.tapeBiqItemStore = tapeMeta_.biqItemStore;
             shmScratch_.tapeBiqFoodId    = tapeMeta_.biqFoodId;
             shmScratch_.tapeF0Anchor     = IsEarlyCtrlF0Anchor(tapeMeta_.f0Anchor) ? 1U : 0U;
+            shmScratch_.targetFps        = GetTargetFps();
+            shmScratch_.tapeFps          = SanitizeTargetFps(tapeMeta_.fps);
             copyStr(shmScratch_.tapeBiqSetName, sizeof(shmScratch_.tapeBiqSetName), tapeMeta_.biqSetName);
             copyStr(shmScratch_.tapeBiqFoodName, sizeof(shmScratch_.tapeBiqFoodName), tapeMeta_.biqFoodName);
             shmScratch_.firstDivergence = firstDivergence_;
@@ -9987,6 +10454,30 @@ void TasEngine::DispatchIpcRpcOnMainThread(TasIpcRpcInvocation& inv) noexcept {
             setResp(ok ? TasIpcStatus::Ok : TasIpcStatus::BusyOrInvalid,
                     ok ? (req.startPaused ? "takeover (paused rec) queued" : "takeover (live rec) queued")
                        : "takeover requires PAUSED or PLAYING mode");
+            break;
+        }
+        case TasIpcOp::SetTargetFps: {
+            TasIpcFpsReq req{};
+            if (!readPod(&req, sizeof(req))) { setResp(TasIpcStatus::BadRequest, "bad SetTargetFps payload"); break; }
+            std::string err;
+            const bool ok = SetTargetFps(req.targetFps, &err);
+            char okBuf[64]{};
+            std::snprintf(okBuf, sizeof(okBuf), "target FPS set to %.0f", static_cast<double>(GetTargetFps()));
+            setResp(ok ? TasIpcStatus::Ok : TasIpcStatus::BusyOrInvalid,
+                    ok ? okBuf : (err.empty() ? "failed to set FPS" : err.c_str()));
+            break;
+        }
+        case TasIpcOp::AbortRecord: {
+            const bool ok = AbortRecord();
+            setResp(ok ? TasIpcStatus::Ok : TasIpcStatus::NotInitialized,
+                    ok ? "aborting recording (unsaved discarded, disk untouched)" : "engine not initialized");
+            break;
+        }
+        case TasIpcOp::RebaselineFp: {
+            std::string okMsg, errMsg;
+            const bool ok = RebaselineFpOnMainThread(&okMsg, &errMsg);
+            setResp(ok ? TasIpcStatus::Ok : TasIpcStatus::BusyOrInvalid,
+                    ok ? okMsg.c_str() : (errMsg.empty() ? "re-baseline failed" : errMsg.c_str()));
             break;
         }
         case TasIpcOp::SetLatch: {

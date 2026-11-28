@@ -112,6 +112,8 @@ constexpr std::uint32_t kRvaPlayerGetMotionInput2      = 0x01F620B0U; // PlMotio
 constexpr std::uint32_t kRvaConstDegToRad              = 0x02F0FF30U; // float 0.017453292f (PI/180)
 constexpr std::uint32_t kRvaConstInv255                = 0x02F16200U; // float 1.0f / 255.0f
 constexpr std::uint32_t kRvaConstFloat100              = 0x02F16EC4U; // float 100.0f
+constexpr std::uint32_t kRvaMonsterClassTable          = 0x03255990U; // uint32_t[120] (1=Large, 2=Elder, 0=Small; 0x14139FD10)
+constexpr std::uint32_t kMonsterClassTableCount        = 120U;
 constexpr std::uint32_t kRvaKbmShortcutF1F4Table       = 0x02FAB018U; // uint32_t[4] = {46,47,48,49}
 constexpr std::uint32_t kRvaKbmShortcut18TrigTable     = 0x02F78C28U; // uint32_t[8] = {50..57}
 constexpr std::uint32_t kRvaKbmShortcut18RepTable      = 0x02F78C48U; // uint32_t[8] = {50..57}
@@ -592,23 +594,44 @@ constexpr std::size_t kOffAiEmParent                   = 0x0138U; // uEnemy* (uA
 constexpr std::size_t kOffEmHealthMgr                  = 0x7670U; // cpHealthManager*
 constexpr std::size_t kOffEmMonsterId                  = 0x12280U; // uint32_t (0x65 = Fatalis)
 constexpr std::size_t kOffEmDamageCheck                = 0x14520U; // cEmDamageCheck
-constexpr std::size_t kOffEmHeadFlinchMaxHp            = 0x14544U; // +0x14520 + 0x18 + 0*0x1F8 + 0x0C
-constexpr std::size_t kOffEmHeadFlinchCurHp            = 0x14548U; // +0x14520 + 0x18 + 0*0x1F8 + 0x10
-constexpr std::size_t kOffEmDmgPartTierBase            = 0x1FA0U; // relative to cEmDamageCheck
+constexpr std::size_t kOffEmDmgGroupBase               = 0x0018U; // relative to cEmDamageCheck (DamageGroupParam[16])
+constexpr std::size_t kEmDmgGroupStride                = 0x01F8U;
+constexpr std::size_t kOffEmDmgGroupCount              = 0x1F98U; // uint64_t count (0x18 + 16*0x1F8 == 0x1F98)
+constexpr std::size_t kOffEmHeadFlinchMaxHp            = 0x14544U; // +0x14520 + 0x18 + 0*0x1F8 + 0x0C (float)
+constexpr std::size_t kOffEmHeadFlinchCurHp            = 0x14548U; // +0x14520 + 0x18 + 0*0x1F8 + 0x10 (float)
+constexpr std::size_t kOffEmHeadFlinchCount            = 0x14550U; // +0x14520 + 0x18 + 0*0x1F8 + 0x18 (int32_t, inc @ 0x141683113 on actual flinch)
+constexpr std::size_t kOffEmDmgPartTierBase            = 0x1FA0U; // relative to cEmDamageCheck (DamageSubPart[3][16])
 constexpr std::size_t kEmDmgPartTierStride             = 0x0788U;
 constexpr std::size_t kOffEmDmgPartTierCount           = 0x2720U; // +tier*0x788 (uint64_t count)
 constexpr std::size_t kEmDmgPartEntryStride            = 0x0078U;
-constexpr std::size_t kOffEmDmgPartMaxHp               = 0x000CU; // float
+constexpr std::size_t kOffEmDmgPartMaxHp               = 0x000CU; // float (shared cDamageParam header)
 constexpr std::size_t kOffEmDmgPartCurHp               = 0x0010U; // float
-constexpr std::size_t kOffEmDmgPartBreakCnt            = 0x0018U; // int32_t
-constexpr std::size_t kOffEmDmgPartBaseGrp             = 0x006CU; // int32_t (0 = Head)
+constexpr std::size_t kOffEmDmgPartBreakCnt            = 0x0018U; // int32_t depleteCount (inc @ 0x141683113)
+constexpr std::size_t kOffEmDmgPartEnabled             = 0x001CU; // uint8_t (1 = enabled, check @ 0x141683039)
+constexpr std::size_t kOffEmDmgPartActiveScale         = 0x0069U; // uint8_t (checked @ 0x1402BE0B9 & 0x1402C92AD)
+constexpr std::size_t kOffEmDmgPartBaseGrp             = 0x006CU; // int32_t subPartId (NOTE: on Em013 subPartId 0 = 1000HP artillery topple!)
+// Parallel `DamageBreakParts` arrays inside `cEmDamageCheck` (ctor 0x141682A40, eval 0x141683060/80, onBreak 0x141682E10):
+//   Main breaks (paired 1:1 with DamageGroupParam[0..15])      : +0x3638, stride 0x20, count @ +0x3838
+//   Sub-part breaks (paired 1:1 with DamageSubPart[tier][0..15]): +0x3840 + tier*0x208, stride 0x20, count @ +0x3A40 + tier*0x208
+constexpr std::size_t kOffEmDmgMainBreakBase           = 0x3638U; // relative to cEmDamageCheck (0x1402C8EA6)
+constexpr std::size_t kOffEmDmgMainBreakCount          = 0x3838U; // uint64_t count (0x1402C5B9C)
+constexpr std::size_t kOffEmDmgSubBreakTierBase        = 0x3840U; // relative to cEmDamageCheck (0x1402C9236: 0x1C2<<5)
+constexpr std::size_t kEmDmgSubBreakTierStride         = 0x0208U; // 16 * 0x20 + 8B count (0x1402C9449)
+constexpr std::size_t kOffEmDmgSubBreakTierCount       = 0x3A40U; // +tier*0x208 (uint64_t count, 0x1402C5BA3)
+constexpr std::size_t kEmDmgBreakEntryStride           = 0x0020U; // sizeof(DamageBreakParts)
+constexpr std::size_t kOffEmDmgBreakId                 = 0x0008U; // int32_t breakId (-1=none, 0=Head Break -> cEmPartsBreakCtrl+0x150[0])
+constexpr std::size_t kOffEmDmgBreakMaxCnt             = 0x000CU; // uint32_t maxBreakCount (0=unlimited, 2=Fatalis Head)
+constexpr std::size_t kOffEmDmgBreakCurCnt             = 0x0010U; // uint32_t curBreakCount (inc @ 0x141682E10)
+constexpr std::size_t kOffEmDmgBreakReqDepl            = 0x0018U; // uint32_t required depletions per break (e.g. 3*4500=13500 or 1*13500)
+constexpr std::size_t kOffEmDmgBreakEnabled            = 0x001CU; // uint8_t enabled (checked @ 0x14168306C/8F)
 constexpr std::size_t kOffEmScarBase                   = 0x1C450U; // cEmScar
 constexpr std::size_t kOffEmPartsBreakCtrl             = 0x1CD70U; // cEmPartsBreakCtrl
-constexpr std::size_t kOffEmHeadBreakCount             = 0x1CEC0U; // int32_t (0->1->2)
+constexpr std::size_t kOffEmPartsBreakCounts           = 0x1CEC0U; // int32_t[16] (cEmPartsBreakCtrl+0x150[breakId], getter 0x140AFD630)
+constexpr std::size_t kOffEmHeadBreakCount             = 0x1CEC0U; // int32_t (breakId 0 alias)
 constexpr std::size_t kOffEmPrevLaunchActPair          = 0x1D950U; // int32_t[2]
 constexpr std::size_t kOffEm013FinalMode               = 0x20930U; // uint8_t / int32_t (1 = Blue Flame)
 constexpr std::size_t kOffEm013PhaseState              = 0x20934U; // int32_t (0=P1, 1=P2, 2=P3)
-constexpr std::size_t kOffEm013ExtraBreakCarry         = 0x20C68U; // float
+constexpr std::size_t kOffEm013ExtraBreakCarry         = 0x20C68U; // int32_t (Em013 siege/artillery topple carry @ 0x1404A401E)
 
 // cpObjCollision -> cNode -> cCollIndex / cCollNodeEm -> cCollGeom (Head bone & F0 lazy attack node GC, #268/#269)
 constexpr std::size_t   kOffObjCollNodeCount           = 0x0158U; // uint32_t

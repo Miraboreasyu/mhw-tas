@@ -123,15 +123,6 @@ const char* GsChargeTypeLabel(std::int32_t t) noexcept {
     }
 }
 
-const char* HitstopStateLabel(std::int32_t s) noexcept {
-    switch (s) {
-        case 0:  return "PRE";
-        case 1:  return "RAMP";
-        case 2:  return "POST";
-        default: return "OFF";
-    }
-}
-
 const char* DesyncCauseLabel(tas::TasDesyncCause c) noexcept {
     switch (c) {
         case tas::TasDesyncCause::None:               return "None";
@@ -254,6 +245,98 @@ std::string SanitizeBranchNameStudio(const char* raw) {
         return std::string();
     }
     return StripMtasExt(out);
+}
+
+bool ParseBackupStemStudio(const std::string& stem,
+                           std::string& outOrigName,
+                           std::string& outTsLabel) {
+    // Matches `<orig>_YYYYMMDD_HHMMSS` or `<orig>_YYYYMMDD_HHMMSS_NN`
+    auto isDig = [](char c) noexcept { return c >= '0' && c <= '9'; };
+    auto checkTsAt = [&](std::size_t pos) noexcept -> bool {
+        if (pos + 15U > stem.size()) return false;
+        for (std::size_t i = 0U; i < 8U; ++i) if (!isDig(stem[pos + i])) return false;
+        if (stem[pos + 8U] != '_') return false;
+        for (std::size_t i = 0U; i < 6U; ++i) if (!isDig(stem[pos + 9U + i])) return false;
+        return true;
+    };
+
+    std::size_t tsPos = std::string::npos;
+    if (stem.size() >= 17U && stem[stem.size() - 16U] == '_' && checkTsAt(stem.size() - 15U)) {
+        tsPos = stem.size() - 15U;
+    } else if (stem.size() >= 20U) {
+        const std::size_t lastUs = stem.rfind('_');
+        if (lastUs != std::string::npos && lastUs >= 17U && lastUs + 1U < stem.size()) {
+            bool allDigTail = true;
+            for (std::size_t i = lastUs + 1U; i < stem.size(); ++i) {
+                if (!isDig(stem[i])) { allDigTail = false; break; }
+            }
+            if (allDigTail && stem[lastUs - 16U] == '_' && checkTsAt(lastUs - 15U)) {
+                tsPos = lastUs - 15U;
+            }
+        }
+    }
+    if (tsPos == std::string::npos || tsPos < 2U) return false;
+    outOrigName = stem.substr(0U, tsPos - 1U);
+    outTsLabel  = stem.substr(tsPos, 4U) + "-" + stem.substr(tsPos + 4U, 2U) + "-" +
+                  stem.substr(tsPos + 6U, 2U) + " " + stem.substr(tsPos + 9U, 2U) + ":" +
+                  stem.substr(tsPos + 11U, 2U) + ":" + stem.substr(tsPos + 13U, 2U);
+    return !outOrigName.empty();
+}
+
+std::string SuggestCopyTapeNameStudio(const std::string& tasDir, const std::string& origName) {
+    std::string base = SanitizeBranchNameStudio(origName.c_str());
+    if (base.empty()) base = "tape";
+    // Strip trailing `_rec<digits>` if already present so repeated copies become `_rec2`, `_rec3`, ...
+    const std::size_t pos = base.rfind("_rec");
+    if (pos != std::string::npos && pos > 0U && pos + 4U < base.size()) {
+        bool allDig = true;
+        for (std::size_t i = pos + 4U; i < base.size(); ++i) {
+            if (base[i] < '0' || base[i] > '9') { allDig = false; break; }
+        }
+        if (allDig) base = base.substr(0U, pos);
+    }
+    if (base.size() > 54U) base.resize(54U);
+    for (int n = 2; n <= 999; ++n) {
+        const std::string cand = base + "_rec" + std::to_string(n);
+        if (!FileExists(ResolveMtasPath(tasDir, cand.c_str()))) {
+            return cand;
+        }
+    }
+    return base + "_copy";
+}
+
+bool BackupExistingTapeOfflineStudio(const std::string& tasDir, const std::string& cleanName) {
+    if (tasDir.empty() || cleanName.empty()) return false;
+    const std::string mtasPath = JoinPath(tasDir, cleanName + ".mtas");
+    const std::string fpPath   = JoinPath(tasDir, cleanName + ".fp.bin");
+    const bool hasMtas = FileExists(mtasPath);
+    const bool hasFp   = FileExists(fpPath);
+    if (!hasMtas && !hasFp) return false;
+
+    const std::string bkDir = JoinPath(tasDir, "backups");
+    ::CreateDirectoryA(bkDir.c_str(), nullptr);
+
+    SYSTEMTIME st{};
+    ::GetLocalTime(&st);
+    char tsBuf[32]{};
+    std::snprintf(tsBuf, sizeof(tsBuf), "%04u%02u%02u_%02u%02u%02u",
+                  static_cast<unsigned>(st.wYear), static_cast<unsigned>(st.wMonth),
+                  static_cast<unsigned>(st.wDay), static_cast<unsigned>(st.wHour),
+                  static_cast<unsigned>(st.wMinute), static_cast<unsigned>(st.wSecond));
+    std::string bkStem = cleanName + "_" + tsBuf;
+    for (int s = 1; s <= 99; ++s) {
+        if (!FileExists(JoinPath(bkDir, bkStem + ".mtas")) &&
+            !FileExists(JoinPath(bkDir, bkStem + ".fp.bin"))) {
+            break;
+        }
+        char sb[16]{};
+        std::snprintf(sb, sizeof(sb), "_%02d", s);
+        bkStem = cleanName + "_" + tsBuf + sb;
+    }
+    bool ok = false;
+    if (hasMtas && ::CopyFileA(mtasPath.c_str(), JoinPath(bkDir, bkStem + ".mtas").c_str(), FALSE) != 0) ok = true;
+    if (hasFp   && ::CopyFileA(fpPath.c_str(),   JoinPath(bkDir, bkStem + ".fp.bin").c_str(), FALSE) != 0) ok = true;
+    return ok;
 }
 
 int DecodeFpHeadBreaks(std::uint32_t fpFlags) noexcept {
@@ -466,6 +549,7 @@ void TasStudioApp::RefreshBranches() {
         if (tas::LoadTapeMtasHeaderOnly(mtasPath.c_str(), meta, mks, nullptr)) {
             bs.totalFrames   = meta.totalFrames;
             bs.rerecords     = meta.rerecords;
+            bs.tapeFps       = (meta.fps >= 30.0f && meta.fps <= 240.0f) ? meta.fps : 60.0f;
             bs.branchTag     = meta.branch;
             bs.parentBranch  = meta.parentBranch;
             bs.thkPreset     = meta.rngThkPreset;
@@ -495,6 +579,126 @@ void TasStudioApp::RefreshBranches() {
         branches_.push_back(std::move(bs));
     }
     branchesDirty_ = false;
+}
+
+void TasStudioApp::ScanBackups() {
+    backups_.clear();
+    if (tasDir_.empty()) return;
+    const std::string bkDir = JoinPath(tasDir_, "backups");
+    if (!DirectoryExists(bkDir)) return;
+
+    const std::string pattern = JoinPath(bkDir, "*.mtas");
+    WIN32_FIND_DATAA fd{};
+    HANDLE h = ::FindFirstFileA(pattern.c_str(), &fd);
+    if (h == INVALID_HANDLE_VALUE) return;
+    do {
+        if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0U) continue;
+        const std::string stem = StripMtasExt(fd.cFileName);
+        BackupEntry be{};
+        be.backupBase = stem;
+        if (!ParseBackupStemStudio(stem, be.origTapeName, be.timestampLabel)) {
+            be.origTapeName   = stem;
+            be.timestampLabel = "(manual)";
+        }
+        const std::string mtasPath = JoinPath(bkDir, stem + ".mtas");
+        const std::string fpPath   = JoinPath(bkDir, stem + ".fp.bin");
+        be.hasFp = FileExists(fpPath);
+        tas::TasTapeMeta meta{};
+        std::vector<tas::TasTapeMarker> mks;
+        if (tas::LoadTapeMtasHeaderOnly(mtasPath.c_str(), meta, mks, nullptr)) {
+            be.totalFrames = meta.totalFrames;
+            be.tapeFps     = (meta.fps >= 30.0f && meta.fps <= 240.0f) ? meta.fps : 60.0f;
+        }
+        backups_.push_back(std::move(be));
+    } while (::FindNextFileA(h, &fd) != 0);
+    ::FindClose(h);
+
+    // Sort newest timestamp first
+    std::sort(backups_.begin(), backups_.end(),
+              [](const BackupEntry& a, const BackupEntry& b) {
+                  if (a.timestampLabel != b.timestampLabel) return a.timestampLabel > b.timestampLabel;
+                  return a.backupBase > b.backupBase;
+              });
+}
+
+bool TasStudioApp::RestoreBackupEntry(const BackupEntry& bk) {
+    if (tasDir_.empty() || bk.backupBase.empty() || bk.origTapeName.empty()) return false;
+    const std::string bkDir   = JoinPath(tasDir_, "backups");
+    const std::string srcMtas = JoinPath(bkDir, bk.backupBase + ".mtas");
+    const std::string srcFp   = JoinPath(bkDir, bk.backupBase + ".fp.bin");
+    if (!FileExists(srcMtas)) {
+        SetStatusBanner("Backup file missing: " + srcMtas, true);
+        return false;
+    }
+
+    // Safety first: back up whatever is currently at `<origTapeName>` before restoring!
+    (void)BackupExistingTapeOfflineStudio(tasDir_, bk.origTapeName);
+
+    const std::string dstMtas = JoinPath(tasDir_, bk.origTapeName + ".mtas");
+    const std::string dstFp   = JoinPath(tasDir_, bk.origTapeName + ".fp.bin");
+    if (::CopyFileA(srcMtas.c_str(), dstMtas.c_str(), FALSE) == 0) {
+        SetStatusBanner("Failed to restore backup into " + dstMtas, true);
+        return false;
+    }
+    if (FileExists(srcFp)) {
+        (void)::CopyFileA(srcFp.c_str(), dstFp.c_str(), FALSE);
+    }
+
+    std::snprintf(tapeNameBuf_, sizeof(tapeNameBuf_), "%s", bk.origTapeName.c_str());
+    ScanLocalTapeList();
+    branchesDirty_ = true;
+    ScanBackups();
+
+    if (ipc_.IsConnected()) {
+        std::string msg;
+        if (ipc_.LoadTape(bk.origTapeName.c_str(), &msg)) {
+            hasSyncedOnce_ = false;
+            SyncFramesFromRemote(/*clearUndo=*/true, ipc_.LastRespTotalFrames());
+            RefreshSelectedTapeRngHeader(/*force=*/true);
+        }
+    } else {
+        LoadOfflineTapeByName(bk.origTapeName.c_str());
+    }
+    SetStatusBanner("Restored '" + bk.origTapeName + "' from backup (" + bk.timestampLabel + ", " +
+                    std::to_string(bk.totalFrames) + "F)");
+    return true;
+}
+
+void TasStudioApp::LaunchRecordDirect(const char* targetName) {
+    if (!ipc_.IsConnected()) return;
+    std::string msg;
+    const bool ok = ipc_.StartRecord(targetName, true, static_cast<std::uint32_t>(questIdInput_),
+                                     &msg, selectedBiqSetId_);
+    if (ok) {
+        if (targetName && targetName[0] != '\0') {
+            std::snprintf(tapeNameBuf_, sizeof(tapeNameBuf_), "%s", targetName);
+        }
+        FocusProcessWindow(ipc_.ConnectedPid());
+    }
+    SetStatusBanner(ok ? msg : ipc_.LastError(), !ok);
+}
+
+void TasStudioApp::RequestRecordWithGuard() {
+    if (!ipc_.IsConnected()) return;
+    const std::string clean = SanitizeBranchNameStudio(tapeNameBuf_);
+    const std::string checkName = clean.empty() ? std::string("default") : clean;
+    const std::string existingPath = ResolveMtasPath(tasDir_, checkName.c_str());
+    if (!existingPath.empty() && FileExists(existingPath)) {
+        recGuardOrigName_   = checkName;
+        recGuardOrigFrames_ = 0U;
+        recGuardOrigFps_    = 60.0f;
+        tas::TasTapeMeta meta{};
+        std::vector<tas::TasTapeMarker> mks;
+        if (tas::LoadTapeMtasHeaderOnly(existingPath.c_str(), meta, mks, nullptr)) {
+            recGuardOrigFrames_ = meta.totalFrames;
+            recGuardOrigFps_    = (meta.fps >= 30.0f && meta.fps <= 240.0f) ? meta.fps : 60.0f;
+        }
+        const std::string copyName = SuggestCopyTapeNameStudio(tasDir_, checkName);
+        std::snprintf(recGuardCopyBuf_, sizeof(recGuardCopyBuf_), "%s", copyName.c_str());
+        openRecGuardModal_ = true;
+        return;
+    }
+    LaunchRecordDirect(checkName.c_str());
 }
 
 bool TasStudioApp::LoadOfflineTapeByName(const char* nameOrPath) {
@@ -559,6 +763,13 @@ bool TasStudioApp::SaveOfflineTapeByName(const char* nameOrPath) {
         buf.setFrame(i, frames_[i]);
     }
     offlineMeta_.totalFrames = buf.size();
+    const std::string cleanBackupName = SanitizeBranchNameStudio(
+        (fullPath.find_last_of("\\/") != std::string::npos)
+            ? fullPath.substr(fullPath.find_last_of("\\/") + 1U).c_str()
+            : fullPath.c_str());
+    if (!cleanBackupName.empty()) {
+        (void)BackupExistingTapeOfflineStudio(tasDir_, cleanBackupName);
+    }
     std::string err;
     if (!tas::SaveTapeMtas(fullPath.c_str(), buf, offlineMeta_, markers_, &err)) {
         SetStatusBanner("Save failed: " + err, true);
@@ -1436,6 +1647,15 @@ void TasStudioApp::RenderMenuAndToolbar() {
     if (dirty) ImGui::PopStyleColor();
 
     ImGui::SameLine();
+    if (ImGui::SmallButton("Backups")) {
+        ScanBackups();
+        openBackupsModal_ = true;
+    }
+    if (ImGui::IsItemHovered()) {
+        ImGui::SetTooltip("View & restore auto-archived tape backups from tas\\backups\\ (created automatically before any overwrite)");
+    }
+
+    ImGui::SameLine();
     ImGui::BeginDisabled(undoStack_.empty());
     if (ImGui::SmallButton("Undo")) PerformUndo();
     ImGui::EndDisabled();
@@ -1480,22 +1700,29 @@ void TasStudioApp::RenderMenuAndToolbar() {
         const bool ok = ipc_.Stop(&msg);
         SetStatusBanner(ok ? msg : ipc_.LastError(), !ok);
     }
+    const bool isRecOrPausedRec = conn && hasShm_ &&
+        (shm_.mode == 1U ||
+         (shm_.mode == 3U && ((shm_.flags & tas::kShmFlagPausedFromRec) != 0U)) ||
+         ((shm_.flags & tas::kShmFlagHasUnsavedRec) != 0U));
+    if (isRecOrPausedRec) {
+        ImGui::SameLine();
+        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.82f, 0.44f, 0.12f, 1.0f));
+        if (ImGui::Button("Abort Rec")) {
+            std::string msg;
+            const bool ok = ipc_.AbortRecord(&msg);
+            if (ok) {
+                hasSyncedOnce_ = false;
+            }
+            SetStatusBanner(ok ? "Aborted recording (unsaved discarded; disk tape untouched)" : ipc_.LastError(), !ok);
+        }
+        ImGui::PopStyleColor();
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("Discard unsaved recording WITHOUT overwriting disk .mtas and reload the original tape!");
+        }
+    }
     ImGui::SameLine();
     ImGui::BeginDisabled(isRestarting);
-    if (ImGui::Button("Rec -r")) {
-        std::string msg;
-        const bool ok = ipc_.StartRecord(tapeNameBuf_, true, static_cast<std::uint32_t>(questIdInput_),
-                                         &msg, selectedBiqSetId_);
-        if (ok) {
-            FocusProcessWindow(ipc_.ConnectedPid());
-        }
-        SetStatusBanner(ok ? msg : ipc_.LastError(), !ok);
-    }
-    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
-        ImGui::SetTooltip("Restart into Q%d and start Recording @ F0 using the selected Better-IN-Q loadout below (saves loadout name & indices into .mtas)",
-                          questIdInput_);
-    }
-    ImGui::SameLine();
+    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.18f, 0.56f, 0.32f, 1.0f));
     if (ImGui::Button("Play -r")) {
         std::string msg;
         const bool sameLoadedTape = hasShm_ && (std::strcmp(tapeNameBuf_, shm_.tapeName) == 0);
@@ -1508,12 +1735,26 @@ void TasStudioApp::RenderMenuAndToolbar() {
             SetStatusBanner(ok ? msg : ipc_.LastError(), !ok);
         }
     }
+    ImGui::PopStyleColor();
     ImGui::SameLine();
     if (ImGui::Button("Restart F0")) {
         std::string msg;
         const bool ok = ipc_.RequestRestart(static_cast<std::uint32_t>(questIdInput_), 0U,
                                             &msg, selectedBiqSetId_);
         SetStatusBanner(ok ? msg : ipc_.LastError(), !ok);
+    }
+    ImGui::SameLine();
+    ImGui::TextDisabled("|");
+    ImGui::SameLine();
+    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.68f, 0.20f, 0.20f, 1.0f));
+    if (ImGui::Button("Rec -r")) {
+        RequestRecordWithGuard();
+    }
+    ImGui::PopStyleColor();
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+        ImGui::SetTooltip("Restart into Q%d and start Recording @ F0.\n"
+                          "Safety guardrail: if '%s.mtas' already exists, prompts to record as a new copy first (and auto-backs up before any overwrite).",
+                          questIdInput_, tapeNameBuf_);
     }
     ImGui::EndDisabled();
 
@@ -1567,6 +1808,61 @@ void TasStudioApp::RenderMenuAndToolbar() {
     ImGui::SetNextItemWidth(58.0f * uiScale);
     ImGui::InputInt("##QuestId", &questIdInput_, 0, 0);
     if (questIdInput_ < 1) questIdInput_ = static_cast<int>(tas::addr::kQuestIdFatalis);
+
+    // Deterministic Target FPS Selector (60 / 90 GS Fatalis / 120 / 30 / 144 / 165 / 240)
+    ImGui::EndDisabled(); // allow FPS change both online (Idle/Paused) and offline!
+    {
+        const float curFps = (conn && hasShm_ && shm_.targetFps >= 30.0f)
+            ? shm_.targetFps
+            : ((offlineMeta_.fps >= 30.0f && offlineMeta_.fps <= 240.0f) ? offlineMeta_.fps : 60.0f);
+        const bool fpsLocked = conn && hasShm_ && (shm_.mode != 0U && shm_.mode != 3U);
+        sameLineOrWrap(128.0f * uiScale, /*drawSeparator=*/false);
+        ImGui::BeginDisabled(fpsLocked);
+        char fpsPreview[32]{};
+        std::snprintf(fpsPreview, sizeof(fpsPreview), "%.0f FPS", static_cast<double>(curFps));
+        const bool isNon60 = std::fabs(curFps - 60.0f) >= 0.5f;
+        if (isNon60) ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.45f, 0.90f, 1.0f, 1.0f));
+        ImGui::SetNextItemWidth(82.0f * uiScale);
+        if (ImGui::BeginCombo("##TargetFps", fpsPreview)) {
+            if (isNon60) ImGui::PopStyleColor();
+            static constexpr struct { float val; const char* lbl; } kFpsPresets[] = {
+                {  60.0f, "60 FPS (Standard)" },
+                {  90.0f, "90 FPS (GS Fatalis)" },
+                { 120.0f, "120 FPS" },
+                {  30.0f, "30 FPS" },
+                { 144.0f, "144 FPS" },
+                { 165.0f, "165 FPS" },
+                { 240.0f, "240 FPS" }
+            };
+            for (const auto& p : kFpsPresets) {
+                const bool sel = std::fabs(curFps - p.val) < 0.5f;
+                if (ImGui::Selectable(p.lbl, sel)) {
+                    if (conn) {
+                        std::string msg;
+                        const bool ok = ipc_.SetTargetFps(p.val, &msg);
+                        SetStatusBanner(ok ? ("Target FPS -> " + msg) : ipc_.LastError(), !ok);
+                    } else {
+                        offlineMeta_.fps = p.val;
+                        offlineDirty_    = true;
+                        char m[64]{};
+                        std::snprintf(m, sizeof(m), "Offline tape FPS set to %.0f", static_cast<double>(p.val));
+                        SetStatusBanner(m, false);
+                    }
+                }
+                if (sel) ImGui::SetItemDefaultFocus();
+            }
+            ImGui::EndCombo();
+            if (isNon60) ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.45f, 0.90f, 1.0f, 1.0f));
+        }
+        if (isNon60) ImGui::PopStyleColor();
+        if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+            ImGui::SetTooltip("Deterministic Fixed Simulation FPS (30..240; saved in .mtas [meta] fps).\n"
+                              "- 90 FPS is ideal for GS Fatalis (authentic 90Hz physics/hitstop/charge cadence, 0-ULP replay).\n"
+                              "- Auto-applied from .mtas on Load/Play/Verify; VSync auto-bypassed above 60 FPS during TAS.");
+        }
+        ImGui::EndDisabled();
+    }
+    ImGui::BeginDisabled(!conn);
 
     sameLineOrWrap(260.0f * uiScale);
 
@@ -1809,6 +2105,114 @@ void TasStudioApp::RenderMenuAndToolbar() {
         sameLineOrWrap(ImGui::CalcTextSize(noneTxt).x + 12.0f * uiScale);
         ImGui::TextDisabled("%s", noneTxt);
     }
+
+    // ---- Safety Modal 1: Recording Over Existing Tape Guardrail (Default = Safe Copy!) ----
+    if (openRecGuardModal_) {
+        ImGui::OpenPopup("Confirm Record (Existing Tape)##RecGuardModal");
+        openRecGuardModal_ = false;
+    }
+    if (ImGui::BeginPopupModal("Confirm Record (Existing Tape)##RecGuardModal", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+        ImGui::TextColored(ImVec4(1.0f, 0.72f, 0.25f, 1.0f),
+                           "Tape '%s.mtas' already exists on disk!", recGuardOrigName_.c_str());
+        if (recGuardOrigFrames_ > 0U) {
+            ImGui::Text("Existing file: %u frames (%.2fs @ %.0f FPS)",
+                        recGuardOrigFrames_,
+                        static_cast<double>(recGuardOrigFrames_) / static_cast<double>(recGuardOrigFps_),
+                        static_cast<double>(recGuardOrigFps_));
+        }
+        ImGui::Separator();
+        ImGui::Text("Recommended — record into a new copy (keeps original untouched):");
+        ImGui::SetNextItemWidth(260.0f * uiScale);
+        ImGui::InputText("##RecCopyName", recGuardCopyBuf_, sizeof(recGuardCopyBuf_));
+        ImGui::Spacing();
+
+        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.18f, 0.56f, 0.32f, 1.0f));
+        if (ImGui::Button("Record as New Copy")) {
+            const std::string cleanCopy = SanitizeBranchNameStudio(recGuardCopyBuf_);
+            if (!cleanCopy.empty()) {
+                LaunchRecordDirect(cleanCopy.c_str());
+                ImGui::CloseCurrentPopup();
+            }
+        }
+        ImGui::PopStyleColor();
+        ImGui::SetItemDefaultFocus();
+
+        ImGui::SameLine();
+        if (ImGui::Button("Cancel") || ImGui::IsKeyPressed(ImGuiKey_Escape)) {
+            ImGui::CloseCurrentPopup();
+        }
+
+        ImGui::Spacing();
+        ImGui::Separator();
+        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.72f, 0.20f, 0.20f, 1.0f));
+        char ovLbl[128]{};
+        std::snprintf(ovLbl, sizeof(ovLbl), "Overwrite '%s' (auto-backup to tas\\backups\\)", recGuardOrigName_.c_str());
+        if (ImGui::Button(ovLbl)) {
+            LaunchRecordDirect(recGuardOrigName_.c_str());
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::PopStyleColor();
+        ImGui::EndPopup();
+    }
+
+    // ---- Safety Modal 2: Rolling Tape Backup Browser & One-Click Restore ----
+    if (openBackupsModal_) {
+        ImGui::OpenPopup("Tape Backups (tas\\backups\\)##BackupsModal");
+        openBackupsModal_ = false;
+    }
+    ImGui::SetNextWindowSize(ImVec2(560.0f * uiScale, 360.0f * uiScale), ImGuiCond_FirstUseEver);
+    if (ImGui::BeginPopupModal("Tape Backups (tas\\backups\\)##BackupsModal", nullptr)) {
+        ImGui::TextDisabled("Automatic snapshots saved before any overwrite (newest 20 per tape).");
+        ImGui::SameLine();
+        if (ImGui::SmallButton("Refresh##Bk")) {
+            ScanBackups();
+        }
+        ImGui::SameLine();
+        if (ImGui::SmallButton("Close##Bk") || ImGui::IsKeyPressed(ImGuiKey_Escape)) {
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::Separator();
+
+        if (backups_.empty()) {
+            ImGui::TextDisabled("No backups found in %s\\backups\\ yet.", tasDir_.c_str());
+        } else if (ImGui::BeginTable("##BackupsTbl", 5,
+                                     ImGuiTableFlags_ScrollY | ImGuiTableFlags_RowBg |
+                                     ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_SizingFixedFit,
+                                     ImVec2(0.0f, -1.0f))) {
+            ImGui::TableSetupScrollFreeze(0, 1);
+            ImGui::TableSetupColumn("Saved At", ImGuiTableColumnFlags_WidthFixed, 136.0f * uiScale);
+            ImGui::TableSetupColumn("Tape",     ImGuiTableColumnFlags_WidthStretch);
+            ImGui::TableSetupColumn("Frames",   ImGuiTableColumnFlags_WidthFixed, 84.0f * uiScale);
+            ImGui::TableSetupColumn("FP",       ImGuiTableColumnFlags_WidthFixed, 34.0f * uiScale);
+            ImGui::TableSetupColumn("Action",   ImGuiTableColumnFlags_WidthFixed, 68.0f * uiScale);
+            ImGui::TableHeadersRow();
+
+            int restoreIdx = -1;
+            for (std::size_t i = 0U; i < backups_.size(); ++i) {
+                const auto& bk = backups_[i];
+                ImGui::TableNextRow();
+                ImGui::PushID(static_cast<int>(i));
+                ImGui::TableSetColumnIndex(0); ImGui::TextUnformatted(bk.timestampLabel.c_str());
+                ImGui::TableSetColumnIndex(1); ImGui::TextUnformatted(bk.origTapeName.c_str());
+                ImGui::TableSetColumnIndex(2); ImGui::Text("%u (%.0f)", bk.totalFrames, static_cast<double>(bk.tapeFps));
+                ImGui::TableSetColumnIndex(3); ImGui::TextUnformatted(bk.hasFp ? "yes" : "-");
+                ImGui::TableSetColumnIndex(4);
+                if (ImGui::SmallButton("Restore")) {
+                    restoreIdx = static_cast<int>(i);
+                }
+                ImGui::PopID();
+            }
+            ImGui::EndTable();
+
+            if (restoreIdx >= 0 && static_cast<std::size_t>(restoreIdx) < backups_.size()) {
+                const BackupEntry chosen = backups_[static_cast<std::size_t>(restoreIdx)];
+                if (RestoreBackupEntry(chosen)) {
+                    ImGui::CloseCurrentPopup();
+                }
+            }
+        }
+        ImGui::EndPopup();
+    }
 }
 
 void TasStudioApp::RenderTelemetryPanel() {
@@ -1817,12 +2221,16 @@ void TasStudioApp::RenderTelemetryPanel() {
         return;
     }
 
+    const float offlineFps = (offlineMeta_.fps >= 30.0f && offlineMeta_.fps <= 240.0f) ? offlineMeta_.fps : 60.0f;
     if (!ipc_.IsConnected() || !hasShm_ || (shm_.flags & tas::kShmFlagHasTelemetry) == 0U) {
-        ImGui::TextDisabled("Connect to MonsterHunterWorld.exe with rng_tas.dll loaded to view live 60Hz telemetry.");
+        ImGui::TextDisabled("Connect to MonsterHunterWorld.exe with rng_tas.dll loaded to view live telemetry.");
         ImGui::Spacing();
         ImGui::Text("Offline Tape Summary:");
         ImGui::BulletText("Directory : %s", tasDir_.c_str());
-        ImGui::BulletText("Frames    : %zu (%.2fs @ 60Hz)", frames_.size(), static_cast<double>(frames_.size()) / 60.0);
+        ImGui::BulletText("Frames    : %zu (%.2fs @ %.0fHz)",
+                          frames_.size(),
+                          static_cast<double>(frames_.size()) / static_cast<double>(offlineFps),
+                          static_cast<double>(offlineFps));
         ImGui::BulletText("Markers   : %zu", markers_.size());
         ImGui::BulletText("Quest ID  : %u", offlineMeta_.questId);
         ImGui::BulletText("Sweetspot : %s", offlineMeta_.rngSweetspotMode.c_str());
@@ -1839,13 +2247,15 @@ void TasStudioApp::RenderTelemetryPanel() {
     }
 
     const tas::TasTelemetrySnapshot& t = shm_.telemetry;
+    const float activeFps = (shm_.targetFps >= 30.0f && shm_.targetFps <= 240.0f) ? shm_.targetFps : 60.0f;
 
     // ---- Greatsword & Player Section ----
     if (ImGui::CollapsingHeader("Player & Greatsword (uWp00)", ImGuiTreeNodeFlags_DefaultOpen)) {
         if (!t.hasPlayer) {
             ImGui::TextDisabled("No active local player in scene.");
         } else {
-            ImGui::Text("Action   : %d : %d  (t=%.3fs)", t.plActSet, t.plActId, static_cast<double>(t.plActTime));
+            ImGui::Text("Action   : %d : %d  (t=%.3fs) [%.0f FPS]",
+                        t.plActSet, t.plActId, static_cast<double>(t.plActTime), static_cast<double>(activeFps));
             ImGui::Text("Pos      : (%.2f, %.2f, %.2f)",
                         static_cast<double>(t.plPos[0]), static_cast<double>(t.plPos[1]), static_cast<double>(t.plPos[2]));
             if (t.hasCamera) {
@@ -1853,17 +2263,18 @@ void TasStudioApp::RenderTelemetryPanel() {
                             static_cast<double>(t.camPitch), static_cast<double>(t.camYaw));
             }
 
-            // Charge Level & Overcharge Margin Bar
+            // Charge Level & Overcharge Margin Bar (scaled to activeFps!)
             if (t.hasGsWeapon) {
                 const float ocRemF = (t.gsOverchargeTime > 0.0f && t.gsChargeTimer > 0.0f)
-                    ? (t.gsOverchargeTime - t.gsChargeTimer) * 60.0f
+                    ? (t.gsOverchargeTime - t.gsChargeTimer) * activeFps
                     : 0.0f;
                 const float frac = (t.gsOverchargeTime > 0.001f)
                     ? std::clamp(t.gsChargeTimer / t.gsOverchargeTime, 0.0f, 1.0f)
                     : 0.0f;
                 ImVec4 barCol(0.28f, 0.65f, 0.95f, 1.0f);
                 if (t.gsChargeLevel >= 3) {
-                    barCol = (ocRemF > 0.0f && ocRemF <= 8.0f)
+                    const float warnF = 8.0f * (activeFps / 60.0f);
+                    barCol = (ocRemF > 0.0f && ocRemF <= warnF)
                         ? ImVec4(0.95f, 0.25f, 0.22f, 1.0f)
                         : ImVec4(0.95f, 0.68f, 0.18f, 1.0f);
                 }
@@ -1881,15 +2292,76 @@ void TasStudioApp::RenderTelemetryPanel() {
                             t.gsAuraLevel, t.gsTcsExFlag ? "ON" : "off", t.plSharpness);
             }
 
-            // Cancel Window LED + Hitstop Badge
-            const bool cancelOn = (t.cancelOpen != 0U);
-            ImGui::TextColored(cancelOn ? ImVec4(0.25f, 0.95f, 0.45f, 1.0f) : ImVec4(0.55f, 0.58f, 0.62f, 1.0f),
-                               "Cancel Window: %s", cancelOn ? "OPEN" : "closed");
-            ImGui::SameLine();
-            const bool hsOn = (t.hitstopState >= 0 && t.hitstopRemainingFrames > 0.0f);
-            ImGui::TextColored(hsOn ? ImVec4(1.0f, 0.42f, 0.30f, 1.0f) : ImVec4(0.55f, 0.58f, 0.62f, 1.0f),
-                               "| Hitstop: %s (%.1fF)", HitstopStateLabel(t.hitstopState),
-                               static_cast<double>(t.hitstopRemainingFrames));
+            // Granular Cancel / Pre-Input Buffer Windows (`PlMotionInput` exact MHW 15.23 decoding)
+            {
+                struct WinBadge { std::uint32_t mask; const char* lbl; };
+                static constexpr WinBadge kExecBadges[] = {
+                    { tas::kCancelMaskChargeY,   "CHG/Y" },
+                    { tas::kCancelMaskTackleB,   "TCKL/B" },
+                    { tas::kCancelMaskRollA,     "ROLL/A" },
+                    { tas::kCancelMaskSlinger,   "SLING" },
+                    { tas::kCancelMaskGuardRT,   "GRD/RT" },
+                    { tas::kCancelMaskSheatheRB, "SHTH" },
+                    { tas::kCancelMaskYB,        "Y+B" },
+                    { tas::kCancelMaskMove,      "MOVE" },
+                };
+                auto drawWrappedBadges = [](const char* prefix, std::uint32_t mask, const ImVec4& activeCol,
+                                            bool showGsExtras, std::uint32_t execMask) {
+                    ImGui::TextDisabled("%s", prefix);
+                    bool anyDrawn = false;
+                    const float itemSp = ImGui::GetStyle().ItemSpacing.x;
+                    auto putBadge = [&](const char* txt, const ImVec4& col) {
+                        const float need = ImGui::CalcTextSize(txt).x + itemSp;
+                        if (ImGui::GetContentRegionAvail().x >= need) {
+                            ImGui::SameLine();
+                        }
+                        ImGui::TextColored(col, "%s", txt);
+                        anyDrawn = true;
+                    };
+                    for (const auto& b : kExecBadges) {
+                        if ((mask & b.mask) != 0U) {
+                            char tok[24]{};
+                            std::snprintf(tok, sizeof(tok), "[%s]", b.lbl);
+                            putBadge(tok, activeCol);
+                        }
+                    }
+                    if (showGsExtras) {
+                        if ((execMask & tas::kCancelMaskChargeTurn) != 0U) {
+                            putBadge("[AIM]", ImVec4(0.95f, 0.78f, 0.30f, 1.0f));
+                        }
+                        if ((execMask & tas::kCancelMaskChargeHold) != 0U) {
+                            putBadge("[HOLD]", ImVec4(0.95f, 0.78f, 0.30f, 1.0f));
+                        }
+                    }
+                    if (!anyDrawn) {
+                        ImGui::SameLine();
+                        ImGui::TextDisabled("closed");
+                    }
+                };
+                drawWrappedBadges("Cancel:", t.cancelExecMask, ImVec4(0.25f, 0.95f, 0.45f, 1.0f),
+                                  /*showGsExtras=*/true, t.cancelExecMask);
+                drawWrappedBadges("PreBuf:", t.cancelBufMask, ImVec4(0.40f, 0.85f, 1.0f, 1.0f),
+                                  /*showGsExtras=*/false, 0U);
+            }
+
+            // Accurate Hitstop Badge (distinguishes Freeze/Ramp vs 1.00x Post cooldown)
+            if (t.hitstopState == 0) {
+                ImGui::TextColored(ImVec4(1.0f, 0.36f, 0.28f, 1.0f),
+                                   "Hitstop: FREEZE %.1fF (%.2fx)",
+                                   static_cast<double>(t.hitstopRemainingFrames),
+                                   static_cast<double>(t.hitstopScale));
+            } else if (t.hitstopState == 1 && (t.hitstopScale < 0.999f || t.hitstopRemainingFrames > 0.0f)) {
+                ImGui::TextColored(ImVec4(1.0f, 0.68f, 0.24f, 1.0f),
+                                   "Hitstop: RAMP %.1fF (%.2fx)",
+                                   static_cast<double>(t.hitstopRemainingFrames),
+                                   static_cast<double>(t.hitstopScale));
+            } else if (t.hitstopState == 2) {
+                ImGui::TextColored(ImVec4(0.70f, 0.72f, 0.50f, 1.0f),
+                                   "Hitstop: POST 1.00x (%.1fF cd)",
+                                   static_cast<double>(t.hitstopPostRemainingFrames));
+            } else {
+                ImGui::TextDisabled("Hitstop: OFF");
+            }
 
             // Frostcraft Bar
             char fcTxt[48]{};
@@ -1918,65 +2390,182 @@ void TasStudioApp::RenderTelemetryPanel() {
         }
     }
 
-    // ---- Fatalis uEm013 Section ----
-    if (ImGui::CollapsingHeader("Fatalis (uEm013)", ImGuiTreeNodeFlags_DefaultOpen)) {
-        if (!t.hasFatalis) {
-            ImGui::TextDisabled("Fatalis not currently loaded.");
+    // ---- Universal Target Monster Section (All Large Monsters + Fatalis Extras) ----
+    const bool hasEm = (t.hasMonster != 0U || t.hasFatalis != 0U);
+    char monHeader[96]{};
+    if (!hasEm) {
+        std::snprintf(monHeader, sizeof(monHeader), "Target Monster###TargetMonster");
+    } else if (t.hasFatalis) {
+        std::snprintf(monHeader, sizeof(monHeader), "Monster: Fatalis (ID 101)###TargetMonster");
+    } else {
+        std::snprintf(monHeader, sizeof(monHeader), "Monster (ID %u)###TargetMonster", t.emMonsterId);
+    }
+    if (ImGui::CollapsingHeader(monHeader, ImGuiTreeNodeFlags_DefaultOpen)) {
+        if (!hasEm) {
+            ImGui::TextDisabled("No large monster currently loaded.");
         } else {
             const float hpFrac = (t.emMaxHp > 1.0f) ? std::clamp(t.emCurHp / t.emMaxHp, 0.0f, 1.0f) : 0.0f;
             char hpTxt[96]{};
-            std::snprintf(hpTxt, sizeof(hpTxt), "HP %.0f / %.0f (%.1f%%)  P%d%s",
-                          static_cast<double>(t.emCurHp), static_cast<double>(t.emMaxHp),
-                          static_cast<double>(hpFrac * 100.0f),
-                          t.emPhase + 1, t.emFinalMode ? " [BLUE]" : "");
+            if (t.hasFatalis) {
+                std::snprintf(hpTxt, sizeof(hpTxt), "HP %.0f / %.0f (%.1f%%)  P%d%s",
+                              static_cast<double>(t.emCurHp), static_cast<double>(t.emMaxHp),
+                              static_cast<double>(hpFrac * 100.0f),
+                              t.emPhase + 1, t.emFinalMode ? " [BLUE]" : "");
+            } else {
+                std::snprintf(hpTxt, sizeof(hpTxt), "HP %.0f / %.0f (%.1f%%)",
+                              static_cast<double>(t.emCurHp), static_cast<double>(t.emMaxHp),
+                              static_cast<double>(hpFrac * 100.0f));
+            }
             ImGui::PushStyleColor(ImGuiCol_PlotHistogram, ImVec4(0.85f, 0.25f, 0.28f, 1.0f));
             ImGui::ProgressBar(hpFrac, ImVec2(-1.0f, 0.0f), hpTxt);
             ImGui::PopStyleColor();
 
-            if (t.emP1ToP2HpPct > 0.0f) {
+            if (t.hasFatalis && t.emP1ToP2HpPct > 0.0f) {
                 ImGui::TextDisabled("P1->P2 Nova Threshold: %.1f%% (%.0f HP)",
                                     static_cast<double>(t.emP1ToP2HpPct * 100.0f),
                                     static_cast<double>(t.emP1ToP2HpPct * t.emMaxHp));
             }
 
-            // Head Break Progress
-            const float hbFrac = (t.emHeadBreakMaxHp > 1.0f)
-                ? std::clamp(t.emHeadBreakCurHp / t.emHeadBreakMaxHp, 0.0f, 1.0f) : 0.0f;
-            char hbTxt[80]{};
-            std::snprintf(hbTxt, sizeof(hbTxt), "Head Break #%d: %.0f / %.0f",
-                          t.emHeadBreakCount,
-                          static_cast<double>(t.emHeadBreakCurHp),
-                          static_cast<double>(t.emHeadBreakMaxHp));
-            ImGui::PushStyleColor(ImGuiCol_PlotHistogram, ImVec4(0.92f, 0.62f, 0.18f, 1.0f));
-            ImGui::ProgressBar(hbFrac, ImVec2(-1.0f, 0.0f), hbTxt);
-            ImGui::PopStyleColor();
+            // Universal Breakable Parts (`DamageBreakParts` Main + Sub-part, all monsters)
+            const std::uint32_t brkCnt = (t.emPartBreakCount > tas::kTasMaxMonsterParts)
+                ? tas::kTasMaxMonsterParts : static_cast<std::uint32_t>(t.emPartBreakCount);
+            if (brkCnt > 0U) {
+                ImGui::TextDisabled("Breakable Parts (%u):", static_cast<unsigned>(brkCnt));
+                const float barH = ImGui::GetFontSize() + 4.0f;
+                for (std::uint32_t i = 0U; i < brkCnt; ++i) {
+                    const auto& b = t.emPartsBreak[i];
+                    const int partNum = (b.groupIdx >= 0) ? (b.groupIdx + 1) : (b.breakId + 1);
+                    const bool isExh = (b.exhausted != 0U);
+                    const float frac = isExh
+                        ? 1.0f
+                        : ((b.maxHp > 1.0f) ? std::clamp(b.curHp / b.maxHp, 0.0f, 1.0f) : 0.0f);
+                    char brkLbl[128]{};
+                    char nameTag[40]{};
+                    if (t.hasFatalis && b.breakId == 0) {
+                        std::snprintf(nameTag, sizeof(nameTag), "Part 1 (Head)");
+                    } else {
+                        std::snprintf(nameTag, sizeof(nameTag), "Part %d", partNum);
+                    }
+                    if (isExh) {
+                        std::snprintf(brkLbl, sizeof(brkLbl), "%s Brk %u/%u [MAX]",
+                                      nameTag,
+                                      static_cast<unsigned>(b.breakCount),
+                                      static_cast<unsigned>(b.maxBreaks));
+                    } else if (b.maxBreaks > 0U) {
+                        std::snprintf(brkLbl, sizeof(brkLbl), "%s Brk %u/%u: %.0f / %.0f",
+                                      nameTag,
+                                      static_cast<unsigned>(b.breakCount),
+                                      static_cast<unsigned>(b.maxBreaks),
+                                      static_cast<double>(b.curHp),
+                                      static_cast<double>(b.maxHp));
+                    } else {
+                        std::snprintf(brkLbl, sizeof(brkLbl), "%s Brk #%u: %.0f / %.0f",
+                                      nameTag,
+                                      static_cast<unsigned>(b.breakCount),
+                                      static_cast<double>(b.curHp),
+                                      static_cast<double>(b.maxHp));
+                    }
+                    ImGui::PushStyleColor(ImGuiCol_PlotHistogram,
+                                          isExh ? ImVec4(0.28f, 0.78f, 0.42f, 1.0f)
+                                                : ImVec4(0.92f, 0.62f, 0.18f, 1.0f));
+                    ImGui::ProgressBar(frac, ImVec2(-1.0f, barH), brkLbl);
+                    ImGui::PopStyleColor();
+                    if (ImGui::IsItemHovered()) {
+                        ImGui::SetTooltip("Part %d | Break ID #%d | %s | reqDepl=%u | enabled=%u",
+                                          partNum, b.breakId + 1,
+                                          b.isSubPart ? "Sub-Part Break" : "Main Group Break",
+                                          static_cast<unsigned>(b.reqDepl),
+                                          static_cast<unsigned>(b.enabled));
+                    }
+                }
+            } else if (t.hasFatalis) {
+                const bool maxHeadBroken = (t.emHeadBreakCount >= 2);
+                const float hbFrac = maxHeadBroken
+                    ? 1.0f
+                    : ((t.emHeadBreakMaxHp > 1.0f) ? std::clamp(t.emHeadBreakCurHp / t.emHeadBreakMaxHp, 0.0f, 1.0f) : 0.0f);
+                char hbTxt[96]{};
+                if (maxHeadBroken) {
+                    std::snprintf(hbTxt, sizeof(hbTxt), "Part 1 (Head) Brk 2/2 [MAX]");
+                } else {
+                    std::snprintf(hbTxt, sizeof(hbTxt), "Part 1 (Head) Brk %d/2: %.0f / %.0f",
+                                  t.emHeadBreakCount,
+                                  static_cast<double>(t.emHeadBreakCurHp),
+                                  static_cast<double>(t.emHeadBreakMaxHp));
+                }
+                ImGui::PushStyleColor(ImGuiCol_PlotHistogram,
+                                      maxHeadBroken ? ImVec4(0.28f, 0.78f, 0.42f, 1.0f)
+                                                    : ImVec4(0.92f, 0.62f, 0.18f, 1.0f));
+                ImGui::ProgressBar(hbFrac, ImVec2(-1.0f, 0.0f), hbTxt);
+                ImGui::PopStyleColor();
+            }
 
-            // Head Flinch Progress
-            const float flFrac = (t.emHeadFlinchMaxHp > 1.0f)
-                ? std::clamp(t.emHeadFlinchCurHp / t.emHeadFlinchMaxHp, 0.0f, 1.0f) : 0.0f;
-            char flTxt[80]{};
-            std::snprintf(flTxt, sizeof(flTxt), "Head Flinch: %.0f / %.0f",
-                          static_cast<double>(t.emHeadFlinchCurHp),
-                          static_cast<double>(t.emHeadFlinchMaxHp));
-            ImGui::PushStyleColor(ImGuiCol_PlotHistogram, ImVec4(0.70f, 0.45f, 0.90f, 1.0f));
-            ImGui::ProgressBar(flFrac, ImVec2(-1.0f, 0.0f), flTxt);
-            ImGui::PopStyleColor();
+            // Universal All-Parts Flinch HP & Tenderize (`DamageGroupParam[0..N-1]`)
+            const std::uint32_t flCnt = (t.emPartFlinchCount > tas::kTasMaxMonsterParts)
+                ? tas::kTasMaxMonsterParts : static_cast<std::uint32_t>(t.emPartFlinchCount);
+            if (flCnt > 0U) {
+                char flHeader[64]{};
+                std::snprintf(flHeader, sizeof(flHeader), "Parts Flinch & Wound (%u)###MonsterPartsFlinch",
+                              static_cast<unsigned>(flCnt));
+                if (ImGui::TreeNodeEx(flHeader, ImGuiTreeNodeFlags_DefaultOpen)) {
+                    const float barH = ImGui::GetFontSize() + 3.0f;
+                    for (std::uint32_t p = 0U; p < flCnt; ++p) {
+                        const auto& pf = t.emPartsFlinch[p];
+                        if (pf.maxHp <= 0.5f && pf.flinchCount == 0 && pf.tenderized == 0U) continue;
+                        const float frac = (pf.maxHp > 1.0f) ? std::clamp(pf.curHp / pf.maxHp, 0.0f, 1.0f) : 0.0f;
+                        const bool clamped = (pf.maxHp > 1.0f && pf.curHp <= 0.5f);
+                        char pName[32]{};
+                        if (t.hasFatalis && p == 0U) {
+                            std::snprintf(pName, sizeof(pName), "P1(Head)");
+                        } else {
+                            std::snprintf(pName, sizeof(pName), "Part %u", static_cast<unsigned>(p + 1U));
+                        }
+                        char tndTag[28]{};
+                        if (pf.tenderized != 0U) {
+                            std::snprintf(tndTag, sizeof(tndTag), " [TND %.0fs]", static_cast<double>(pf.tenderRemSec));
+                        }
+                        char flTxt[128]{};
+                        std::snprintf(flTxt, sizeof(flTxt), "%s #%d: %.0f/%.0f%s%s",
+                                      pName, pf.flinchCount,
+                                      static_cast<double>(pf.curHp),
+                                      static_cast<double>(pf.maxHp),
+                                      clamped ? " [WAIT]" : "",
+                                      tndTag);
+                        const ImVec4 col = (pf.tenderized != 0U)
+                            ? ImVec4(0.42f, 0.62f, 0.94f, 1.0f)
+                            : ImVec4(0.68f, 0.44f, 0.88f, 1.0f);
+                        ImGui::PushStyleColor(ImGuiCol_PlotHistogram, col);
+                        ImGui::ProgressBar(frac, ImVec2(-1.0f, barH), flTxt);
+                        ImGui::PopStyleColor();
+                    }
+                    ImGui::TreePop();
+                }
+            } else {
+                const float flFrac = (t.emHeadFlinchMaxHp > 1.0f)
+                    ? std::clamp(t.emHeadFlinchCurHp / t.emHeadFlinchMaxHp, 0.0f, 1.0f) : 0.0f;
+                const bool flClamped = (t.emHeadFlinchMaxHp > 1.0f && t.emHeadFlinchCurHp <= 0.5f);
+                char flTxt[96]{};
+                std::snprintf(flTxt, sizeof(flTxt), "Part 1 Flinch #%d: %.0f / %.0f%s",
+                              t.emHeadFlinchCount,
+                              static_cast<double>(t.emHeadFlinchCurHp),
+                              static_cast<double>(t.emHeadFlinchMaxHp),
+                              flClamped ? " [WAIT]" : "");
+                ImGui::PushStyleColor(ImGuiCol_PlotHistogram, ImVec4(0.70f, 0.45f, 0.90f, 1.0f));
+                ImGui::ProgressBar(flFrac, ImVec2(-1.0f, 0.0f), flTxt);
+                ImGui::PopStyleColor();
+            }
 
-            ImGui::Text("Head Wound: %s (%.1fs)",
-                        t.emHeadTenderized ? "TENDERIZED" : "unwounded",
-                        static_cast<double>(t.emHeadTenderizeRemSec));
             ImGui::Text("Em Action : %d:%d (t=%.2fs)  launch=%d",
                         t.emActSet, t.emActId, static_cast<double>(t.emActTime), t.emLastLaunchAct);
             if (t.hasHeadBone) {
-                ImGui::Text("Head Dist : 3D=%.1f  XZ=%.1f  dY=%.1f",
+                ImGui::Text("P1 Bone   : 3D=%.1f  XZ=%.1f  dY=%.1f  Yaw=%+.1f deg",
                             static_cast<double>(t.distToHead3D),
                             static_cast<double>(t.distToHeadXZ),
-                            static_cast<double>(t.headDeltaY));
-                ImGui::Text("Head Yaw  : %+.1f deg", static_cast<double>(t.headYawOffsetRad * kRadToDeg));
+                            static_cast<double>(t.headDeltaY),
+                            static_cast<double>(t.headYawOffsetRad * kRadToDeg));
                 float aimP = 0.0f, aimY = 0.0f;
                 if (tas::ComputeFatalisHeadAimAnglesDeg(t, headAimYawOffDeg_, headAimYawOnly_, aimP, aimY)) {
                     ImGui::TextColored(ImVec4(0.45f, 0.88f, 1.0f, 1.0f),
-                                       "Aim->Head : p=%+.2f deg  y=%+.2f deg",
+                                       "Aim->P1   : p=%+.2f deg  y=%+.2f deg",
                                        static_cast<double>(aimP), static_cast<double>(aimY));
                 }
             }
@@ -2426,20 +3015,35 @@ void TasStudioApp::RenderStepAndLatchPanel() {
         return;
     }
 
-    const bool conn = ipc_.IsConnected();
+    const float uiScale = std::max(0.75f, ImGui::GetFontSize() / 16.0f);
+    const bool  conn    = ipc_.IsConnected();
 
-    // ---- Section 1: Condition-Gated Stepping (11 Zero-Hook Predicates) ----
+    // Auto-wrapping button flow helper: never clips past right edge at any panel width or DPI!
+    const float padX   = ImGui::GetStyle().FramePadding.x * 2.0f;
+    const float itemSp = ImGui::GetStyle().ItemSpacing.x;
+
+    // ---- Section 1: Condition-Gated Stepping (Granular Cancel/Buf + Combat/Fatalis) ----
     if (ImGui::CollapsingHeader("Condition-Gated Stepping (0-Overshoot)", ImGuiTreeNodeFlags_DefaultOpen)) {
         ImGui::BeginDisabled(!conn);
-        ImGui::SetNextItemWidth(70.0f);
+
+        // Parameter inputs (DPI-scaled and auto-wrapped cleanly)
+        const float winRight = ImGui::GetCursorScreenPos().x + ImGui::GetContentRegionAvail().x;
+        auto wrapIfNeeded = [&](float nextWidth) {
+            const float nextX = ImGui::GetItemRectMax().x + itemSp + nextWidth;
+            if (nextX <= winRight) {
+                ImGui::SameLine();
+            }
+        };
+
+        ImGui::SetNextItemWidth(62.0f * uiScale);
         ImGui::InputInt("MaxF##CondMax", &condMaxFrames_, 0, 0);
         condMaxFrames_ = std::clamp(condMaxFrames_, 1, 36000);
-        ImGui::SameLine();
-        ImGui::SetNextItemWidth(52.0f);
+        wrapIfNeeded(96.0f * uiScale);
+        ImGui::SetNextItemWidth(46.0f * uiScale);
         ImGui::InputInt("OC-F##CondOc", &condOverchargeF_, 0, 0);
         condOverchargeF_ = std::clamp(condOverchargeF_, 0, 120);
-        ImGui::SameLine();
-        ImGui::SetNextItemWidth(64.0f);
+        wrapIfNeeded(104.0f * uiScale);
+        ImGui::SetNextItemWidth(56.0f * uiScale);
         ImGui::InputInt("ActID##CondAct", &condActIdInput_, 0, 0);
         if (condActIdInput_ < 0) condActIdInput_ = 0;
 
@@ -2453,50 +3057,173 @@ void TasStudioApp::RenderStepAndLatchPanel() {
             SetStatusBanner(ok ? ("StepUntil armed: " + tas::FormatCondStepSpec(spec)) : ipc_.LastError(), !ok);
         };
 
-        if (ImGui::Button("GS Lv1")) fireCond(tas::TasCondStepKind::GsChargeLevel, 1U);
-        ImGui::SameLine();
-        if (ImGui::Button("GS Lv2")) fireCond(tas::TasCondStepKind::GsChargeLevel, 2U);
-        ImGui::SameLine();
-        if (ImGui::Button("GS Lv3")) fireCond(tas::TasCondStepKind::GsChargeLevel, 3U);
-        ImGui::SameLine();
-        if (ImGui::Button("Overcharge -NF")) {
-            fireCond(tas::TasCondStepKind::GsOverchargeMargin, static_cast<std::uint32_t>(condOverchargeF_));
+        auto renderButtonRow = [&](const char* groupLabel, bool& firstInGroup, const char* label,
+                                   const char* tip, tas::TasCondStepKind kind, std::uint32_t param,
+                                   const ImVec4* optColor = nullptr) {
+            (void)groupLabel;
+            const float btnW = ImGui::CalcTextSize(label, nullptr, true).x + padX;
+            if (!firstInGroup) {
+                const float nextX = ImGui::GetItemRectMax().x + itemSp + btnW;
+                if (nextX <= winRight) {
+                    ImGui::SameLine();
+                }
+            }
+            firstInGroup = false;
+            if (optColor) ImGui::PushStyleColor(ImGuiCol_Button, *optColor);
+            const bool clicked = ImGui::SmallButton(label);
+            if (optColor) ImGui::PopStyleColor();
+            if (tip && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+                ImGui::SetTooltip("%s", tip);
+            }
+            if (clicked) fireCond(kind, param);
+        };
+
+        // Group A: Greatsword Charge
+        ImGui::TextDisabled("GS Charge:");
+        {
+            bool first = true;
+            const ImVec4 chgCol(0.24f, 0.45f, 0.72f, 1.0f);
+            renderButtonRow("chg", first, "Chg Lv1", "Step until GS charge reaches Level 1",
+                            tas::TasCondStepKind::GsChargeLevel, 1U, &chgCol);
+            renderButtonRow("chg", first, "Chg Lv2", "Step until GS charge reaches Level 2",
+                            tas::TasCondStepKind::GsChargeLevel, 2U, &chgCol);
+            renderButtonRow("chg", first, "Chg Lv3", "Step until GS charge reaches Level 3",
+                            tas::TasCondStepKind::GsChargeLevel, 3U, &chgCol);
+            char ocLbl[32]{};
+            std::snprintf(ocLbl, sizeof(ocLbl), "OC <=%dF", condOverchargeF_);
+            renderButtonRow("chg", first, ocLbl, "Step until remaining frames before Overcharge <= OC-F (at active FPS)",
+                            tas::TasCondStepKind::GsOverchargeMargin, static_cast<std::uint32_t>(condOverchargeF_), &chgCol);
         }
 
-        if (ImGui::Button("Cancel Open")) fireCond(tas::TasCondStepKind::CancelWindowOpen, 0U);
-        ImGui::SameLine();
-        if (ImGui::Button("Player Idle")) fireCond(tas::TasCondStepKind::PlayerIdle, 0U);
-        ImGui::SameLine();
-        if (ImGui::Button("PlAct Change/ID")) {
-            fireCond(tas::TasCondStepKind::PlayerActionChange, static_cast<std::uint32_t>(condActIdInput_));
+        // Group B: Granular Cancel / Derive Windows (`PlMotionInput` Exec vs Pre-Input Buffer)
+        ImGui::TextDisabled("Cancel (Exec) & Pre-Input Buffer:");
+        {
+            bool first = true;
+            const ImVec4 execCol(0.18f, 0.52f, 0.34f, 1.0f);
+            const ImVec4 bufCol(0.16f, 0.46f, 0.58f, 1.0f);
+            renderButtonRow("can", first, "Next Chg (Y)",
+                            "Primary attack / Next Charge EXEC window opens (CS->SCS, SCS->TCS via Y/LMB)",
+                            tas::TasCondStepKind::CancelWindowOpen, static_cast<std::uint32_t>(tas::TasCancelStepFilter::ChargeY), &execCol);
+            renderButtonRow("can", first, "Chg Buf (Y)",
+                            "Earliest frame to press & hold Y/LMB to pre-input buffer Next Charge!",
+                            tas::TasCondStepKind::CancelWindowOpen, static_cast<std::uint32_t>(tas::TasCancelStepFilter::ChargeYBuf), &bufCol);
+            renderButtonRow("can", first, "Tackle (B)",
+                            "Secondary attack / Tackle / Wide Slash EXEC window opens (B/RMB)",
+                            tas::TasCondStepKind::CancelWindowOpen, static_cast<std::uint32_t>(tas::TasCancelStepFilter::TackleB), &execCol);
+            renderButtonRow("can", first, "B Buf",
+                            "Pre-input buffer window opens for Tackle / Wide Slash (B/RMB)",
+                            tas::TasCondStepKind::CancelWindowOpen, static_cast<std::uint32_t>(tas::TasCancelStepFilter::TackleBBuf), &bufCol);
+            renderButtonRow("can", first, "Roll (A)",
+                            "Dodge / Roll cancel EXEC window opens (A/Space)",
+                            tas::TasCondStepKind::CancelWindowOpen, static_cast<std::uint32_t>(tas::TasCancelStepFilter::RollA), &execCol);
+            renderButtonRow("can", first, "Roll Buf",
+                            "Pre-input buffer window opens for Dodge / Roll (A/Space)",
+                            tas::TasCondStepKind::CancelWindowOpen, static_cast<std::uint32_t>(tas::TasCancelStepFilter::RollABuf), &bufCol);
+            renderButtonRow("can", first, "Slinger (LT)",
+                            "Slinger Burst / Aim Combo cancel EXEC window opens (LT/L2)",
+                            tas::TasCondStepKind::CancelWindowOpen, static_cast<std::uint32_t>(tas::TasCancelStepFilter::Slinger), &execCol);
+            renderButtonRow("can", first, "Guard (RT)",
+                            "Guard cancel EXEC window opens (RT/R2)",
+                            tas::TasCondStepKind::CancelWindowOpen, static_cast<std::uint32_t>(tas::TasCancelStepFilter::GuardRT), &execCol);
+            renderButtonRow("can", first, "Sheathe (RB)",
+                            "Sheathe / Dash / Item cancel EXEC window opens (RB/X)",
+                            tas::TasCondStepKind::CancelWindowOpen, static_cast<std::uint32_t>(tas::TasCancelStepFilter::SheatheRB), &execCol);
+            renderButtonRow("can", first, "Y+B",
+                            "Rising Slash / Kick (Y+B) EXEC window opens",
+                            tas::TasCondStepKind::CancelWindowOpen, static_cast<std::uint32_t>(tas::TasCancelStepFilter::YB), &execCol);
+            renderButtonRow("can", first, "Move",
+                            "Walk / Move recovery window opens (L-Stick)",
+                            tas::TasCondStepKind::CancelWindowOpen, static_cast<std::uint32_t>(tas::TasCancelStepFilter::Move), &execCol);
+            renderButtonRow("can", first, "Any Cancel",
+                            "Any combat cancel EXEC window opens (excludes Charge Aim/Hold noise)",
+                            tas::TasCondStepKind::CancelWindowOpen, static_cast<std::uint32_t>(tas::TasCancelStepFilter::AnyExec));
         }
 
-        if (ImGui::Button("Hitstop Enter")) fireCond(tas::TasCondStepKind::HitstopEnter, 0U);
-        ImGui::SameLine();
-        if (ImGui::Button("Hitstop Exit")) fireCond(tas::TasCondStepKind::HitstopExit, 0U);
+        // Group C: Combat, Hitstop & Universal Monster Parts
+        ImGui::TextDisabled("Combat & Monster:");
+        {
+            const int livePartMax = (hasShm_ && shm_.telemetry.emPartFlinchCount > 0U &&
+                                     shm_.telemetry.emPartFlinchCount <= tas::kTasMaxMonsterParts)
+                ? static_cast<int>(shm_.telemetry.emPartFlinchCount)
+                : static_cast<int>(tas::kTasMaxMonsterParts);
+            if (condPartIdx_ < 0 || condPartIdx_ > livePartMax) condPartIdx_ = 0;
+            const bool isFat = hasShm_ && (shm_.telemetry.hasFatalis != 0U);
+            char partPreview[32]{};
+            if (condPartIdx_ == 0) {
+                std::snprintf(partPreview, sizeof(partPreview), "Any Part");
+            } else if (isFat && condPartIdx_ == 1) {
+                std::snprintf(partPreview, sizeof(partPreview), "Part 1 (Head)");
+            } else {
+                std::snprintf(partPreview, sizeof(partPreview), "Part %d", condPartIdx_);
+            }
+            wrapIfNeeded(112.0f * uiScale);
+            ImGui::SetNextItemWidth(108.0f * uiScale);
+            if (ImGui::BeginCombo("##CondPart", partPreview)) {
+                if (ImGui::Selectable("Any Part", condPartIdx_ == 0)) condPartIdx_ = 0;
+                for (int p = 1; p <= livePartMax; ++p) {
+                    char opt[40]{};
+                    if (isFat && p == 1) {
+                        std::snprintf(opt, sizeof(opt), "Part 1 (Head)");
+                    } else {
+                        std::snprintf(opt, sizeof(opt), "Part %d", p);
+                    }
+                    if (ImGui::Selectable(opt, condPartIdx_ == p)) condPartIdx_ = p;
+                }
+                ImGui::EndCombo();
+            }
+            if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+                ImGui::SetTooltip("Target monster part for Part Flinch & Part Break (universal across all large monsters)");
+            }
 
-        if (ImGui::Button("EmAct Change/ID")) {
-            fireCond(tas::TasCondStepKind::EmActionChange, static_cast<std::uint32_t>(condActIdInput_));
+            const std::uint32_t partParam = (condPartIdx_ == 0)
+                ? tas::kCondPartAny : static_cast<std::uint32_t>(condPartIdx_ - 1);
+
+            bool first = true;
+            const ImVec4 hsCol(0.66f, 0.34f, 0.22f, 1.0f);
+            const ImVec4 emCol(0.50f, 0.28f, 0.62f, 1.0f);
+            renderButtonRow("cbt", first, "Hitstop In",
+                            "First frame entering true hitstop freeze/slowdown (state 0/1)",
+                            tas::TasCondStepKind::HitstopEnter, 0U, &hsCol);
+            renderButtonRow("cbt", first, "Hitstop Out",
+                            "First active 1.00x frame exiting hitstop freeze (does not wait for Post cooldown!)",
+                            tas::TasCondStepKind::HitstopExit, 0U, &hsCol);
+            renderButtonRow("cbt", first, "Pl Idle",
+                            "Player returns to idle (Act 1:0)",
+                            tas::TasCondStepKind::PlayerIdle, 0U);
+            renderButtonRow("cbt", first, "Pl Act",
+                            "Player action changes (ActID=0) or matches ActID",
+                            tas::TasCondStepKind::PlayerActionChange, static_cast<std::uint32_t>(condActIdInput_));
+            renderButtonRow("cbt", first, "Em Act",
+                            "Target monster action changes (ActID=0) or matches ActID",
+                            tas::TasCondStepKind::EmActionChange, static_cast<std::uint32_t>(condActIdInput_), &emCol);
+            renderButtonRow("cbt", first, "Part Flinch",
+                            "Actual monster part flinch triggers (Any or selected Part 1..N; ignores unflinchable 0-HP clamp)",
+                            tas::TasCondStepKind::EmHeadFlinch, partParam, &emCol);
+            renderButtonRow("cbt", first, "Part Break",
+                            "Monster part break triggers (Any or selected Part 1..N via DamageBreakParts)",
+                            tas::TasCondStepKind::EmHeadBreak, partParam, &emCol);
+            renderButtonRow("cbt", first, "Phase",
+                            "Fatalis phase changes (P1->P2->P3)",
+                            tas::TasCondStepKind::EmPhaseChange, 0U, &emCol);
         }
-        ImGui::SameLine();
-        if (ImGui::Button("Head Flinch")) fireCond(tas::TasCondStepKind::EmHeadFlinch, 0U);
-        ImGui::SameLine();
-        if (ImGui::Button("Head Break")) fireCond(tas::TasCondStepKind::EmHeadBreak, 0U);
-        ImGui::SameLine();
-        if (ImGui::Button("Phase Change")) fireCond(tas::TasCondStepKind::EmPhaseChange, 0U);
 
         const bool active = hasShm_ && ((shm_.flags & tas::kShmFlagCondStepActive) != 0U);
         if (active) {
+            ImGui::Spacing();
             ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.80f, 0.22f, 0.22f, 1.0f));
-            if (ImGui::Button("Cancel Active StepUntil")) {
+            if (ImGui::SmallButton("Cancel Active StepUntil")) {
                 std::string msg;
                 const bool ok = ipc_.CancelStepUntil(&msg);
                 SetStatusBanner(ok ? msg : ipc_.LastError(), !ok);
             }
             ImGui::PopStyleColor();
             ImGui::SameLine();
-            ImGui::TextColored(ImVec4(0.45f, 0.85f, 1.0f, 1.0f), "Running %s (%u / %uF)",
-                               tas::CondStepKindName(static_cast<tas::TasCondStepKind>(shm_.condStepKind)),
+            tas::TasCondStepSpec curSpec{};
+            curSpec.kind      = static_cast<tas::TasCondStepKind>(shm_.condStepKind);
+            curSpec.param     = shm_.condStepParam;
+            curSpec.maxFrames = shm_.condStepMaxFrames;
+            ImGui::TextColored(ImVec4(0.45f, 0.85f, 1.0f, 1.0f), "Running %s (%u/%uF)",
+                               tas::FormatCondStepSpec(curSpec).c_str(),
                                shm_.condStepElapsedFrames, shm_.condStepMaxFrames);
         }
         if (hasShm_ && shm_.lastCondStepReason[0] != '\0') {
@@ -2570,25 +3297,24 @@ void TasStudioApp::RenderStepAndLatchPanel() {
             if (on) ImGui::PopStyleColor();
         }
 
-        // Analog Stick & Camera Overrides
+        // Analog Stick & Camera Overrides (DPI-scaled, clean 2-row stick pair layout)
         bool useStick = (uiLatch_.hasStick != 0U);
         if (ImGui::Checkbox("Override Sticks", &useStick)) uiLatch_.hasStick = useStick ? 1U : 0U;
         if (useStick) {
-            ImGui::SetNextItemWidth(76.0f); ImGui::DragFloat("Lx##l", &uiLatch_.lx, 0.02f, -1.0f, 1.0f);
+            ImGui::SetNextItemWidth(76.0f * uiScale); ImGui::DragFloat("Lx##l", &uiLatch_.lx, 0.02f, -1.0f, 1.0f);
             ImGui::SameLine();
-            ImGui::SetNextItemWidth(76.0f); ImGui::DragFloat("Ly##l", &uiLatch_.ly, 0.02f, -1.0f, 1.0f);
+            ImGui::SetNextItemWidth(76.0f * uiScale); ImGui::DragFloat("Ly##l", &uiLatch_.ly, 0.02f, -1.0f, 1.0f);
+            ImGui::SetNextItemWidth(76.0f * uiScale); ImGui::DragFloat("Rx##l", &uiLatch_.rx, 0.02f, -1.0f, 1.0f);
             ImGui::SameLine();
-            ImGui::SetNextItemWidth(76.0f); ImGui::DragFloat("Rx##l", &uiLatch_.rx, 0.02f, -1.0f, 1.0f);
-            ImGui::SameLine();
-            ImGui::SetNextItemWidth(76.0f); ImGui::DragFloat("Ry##l", &uiLatch_.ry, 0.02f, -1.0f, 1.0f);
+            ImGui::SetNextItemWidth(76.0f * uiScale); ImGui::DragFloat("Ry##l", &uiLatch_.ry, 0.02f, -1.0f, 1.0f);
         }
 
         bool useCam = (uiLatch_.hasCam != 0U);
         if (ImGui::Checkbox("Override Camera (deg)", &useCam)) uiLatch_.hasCam = useCam ? 1U : 0U;
         if (useCam) {
-            ImGui::SetNextItemWidth(86.0f); ImGui::DragFloat("Pitch##l", &uiLatch_.camPitch, 0.25f, -80.0f, 80.0f, "%.2f");
+            ImGui::SetNextItemWidth(82.0f * uiScale); ImGui::DragFloat("Pitch##l", &uiLatch_.camPitch, 0.25f, -80.0f, 80.0f, "%.2f");
             ImGui::SameLine();
-            ImGui::SetNextItemWidth(90.0f); ImGui::DragFloat("Yaw##l",   &uiLatch_.camYaw,   0.50f, -180.0f, 180.0f, "%.2f");
+            ImGui::SetNextItemWidth(86.0f * uiScale); ImGui::DragFloat("Yaw##l",   &uiLatch_.camYaw,   0.50f, -180.0f, 180.0f, "%.2f");
             if (conn && hasShm_ && shm_.telemetry.hasCamera) {
                 ImGui::SameLine();
                 if (ImGui::SmallButton("From Live")) {
@@ -2938,6 +3664,10 @@ void TasStudioApp::RenderRngMarkersDesyncPanel() {
         // ---- Tab 3: Desync Diagnostics & Live FP Ring ----
         if (ImGui::BeginTabItem("Desync & FP Ring")) {
             const bool hasDiv = conn && hasShm_ && ((shm_.flags & tas::kShmFlagHasDivergence) != 0U);
+            const bool canRebase = conn && hasShm_ &&
+                shm_.totalFrames > 0U && shm_.recFpCount == shm_.totalFrames &&
+                (shm_.mode == 0U || shm_.mode == 3U);
+
             if (hasDiv) {
                 const auto& d = shm_.firstDivergence;
                 ImGui::TextColored(ImVec4(1.0f, 0.35f, 0.35f, 1.0f),
@@ -2949,6 +3679,36 @@ void TasStudioApp::RenderRngMarkersDesyncPanel() {
                     scrollTargetFrame_ = d.frame;
                     selStart_ = selEnd_ = static_cast<std::int32_t>(d.frame);
                 }
+            } else {
+                ImGui::TextColored(ImVec4(0.35f, 0.90f, 0.45f, 1.0f), "0 Desyncs Detected");
+            }
+
+            ImGui::SameLine();
+            ImGui::BeginDisabled(!canRebase);
+            if (canRebase) ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.18f, 0.48f, 0.70f, 1.0f));
+            if (ImGui::SmallButton("Update Baseline (.fp)")) {
+                std::string m;
+                const bool ok = ipc_.RebaselineFp(&m);
+                if (ok) {
+                    branchesDirty_ = true;
+                }
+                SetStatusBanner(ok ? m : ipc_.LastError(), !ok);
+            }
+            if (canRebase) ImGui::PopStyleColor();
+            ImGui::EndDisabled();
+            if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+                if (canRebase) {
+                    ImGui::SetTooltip("Overwrite '%s.fp.bin' with the %u fingerprints captured from this full replay/verify and clear the Desync alert.\n"
+                                      "(Previous .fp.bin is automatically backed up to tas\\backups\\ first.)",
+                                      shm_.tapeName, shm_.recFpCount);
+                } else {
+                    ImGui::SetTooltip("Run a full Play -r / FF -r / verify to the end first (captured %u / %u F).",
+                                      hasShm_ ? shm_.recFpCount : 0U, hasShm_ ? shm_.totalFrames : 0U);
+                }
+            }
+
+            if (hasDiv) {
+                const auto& d = shm_.firstDivergence;
                 if (d.message[0] != '\0') ImGui::TextWrapped("%s", d.message);
                 ImGui::Text("Exp: plAct=%u:%u emHp=%.1f emAct=%u thk=%u crit=%u hash=0x%08X",
                             static_cast<unsigned>(d.expected.plActSet), static_cast<unsigned>(d.expected.plActId),
@@ -2960,8 +3720,6 @@ void TasStudioApp::RenderRngMarkersDesyncPanel() {
                             static_cast<double>(d.actual.emCurHp), static_cast<unsigned>(d.actual.emActId),
                             static_cast<unsigned>(d.actual.thkSeq), static_cast<unsigned>(d.actual.critSeq),
                             d.actual.stateHash32);
-            } else {
-                ImGui::TextColored(ImVec4(0.35f, 0.90f, 0.45f, 1.0f), "0 Desyncs Detected");
             }
 
             ImGui::Separator();
@@ -3028,6 +3786,11 @@ void TasStudioApp::RenderRngMarkersDesyncPanel() {
                 confirmDeleteBranch_.clear();
                 RefreshBranches();
             }
+            ImGui::SameLine();
+            if (ImGui::SmallButton("Backups...")) {
+                ScanBackups();
+                openBackupsModal_ = true;
+            }
 
             // Locate active tape summary (if saved on disk) for delta columns
             const BranchSummary* activeSummary = nullptr;
@@ -3080,8 +3843,9 @@ void TasStudioApp::RenderRngMarkersDesyncPanel() {
                         } else {
                             std::snprintf(biqTip, sizeof(biqTip), "(none)");
                         }
-                        ImGui::SetTooltip("Tape: %s\nFrames: %u (%.2fs)\nRerecords: %u\nLoadout: %s\nTHK: %s | Crit: %s | Swsp: %s\nMarkers: %zu | .fp.bin: %s",
-                                          b.name.c_str(), b.totalFrames, static_cast<double>(b.totalFrames) / 60.0,
+                        const double bFps = (b.tapeFps >= 30.0f && b.tapeFps <= 240.0f) ? static_cast<double>(b.tapeFps) : 60.0;
+                        ImGui::SetTooltip("Tape: %s\nFrames: %u (%.2fs @ %.0f FPS)\nRerecords: %u\nLoadout: %s\nTHK: %s | Crit: %s | Swsp: %s\nMarkers: %zu | .fp.bin: %s",
+                                          b.name.c_str(), b.totalFrames, static_cast<double>(b.totalFrames) / bFps, bFps,
                                           b.rerecords, biqTip,
                                           b.thkPreset.empty() ? "(none)" : b.thkPreset.c_str(),
                                           b.critMode.c_str(), b.sweetspotMode.c_str(),

@@ -389,7 +389,123 @@ struct TasEmoteCamDiag {
 static_assert(std::is_trivially_copyable_v<TasEmoteCamDiag>, "TasEmoteCamDiag must be POD");
 
 // ============================================================================
-//  Rich Live Telemetry Snapshot (GS uWp00 + Fatalis uEm013, Pure POD)
+//  MHW:I 15.23 `PlMotionInput` Granular Cancel & Pre-Input Buffer Bitmasks
+//  Verified against `PlCommandToInputFlagMapping @ 0x143EEABF0` & GS `uWp00`:
+//    - Every command maps to adjacent bits `(bufBit = table[cmd]-1, execBit = table[cmd])`
+//    - `bit 202 (0xCA)` = All Pre-Input Buffers Open; `bit 203 (0xCB)` = All Cancel/Exec Open
+//    - `bit 204 (0xCC)` = GS Charge Hold / Follow-up Gate (`0x140F0DCAA`)
+//    - `bit 210 (0xD2)` = GS Charge Turn / Aim Window (`0x140F0D60F`)
+// ============================================================================
+
+enum TasCancelMask : std::uint32_t {
+    kCancelMaskNone       = 0U,
+    kCancelMaskChargeY    = 1U << 0,  // Primary Attack / Next Charge (Y / LMB): exec 17..29 odd | buf 16..28 even
+    kCancelMaskTackleB    = 1U << 1,  // Secondary Attack / Tackle / Wide Slash (B / RMB): exec 31..43 odd | buf 30..42 even
+    kCancelMaskRollA      = 1U << 2,  // Dodge / Roll / Hop (A / Space): exec 9,11,13,15 | buf 8,10,12,14
+    kCancelMaskSlinger    = 1U << 3,  // Slinger Burst / Aim Combo (LT / L2): exec 209 (0xD1) | buf 208 (0xD0)
+    kCancelMaskGuardRT    = 1U << 4,  // Guard / Special (RT / R2): exec 45..57 odd | buf 44..56 even
+    kCancelMaskSheatheRB  = 1U << 5,  // Sheathe / Dash / Item (RB / X): exec 3,7 | buf 2,6
+    kCancelMaskYB         = 1U << 6,  // Rising Slash / Kick (Y+B): exec 59..71 odd | buf 58..70 even
+    kCancelMaskMove       = 1U << 7,  // Walk / Move recovery (L-Stick): exec 5 | buf 4
+    kCancelMaskChargeTurn = 1U << 8,  // GS Charge aim/turn window (PlMotionInput bit 210 / 0xD2)
+    kCancelMaskChargeHold = 1U << 9,  // GS Charge hold / follow-up gate (PlMotionInput bit 204 / 0xCC)
+    kCancelMaskWildcard   = 1U << 10, // Wildcard bit 203 (0xCB, all exec) or bit 202 (0xCA, all buf)
+    kCancelMaskAllCombat  = kCancelMaskChargeY | kCancelMaskTackleB | kCancelMaskRollA |
+                            kCancelMaskSlinger | kCancelMaskGuardRT | kCancelMaskSheatheRB |
+                            kCancelMaskYB | kCancelMaskMove
+};
+
+inline void DecodePlMotionInputMasks(const std::uint32_t flags[2][8],
+                                     std::uint8_t commandRestrictFlag,
+                                     std::uint32_t& outExecMask,
+                                     std::uint32_t& outBufMask) noexcept {
+    // Verified in `isCommandAllowedA/B` (0x141230000 / 0x141230070):
+    //   restrictFlag == 0 -> primary track `PlMotionInput[0]`
+    //   restrictFlag != 0 -> restricted/layer track `PlMotionInput[1]`
+    const std::uint32_t* w = (commandRestrictFlag != 0U) ? flags[1] : flags[0];
+    std::uint32_t execMask = kCancelMaskNone;
+    std::uint32_t bufMask  = kCancelMaskNone;
+
+    // Wildcards: bit 203 (0xCB = word 6 bit 11) = all exec, bit 202 (0xCA = word 6 bit 10) = all buf
+    if ((w[6] & (1U << 11)) != 0U) execMask |= kCancelMaskAllCombat | kCancelMaskWildcard;
+    if ((w[6] & (1U << 10)) != 0U) bufMask  |= kCancelMaskAllCombat | kCancelMaskWildcard;
+
+    // Primary Attack / Next Charge (Y / LMB): cmd 0x19..0x1F -> exec 17,19,21,23,25,27,29 | buf 16..28 even
+    if ((w[0] & 0x2AAA0000U) != 0U) execMask |= kCancelMaskChargeY;
+    if ((w[0] & 0x15550000U) != 0U) bufMask  |= kCancelMaskChargeY;
+
+    // Secondary Attack / Tackle / Wide Slash (B / RMB): cmd 0x20..0x26 -> exec 31,33..43 odd | buf 30,32..42 even
+    if (((w[0] & 0x80000000U) != 0U) || ((w[1] & 0x00000AAAU) != 0U)) execMask |= kCancelMaskTackleB;
+    if (((w[0] & 0x40000000U) != 0U) || ((w[1] & 0x00000555U) != 0U)) bufMask  |= kCancelMaskTackleB;
+
+    // Dodge / Roll / Hop / Dash-Dodge (A / Space): cmd 0x11..0x18 -> exec 9,11,13,15 | buf 8,10,12,14
+    if ((w[0] & 0x0000AA00U) != 0U) execMask |= kCancelMaskRollA;
+    if ((w[0] & 0x00005500U) != 0U) bufMask  |= kCancelMaskRollA;
+
+    // Slinger Burst / Aim Combo (LT / L2): cmd 0x09..0x10 -> exec 209 (0xD1 = w6<<17) | buf 208 (0xD0 = w6<<16)
+    if ((w[6] & (1U << 17)) != 0U) execMask |= kCancelMaskSlinger;
+    if ((w[6] & (1U << 16)) != 0U) bufMask  |= kCancelMaskSlinger;
+
+    // Guard / Special (RT / R2): cmd 0x27..0x2D -> exec 45..57 odd (w1 bits 13..25 odd) | buf 44..56 even
+    if ((w[1] & 0x02AAA000U) != 0U) execMask |= kCancelMaskGuardRT;
+    if ((w[1] & 0x01555000U) != 0U) bufMask  |= kCancelMaskGuardRT;
+
+    // Sheathe / Dash / Item (RB / X): cmd 0x06..0x08 -> exec 3,7 | buf 2,6
+    if ((w[0] & 0x00000088U) != 0U) execMask |= kCancelMaskSheatheRB;
+    if ((w[0] & 0x00000044U) != 0U) bufMask  |= kCancelMaskSheatheRB;
+
+    // Rising Slash / Kick (Y+B): cmd 0x2E..0x34 -> exec 59,61,63 (w1 27,29,31) + 65,67,69,71 (w2 1,3,5,7)
+    if (((w[1] & 0xA8000000U) != 0U) || ((w[2] & 0x000000AAU) != 0U)) execMask |= kCancelMaskYB;
+    if (((w[1] & 0x54000000U) != 0U) || ((w[2] & 0x00000055U) != 0U)) bufMask  |= kCancelMaskYB;
+
+    // Move / Walk recovery (L-Stick): cmd 0x02..0x05 -> exec 5 | buf 4
+    if ((w[0] & (1U << 5)) != 0U) execMask |= kCancelMaskMove;
+    if ((w[0] & (1U << 4)) != 0U) bufMask  |= kCancelMaskMove;
+
+    // GS-direct PlMotionInput[0] flags (`0x140F0D60F` bit 0xD2 = ChargeTurn, `0x140F0DCAA` bit 0xCC = ChargeHold)
+    if ((flags[0][6] & (1U << 18)) != 0U) execMask |= kCancelMaskChargeTurn;
+    if ((flags[0][6] & (1U << 12)) != 0U) execMask |= kCancelMaskChargeHold;
+
+    outExecMask = execMask;
+    outBufMask  = bufMask;
+}
+
+// ============================================================================
+//  Universal Monster Part Flinch & Break Telemetry PODs (All uEnemy Monsters)
+//  Verified against `cEmDamageCheck` (em+0x14520) & `cEmPartsBreakCtrl` (+0x1CD70)
+// ============================================================================
+
+constexpr std::uint32_t kTasMaxMonsterParts = 16U;
+
+struct TasPartFlinchInfo {
+    float         curHp;       // DamageGroupParam[i] + 0x10
+    float         maxHp;       // DamageGroupParam[i] + 0x0C
+    std::int32_t  flinchCount; // DamageGroupParam[i] + 0x18 (exact actual flinch count, inc @ 0x141683113)
+    float         tenderRemSec;// Active cEmScar tenderize remaining seconds for group i (0 if none)
+    std::uint8_t  enabled;     // DamageGroupParam[i] + 0x1C
+    std::uint8_t  tenderized;  // 1 if active wound covers group i
+    std::uint8_t  pad[2];
+};
+static_assert(std::is_trivially_copyable_v<TasPartFlinchInfo>, "TasPartFlinchInfo must be POD");
+static_assert(sizeof(TasPartFlinchInfo) == 20, "TasPartFlinchInfo expected 20 bytes");
+
+struct TasPartBreakInfo {
+    std::int32_t  breakId;     // DamageBreakParts + 0x08 (0..15, matches cEmPartsBreakCtrl+0x150[breakId])
+    std::int32_t  groupIdx;    // Associated DamageGroupParam index (0..15, or -1 if unlinked)
+    float         curHp;       // Remaining HP until next break (accounts for reqDepl * maxHp)
+    float         maxHp;       // Full HP per break cycle (e.g. 13500 for Fatalis Head)
+    std::uint16_t breakCount;  // Completed breaks (max(cEmPartsBreakCtrl+0x150[breakId], brk.curBreakCount))
+    std::uint16_t maxBreaks;   // Max break count (DamageBreakParts + 0x0C, 0 = unlimited)
+    std::uint8_t  reqDepl;     // Required depletions per break (DamageBreakParts + 0x18)
+    std::uint8_t  isSubPart;   // 0 = Main DamageGroupParam, 1 = Sub-part DamageSubPart
+    std::uint8_t  enabled;     // 1 = enabled
+    std::uint8_t  exhausted;   // 1 = maxBreaks > 0 && breakCount >= maxBreaks
+};
+static_assert(std::is_trivially_copyable_v<TasPartBreakInfo>, "TasPartBreakInfo must be POD");
+static_assert(sizeof(TasPartBreakInfo) == 24, "TasPartBreakInfo expected 24 bytes");
+
+// ============================================================================
+//  Rich Live Telemetry Snapshot (GS uWp00 + Universal uEnemy / Fatalis uEm013)
 // ============================================================================
 
 struct TasTelemetrySnapshot {
@@ -401,9 +517,9 @@ struct TasTelemetrySnapshot {
     std::uint8_t   hasPlayer;
     std::uint8_t   hasGsWeapon;
     std::uint8_t   hasCamera;
-    std::uint8_t   hasFatalis;
+    std::uint8_t   hasFatalis;          // 1 when primary target monster is Fatalis (mEmId == 0x65)
     std::uint8_t   hasHeadBone;
-    std::uint8_t   cancelOpen;          // Any non-zero bit in PlMotionInput[0..1]
+    std::uint8_t   cancelOpen;          // Non-zero when any combat cancel/derive EXEC window is open
     std::uint8_t   gsTcsExFlag;         // uWp00 + 0x23F7 (TCS-Ex empowered flag)
     std::uint8_t   motionCommonNoHit;   // *(uPlayer + 0xE470) + 0x08 bit 26
 
@@ -412,7 +528,9 @@ struct TasTelemetrySnapshot {
     std::uint8_t   isSuperArmor;        // DefFlags & 0x00400000 || superArmorSec>0
     std::uint8_t   isTackle;            // cSpiritTackle / cSpiritTackle2 active
     std::uint8_t   emHeadTenderized;    // Active wound matching baseGrp==0
-    std::uint8_t   pad0[3];
+    std::uint8_t   commandRestrictFlag; // uPlayer + 0xE44C (0 = primary PlMotionInput[0], !=0 = restricted [1])
+    std::uint8_t   hasMonster;          // 1 when ANY alive large monster (`uEnemy`) is tracked
+    std::uint8_t   emPartFlinchCount;   // Active entries in emPartsFlinch[0..15]
 
     std::uintptr_t uPlayerPtr;
     std::uintptr_t uWpPtr;
@@ -443,15 +561,18 @@ struct TasTelemetrySnapshot {
 
     // `PlMotionInput[2]` (`*(uPlayer + 0xE480)`, stride 0x60, +0x08 `uint32_t[8]`)
     std::uint32_t  motionInputFlags[2][8];
+    std::uint32_t  cancelExecMask;      // Decoded TasCancelMask for immediate Execute/Cancel windows
+    std::uint32_t  cancelBufMask;       // Decoded TasCancelMask for Pre-Input Buffer (先行入力) windows
 
     // Hitstop (`uPlayer + 0xB2E0..+0xB314`)
-    std::int32_t   hitstopState;        // -1=off, 0=pre, 1=ramp, 2=post
-    float          hitstopPre;          // +0xB310
-    float          hitstopRampCur;      // +0xB304
-    float          hitstopRampDur;      // +0xB308
-    float          hitstopPost;         // +0xB314
+    std::int32_t   hitstopState;        // -1=off, 0=pre (full freeze), 1=ramp (ease-out), 2=post (1.0x speed cooldown)
+    float          hitstopPre;          // +0xB310 (60Hz ticks)
+    float          hitstopRampCur;      // +0xB304 (60Hz ticks)
+    float          hitstopRampDur;      // +0xB308 (60Hz ticks)
+    float          hitstopPost;         // +0xB314 (60Hz ticks, scale already 1.0f)
     float          hitstopScale;        // +0xB2F8
-    float          hitstopRemainingFrames;
+    float          hitstopRemainingFrames;     // True freeze/slowdown remaining frames at active FPS (excludes Post!)
+    float          hitstopPostRemainingFrames; // Post-hitstop cooldown remaining frames at active FPS
 
     // Frostcraft (`*(uPlayer + 0x7D20)`)
     float          frostcraftGauge;     // +0x788 (0..100)
@@ -487,12 +608,13 @@ struct TasTelemetrySnapshot {
     float          emP1ToP2ThresholdRaw;// cEmUniqueEm013 + 0xC8
     float          emP1ToP2HpPct;       // raw * *(float*)(exeBase + 0x2F16EC4)
     std::int32_t   emHeadBreakCount;    // em + 0x1CEC0 (0..2)
+    std::int32_t   emHeadFlinchCount;   // em + 0x14550 (exact actual head flinch count, inc @ 0x141683113)
     float          emHeadFlinchMaxHp;   // em + 0x14544
     float          emHeadFlinchCurHp;   // em + 0x14548
-    float          emHeadBreakMaxHp;    // breakable part (baseGrp==0) +0x0C
-    float          emHeadBreakCurHp;    // breakable part (baseGrp==0) +0x10
-    std::int32_t   emHeadBreakEntryCnt; // breakable part (baseGrp==0) +0x18
-    float          emHeadBreakExtraCarry;// em + 0x20C68
+    float          emHeadBreakMaxHp;    // active breakable part (baseGrp==0) +0x0C
+    float          emHeadBreakCurHp;    // active breakable part (baseGrp==0) +0x10
+    std::int32_t   emHeadBreakEntryCnt; // active breakable part (baseGrp==0) +0x18
+    float          emHeadBreakExtraCarry;// static_cast<float>(*(int32_t*)(em + 0x20C68))
     float          emHeadTenderizeRemSec;
     float          emHeadTenderizeDurSec;
     float          emHeadTenderizeFadeRemSec;
@@ -503,13 +625,19 @@ struct TasTelemetrySnapshot {
     std::int32_t   emPrevLaunchAct;     // em + 0x1D950
     std::int32_t   emLastLaunchAct;     // em + 0x1D954
 
-    // Fatalis Head Bone Geometry (dynamically resolved from cCollNodeEm baseGrp==0)
+    // Universal Monster Part 0 Bone Geometry (dynamically resolved from cCollNodeEm baseGrp==0)
     std::int32_t   emHeadJointId;
     float          emHeadPos[3];
     float          distToHead3D;
     float          distToHeadXZ;
     float          headDeltaY;
     float          headYawOffsetRad;
+
+    // Universal All-Parts Flinch & Break Telemetry (all large monsters via cEmDamageCheck)
+    std::uint8_t      emPartBreakCount;                        // Active entries in emPartsBreak[0..15]
+    std::uint8_t      padParts[3];
+    TasPartFlinchInfo emPartsFlinch[kTasMaxMonsterParts];      // Part 1..N flinch HP / count / tenderize
+    TasPartBreakInfo  emPartsBreak[kTasMaxMonsterParts];       // Break #1..M HP / breakCount / maxBreaks
 
     // ---- Quest Timer (`sQuest` @ kRvaSQuestPtr, #203/#205) ----
     std::uint8_t   hasQuestTimer;

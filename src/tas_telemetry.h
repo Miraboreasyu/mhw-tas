@@ -19,6 +19,13 @@ std::uintptr_t FindMainPlayerSEH(std::uintptr_t exeBase, std::uintptr_t exeEnd) 
 // Returns 0 if no alive Fatalis is present.
 std::uintptr_t FindFatalisSEH(std::uintptr_t exeBase, std::uintptr_t exeEnd) noexcept;
 
+// Finds the primary active large monster (`uEnemy`) in `sEnemy` (SEH-safe, read-only).
+// Prefers Fatalis (`0x65`) if present; otherwise picks the closest alive large monster
+// using `0x143255990` (`Monster::isLargeMonster`) with SEH fallback to active `cEmDamageCheck` parts.
+std::uintptr_t FindPrimaryMonsterSEH(std::uintptr_t exeBase,
+                                     std::uintptr_t exeEnd,
+                                     const float* optPlayerPos = nullptr) noexcept;
+
 // Finds the active visible `uMhCamera*` from `sMhMain -> sMhCamera` viewports (SEH-safe, read-only).
 std::uintptr_t FindActiveCameraSEH(std::uintptr_t exeBase, std::uintptr_t exeEnd) noexcept;
 
@@ -34,7 +41,8 @@ bool CollectTelemetrySEH(std::uintptr_t exeBase,
                          std::uint32_t frame,
                          std::uint16_t thkSeq,
                          std::uint16_t critSeq,
-                         TasTelemetrySnapshot& out) noexcept;
+                         TasTelemetrySnapshot& out,
+                         float targetFps = 60.0f) noexcept;
 
 // Computes the exact 32-bit FNV-1a digest over `fp[0x04..0x3B]` plus unpacked
 // sub-fields (`plQuat`, `emQuat`, `emHeadFlinchCurHp`, `plCurStamina`,
@@ -54,7 +62,8 @@ bool CaptureFingerprintSEH(std::uintptr_t exeBase,
                            std::uint16_t thkSeq,
                            std::uint16_t critSeq,
                            TasDesyncFingerprint& outFp,
-                           TasTelemetrySnapshot* outOptionalSnap = nullptr) noexcept;
+                           TasTelemetrySnapshot* outOptionalSnap = nullptr,
+                           float targetFps = 60.0f) noexcept;
 
 // Compares two 64-byte fingerprints.
 // Returns `true` if bit-identical (including `stateHash32`), or `false` if diverged
@@ -165,7 +174,7 @@ inline bool ComputeFatalisHeadAimAnglesDeg(const TasTelemetrySnapshot& t,
                                            bool yawOnly,
                                            float& outPitchDeg,
                                            float& outYawDeg) noexcept {
-    if (!t.hasPlayer || !t.hasFatalis || !t.hasHeadBone) return false;
+    if (!t.hasPlayer || (!t.hasMonster && !t.hasFatalis) || !t.hasHeadBone) return false;
     // Use hunter XZ (`plPos`) for zero-parallax Greatsword swing alignment, and camera eye Y for vertical framing.
     const float origin[3] = {
         t.plPos[0],

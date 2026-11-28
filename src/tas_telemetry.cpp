@@ -188,7 +188,8 @@ inline bool FloatBitsEqual(float a, float b) noexcept {
 void ReadPlayerBlockSEH(std::uintptr_t exeBase,
                         std::uintptr_t exeEnd,
                         std::uintptr_t pl,
-                        TasTelemetrySnapshot& out) noexcept {
+                        TasTelemetrySnapshot& out,
+                        float targetFps) noexcept {
     __try {
         out.hasPlayer  = 1U;
         out.uPlayerPtr = pl;
@@ -237,38 +238,51 @@ void ReadPlayerBlockSEH(std::uintptr_t exeBase,
             }
         }
 
-        // PlMotionInput[2]
+        // PlMotionInput[2] + commandRestrictFlag (+0xE44C)
+        out.commandRestrictFlag = *reinterpret_cast<const std::uint8_t*>(pl + addr::kOffPlCommandRestrictFlag);
         const std::uintptr_t miBase = *reinterpret_cast<const std::uintptr_t*>(pl + addr::kOffPlMotionInput);
         if (IsAlignedPtr(miBase)) {
-            std::uint32_t anyBit = 0U;
             for (int slot = 0; slot < 2; ++slot) {
                 const std::uintptr_t slotPtr = miBase + static_cast<std::size_t>(slot) * addr::kPlMotionInputStride + 0x08U;
                 for (int w = 0; w < 8; ++w) {
-                    const std::uint32_t v = *reinterpret_cast<const std::uint32_t*>(slotPtr + static_cast<std::size_t>(w) * 4U);
-                    out.motionInputFlags[slot][w] = v;
-                    anyBit |= v;
+                    out.motionInputFlags[slot][w] =
+                        *reinterpret_cast<const std::uint32_t*>(slotPtr + static_cast<std::size_t>(w) * 4U);
                 }
             }
-            out.cancelOpen = (anyBit != 0U) ? 1U : 0U;
+            DecodePlMotionInputMasks(out.motionInputFlags, out.commandRestrictFlag,
+                                     out.cancelExecMask, out.cancelBufMask);
+            out.cancelOpen = ((out.cancelExecMask & kCancelMaskAllCombat) != 0U) ? 1U : 0U;
         }
 
-        // Hitstop
+        // Hitstop (`uPlayer + 0xB2E0..+0xB314`, timers in 60Hz engine ticks):
+        //   state 0 (PRE)  : full freeze/slowdown (`hitstopScale < 1.0f`)
+        //   state 1 (RAMP) : easing back to 1.0x (`hitstopScale` ramps to 1.0f)
+        //   state 2 (POST) : `hitstopScale` is ALREADY 1.0f (normal speed; NOT frozen!)
+        const float safeFps  = (std::isfinite(targetFps) && targetFps >= 30.0f && targetFps <= 240.0f)
+            ? targetFps : 60.0f;
+        const float fpsScale = safeFps / 60.0f;
         out.hitstopState   = *reinterpret_cast<const std::int32_t*>(pl + addr::kOffPlHitstopState);
         out.hitstopScale   = *reinterpret_cast<const float*>(pl + addr::kOffPlHitstopScale);
         out.hitstopRampCur = *reinterpret_cast<const float*>(pl + addr::kOffPlHitstopRampCur);
         out.hitstopRampDur = *reinterpret_cast<const float*>(pl + addr::kOffPlHitstopRampDur);
         out.hitstopPre     = *reinterpret_cast<const float*>(pl + addr::kOffPlHitstopPreRem);
         out.hitstopPost    = *reinterpret_cast<const float*>(pl + addr::kOffPlHitstopPostRem);
-        const float rampRem = (out.hitstopRampDur > out.hitstopRampCur) ? (out.hitstopRampDur - out.hitstopRampCur) : 0.0f;
+        const float rampRemTicks = (out.hitstopRampDur > out.hitstopRampCur)
+            ? (out.hitstopRampDur - out.hitstopRampCur) : 0.0f;
+        const float preRemTicks  = (out.hitstopPre  > 0.0f) ? out.hitstopPre  : 0.0f;
+        const float postRemTicks = (out.hitstopPost > 0.0f) ? out.hitstopPost : 0.0f;
         if (out.hitstopState == 0) {
-            out.hitstopRemainingFrames = (out.hitstopPre > 0.0f ? out.hitstopPre : 0.0f) + rampRem +
-                                         (out.hitstopPost > 0.0f ? out.hitstopPost : 0.0f);
+            out.hitstopRemainingFrames     = (preRemTicks + rampRemTicks) * fpsScale;
+            out.hitstopPostRemainingFrames = postRemTicks * fpsScale;
         } else if (out.hitstopState == 1) {
-            out.hitstopRemainingFrames = rampRem + (out.hitstopPost > 0.0f ? out.hitstopPost : 0.0f);
+            out.hitstopRemainingFrames     = (out.hitstopScale < 0.999f) ? (rampRemTicks * fpsScale) : 0.0f;
+            out.hitstopPostRemainingFrames = postRemTicks * fpsScale;
         } else if (out.hitstopState == 2) {
-            out.hitstopRemainingFrames = (out.hitstopPost > 0.0f ? out.hitstopPost : 0.0f);
+            out.hitstopRemainingFrames     = 0.0f;
+            out.hitstopPostRemainingFrames = postRemTicks * fpsScale;
         } else {
-            out.hitstopRemainingFrames = 0.0f;
+            out.hitstopRemainingFrames     = 0.0f;
+            out.hitstopPostRemainingFrames = 0.0f;
         }
 
         // Frostcraft (cHumStatusManager)
@@ -475,75 +489,257 @@ void ReadFatalisHeadBoneAndAngle(std::uintptr_t em, TasTelemetrySnapshot& out) n
     }
 }
 
-void ReadFatalisBlockSEH(std::uintptr_t exeBase,
+bool IsLargeMonsterSEH(std::uintptr_t exeBase,
+                       std::uintptr_t exeEnd,
+                       std::uintptr_t em,
+                       std::uint32_t emId) noexcept {
+    if (emId == addr::kMonsterIdFatalis) return true;
+
+    // Authoritative 15.23 `Monster::isLargeMonster @ 0x14139FD10` table (`exeBase + 0x03255990`):
+    //   1 = Large Monster, 2 = Elder Dragon, 0 = Small Monster.
+    // Validate table presence via Fatalis (`0x65` -> 2) so offline tests with unmapped/zeroed `.rdata`
+    // cleanly fall back to checking active `cEmDamageCheck` parts & HP.
+    if (exeBase != 0U &&
+        (exeBase + addr::kRvaMonsterClassTable + static_cast<std::size_t>(addr::kMonsterClassTableCount) * 4U) <= exeEnd) {
+        bool tableValid = false;
+        bool isLarge    = false;
+        __try {
+            const auto* clsTbl = reinterpret_cast<const std::uint32_t*>(exeBase + addr::kRvaMonsterClassTable);
+            const std::uint32_t fatCls = clsTbl[addr::kMonsterIdFatalis];
+            if (fatCls == 1U || fatCls == 2U) {
+                tableValid = true;
+                if (emId < addr::kMonsterClassTableCount) {
+                    const std::uint32_t c = clsTbl[emId];
+                    isLarge = (c == 1U || c == 2U);
+                }
+            }
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            tableValid = false;
+        }
+        if (tableValid) return isLarge;
+    }
+
+    // Fallback (offline unit tests without `.rdata` table): large monsters have active `cEmDamageCheck` groups.
+    __try {
+        const std::uint64_t grpCnt = *reinterpret_cast<const std::uint64_t*>(
+            em + addr::kOffEmDamageCheck + addr::kOffEmDmgGroupCount);
+        if (grpCnt > 0ULL && grpCnt <= kTasMaxMonsterParts) return true;
+        const std::uintptr_t hpMgr = *reinterpret_cast<const std::uintptr_t*>(em + addr::kOffEmHealthMgr);
+        if (IsAlignedPtr(hpMgr)) {
+            const float maxHp = *reinterpret_cast<const float*>(hpMgr + addr::kOffHealthMax);
+            if (std::isfinite(maxHp) && maxHp >= 1000.0f) return true;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+    return false;
+}
+
+void ReadMonsterBlockSEH(std::uintptr_t exeBase,
                          std::uintptr_t exeEnd,
                          std::uintptr_t em,
                          TasTelemetrySnapshot& out) noexcept {
     __try {
-        out.hasFatalis  = 1U;
+        out.hasMonster  = 1U;
         out.emPtr       = em;
         out.emMonsterId = *reinterpret_cast<const std::uint32_t*>(em + addr::kOffEmMonsterId);
+        out.hasFatalis  = (out.emMonsterId == addr::kMonsterIdFatalis) ? 1U : 0U;
 
         std::memcpy(out.emPos,  reinterpret_cast<const void*>(em + addr::kOffModelPosition), 12U);
         std::memcpy(out.emQuat, reinterpret_cast<const void*>(em + addr::kOffModelRotation), 16U);
 
-        // Health
+        // Health (base `uEnemy + 0x7670`)
         const std::uintptr_t hpMgr = *reinterpret_cast<const std::uintptr_t*>(em + addr::kOffEmHealthMgr);
         if (IsAlignedPtr(hpMgr)) {
             out.emMaxHp = *reinterpret_cast<const float*>(hpMgr + addr::kOffHealthMax);
             out.emCurHp = *reinterpret_cast<const float*>(hpMgr + addr::kOffHealthCur);
         }
 
-        // Phase & Blue Flame final mode
-        out.emFinalMode = static_cast<std::int32_t>(
-            *reinterpret_cast<const std::uint8_t*>(em + addr::kOffEm013FinalMode));
-        out.emPhase = *reinterpret_cast<const std::int32_t*>(em + addr::kOffEm013PhaseState);
-
-        // P1->P2 nova threshold (`*(Monster::getDttUnq(em) + 0xB8) + 0xC8`, scaled by `0x2F16EC4`)
         const std::uintptr_t holder = *reinterpret_cast<const std::uintptr_t*>(em + kOffEmParamHolder);
-        if (IsAlignedPtr(holder)) {
-            const std::uintptr_t dttUnq = *reinterpret_cast<const std::uintptr_t*>(holder + kOffHolderDttUnq);
-            if (IsAlignedPtr(dttUnq)) {
-                const std::uintptr_t unq013 = *reinterpret_cast<const std::uintptr_t*>(dttUnq + kOffDttUnqEm013);
-                if (IsAlignedPtr(unq013)) {
-                    out.emP1ToP2ThresholdRaw = *reinterpret_cast<const float*>(unq013 + kOffEm013UnqP1P2Thresh);
-                    float scale = 100.0f;
-                    if (exeBase != 0U && (exeBase + addr::kRvaConstFloat100 + 4U) <= exeEnd) {
-                        scale = *reinterpret_cast<const float*>(exeBase + addr::kRvaConstFloat100);
+
+        // Fatalis (`uEm013`) subclass-specific fields ONLY — never read past `sizeof(uEnemy)` on other monsters!
+        if (out.hasFatalis != 0U) {
+            out.emFinalMode = static_cast<std::int32_t>(
+                *reinterpret_cast<const std::uint8_t*>(em + addr::kOffEm013FinalMode));
+            out.emPhase = *reinterpret_cast<const std::int32_t*>(em + addr::kOffEm013PhaseState);
+            out.emHeadBreakExtraCarry = static_cast<float>(
+                *reinterpret_cast<const std::int32_t*>(em + addr::kOffEm013ExtraBreakCarry));
+
+            // P1->P2 nova threshold (`*(Monster::getDttUnq(em) + 0xB8) + 0xC8`, scaled by `0x2F16EC4`)
+            if (IsAlignedPtr(holder)) {
+                const std::uintptr_t dttUnq = *reinterpret_cast<const std::uintptr_t*>(holder + kOffHolderDttUnq);
+                if (IsAlignedPtr(dttUnq)) {
+                    const std::uintptr_t unq013 = *reinterpret_cast<const std::uintptr_t*>(dttUnq + kOffDttUnqEm013);
+                    if (IsAlignedPtr(unq013)) {
+                        out.emP1ToP2ThresholdRaw = *reinterpret_cast<const float*>(unq013 + kOffEm013UnqP1P2Thresh);
+                        float scale = 100.0f;
+                        if (exeBase != 0U && (exeBase + addr::kRvaConstFloat100 + 4U) <= exeEnd) {
+                            scale = *reinterpret_cast<const float*>(exeBase + addr::kRvaConstFloat100);
+                        }
+                        out.emP1ToP2HpPct = out.emP1ToP2ThresholdRaw * scale;
                     }
-                    out.emP1ToP2HpPct = out.emP1ToP2ThresholdRaw * scale;
                 }
             }
         }
 
-        // Head break count & flinch HP (baseGrp == 0)
-        out.emHeadBreakCount  = *reinterpret_cast<const std::int32_t*>(em + addr::kOffEmHeadBreakCount);
+        // Universal All-Parts Flinch (`cEmDamageCheck::DamageGroupParam[0..15]`, base +0x18, stride 0x1F8)
+        const std::uintptr_t dmgChk = em + addr::kOffEmDamageCheck;
+        const std::uint64_t rawGrpCnt = *reinterpret_cast<const std::uint64_t*>(dmgChk + addr::kOffEmDmgGroupCount);
+        std::uint32_t grpCnt = (rawGrpCnt > kTasMaxMonsterParts)
+            ? kTasMaxMonsterParts
+            : static_cast<std::uint32_t>(rawGrpCnt);
+        if (grpCnt == 0U) {
+            // Legacy synthetic-test fallback where only Group 0 fields were populated without groupCount
+            const float g0Max = *reinterpret_cast<const float*>(em + addr::kOffEmHeadFlinchMaxHp);
+            const std::int32_t g0Cnt = *reinterpret_cast<const std::int32_t*>(em + addr::kOffEmHeadFlinchCount);
+            if ((std::isfinite(g0Max) && g0Max > 0.0f) || g0Cnt > 0) {
+                grpCnt = 1U;
+            }
+        }
+        out.emPartFlinchCount = static_cast<std::uint8_t>(grpCnt);
+        for (std::uint32_t i = 0U; i < grpCnt; ++i) {
+            const std::uintptr_t grp = dmgChk + addr::kOffEmDmgGroupBase +
+                                       static_cast<std::size_t>(i) * addr::kEmDmgGroupStride;
+            const float maxHp = *reinterpret_cast<const float*>(grp + addr::kOffEmDmgPartMaxHp);
+            const float curHp = *reinterpret_cast<const float*>(grp + addr::kOffEmDmgPartCurHp);
+            const std::int32_t flCnt = *reinterpret_cast<const std::int32_t*>(grp + addr::kOffEmDmgPartBreakCnt);
+            const std::uint8_t en    = *reinterpret_cast<const std::uint8_t*>(grp + addr::kOffEmDmgPartEnabled);
+            auto& dst       = out.emPartsFlinch[i];
+            dst.maxHp       = (std::isfinite(maxHp) && maxHp > 0.0f) ? maxHp : 0.0f;
+            dst.curHp       = std::isfinite(curHp) ? curHp : 0.0f;
+            dst.flinchCount = (flCnt >= 0) ? flCnt : 0;
+            dst.enabled     = (en != 0U) ? 1U : 0U;
+            dst.tenderized  = 0U;
+            dst.tenderRemSec = 0.0f;
+        }
+
+        // Legacy Part 0 (Head on Fatalis & most monsters) flinch mirror
+        out.emHeadFlinchCount = *reinterpret_cast<const std::int32_t*>(em + addr::kOffEmHeadFlinchCount);
         out.emHeadFlinchMaxHp = *reinterpret_cast<const float*>(em + addr::kOffEmHeadFlinchMaxHp);
         out.emHeadFlinchCurHp = *reinterpret_cast<const float*>(em + addr::kOffEmHeadFlinchCurHp);
-        out.emHeadBreakExtraCarry = *reinterpret_cast<const float*>(em + addr::kOffEm013ExtraBreakCarry);
+        if (!std::isfinite(out.emHeadFlinchMaxHp)) out.emHeadFlinchMaxHp = 0.0f;
+        if (!std::isfinite(out.emHeadFlinchCurHp)) out.emHeadFlinchCurHp = 0.0f;
 
-        // Head breakable part HP (scan tier 0..2 inside cEmDamageCheck @ em + 0x14520)
-        const std::uintptr_t dmgChk = em + addr::kOffEmDamageCheck;
-        bool foundHeadBreakPart = false;
-        for (std::size_t tier = 0U; tier < 3U && !foundHeadBreakPart; ++tier) {
-            const std::uint64_t cnt = *reinterpret_cast<const std::uint64_t*>(
-                dmgChk + addr::kOffEmDmgPartTierCount + tier * addr::kEmDmgPartTierStride);
-            const std::size_t clampedCnt = (cnt > 16ULL) ? 16U : static_cast<std::size_t>(cnt);
-            const std::uintptr_t tierBase = dmgChk + addr::kOffEmDmgPartTierBase + tier * addr::kEmDmgPartTierStride;
-            for (std::size_t idx = 0U; idx < clampedCnt; ++idx) {
-                const std::uintptr_t entry = tierBase + idx * addr::kEmDmgPartEntryStride;
-                const std::int32_t baseGrp = *reinterpret_cast<const std::int32_t*>(entry + addr::kOffEmDmgPartBaseGrp);
-                if (baseGrp == 0) {
-                    out.emHeadBreakMaxHp    = *reinterpret_cast<const float*>(entry + addr::kOffEmDmgPartMaxHp);
-                    out.emHeadBreakCurHp    = *reinterpret_cast<const float*>(entry + addr::kOffEmDmgPartCurHp);
-                    out.emHeadBreakEntryCnt = *reinterpret_cast<const std::int32_t*>(entry + addr::kOffEmDmgPartBreakCnt);
-                    foundHeadBreakPart      = true;
-                    break;
+        // Universal All-Parts Break via true `DamageBreakParts` arrays (verified 0x1402C8EA6 / 0x1402C9230):
+        //   - Main breaks     : `+0x3638` (stride 0x20, count `+0x3838`) paired 1:1 with `DamageGroupParam[0..15]`
+        //   - Sub-part breaks : `+0x3840 + tier*0x208` (stride 0x20, count `+0x3A40 + tier*0x208`)
+        //                       paired 1:1 with `DamageSubPart[tier][0..15]`
+        // Entries with `breakId < 0` (such as Fatalis's `subPartId == 0` 1000-HP siege/artillery topple)
+        // are NOT part breaks and are automatically excluded!
+        TasPartBreakInfo bestByBreakId[kTasMaxMonsterParts]{};
+        int              bestPrioByBreakId[kTasMaxMonsterParts]{};
+
+        auto considerBreakPair = [&](std::uintptr_t partPtr,
+                                     std::uintptr_t brkPtr,
+                                     std::int32_t groupIdx,
+                                     bool isSubPart) noexcept {
+            const std::int32_t breakId = *reinterpret_cast<const std::int32_t*>(brkPtr + addr::kOffEmDmgBreakId);
+            if (breakId < 0 || breakId >= static_cast<std::int32_t>(kTasMaxMonsterParts)) return;
+
+            const float partMaxHp = *reinterpret_cast<const float*>(partPtr + addr::kOffEmDmgPartMaxHp);
+            if (!std::isfinite(partMaxHp) || partMaxHp <= 0.0f) return;
+
+            float partCurHp = *reinterpret_cast<const float*>(partPtr + addr::kOffEmDmgPartCurHp);
+            if (!std::isfinite(partCurHp) || partCurHp < 0.0f) partCurHp = 0.0f;
+
+            std::int32_t partDepl = *reinterpret_cast<const std::int32_t*>(partPtr + addr::kOffEmDmgPartBreakCnt);
+            if (partDepl < 0) partDepl = 0;
+
+            const std::uint8_t  partEn    = *reinterpret_cast<const std::uint8_t*>(partPtr + addr::kOffEmDmgPartEnabled);
+            const std::uint32_t maxBrkRaw = *reinterpret_cast<const std::uint32_t*>(brkPtr + addr::kOffEmDmgBreakMaxCnt);
+            const std::uint32_t curBrkRaw = *reinterpret_cast<const std::uint32_t*>(brkPtr + addr::kOffEmDmgBreakCurCnt);
+            const std::uint32_t reqRaw    = *reinterpret_cast<const std::uint32_t*>(brkPtr + addr::kOffEmDmgBreakReqDepl);
+            const std::uint8_t  brkEn     = *reinterpret_cast<const std::uint8_t*>(brkPtr + addr::kOffEmDmgBreakEnabled);
+
+            const std::int32_t ctrlBrkRaw = *reinterpret_cast<const std::int32_t*>(
+                em + addr::kOffEmPartsBreakCounts + static_cast<std::size_t>(breakId) * 4U);
+            const std::uint32_t ctrlBrk   = (ctrlBrkRaw > 0) ? static_cast<std::uint32_t>(ctrlBrkRaw) : 0U;
+            const std::uint32_t effBreaks = (curBrkRaw > ctrlBrk) ? curBrkRaw : ctrlBrk;
+            const std::uint32_t maxBreaks = (maxBrkRaw <= 65535U) ? maxBrkRaw : 65535U;
+            const std::uint32_t reqDepl   = (reqRaw >= 1U && reqRaw <= 32U) ? reqRaw : 1U;
+            const bool exhausted          = (maxBreaks > 0U && effBreaks >= maxBreaks);
+            const bool enabled            = (brkEn != 0U && partEn != 0U);
+
+            const float totalMaxHp = partMaxHp * static_cast<float>(reqDepl);
+            float totalCurHp = 0.0f;
+            if (!exhausted) {
+                if (reqDepl > 1U) {
+                    const std::uint32_t remFull = (reqDepl - 1U) - (static_cast<std::uint32_t>(partDepl) % reqDepl);
+                    totalCurHp = static_cast<float>(remFull) * partMaxHp + partCurHp;
+                } else {
+                    totalCurHp = partCurHp;
                 }
+            }
+
+            int prio = 1;
+            if (enabled && !exhausted && totalCurHp > 0.0f) prio = 4;
+            else if (enabled && !exhausted)                 prio = 3;
+            else if (enabled)                               prio = 2;
+
+            if (prio > bestPrioByBreakId[breakId]) {
+                bestPrioByBreakId[breakId] = prio;
+                TasPartBreakInfo& dst      = bestByBreakId[breakId];
+                dst.breakId                = breakId;
+                dst.groupIdx               = groupIdx;
+                dst.curHp                  = totalCurHp;
+                dst.maxHp                  = totalMaxHp;
+                dst.breakCount             = static_cast<std::uint16_t>((effBreaks <= 65535U) ? effBreaks : 65535U);
+                dst.maxBreaks              = static_cast<std::uint16_t>(maxBreaks);
+                dst.reqDepl                = static_cast<std::uint8_t>(reqDepl);
+                dst.isSubPart              = isSubPart ? 1U : 0U;
+                dst.enabled                = enabled ? 1U : 0U;
+                dst.exhausted              = exhausted ? 1U : 0U;
+            }
+        };
+
+        // 1. Scan Main `DamageGroupParam[0..15]` <-> Main `DamageBreakParts[0..15]`
+        {
+            const std::uint64_t mainBrkCnt = *reinterpret_cast<const std::uint64_t*>(dmgChk + addr::kOffEmDmgMainBreakCount);
+            const std::size_t pairCnt = static_cast<std::size_t>(
+                (rawGrpCnt < mainBrkCnt)
+                    ? ((rawGrpCnt > kTasMaxMonsterParts) ? kTasMaxMonsterParts : rawGrpCnt)
+                    : ((mainBrkCnt > kTasMaxMonsterParts) ? kTasMaxMonsterParts : mainBrkCnt));
+            for (std::size_t idx = 0U; idx < pairCnt; ++idx) {
+                const std::uintptr_t partPtr = dmgChk + addr::kOffEmDmgGroupBase + idx * addr::kEmDmgGroupStride;
+                const std::uintptr_t brkPtr  = dmgChk + addr::kOffEmDmgMainBreakBase + idx * addr::kEmDmgBreakEntryStride;
+                considerBreakPair(partPtr, brkPtr, static_cast<std::int32_t>(idx), /*isSubPart=*/false);
             }
         }
 
-        // Head tenderize timer (`cEmScar` @ em + 0x1C450)
+        // 2. Scan Sub-part `DamageSubPart[tier][0..15]` <-> Sub-part `DamageBreakParts[tier][0..15]` (tier = 0..2)
+        for (std::size_t tier = 0U; tier < 3U; ++tier) {
+            const std::uint64_t subCnt = *reinterpret_cast<const std::uint64_t*>(
+                dmgChk + addr::kOffEmDmgPartTierCount + tier * addr::kEmDmgPartTierStride);
+            const std::uint64_t brkCnt = *reinterpret_cast<const std::uint64_t*>(
+                dmgChk + addr::kOffEmDmgSubBreakTierCount + tier * addr::kEmDmgSubBreakTierStride);
+            const std::uint64_t rawPair = (subCnt < brkCnt) ? subCnt : brkCnt;
+            const std::size_t pairCnt = (rawPair > kTasMaxMonsterParts)
+                ? kTasMaxMonsterParts : static_cast<std::size_t>(rawPair);
+            const std::uintptr_t partTierBase = dmgChk + addr::kOffEmDmgPartTierBase + tier * addr::kEmDmgPartTierStride;
+            const std::uintptr_t brkTierBase  = dmgChk + addr::kOffEmDmgSubBreakTierBase + tier * addr::kEmDmgSubBreakTierStride;
+            for (std::size_t idx = 0U; idx < pairCnt; ++idx) {
+                const std::uintptr_t partPtr = partTierBase + idx * addr::kEmDmgPartEntryStride;
+                const std::uintptr_t brkPtr  = brkTierBase + idx * addr::kEmDmgBreakEntryStride;
+                considerBreakPair(partPtr, brkPtr, static_cast<std::int32_t>(idx), /*isSubPart=*/true);
+            }
+        }
+
+        std::uint8_t brkOutCnt = 0U;
+        for (std::uint32_t bid = 0U; bid < kTasMaxMonsterParts; ++bid) {
+            if (bestPrioByBreakId[bid] > 0) {
+                out.emPartsBreak[brkOutCnt++] = bestByBreakId[bid];
+            }
+        }
+        out.emPartBreakCount = brkOutCnt;
+
+        // Legacy Break #0 (`breakId == 0`, Head Break on Fatalis) mirror for 64B fingerprint & compat
+        out.emHeadBreakCount = *reinterpret_cast<const std::int32_t*>(em + addr::kOffEmHeadBreakCount);
+        if (bestPrioByBreakId[0] > 0) {
+            out.emHeadBreakMaxHp    = bestByBreakId[0].maxHp;
+            out.emHeadBreakCurHp    = bestByBreakId[0].curHp;
+            out.emHeadBreakEntryCnt = static_cast<std::int32_t>(bestByBreakId[0].breakCount);
+        }
+
+        // Universal All-Parts Tenderize Timers (`cEmScar` @ em + 0x1C450)
         const std::uintptr_t scar = em + addr::kOffEmScarBase;
         const std::uint64_t scarCnt = *reinterpret_cast<const std::uint64_t*>(scar + kOffScarRingCount);
         const std::uint64_t scarHead = *reinterpret_cast<const std::uint64_t*>(scar + kOffScarRingHead);
@@ -566,26 +762,27 @@ void ReadFatalisBlockSEH(std::uintptr_t exeBase,
                             axisArr + static_cast<std::size_t>(partIdx) * 8U);
                         if (!IsAlignedPtr(axis)) continue;
 
-                        bool matchesHead = false;
+                        const float t1Elap = *reinterpret_cast<const float*>(entry + kOffScarTimer1Elapsed);
+                        const float t1Dur  = *reinterpret_cast<const float*>(entry + kOffScarTimer1Dur);
+                        const float t2Elap = *reinterpret_cast<const float*>(entry + kOffScarTimer2Elapsed);
+                        const float t2Dur  = *reinterpret_cast<const float*>(entry + kOffScarTimer2Dur);
+                        const float dur    = (t1Dur > 0.0f) ? t1Dur : defDur;
+                        const float rem    = (dur > t1Elap) ? (dur - t1Elap) : 0.0f;
+                        const float fade   = (t2Dur > t2Elap) ? (t2Dur - t2Elap) : 0.0f;
+
                         for (std::uint32_t k = 0U; k < kScarAxisPairMax; ++k) {
                             const std::int32_t baseG = *reinterpret_cast<const std::int32_t*>(
                                 axis + kOffScarAxisBaseArr + static_cast<std::size_t>(k) * kScarAxisPairStride);
-                            if (baseG == 0) {
-                                matchesHead = true;
-                                break;
+                            if (baseG < 0 || baseG >= static_cast<std::int32_t>(kTasMaxMonsterParts)) continue;
+                            auto& pf = out.emPartsFlinch[baseG];
+                            pf.tenderized = 1U;
+                            if (rem > pf.tenderRemSec) pf.tenderRemSec = rem;
+                            if (baseG == 0 && (out.emHeadTenderized == 0U || rem > out.emHeadTenderizeRemSec)) {
+                                out.emHeadTenderized          = 1U;
+                                out.emHeadTenderizeDurSec     = dur;
+                                out.emHeadTenderizeRemSec     = rem;
+                                out.emHeadTenderizeFadeRemSec = fade;
                             }
-                        }
-                        if (matchesHead) {
-                            const float t1Elap = *reinterpret_cast<const float*>(entry + kOffScarTimer1Elapsed);
-                            const float t1Dur  = *reinterpret_cast<const float*>(entry + kOffScarTimer1Dur);
-                            const float t2Elap = *reinterpret_cast<const float*>(entry + kOffScarTimer2Elapsed);
-                            const float t2Dur  = *reinterpret_cast<const float*>(entry + kOffScarTimer2Dur);
-                            const float dur    = (t1Dur > 0.0f) ? t1Dur : defDur;
-                            out.emHeadTenderized         = 1U;
-                            out.emHeadTenderizeDurSec    = dur;
-                            out.emHeadTenderizeRemSec    = (dur > t1Elap) ? (dur - t1Elap) : 0.0f;
-                            out.emHeadTenderizeFadeRemSec = (t2Dur > t2Elap) ? (t2Dur - t2Elap) : 0.0f;
-                            break;
                         }
                     }
                 }
@@ -598,7 +795,7 @@ void ReadFatalisBlockSEH(std::uintptr_t exeBase,
         out.emPrevLaunchAct = *reinterpret_cast<const std::int32_t*>(em + addr::kOffEmPrevLaunchActPair);
         out.emLastLaunchAct = *reinterpret_cast<const std::int32_t*>(em + addr::kOffEmPrevLaunchActPair + 4U);
 
-        // Dynamic Head Bone
+        // Dynamic Part 0 (Head) Bone
         ReadFatalisHeadBoneAndAngle(em, out);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
     }
@@ -827,6 +1024,62 @@ std::uintptr_t FindFatalisSEH(std::uintptr_t exeBase, std::uintptr_t exeEnd) noe
     return 0U;
 }
 
+std::uintptr_t FindPrimaryMonsterSEH(std::uintptr_t exeBase,
+                                     std::uintptr_t exeEnd,
+                                     const float* optPlayerPos) noexcept {
+    if (!exeBase || (exeBase + addr::kRvaSEnemyPtr + 8U) > exeEnd) return 0U;
+    std::uintptr_t bestEm    = 0U;
+    bool           bestAlive = false;
+    float          bestDist2 = 1e30f;
+
+    __try {
+        const std::uintptr_t sEnemy = *reinterpret_cast<const std::uintptr_t*>(exeBase + addr::kRvaSEnemyPtr);
+        if (!IsAlignedPtr(sEnemy)) return 0U;
+        for (std::size_t slot = 0U; slot < addr::kSEnemyListMax; ++slot) {
+            const std::uintptr_t aiEm = *reinterpret_cast<const std::uintptr_t*>(
+                sEnemy + addr::kOffSEnemyList + slot * 8U);
+            if (!IsAlignedPtr(aiEm)) continue;
+            const std::uintptr_t em = *reinterpret_cast<const std::uintptr_t*>(aiEm + kOffAiEmParent);
+            if (!IsAlignedPtr(em)) continue;
+            if ((*reinterpret_cast<const std::uint8_t*>(em + addr::kOffUnitAliveFlags) & 0x0EU) == 0U) continue;
+
+            const std::uint32_t emId = *reinterpret_cast<const std::uint32_t*>(em + addr::kOffEmMonsterId);
+            if (emId == addr::kMonsterIdFatalis) {
+                return em;
+            }
+            if (!IsLargeMonsterSEH(exeBase, exeEnd, em, emId)) continue;
+
+            bool aliveHp = true;
+            const std::uintptr_t hpMgr = *reinterpret_cast<const std::uintptr_t*>(em + addr::kOffEmHealthMgr);
+            if (IsAlignedPtr(hpMgr)) {
+                const float curHp = *reinterpret_cast<const float*>(hpMgr + addr::kOffHealthCur);
+                if (std::isfinite(curHp) && curHp <= 0.0f) aliveHp = false;
+            }
+
+            float dist2 = 0.0f;
+            if (optPlayerPos) {
+                float pos[3]{};
+                std::memcpy(pos, reinterpret_cast<const void*>(em + addr::kOffModelPosition), 12U);
+                const float dx = pos[0] - optPlayerPos[0];
+                const float dy = pos[1] - optPlayerPos[1];
+                const float dz = pos[2] - optPlayerPos[2];
+                dist2 = dx * dx + dy * dy + dz * dz;
+                if (!std::isfinite(dist2)) dist2 = 1e29f;
+            }
+
+            if (bestEm == 0U ||
+                (aliveHp && !bestAlive) ||
+                (aliveHp == bestAlive && optPlayerPos && dist2 < bestDist2)) {
+                bestEm    = em;
+                bestAlive = aliveHp;
+                bestDist2 = dist2;
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+    return bestEm;
+}
+
 std::uintptr_t FindActiveCameraSEH(std::uintptr_t exeBase, std::uintptr_t exeEnd) noexcept {
     if (!exeBase || (exeBase + addr::kRvaSMhMainPtr + 8U) > exeEnd) return 0U;
     __try {
@@ -850,7 +1103,8 @@ bool CollectTelemetrySEH(std::uintptr_t exeBase,
                          std::uint32_t frame,
                          std::uint16_t thkSeq,
                          std::uint16_t critSeq,
-                         TasTelemetrySnapshot& out) noexcept {
+                         TasTelemetrySnapshot& out,
+                         float targetFps) noexcept {
     std::memset(&out, 0, sizeof(out));
     out.frame          = frame;
     out.thkSeq         = thkSeq;
@@ -869,7 +1123,7 @@ bool CollectTelemetrySEH(std::uintptr_t exeBase,
 
     const std::uintptr_t pl = FindMainPlayerSEH(exeBase, exeEnd);
     if (IsAlignedPtr(pl)) {
-        ReadPlayerBlockSEH(exeBase, exeEnd, pl, out);
+        ReadPlayerBlockSEH(exeBase, exeEnd, pl, out, targetFps);
         ReadPlayerDiagSEH(pl, out.diag);
     }
 
@@ -881,14 +1135,15 @@ bool CollectTelemetrySEH(std::uintptr_t exeBase,
 
     ReadMainClockDiagSEH(exeBase, exeEnd, out.diag);
 
-    const std::uintptr_t em = FindFatalisSEH(exeBase, exeEnd);
+    const std::uintptr_t em = FindPrimaryMonsterSEH(
+        exeBase, exeEnd, out.hasPlayer ? out.plPos : nullptr);
     if (IsAlignedPtr(em)) {
-        ReadFatalisBlockSEH(exeBase, exeEnd, em, out);
+        ReadMonsterBlockSEH(exeBase, exeEnd, em, out);
     }
 
     ReadQuestTimerBlockSEH(exeBase, exeEnd, out);
 
-    return out.hasPlayer != 0U || out.hasFatalis != 0U || out.hasQuestTimer != 0U;
+    return out.hasPlayer != 0U || out.hasMonster != 0U || out.hasFatalis != 0U || out.hasQuestTimer != 0U;
 }
 
 std::uint32_t ComputeFingerprintHash32(const TasDesyncFingerprint& fp,
@@ -945,7 +1200,7 @@ void BuildFingerprintFromSnapshot(const TasTelemetrySnapshot& snap,
     std::memset(&outFp, 0, sizeof(outFp));
     outFp.frame = snap.frame;
     outFp.flags = PackFingerprintFlags(
-        snap.hasFatalis != 0U,
+        (snap.hasMonster != 0U || snap.hasFatalis != 0U),
         snap.emHeadTenderized != 0U,
         snap.emPhase,
         snap.emFinalMode != 0,
@@ -982,9 +1237,10 @@ bool CaptureFingerprintSEH(std::uintptr_t exeBase,
                            std::uint16_t thkSeq,
                            std::uint16_t critSeq,
                            TasDesyncFingerprint& outFp,
-                           TasTelemetrySnapshot* outOptionalSnap) noexcept {
+                           TasTelemetrySnapshot* outOptionalSnap,
+                           float targetFps) noexcept {
     TasTelemetrySnapshot snap{};
-    const bool ok = CollectTelemetrySEH(exeBase, exeEnd, frame, thkSeq, critSeq, snap);
+    const bool ok = CollectTelemetrySEH(exeBase, exeEnd, frame, thkSeq, critSeq, snap, targetFps);
     BuildFingerprintFromSnapshot(snap, outFp);
     if (outOptionalSnap) *outOptionalSnap = snap;
     return ok;

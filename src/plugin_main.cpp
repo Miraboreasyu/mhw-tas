@@ -217,10 +217,10 @@ void PrintHelp(const MhwRngHostApi* host) {
     const bool en = MhwRng_HostIsEnglish(host);
     if (en) {
         host->ChatPrint("[tas] Commands ($rng tas <cmd>):");
-        host->ChatPrint("  status | probe | config [auto_skip_cg on|off] | help");
-        host->ChatPrint("  record [-r] [name] | play [-r] [name] | takeover [slowN|paused] | stop");
+        host->ChatPrint("  status | probe | fps [30|60|90|120|144|165|240] | config [auto_skip_cg on|off] | help");
+        host->ChatPrint("  record [-r] [name] | play [-r] [name] | takeover [slowN|paused] | stop | abort");
         host->ChatPrint("  pause | resume | step [N] | stepuntil <cond> [arg] [maxF] | ff [-r <name>] [frame|marker|off] | slow <N>");
-        host->ChatPrint("  restart [questId] [pause|rec|play] | rerun <frame> [1x|turbo] [questId] | verify [N] [name] [--ff|--ff-all]");
+        host->ChatPrint("  restart [questId] [pause|rec|play] | rerun <frame> [1x|turbo] [questId] | verify [N] [name] [--ff|--ff-all] | rebaseline");
         host->ChatPrint("  marker [list|add <name> [frame]|del <name>]");
         host->ChatPrint("  latch status|clear | latch btn <Y+B> [pulse|hold]");
         host->ChatPrint("  latch hotbar <F1..F4|1..8|K1..K8> [pulse|hold]");
@@ -229,10 +229,10 @@ void PrintHelp(const MhwRngHostApi* host) {
         host->ChatPrint("  save [name] | load [name]");
     } else {
         host->ChatPrint(u8"[tas] 指令列表 ($rng tas <指令>):");
-        host->ChatPrint(u8"  status (状态) | probe (Phase0探测) | config [auto_skip_cg on|off] | help (帮助)");
-        host->ChatPrint(u8"  record [-r] [名] | play [-r] [名] | takeover [慢放N|paused] (接管续录) | stop (停止)");
+        host->ChatPrint(u8"  status (状态) | probe (Phase0探测) | fps [30|60|90|120|144|165|240] | config [auto_skip_cg on|off] | help (帮助)");
+        host->ChatPrint(u8"  record [-r] [名] | play [-r] [名] | takeover [慢放N|paused] (接管续录) | stop (停止) | abort (放弃录制不覆盖)");
         host->ChatPrint(u8"  pause | resume | step [N] | stepuntil <条件> [参数] [最大帧] | ff [-r <录像名>] [目标帧|标记|off] | slow <N>");
-        host->ChatPrint(u8"  restart [任务ID] [pause|rec|play] | rerun <目标帧> [1x|turbo] [任务ID] | verify [次数] [名] [--ff|--ff-all]");
+        host->ChatPrint(u8"  restart [任务ID] [pause|rec|play] | rerun <目标帧> [1x|turbo] [任务ID] | verify [次数] [名] [--ff|--ff-all] | rebaseline (更新基准)");
         host->ChatPrint(u8"  marker [list|add <名> [帧]|del <名>]");
         host->ChatPrint(u8"  latch status|clear | latch btn <Y+B> [pulse|hold]");
         host->ChatPrint(u8"  latch hotbar <F1..F4|1..8|K1..K8> [pulse|hold]");
@@ -248,12 +248,13 @@ void PrintStatus(const MhwRngHostApi* host) {
     const bool en = MhwRng_HostIsEnglish(host);
 
     host->ChatPrintf(
-        en ? "[tas] Mode=%s%s | Tape='%s' F=%u/%u (F0=%s) | FF=%s(tgt=%s%u) | Slow=1/%u | Hooks=0x%02X(H0=%s,ticks=%llu,rech=%u) | thr=%s%u | RNG=%s"
-           : u8"[tas] 模式=%s%s | 录像='%s' 帧=%u/%u (F0=%s) | 加速=%s(目标=%s%u) | 慢放=1/%u | Hooks=0x%02X(H0=%s,ticks=%llu,rech=%u) | 线程=%s%u | RNG=%s",
+        en ? "[tas] Mode=%s%s | Tape='%s' F=%u/%u (%.0fFPS, F0=%s) | FF=%s(tgt=%s%u) | Slow=1/%u | Hooks=0x%02X(H0=%s,ticks=%llu,rech=%u) | thr=%s%u | RNG=%s"
+           : u8"[tas] 模式=%s%s | 录像='%s' 帧=%u/%u (%.0fFPS, F0=%s) | 加速=%s(目标=%s%u) | 慢放=1/%u | Hooks=0x%02X(H0=%s,ticks=%llu,rech=%u) | 线程=%s%u | RNG=%s",
         tas::TasEngine::ModeName(st.mode),
         st.paused ? " (PAUSED)" : "",
         st.tapeName.c_str(),
         st.curFrame, st.totalFrames,
+        static_cast<double>(st.targetFps),
         st.tapeF0Anchor.empty() ? "post_load" : st.tapeF0Anchor.c_str(),
         st.turboActive ? "ON" : "OFF",
         st.hasFfTarget ? "F" : "none/",
@@ -328,19 +329,30 @@ void PrintStatus(const MhwRngHostApi* host) {
             std::snprintf(frostTierBuf, sizeof(frostTierBuf), "T%d", t.frostcraftTier);
         }
         host->ChatPrintf(
-            "[tas] GS: pos=(%.1f,%.1f,%.1f) act=%d:%d(%.2fs) chgLv=%d(%.2f/%.2f) hs=%.1fF frost=%.1f(%s) shp=%d",
+            "[tas] GS: pos=(%.1f,%.1f,%.1f) act=%d:%d(%.2fs) chgLv=%d(%.2f/%.2f) hs=%.1fF(st=%d) cancel=0x%X/buf=0x%X frost=%.1f(%s) shp=%d",
             static_cast<double>(t.plPos[0]), static_cast<double>(t.plPos[1]), static_cast<double>(t.plPos[2]),
             t.plActSet, t.plActId, static_cast<double>(t.plActTime),
             t.gsChargeLevel, static_cast<double>(t.gsChargeTimer), static_cast<double>(t.gsOverchargeTime),
-            static_cast<double>(t.hitstopRemainingFrames),
+            static_cast<double>(t.hitstopRemainingFrames), t.hitstopState,
+            t.cancelExecMask, t.cancelBufMask,
             static_cast<double>(t.frostcraftGauge), frostTierBuf, t.plSharpness);
         if (t.hasFatalis) {
             host->ChatPrintf(
-                "[tas] Em013: HP=%.0f/%.0f P%d HeadBrk=%d(%.0f/%.0f) Flinch=%.0f Tend=%s Act=%d(%.2fs) HeadDist=%.1f",
+                "[tas] Em013: HP=%.0f/%.0f P%d HeadBrk=%d(%.0f/%.0f) Flinch#%d(%.0f/%.0f) Parts=%u Brks=%u Tend=%s Act=%d(%.2fs) Dist=%.1f",
                 static_cast<double>(t.emCurHp), static_cast<double>(t.emMaxHp), t.emPhase + 1,
                 t.emHeadBreakCount, static_cast<double>(t.emHeadBreakCurHp), static_cast<double>(t.emHeadBreakMaxHp),
-                static_cast<double>(t.emHeadFlinchCurHp),
+                t.emHeadFlinchCount, static_cast<double>(t.emHeadFlinchCurHp), static_cast<double>(t.emHeadFlinchMaxHp),
+                static_cast<unsigned>(t.emPartFlinchCount), static_cast<unsigned>(t.emPartBreakCount),
                 t.emHeadTenderized ? "YES" : "NO",
+                t.emActId, static_cast<double>(t.emActTime),
+                static_cast<double>(t.distToHead3D));
+        } else if (t.hasMonster) {
+            host->ChatPrintf(
+                "[tas] Monster#%u: HP=%.0f/%.0f Parts=%u Brks=%u P1Flinch#%d(%.0f/%.0f) Act=%d(%.2fs) Dist=%.1f",
+                t.emMonsterId,
+                static_cast<double>(t.emCurHp), static_cast<double>(t.emMaxHp),
+                static_cast<unsigned>(t.emPartFlinchCount), static_cast<unsigned>(t.emPartBreakCount),
+                t.emHeadFlinchCount, static_cast<double>(t.emHeadFlinchCurHp), static_cast<double>(t.emHeadFlinchMaxHp),
                 t.emActId, static_cast<double>(t.emActTime),
                 static_cast<double>(t.distToHead3D));
         }
@@ -594,6 +606,22 @@ void __fastcall Cmd_Tas(int argc, const char* const* argv, const char* /*rawArgS
         return;
     }
 
+    if (StrIEq(sub, "abort") || StrIEq(sub, "discard")) {
+        if (eng.AbortRecord()) {
+            ChatPrintSafe(host, "[tas] Abort requested (discarding unsaved recording without overwriting disk)...");
+            WarnIfHook0Stalled(host, eng, "abort");
+        }
+        return;
+    }
+
+    if (StrIEq(sub, "rebaseline") || StrIEq(sub, "rebase")) {
+        if (eng.RebaselineFp()) {
+            ChatPrintSafe(host, "[tas] Re-baseline (.fp.bin) queued from latest complete replay/verify...");
+            WarnIfHook0Stalled(host, eng, "rebaseline");
+        }
+        return;
+    }
+
     if (StrIEq(sub, "play")) {
         bool viaRestart = false;
         const char* name = nullptr;
@@ -710,6 +738,27 @@ void __fastcall Cmd_Tas(int argc, const char* const* argv, const char* /*rawArgS
         return;
     }
 
+    if (StrIEq(sub, "fps")) {
+        if (argc < 2 || StrIEq(argv[1], "status")) {
+            ChatPrintfSafe(host, "[tas] Target fixed FPS = %.2f (supported: 30..240, e.g. 60, 90, 120, 144, 165, 240)",
+                           static_cast<double>(eng.GetTargetFps()));
+            return;
+        }
+        float reqFps = 60.0f;
+        if (!ParseFloat(argv[1], reqFps) || reqFps < 30.0f || reqFps > 240.0f) {
+            ChatPrintfSafe(host, "[tas] Invalid FPS '%s' (expected 30..240, e.g. 60, 90, 120).", argv[1]);
+            return;
+        }
+        std::string err;
+        if (eng.SetTargetFps(reqFps, &err)) {
+            ChatPrintfSafe(host, "[tas] Target deterministic FPS -> %.2f (saved to mhw_tas.ini; applies to new Rec -r / playback).",
+                           static_cast<double>(eng.GetTargetFps()));
+        } else {
+            ChatPrintfSafe(host, "[tas] FPS change rejected: %s", err.c_str());
+        }
+        return;
+    }
+
     if (StrIEq(sub, "slow")) {
         if (argc < 2) {
             ChatPrintSafe(host, "[tas] Usage: $rng tas slow <N> (1=1.0x, 2=0.5x, 4=0.25x, 10=0.1x, max=60)");
@@ -762,7 +811,7 @@ void __fastcall Cmd_Tas(int argc, const char* const* argv, const char* /*rawArgS
 
     if (StrIEq(sub, "stepuntil") || StrIEq(sub, "su")) {
         if (argc < 2) {
-            ChatPrintSafe(host, "[tas] Usage: $rng tas stepuntil <charge [1-3]|overcharge [N]|cancel|plact [id]|idle|hitstop|hitstop_end|emact [id]|flinch|headbreak|phase|off> [maxF]");
+            ChatPrintSafe(host, "[tas] Usage: $rng tas stepuntil <charge [1-3]|overcharge [N]|cancel [any|charge|charge_buf|tackle|tackle_buf|roll|roll_buf|slinger|guard|sheathe|move|yb]|plact [id]|idle|hitstop|hitstop_end|emact [id]|flinch [any|p1..p16]|partbreak [any|p1..p16]|phase|off> [maxF]");
             return;
         }
         if (StrIEq(argv[1], "off") || StrIEq(argv[1], "cancel_step") || StrIEq(argv[1], "stop")) {
@@ -1062,8 +1111,8 @@ void __fastcall Complete_Tas(const char* /*subcmd*/,
     if (!addCand) return;
     if (argc <= 0) {
         static constexpr const char* kTop[] = {
-            "status", "record", "takeover", "stop", "play", "ff", "slow", "pause", "resume",
-            "step", "stepuntil", "rerun", "marker", "restart", "verify", "verify10",
+            "status", "record", "takeover", "stop", "abort", "play", "ff", "slow", "fps", "pause", "resume",
+            "step", "stepuntil", "rerun", "marker", "restart", "verify", "verify10", "rebaseline",
             "sweetspot", "config", "probe", "latch", "save", "load", "help"
         };
         for (const char* c : kTop) addCand(c, sinkCtx);
@@ -1083,7 +1132,7 @@ void __fastcall Complete_Tas(const char* /*subcmd*/,
         } else if (StrIEq(argv[0], "stepuntil") || StrIEq(argv[0], "su")) {
             static constexpr const char* kConds[] = {
                 "charge", "overcharge", "cancel", "plact", "idle",
-                "hitstop", "hitstop_end", "emact", "flinch", "headbreak", "phase", "off"
+                "hitstop", "hitstop_end", "emact", "flinch", "partbreak", "headbreak", "phase", "off"
             };
             for (const char* c : kConds) addCand(c, sinkCtx);
         } else if (StrIEq(argv[0], "marker") || StrIEq(argv[0], "mk")) {
@@ -1095,6 +1144,9 @@ void __fastcall Complete_Tas(const char* /*subcmd*/,
         } else if (StrIEq(argv[0], "slow")) {
             static constexpr const char* kSlow[] = { "1", "2", "4", "5", "10" };
             for (const char* c : kSlow) addCand(c, sinkCtx);
+        } else if (StrIEq(argv[0], "fps")) {
+            static constexpr const char* kFps[] = { "status", "30", "60", "90", "120", "144", "165", "240" };
+            for (const char* c : kFps) addCand(c, sinkCtx);
         } else if (StrIEq(argv[0], "restart")) {
             static constexpr const char* kRst[] = { "66845", "pause", "rec", "play" };
             for (const char* c : kRst) addCand(c, sinkCtx);
@@ -1112,6 +1164,28 @@ void __fastcall Complete_Tas(const char* /*subcmd*/,
         } else if (StrIEq(argv[0], "record") || StrIEq(argv[0], "play")) {
             addCand("-r", sinkCtx);
         }
+        return;
+    }
+
+    if (argc == 2 && argv && argv[0] && argv[1] &&
+        (StrIEq(argv[0], "stepuntil") || StrIEq(argv[0], "su")) &&
+        (StrIEq(argv[1], "cancel") || StrIEq(argv[1], "derive") || StrIEq(argv[1], "window"))) {
+        static constexpr const char* kCancelFilters[] = {
+            "any", "charge", "charge_buf", "tackle", "tackle_buf",
+            "roll", "roll_buf", "slinger", "guard", "sheathe", "move", "yb"
+        };
+        for (const char* c : kCancelFilters) addCand(c, sinkCtx);
+        return;
+    }
+
+    if (argc == 2 && argv && argv[0] && argv[1] &&
+        (StrIEq(argv[0], "stepuntil") || StrIEq(argv[0], "su")) &&
+        (StrIEq(argv[1], "flinch") || StrIEq(argv[1], "partflinch") ||
+         StrIEq(argv[1], "partbreak") || StrIEq(argv[1], "break"))) {
+        static constexpr const char* kParts[] = {
+            "any", "p1", "p2", "p3", "p4", "p5", "p6", "p7", "p8"
+        };
+        for (const char* c : kParts) addCand(c, sinkCtx);
         return;
     }
 

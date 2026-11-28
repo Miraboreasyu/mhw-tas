@@ -43,6 +43,7 @@ private:
         std::string                            name;
         std::uint32_t                          totalFrames    = 0U;
         std::uint32_t                          rerecords      = 0U;
+        float                                  tapeFps        = 60.0f;
         std::string                            branchTag;
         std::string                            parentBranch;
         std::string                            thkPreset;
@@ -62,6 +63,15 @@ private:
         bool                                   finalHasEm     = false;
     };
 
+    struct BackupEntry {
+        std::string   backupBase;     // File stem inside tas\backups\ (without .mtas)
+        std::string   origTapeName;   // Parsed original tape name
+        std::string   timestampLabel; // YYYY-MM-DD HH:MM:SS
+        std::uint32_t totalFrames = 0U;
+        float         tapeFps     = 60.0f;
+        bool          hasFp       = false;
+    };
+
     enum class BiqMatchState : std::uint8_t {
         None           = 0,
         Exact          = 1,
@@ -77,6 +87,10 @@ private:
     void SyncRecordingTailFromRemote(std::uint32_t remoteTotal);
     void ScanLocalTapeList();
     void RefreshBranches();
+    void ScanBackups();
+    bool RestoreBackupEntry(const BackupEntry& bk);
+    void LaunchRecordDirect(const char* targetName);
+    void RequestRecordWithGuard();
     bool LoadOfflineTapeByName(const char* nameOrPath);
     bool SaveOfflineTapeByName(const char* nameOrPath);
     void HandleHotkeys();
@@ -169,6 +183,7 @@ private:
     int                        condMaxFrames_      = 600;
     int                        condOverchargeF_    = 3;
     int                        condActIdInput_     = 0;
+    int                        condPartIdx_        = 0; // 0 = Any part/break, 1..16 = Part 1..16 / Break #1..16
 
     // Input Latch UI state
     tas::TasShmLatchPod        uiLatch_{};
@@ -208,6 +223,15 @@ private:
     std::uint64_t                       lastBiqRefreshMs_  = 0ULL;
     std::int32_t                        lastTapeBiqSigId_  = -999;
     std::string                         lastTapeBiqSigName_;
+
+    // Safety guardrails: Rec-overwrite protection modal & rolling backup restore
+    bool                                openRecGuardModal_  = false;
+    char                                recGuardCopyBuf_[64] = "";
+    std::string                         recGuardOrigName_;
+    std::uint32_t                       recGuardOrigFrames_ = 0U;
+    float                               recGuardOrigFps_    = 60.0f;
+    bool                                openBackupsModal_   = false;
+    std::vector<BackupEntry>            backups_;
 };
 
 } // namespace studio

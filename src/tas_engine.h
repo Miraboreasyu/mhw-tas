@@ -126,6 +126,8 @@ struct TasStatusSnapshot {
     std::string          tapeBiqFoodName;
     bool                 autoSkipCg           = true;
     bool                 autoVerifyArmed      = false;
+    float                targetFps            = 60.0f;
+    float                tapeFps              = 60.0f;
     TasLatchState        latch{};
     std::string          tapeName;
     std::string          tapeF0Anchor         = "post_load";
@@ -173,6 +175,8 @@ public:
                    std::uint32_t questId = addr::kQuestIdFatalis,
                    std::int32_t biqSetId = kBiqSetAuto);
     bool Stop();
+    bool AbortRecord();
+    bool RebaselineFp();
 
     bool Pause();
     bool Resume();
@@ -214,8 +218,11 @@ public:
                                  std::uint32_t questId = addr::kQuestIdFatalis,
                                  std::int32_t biqSetId = kBiqSetAuto);
     bool DisableFastForward();
-    // Exact-60Hz 1/N slow-motion cadence (`1` = normal 1.0x, `2..60` = 1/N speed)
+    // Exact-fixed-FPS 1/N slow-motion cadence (`1` = normal 1.0x, `2..60` = 1/N speed)
     bool SetSlowMo(std::uint32_t factor);
+    // Configurable deterministic fixed target FPS (30..240, e.g. 60, 90, 120, 144, 165, 240)
+    float GetTargetFps() const noexcept;
+    bool  SetTargetFps(float fps, std::string* outErr = nullptr);
 
     // Frame-0 Sync Barrier via Better-IN-Q
     bool RequestRestart(std::uint32_t questId = addr::kQuestIdFatalis,
@@ -370,6 +377,7 @@ private:
     void AutoSaveRecordedTapeOnMainThread(const char* reasonTag) noexcept;
     bool SaveTapeOnMainThread(const std::string& cleanNameOrEmpty) noexcept;
     bool LoadTapeOnMainThread(const std::string& cleanName, std::string* outErr = nullptr) noexcept;
+    bool RebaselineFpOnMainThread(std::string* outMsg = nullptr, std::string* outErr = nullptr) noexcept;
     void WriteVerify10ReportFile(bool announceToChat = false, const char* statusLabel = nullptr) noexcept;
     void WriteDesyncLastFile(std::uint32_t frame,
                              const TasFingerprintDiff& diff,
@@ -433,7 +441,9 @@ private:
         StepUntil       = 13,
         CancelStepUntil = 14,
         RerunTo         = 15,
-        TakeOverRecord  = 16
+        TakeOverRecord  = 16,
+        AbortRecord     = 17,
+        RebaselineFp    = 18
     };
 
     struct PendingCmd {
@@ -500,6 +510,7 @@ private:
     std::atomic<bool>          hasFfTarget_{ false };
     std::atomic<std::uint32_t> ffTargetFrame_{ 0U };
     std::atomic<std::uint32_t> slowFactor_{ 1U };
+    std::atomic<float>         targetFps_{ 60.0f };
     std::atomic<std::uint32_t> curFrame_{ 0U };
     std::atomic<std::uint32_t> frameCount_{ 0U };
     std::atomic<std::uint32_t> recFpCount_{ 0U };

@@ -54,6 +54,8 @@ public:
     bool Pause(std::string* outMsg = nullptr);
     bool Resume(std::string* outMsg = nullptr);
     bool Stop(std::string* outMsg = nullptr);
+    bool AbortRecord(std::string* outMsg = nullptr);
+    bool RebaselineFp(std::string* outMsg = nullptr);
     bool StepFrames(std::uint32_t count, std::string* outMsg = nullptr);
     bool StartRecord(const char* tapeName, bool viaRestart, std::uint32_t questId,
                      std::string* outMsg = nullptr, std::int32_t biqSetId = tas::kBiqSetAuto);
@@ -68,6 +70,7 @@ public:
     bool StepUntil(const tas::TasCondStepSpec& spec, std::string* outMsg = nullptr);
     bool CancelStepUntil(std::string* outMsg = nullptr);
     bool TakeOverRecord(bool startPaused, std::uint32_t slowFactor, std::string* outMsg = nullptr);
+    bool SetTargetFps(float targetFps, std::string* outMsg = nullptr);
     bool SetLatch(const tas::TasShmLatchPod& pod, std::string* outMsg = nullptr);
     bool ClearLatch(std::string* outMsg = nullptr);
     bool SaveTape(const char* tapeName, std::string* outMsg = nullptr);

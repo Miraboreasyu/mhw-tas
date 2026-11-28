@@ -166,27 +166,39 @@ bool StudioIpcClient::EnsurePipeOpen() {
     if (pipeHandle_ && pipeHandle_ != INVALID_HANDLE_VALUE) return true;
     if (pipeName_.empty()) return false;
 
-    HANDLE hp = ::CreateFileA(
-        pipeName_.c_str(),
-        GENERIC_READ | GENERIC_WRITE,
-        0U,
-        nullptr,
-        OPEN_EXISTING,
-        FILE_FLAG_OVERLAPPED,
-        nullptr);
-    if (hp == INVALID_HANDLE_VALUE) {
-        const DWORD err = ::GetLastError();
-        if (err == ERROR_PIPE_BUSY) {
+    HANDLE hp = INVALID_HANDLE_VALUE;
+    DWORD lastErr = 0U;
+    for (int attempt = 0; attempt < 25; ++attempt) {
+        hp = ::CreateFileA(
+            pipeName_.c_str(),
+            GENERIC_READ | GENERIC_WRITE,
+            0U,
+            nullptr,
+            OPEN_EXISTING,
+            FILE_FLAG_OVERLAPPED,
+            nullptr);
+        if (hp != INVALID_HANDLE_VALUE) break;
+        lastErr = ::GetLastError();
+        if (lastErr == ERROR_PIPE_BUSY) {
             if (::WaitNamedPipeA(pipeName_.c_str(), 1000U)) {
                 hp = ::CreateFileA(pipeName_.c_str(), GENERIC_READ | GENERIC_WRITE,
                                    0U, nullptr, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr);
+                if (hp != INVALID_HANDLE_VALUE) break;
+                lastErr = ::GetLastError();
             }
+            break;
         }
+        if (lastErr == ERROR_FILE_NOT_FOUND) {
+            // Server's PipeThreadEntry may still be executing its first CreateNamedPipeA right after SHM creation.
+            ::Sleep(10U);
+            continue;
+        }
+        break;
     }
     if (hp == INVALID_HANDLE_VALUE) {
         char buf[128]{};
         std::snprintf(buf, sizeof(buf), "Pipe open failed (err=%lu)",
-                      static_cast<unsigned long>(::GetLastError()));
+                      static_cast<unsigned long>(lastErr));
         lastErr_ = buf;
         return false;
     }
@@ -414,6 +426,20 @@ bool StudioIpcClient::Stop(std::string* outMsg) {
     return ok;
 }
 
+bool StudioIpcClient::AbortRecord(std::string* outMsg) {
+    tas::TasIpcRespHeader resp{};
+    const bool ok = CallRpc(tas::TasIpcOp::AbortRecord, nullptr, 0U, resp);
+    if (outMsg) *outMsg = resp.message;
+    return ok;
+}
+
+bool StudioIpcClient::RebaselineFp(std::string* outMsg) {
+    tas::TasIpcRespHeader resp{};
+    const bool ok = CallRpc(tas::TasIpcOp::RebaselineFp, nullptr, 0U, resp);
+    if (outMsg) *outMsg = resp.message;
+    return ok;
+}
+
 bool StudioIpcClient::StepFrames(std::uint32_t count, std::string* outMsg) {
     tas::TasIpcStepReq req{ count };
     tas::TasIpcRespHeader resp{};
@@ -514,6 +540,14 @@ bool StudioIpcClient::TakeOverRecord(bool startPaused, std::uint32_t slowFactor,
     req.startPaused = startPaused ? 1U : 0U;
     tas::TasIpcRespHeader resp{};
     const bool ok = CallRpc(tas::TasIpcOp::TakeOverRecord, &req, sizeof(req), resp);
+    if (outMsg) *outMsg = resp.message;
+    return ok;
+}
+
+bool StudioIpcClient::SetTargetFps(float targetFps, std::string* outMsg) {
+    tas::TasIpcFpsReq req{ targetFps };
+    tas::TasIpcRespHeader resp{};
+    const bool ok = CallRpc(tas::TasIpcOp::SetTargetFps, &req, sizeof(req), resp);
     if (outMsg) *outMsg = resp.message;
     return ok;
 }

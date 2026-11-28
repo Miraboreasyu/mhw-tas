@@ -122,6 +122,8 @@ struct alignas(8) TasShmBody {
     std::uint8_t         restartSubStage;     // TasEngine::RestartStage (0..7)
     std::uint8_t         tapeF0Anchor;        // 0 = post_load (legacy), 1 = ctrl (early first controllable frame)
     std::uint8_t         biqPad[2];
+    float                targetFps;           // Active deterministic target FPS (e.g. 60.0f, 90.0f, 120.0f)
+    float                tapeFps;             // Loaded/active tape [meta] fps
     char                 tapeBiqSetName[128]; // Loaded/recorded tape [betterinq] set_name
     char                 tapeBiqFoodName[64]; // Loaded/recorded tape [betterinq] food_name
 
@@ -171,10 +173,13 @@ enum class TasIpcOp : std::uint16_t {
     RequestRestart  = 18,
     RerunTo         = 19,
 
-    // Condition-Gated Stepping & TakeOver Splice
+    // Condition-Gated Stepping, TakeOver Splice, Target FPS & Safety Controls
     StepUntil       = 20,
     CancelStepUntil = 21,
     TakeOverRecord  = 22,
+    SetTargetFps    = 23,
+    AbortRecord     = 24,
+    RebaselineFp    = 25,
 
     // Input Latch
     SetLatch        = 30,
@@ -323,6 +328,11 @@ struct TasIpcTakeOverReq {
     std::uint8_t  pad[3];
 };
 static_assert(sizeof(TasIpcTakeOverReq) == 8, "TasIpcTakeOverReq must be 8 bytes");
+
+struct TasIpcFpsReq {
+    float targetFps;           // 30.0f..240.0f (e.g. 60.0f, 90.0f, 120.0f)
+};
+static_assert(sizeof(TasIpcFpsReq) == 4, "TasIpcFpsReq must be 4 bytes");
 
 struct TasIpcTapeNameReq {
     char tapeName[64];
