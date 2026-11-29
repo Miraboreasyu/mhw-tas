@@ -220,7 +220,7 @@ void PrintHelp(const MhwRngHostApi* host) {
         host->ChatPrint("  status | probe | fps [30|60|90|120|144|165|240] | joinblock [on|off|status] | config [auto_skip_cg on|off | join_block on|off | auto_rec_max_resets N] | help");
         host->ChatPrint("  record [-r] [name] | autorec [on|off|status] | play [-r] [name] | takeover [slowN|paused] | stop | abort");
         host->ChatPrint("  pause | resume | step [N] | stepuntil <cond> [arg] [maxF] | ff [-r <name>] [frame|marker|off] | ffmode [render|skip] [preview_ms] | ffmt [off|tier1a|tier1b|status|reset] [threads] | slow <N>");
-        host->ChatPrint("  restart [questId] [pause|rec|play] | rerun <frame> [1x|turbo] [questId] | verify [N] [name] [--ff|--ff-all] | rebaseline");
+        host->ChatPrint("  restart [questId] [pause|rec|play] | rerun <frame> [1x|turbo] [questId] | verify [N] [name] [--ff|--ff-all] [--frames K] | rebaseline");
         host->ChatPrint("  marker [list|add <name> [frame]|del <name>]");
         host->ChatPrint("  latch status|clear | latch btn <Y+B> [pulse|hold]");
         host->ChatPrint("  latch hotbar <F1..F4|1..8|K1..K8> [pulse|hold]");
@@ -233,7 +233,7 @@ void PrintHelp(const MhwRngHostApi* host) {
         host->ChatPrint(u8"  status (状态) | probe (Phase0探测) | fps [30|60|90|120|144|165|240] | joinblock [on|off|status] (临时拒加) | config [auto_skip_cg on|off | join_block on|off | auto_rec_max_resets N] | help (帮助)");
         host->ChatPrint(u8"  record [-r] [名] | autorec [on|off|status] (自动录制) | play [-r] [名] | takeover [慢放N|paused] (接管续录) | stop (停止) | abort (放弃录制不覆盖)");
         host->ChatPrint(u8"  pause | resume | step [N] | stepuntil <条件> [参数] [最大帧] | ff [-r <录像名>] [目标帧|标记|off] | ffmode [render|skip] [预览ms] | ffmt [off|tier1a|tier1b|status|reset] [线程数] | slow <N>");
-        host->ChatPrint(u8"  restart [任务ID] [pause|rec|play] | rerun <目标帧> [1x|turbo] [任务ID] | verify [次数] [名] [--ff|--ff-all] | rebaseline (更新基准)");
+        host->ChatPrint(u8"  restart [任务ID] [pause|rec|play] | rerun <目标帧> [1x|turbo] [任务ID] | verify [次数] [名] [--ff|--ff-all] [--frames 帧数] | rebaseline (更新基准)");
         host->ChatPrint(u8"  marker [list|add <名> [帧]|del <名>]");
         host->ChatPrint(u8"  latch status|clear | latch btn <Y+B> [pulse|hold]");
         host->ChatPrint(u8"  latch hotbar <F1..F4|1..8|K1..K8> [pulse|hold]");
@@ -1201,17 +1201,25 @@ void __fastcall Cmd_Tas(int argc, const char* const* argv, const char* /*rawArgS
     }
 
     if (StrIEq(sub, "verify") || StrIEq(sub, "verify10")) {
-        std::uint32_t     trials = 10U;
-        const char*       name   = nullptr;
-        tas::VerifyFfMode ffMode = tas::VerifyFfMode::Off;
-        const bool isVerify10    = StrIEq(sub, "verify10");
-        bool parsedTrials        = isVerify10;
+        std::uint32_t     trials    = 10U;
+        std::uint32_t     maxFrames = 0U;
+        const char*       name      = nullptr;
+        tas::VerifyFfMode ffMode    = tas::VerifyFfMode::Off;
+        const bool isVerify10       = StrIEq(sub, "verify10");
+        bool parsedTrials           = isVerify10;
         for (int i = 1; i < argc; ++i) {
             std::uint32_t v = 0U;
             if (StrIEq(argv[i], "--ff-all") || StrIEq(argv[i], "-ff-all") || StrIEq(argv[i], "--ffall")) {
                 ffMode = tas::VerifyFfMode::All;
             } else if (StrIEq(argv[i], "--ff") || StrIEq(argv[i], "-ff")) {
                 ffMode = tas::VerifyFfMode::Compare;
+            } else if (StrIEq(argv[i], "--frames") || StrIEq(argv[i], "-frames") || StrIEq(argv[i], "-f")) {
+                if (i + 1 >= argc || !ParseU32(argv[i + 1], v) || v == 0U || v > 1000000U) {
+                    ChatPrintSafe(host, "[tas] verify --frames requires a positive frame count (1..1000000).");
+                    return;
+                }
+                maxFrames = v;
+                ++i;
             } else if (!parsedTrials && ParseU32(argv[i], v)) {
                 if (v < 2U || v > 100U) {
                     ChatPrintfSafe(host, "[tas] verify trial count must be 2..100 (got %u).", v);
@@ -1223,13 +1231,19 @@ void __fastcall Cmd_Tas(int argc, const char* const* argv, const char* /*rawArgS
                 name = argv[i];
             }
         }
-        if (eng.StartVerify10(name, 0U, trials, ffMode)) {
-            ChatPrintfSafe(host, "[tas] verify (%u trials, ff=%s) queued (tape='%s', Q=auto)...",
-                           trials, tas::TasEngine::VerifyFfModeName(ffMode),
-                           name ? name : "current");
+        if (eng.StartVerify10(name, 0U, trials, ffMode, tas::kBiqSetAuto, maxFrames)) {
+            if (maxFrames > 0U) {
+                ChatPrintfSafe(host, "[tas] verify (%u trials, ff=%s, frames=%u) queued (tape='%s', Q=auto)...",
+                               trials, tas::TasEngine::VerifyFfModeName(ffMode), maxFrames,
+                               name ? name : "current");
+            } else {
+                ChatPrintfSafe(host, "[tas] verify (%u trials, ff=%s) queued (tape='%s', Q=auto)...",
+                               trials, tas::TasEngine::VerifyFfModeName(ffMode),
+                               name ? name : "current");
+            }
             if (host->Log) {
-                host->Log(g_selfId, "[tas] CLI verify queued (trials=%u, ff=%s, tape='%s', Q=auto, ticks=%llu)",
-                          trials, tas::TasEngine::VerifyFfModeName(ffMode),
+                host->Log(g_selfId, "[tas] CLI verify queued (trials=%u, ff=%s, maxFrames=%u, tape='%s', Q=auto, ticks=%llu)",
+                          trials, tas::TasEngine::VerifyFfModeName(ffMode), maxFrames,
                           name ? name : "current",
                           static_cast<unsigned long long>(eng.GetMainTimingTicks()));
             }
@@ -1638,6 +1652,7 @@ void __fastcall Complete_Tas(const char* /*subcmd*/,
     if (argc >= 2 && argv && argv[0] && (StrIEq(argv[0], "verify") || StrIEq(argv[0], "verify10"))) {
         addCand("--ff", sinkCtx);
         addCand("--ff-all", sinkCtx);
+        addCand("--frames", sinkCtx);
         return;
     }
 

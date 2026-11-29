@@ -1852,6 +1852,420 @@ std::uint32_t FormatEmoteCamDiagDiff(const TasEmoteCamDiag& expected,
     return diffCount;
 }
 
+namespace {
+
+void ReadAnimSlotRaw(std::uintptr_t slotBase, TasAnimSlotDiag& dst) noexcept {
+    dst.motId          = *reinterpret_cast<const std::int16_t*>(slotBase + addr::kOffAnimSlotMotId);
+    dst.state          = *reinterpret_cast<const std::uint16_t*>(slotBase + addr::kOffAnimSlotState);
+    dst.prevState      = *reinterpret_cast<const std::uint16_t*>(slotBase + addr::kOffAnimSlotPrevState);
+    dst.flags          = *reinterpret_cast<const std::uint64_t*>(slotBase + addr::kOffAnimSlotFlags);
+    dst.startFrame     = *reinterpret_cast<const float*>(slotBase + addr::kOffAnimSlotStartFrame);
+    dst.overFrame      = *reinterpret_cast<const float*>(slotBase + addr::kOffAnimSlotOverFrame);
+    dst.prevStep       = *reinterpret_cast<const float*>(slotBase + addr::kOffAnimSlotPrevStep);
+    dst.weight         = *reinterpret_cast<const float*>(slotBase + addr::kOffAnimSlotWeight);
+    dst.mFrame         = *reinterpret_cast<const float*>(slotBase + addr::kOffAnimSlotFrame);
+    dst.mPrevFrame     = *reinterpret_cast<const float*>(slotBase + addr::kOffAnimSlotPrevFrame);
+    dst.mFrameMax      = *reinterpret_cast<const float*>(slotBase + addr::kOffAnimSlotFrameMax);
+    dst.mSpeed         = *reinterpret_cast<const float*>(slotBase + addr::kOffAnimSlotSpeed);
+    dst.mEvalFrame     = *reinterpret_cast<const float*>(slotBase + addr::kOffAnimSlotEvalFrame);
+    dst.mNextFrame     = *reinterpret_cast<const float*>(slotBase + addr::kOffAnimSlotNextFrame);
+    const auto* pd     = reinterpret_cast<const float*>(slotBase + addr::kOffAnimSlotPosDelta);
+    dst.posDelta[0]    = pd[0];
+    dst.posDelta[1]    = pd[1];
+    dst.posDelta[2]    = pd[2];
+    const auto* pr     = reinterpret_cast<const float*>(slotBase + addr::kOffAnimSlotPrevRootPos);
+    dst.prevRootPos[0] = pr[0];
+    dst.prevRootPos[1] = pr[1];
+    dst.prevRootPos[2] = pr[2];
+}
+
+void ReadSyncBlendRaw(std::uintptr_t sbBase, TasSyncBlendDiag& dst) noexcept {
+    dst.flags    = *reinterpret_cast<const std::uint32_t*>(sbBase + addr::kOffSyncBlendFlags);
+    dst.segLenA  = *reinterpret_cast<const float*>(sbBase + addr::kOffSyncBlendSegLenA);
+    dst.segLenB  = *reinterpret_cast<const float*>(sbBase + addr::kOffSyncBlendSegLenB);
+    dst.segCurA  = *reinterpret_cast<const float*>(sbBase + addr::kOffSyncBlendSegCurA);
+    dst.segCurB  = *reinterpret_cast<const float*>(sbBase + addr::kOffSyncBlendSegCurB);
+    dst.param    = *reinterpret_cast<const float*>(sbBase + addr::kOffSyncBlendParam);
+    dst.normPrev = *reinterpret_cast<const float*>(sbBase + addr::kOffSyncBlendNormPrev);
+    dst.normNext = *reinterpret_cast<const float*>(sbBase + addr::kOffSyncBlendNormNext);
+    dst.idx0     = *reinterpret_cast<const std::uint32_t*>(sbBase + addr::kOffSyncBlendIdx0);
+    dst.idx1     = *reinterpret_cast<const std::uint32_t*>(sbBase + addr::kOffSyncBlendIdx1);
+    dst.idx2     = *reinterpret_cast<const std::uint32_t*>(sbBase + addr::kOffSyncBlendIdx2);
+}
+
+void ReadPlayerAnimDiagInnerSEH(std::uintptr_t exeBase,
+                                std::uintptr_t exeEnd,
+                                std::uintptr_t pl,
+                                TasAnimDiag& out) noexcept {
+    __try {
+        out.hasDiag        |= 1U;
+        out.mDeltaSec       = *reinterpret_cast<const float*>(pl + addr::kOffUnitDeltaTime);
+        out.mDeltaFrame     = *reinterpret_cast<const float*>(pl + addr::kOffUnitDeltaFrame);
+        out.lastMotId       = *reinterpret_cast<const std::uint32_t*>(pl + addr::kOffPlLastMotId);
+        out.lastMotOvr      = *reinterpret_cast<const std::uint32_t*>(pl + addr::kOffPlLastMotOvr);
+        out.slope           = *reinterpret_cast<const float*>(pl + addr::kOffPlSlopeAngle);
+        const auto* ms      = reinterpret_cast<const float*>(pl + addr::kOffPlMotSpeedBase);
+        out.motSpeed[0]     = ms[0];
+        out.motSpeed[1]     = ms[1];
+        out.motSpeed[2]     = ms[2];
+        out.savedRunPhase   = *reinterpret_cast<const float*>(pl + addr::kOffPlSavedRunWalkPhase);
+
+        const std::uintptr_t ctrl0 = pl + addr::kOffActionCtrlBase;
+        out.ctrl0Flags = *reinterpret_cast<const std::uint64_t*>(ctrl0 + addr::kOffActCtrlFlags);
+        std::int32_t st0 = 0, set0 = -1, id0 = -1;
+        float t0 = 0.0f;
+        const std::uintptr_t curAct0 = ReadCurrentActionPtr(ctrl0, st0, set0, id0, t0);
+        if (IsAlignedPtr(curAct0)) {
+            out.actSubMode  = *reinterpret_cast<const std::int32_t*>(curAct0 + addr::kOffActSubMode);
+            out.actSubPhase = *reinterpret_cast<const std::int32_t*>(curAct0 + addr::kOffActSubPhase);
+        }
+
+        const std::uintptr_t ctrl1 = pl + addr::kOffActionCtrlBase + addr::kActionCtrlStride;
+        out.bustSet = *reinterpret_cast<const std::int32_t*>(ctrl1 + addr::kOffActCtrlCurSet);
+        out.bustId  = *reinterpret_cast<const std::int32_t*>(ctrl1 + addr::kOffActCtrlCurId);
+
+        const std::uintptr_t animLayer = *reinterpret_cast<const std::uintptr_t*>(pl + addr::kOffPlAnimLayer);
+        if (IsAlignedPtr(animLayer) && IsValidVtableObj(animLayer, exeBase, exeEnd)) {
+            out.hasDiag |= 2U;
+            const auto* rm = reinterpret_cast<const float*>(animLayer + addr::kOffAnimLayerRootMoveDelta);
+            out.rootMoveDelta[0] = rm[0];
+            out.rootMoveDelta[1] = rm[1];
+            out.rootMoveDelta[2] = rm[2];
+            out.frameSkip        = *reinterpret_cast<const std::uint32_t*>(animLayer + addr::kOffAnimLayerFrameSkip);
+            out.dtAccum          = *reinterpret_cast<const float*>(animLayer + addr::kOffAnimLayerDtAccum);
+
+            const std::uintptr_t l0 = animLayer + addr::kOffAnimLayerArrayBase;
+            out.l0ActFlags = *reinterpret_cast<const std::uint32_t*>(l0 + addr::kOffMotionLayerActFlags);
+            out.l0OldFlags = *reinterpret_cast<const std::uint32_t*>(l0 + addr::kOffMotionLayerOldFlags);
+
+            const std::uintptr_t tr = l0 + addr::kOffMotionLayerTransState;
+            out.transFlags     = *reinterpret_cast<const std::uint32_t*>(tr + addr::kOffTransStateFlags);
+            out.transDur       = *reinterpret_cast<const float*>(tr + addr::kOffTransStateDur);
+            out.transElap      = *reinterpret_cast<const float*>(tr + addr::kOffTransStateElap);
+            out.transWeight    = *reinterpret_cast<const float*>(tr + addr::kOffTransStateWeight);
+            out.transSyncPhase = *reinterpret_cast<const float*>(tr + addr::kOffTransStateSyncPhase);
+            out.transNewIdx    = *reinterpret_cast<const std::uint32_t*>(tr + addr::kOffTransStateNewIdx);
+            out.transOldIdx    = *reinterpret_cast<const std::uint32_t*>(tr + addr::kOffTransStateOldIdx);
+
+            ReadAnimSlotRaw(l0 + addr::kOffMotionLayerActSlots, out.actSlot[0]);
+            ReadAnimSlotRaw(l0 + addr::kOffMotionLayerActSlots + addr::kAnimSlotStride, out.actSlot[1]);
+            ReadAnimSlotRaw(l0 + addr::kOffMotionLayerOldSlots, out.oldSlot[0]);
+            ReadAnimSlotRaw(l0 + addr::kOffMotionLayerOldSlots + addr::kAnimSlotStride, out.oldSlot[1]);
+            ReadSyncBlendRaw(l0 + addr::kOffMotionLayerActSyncBlend, out.actSb);
+            ReadSyncBlendRaw(l0 + addr::kOffMotionLayerOldSyncBlend, out.oldSb);
+        }
+
+        const std::uintptr_t animTree = *reinterpret_cast<const std::uintptr_t*>(pl + addr::kOffPlAnimTree);
+        if (IsAlignedPtr(animTree) && IsValidVtableObj(animTree, exeBase, exeEnd)) {
+            out.hasDiag    |= 4U;
+            out.atElap      = *reinterpret_cast<const float*>(animTree + addr::kOffAnimTreeElap0);
+            out.atBlendDur  = *reinterpret_cast<const float*>(animTree + addr::kOffAnimTreeBlendDur0);
+            const std::uintptr_t curSt = *reinterpret_cast<const std::uintptr_t*>(animTree + addr::kOffAnimTreeCurState0);
+            if (IsAlignedPtr(curSt)) {
+                out.atCurStateFlags = *reinterpret_cast<const std::uint32_t*>(curSt + addr::kOffAnimTreeStateFlags);
+                out.atCurStateId    = *reinterpret_cast<const std::uint32_t*>(curSt + addr::kOffAnimTreeStateId) & 0x1FFU;
+            }
+            const std::uintptr_t oldSt = *reinterpret_cast<const std::uintptr_t*>(animTree + addr::kOffAnimTreeOldState0);
+            if (IsAlignedPtr(oldSt)) {
+                out.atOldStateFlags = *reinterpret_cast<const std::uint32_t*>(oldSt + addr::kOffAnimTreeStateFlags);
+                out.atOldStateId    = *reinterpret_cast<const std::uint32_t*>(oldSt + addr::kOffAnimTreeStateId) & 0x1FFU;
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+}
+
+} // namespace
+
+bool ReadPlayerAnimDiagSEH(std::uintptr_t exeBase,
+                           std::uintptr_t exeEnd,
+                           TasAnimDiag& out,
+                           bool turboActive,
+                           std::uint8_t ffMtThreads,
+                           std::uint32_t f0DispState,
+                           std::int32_t f0QuestTicks,
+                           std::uint32_t f0WaitTicks) noexcept {
+    std::memset(&out, 0, sizeof(out));
+    out.bustSet      = -1;
+    out.bustId       = -1;
+    out.atCurStateId = 0xFFFFU;
+    out.atOldStateId = 0xFFFFU;
+    out.actSlot[0].motId = -1;
+    out.actSlot[1].motId = -1;
+    out.oldSlot[0].motId = -1;
+    out.oldSlot[1].motId = -1;
+    out.turboActive  = turboActive ? 1U : 0U;
+    out.ffMtThreads  = ffMtThreads;
+    out.f0DispState  = f0DispState;
+    out.f0QuestTicks = f0QuestTicks;
+    out.f0WaitTicks  = f0WaitTicks;
+
+    if (!exeBase || exeEnd <= exeBase) return false;
+    const std::uintptr_t pl = FindMainPlayerSEH(exeBase, exeEnd);
+    if (!IsAlignedPtr(pl)) return false;
+
+    ReadPlayerAnimDiagInnerSEH(exeBase, exeEnd, pl, out);
+    return (out.hasDiag & 1U) != 0U;
+}
+
+std::uint32_t FormatAnimDiagDiff(const TasAnimDiag& expected,
+                                 const TasAnimDiag& actual,
+                                 char* outBuf,
+                                 std::size_t outCap) noexcept {
+    if (outBuf && outCap > 0U) outBuf[0] = '\0';
+
+    auto fbits = [](float v) noexcept -> std::uint32_t {
+        std::uint32_t u = 0U;
+        std::memcpy(&u, &v, sizeof(u));
+        return u;
+    };
+    auto slotDiff = [&](const TasAnimSlotDiag& a, const TasAnimSlotDiag& b) noexcept -> bool {
+        return a.motId != b.motId ||
+               a.state != b.state ||
+               a.prevState != b.prevState ||
+               a.flags != b.flags ||
+               fbits(a.startFrame) != fbits(b.startFrame) ||
+               fbits(a.overFrame) != fbits(b.overFrame) ||
+               fbits(a.prevStep) != fbits(b.prevStep) ||
+               fbits(a.weight) != fbits(b.weight) ||
+               fbits(a.mFrame) != fbits(b.mFrame) ||
+               fbits(a.mPrevFrame) != fbits(b.mPrevFrame) ||
+               fbits(a.mFrameMax) != fbits(b.mFrameMax) ||
+               fbits(a.mSpeed) != fbits(b.mSpeed) ||
+               fbits(a.mEvalFrame) != fbits(b.mEvalFrame) ||
+               fbits(a.mNextFrame) != fbits(b.mNextFrame) ||
+               fbits(a.posDelta[0]) != fbits(b.posDelta[0]) ||
+               fbits(a.posDelta[1]) != fbits(b.posDelta[1]) ||
+               fbits(a.posDelta[2]) != fbits(b.posDelta[2]) ||
+               fbits(a.prevRootPos[0]) != fbits(b.prevRootPos[0]) ||
+               fbits(a.prevRootPos[1]) != fbits(b.prevRootPos[1]) ||
+               fbits(a.prevRootPos[2]) != fbits(b.prevRootPos[2]);
+    };
+    auto sbDiff = [&](const TasSyncBlendDiag& a, const TasSyncBlendDiag& b) noexcept -> bool {
+        return a.flags != b.flags ||
+               fbits(a.segLenA) != fbits(b.segLenA) ||
+               fbits(a.segLenB) != fbits(b.segLenB) ||
+               fbits(a.segCurA) != fbits(b.segCurA) ||
+               fbits(a.segCurB) != fbits(b.segCurB) ||
+               fbits(a.param) != fbits(b.param) ||
+               fbits(a.normPrev) != fbits(b.normPrev) ||
+               fbits(a.normNext) != fbits(b.normNext) ||
+               a.idx0 != b.idx0 || a.idx1 != b.idx1 || a.idx2 != b.idx2;
+    };
+
+    const bool dCtx   = (expected.turboActive != actual.turboActive) ||
+                        (expected.ffMtThreads != actual.ffMtThreads) ||
+                        (expected.f0DispState != actual.f0DispState) ||
+                        (expected.f0QuestTicks != actual.f0QuestTicks) ||
+                        (expected.f0WaitTicks != actual.f0WaitTicks);
+    const bool dDt    = (fbits(expected.mDeltaSec) != fbits(actual.mDeltaSec)) ||
+                        (fbits(expected.mDeltaFrame) != fbits(actual.mDeltaFrame)) ||
+                        (fbits(expected.dtAccum) != fbits(actual.dtAccum)) ||
+                        (expected.frameSkip != actual.frameSkip);
+    const bool dPl    = (expected.lastMotId != actual.lastMotId) ||
+                        (expected.lastMotOvr != actual.lastMotOvr) ||
+                        (expected.bustSet != actual.bustSet) ||
+                        (expected.bustId != actual.bustId) ||
+                        (expected.actSubMode != actual.actSubMode) ||
+                        (expected.actSubPhase != actual.actSubPhase) ||
+                        (expected.ctrl0Flags != actual.ctrl0Flags) ||
+                        (fbits(expected.slope) != fbits(actual.slope)) ||
+                        (fbits(expected.motSpeed[0]) != fbits(actual.motSpeed[0])) ||
+                        (fbits(expected.motSpeed[1]) != fbits(actual.motSpeed[1])) ||
+                        (fbits(expected.motSpeed[2]) != fbits(actual.motSpeed[2])) ||
+                        (fbits(expected.savedRunPhase) != fbits(actual.savedRunPhase));
+    const bool dAt    = (expected.atCurStateId != actual.atCurStateId) ||
+                        (expected.atCurStateFlags != actual.atCurStateFlags) ||
+                        (expected.atOldStateId != actual.atOldStateId) ||
+                        (expected.atOldStateFlags != actual.atOldStateFlags) ||
+                        (fbits(expected.atElap) != fbits(actual.atElap)) ||
+                        (fbits(expected.atBlendDur) != fbits(actual.atBlendDur));
+    const bool dRoot  = (fbits(expected.rootMoveDelta[0]) != fbits(actual.rootMoveDelta[0])) ||
+                        (fbits(expected.rootMoveDelta[1]) != fbits(actual.rootMoveDelta[1])) ||
+                        (fbits(expected.rootMoveDelta[2]) != fbits(actual.rootMoveDelta[2])) ||
+                        (expected.l0ActFlags != actual.l0ActFlags) ||
+                        (expected.l0OldFlags != actual.l0OldFlags);
+    const bool dTr    = (expected.transFlags != actual.transFlags) ||
+                        (fbits(expected.transDur) != fbits(actual.transDur)) ||
+                        (fbits(expected.transElap) != fbits(actual.transElap)) ||
+                        (fbits(expected.transWeight) != fbits(actual.transWeight)) ||
+                        (fbits(expected.transSyncPhase) != fbits(actual.transSyncPhase)) ||
+                        (expected.transNewIdx != actual.transNewIdx) ||
+                        (expected.transOldIdx != actual.transOldIdx);
+    const bool dAct0  = slotDiff(expected.actSlot[0], actual.actSlot[0]);
+    const bool dAct1  = slotDiff(expected.actSlot[1], actual.actSlot[1]);
+    const bool dOld0  = slotDiff(expected.oldSlot[0], actual.oldSlot[0]);
+    const bool dOld1  = slotDiff(expected.oldSlot[1], actual.oldSlot[1]);
+    const bool dActSb = sbDiff(expected.actSb, actual.actSb);
+    const bool dOldSb = sbDiff(expected.oldSb, actual.oldSb);
+
+    std::uint32_t diffCount = 0U;
+    char diffList[256]{};
+    std::size_t dlOff = 0U;
+    auto pushTag = [&](bool cond, const char* tag) noexcept {
+        if (!cond) return;
+        ++diffCount;
+        const std::size_t avail = (dlOff + 1U < sizeof(diffList)) ? (sizeof(diffList) - 1U - dlOff) : 0U;
+        if (avail == 0U) return;
+        if (diffCount > 1U && avail > 1U) {
+            diffList[dlOff++] = ',';
+        }
+        const std::size_t rem = (dlOff + 1U < sizeof(diffList)) ? (sizeof(diffList) - 1U - dlOff) : 0U;
+        const std::size_t n = std::strlen(tag);
+        const std::size_t cp = (n < rem) ? n : rem;
+        if (cp > 0U) {
+            std::memcpy(diffList + dlOff, tag, cp);
+            dlOff += cp;
+            diffList[dlOff] = '\0';
+        }
+    };
+
+    pushTag(dCtx,   "ctx");
+    pushTag(dDt,    "dt");
+    pushTag(dPl,    "pl");
+    pushTag(dAt,    "at");
+    pushTag(dRoot,  "root");
+    pushTag(dTr,    "trans");
+    pushTag(dAct0,  "act0");
+    pushTag(dAct1,  "act1");
+    pushTag(dOld0,  "old0");
+    pushTag(dOld1,  "old1");
+    pushTag(dActSb, "actSb");
+    pushTag(dOldSb, "oldSb");
+
+    if (!outBuf || outCap == 0U) return diffCount;
+
+    std::size_t off = 0U;
+    auto emit = [&](const char* s) noexcept {
+        if (!s || off + 1U >= outCap) return;
+        const std::size_t avail = outCap - 1U - off;
+        const std::size_t n = std::strlen(s);
+        const std::size_t cp = (n < avail) ? n : avail;
+        if (cp > 0U) {
+            std::memcpy(outBuf + off, s, cp);
+            off += cp;
+            outBuf[off] = '\0';
+        }
+    };
+
+    char tmp[640]{};
+    std::snprintf(tmp, sizeof(tmp),
+                  "DIFFS=[%s] has=0x%X/0x%X %sctx=(t=%u/%u mt=%u/%u disp=%u/%u qT=%d/%d wT=%u/%u)"
+                  " %sdt=(accum=%.4f/%.4f skip=%u/%u)"
+                  " %spl=(mot=0x%X/0x%X bust=%d:%d/%d:%d sub=%d:%d/%d:%d runPh=%.4f/%.4f)"
+                  " %sat=(cur=0x%X/0x%X old=0x%X/0x%X elap=%.4f/%.4f dur=%.4f/%.4f)"
+                  " %sroot=(%.4f,%.4f,%.4f->%.4f,%.4f,%.4f flg=0x%X:0x%X/0x%X:0x%X)"
+                  " %str=(flg=0x%X/0x%X elap=%.4f/%.4f dur=%.4f/%.4f w=%.4f/%.4f ph=%.4f/%.4f idx=%u:%u/%u:%u)",
+                  (diffCount > 0U) ? diffList : "NONE",
+                  static_cast<unsigned>(expected.hasDiag), static_cast<unsigned>(actual.hasDiag),
+                  dCtx ? "*" : "",
+                  static_cast<unsigned>(expected.turboActive), static_cast<unsigned>(actual.turboActive),
+                  static_cast<unsigned>(expected.ffMtThreads), static_cast<unsigned>(actual.ffMtThreads),
+                  expected.f0DispState, actual.f0DispState,
+                  expected.f0QuestTicks, actual.f0QuestTicks,
+                  expected.f0WaitTicks, actual.f0WaitTicks,
+                  dDt ? "*" : "",
+                  static_cast<double>(expected.dtAccum), static_cast<double>(actual.dtAccum),
+                  expected.frameSkip, actual.frameSkip,
+                  dPl ? "*" : "",
+                  expected.lastMotId, actual.lastMotId,
+                  expected.bustSet, expected.bustId, actual.bustSet, actual.bustId,
+                  expected.actSubMode, expected.actSubPhase, actual.actSubMode, actual.actSubPhase,
+                  static_cast<double>(expected.savedRunPhase), static_cast<double>(actual.savedRunPhase),
+                  dAt ? "*" : "",
+                  expected.atCurStateId, actual.atCurStateId,
+                  expected.atOldStateId, actual.atOldStateId,
+                  static_cast<double>(expected.atElap), static_cast<double>(actual.atElap),
+                  static_cast<double>(expected.atBlendDur), static_cast<double>(actual.atBlendDur),
+                  dRoot ? "*" : "",
+                  static_cast<double>(expected.rootMoveDelta[0]), static_cast<double>(expected.rootMoveDelta[1]), static_cast<double>(expected.rootMoveDelta[2]),
+                  static_cast<double>(actual.rootMoveDelta[0]), static_cast<double>(actual.rootMoveDelta[1]), static_cast<double>(actual.rootMoveDelta[2]),
+                  expected.l0ActFlags, expected.l0OldFlags, actual.l0ActFlags, actual.l0OldFlags,
+                  dTr ? "*" : "",
+                  expected.transFlags, actual.transFlags,
+                  static_cast<double>(expected.transElap), static_cast<double>(actual.transElap),
+                  static_cast<double>(expected.transDur), static_cast<double>(actual.transDur),
+                  static_cast<double>(expected.transWeight), static_cast<double>(actual.transWeight),
+                  static_cast<double>(expected.transSyncPhase), static_cast<double>(actual.transSyncPhase),
+                  expected.transNewIdx, expected.transOldIdx, actual.transNewIdx, actual.transOldIdx);
+    emit(tmp);
+
+    auto emitSlot = [&](const char* name, bool diff, const TasAnimSlotDiag& a, const TasAnimSlotDiag& b) noexcept {
+        if (diff) {
+            std::snprintf(tmp, sizeof(tmp),
+                          " *%s=(id=0x%04X->0x%04X st=0x%X:%X->0x%X:%X flg=0x%llX->0x%llX"
+                          " sf=%.4f->%.4f ov=%.4f(0x%08X)->%.4f(0x%08X) ps=%.4f->%.4f"
+                          " f=%.4f(0x%08X)->%.4f(0x%08X) pf=%.4f->%.4f max=%.1f->%.1f"
+                          " w=%.4f->%.4f ev=%.4f->%.4f nx=%.4f->%.4f"
+                          " pd=(%.3f,%.3f,%.3f)->(%.3f,%.3f,%.3f))",
+                          name,
+                          static_cast<unsigned>(static_cast<std::uint16_t>(a.motId)),
+                          static_cast<unsigned>(static_cast<std::uint16_t>(b.motId)),
+                          static_cast<unsigned>(a.state), static_cast<unsigned>(a.prevState),
+                          static_cast<unsigned>(b.state), static_cast<unsigned>(b.prevState),
+                          static_cast<unsigned long long>(a.flags), static_cast<unsigned long long>(b.flags),
+                          static_cast<double>(a.startFrame), static_cast<double>(b.startFrame),
+                          static_cast<double>(a.overFrame), fbits(a.overFrame),
+                          static_cast<double>(b.overFrame), fbits(b.overFrame),
+                          static_cast<double>(a.prevStep), static_cast<double>(b.prevStep),
+                          static_cast<double>(a.mFrame), fbits(a.mFrame),
+                          static_cast<double>(b.mFrame), fbits(b.mFrame),
+                          static_cast<double>(a.mPrevFrame), static_cast<double>(b.mPrevFrame),
+                          static_cast<double>(a.mFrameMax), static_cast<double>(b.mFrameMax),
+                          static_cast<double>(a.weight), static_cast<double>(b.weight),
+                          static_cast<double>(a.mEvalFrame), static_cast<double>(b.mEvalFrame),
+                          static_cast<double>(a.mNextFrame), static_cast<double>(b.mNextFrame),
+                          static_cast<double>(a.posDelta[0]), static_cast<double>(a.posDelta[1]), static_cast<double>(a.posDelta[2]),
+                          static_cast<double>(b.posDelta[0]), static_cast<double>(b.posDelta[1]), static_cast<double>(b.posDelta[2]));
+        } else {
+            std::snprintf(tmp, sizeof(tmp),
+                          " %s=(id=0x%04X st=0x%X:%X flg=0x%llX sf=%.4f ov=%.4f(0x%08X) ps=%.4f f=%.4f/%.1f w=%.4f)",
+                          name,
+                          static_cast<unsigned>(static_cast<std::uint16_t>(a.motId)),
+                          static_cast<unsigned>(a.state), static_cast<unsigned>(a.prevState),
+                          static_cast<unsigned long long>(a.flags),
+                          static_cast<double>(a.startFrame),
+                          static_cast<double>(a.overFrame), fbits(a.overFrame),
+                          static_cast<double>(a.prevStep),
+                          static_cast<double>(a.mFrame), static_cast<double>(a.mFrameMax),
+                          static_cast<double>(a.weight));
+        }
+        emit(tmp);
+    };
+
+    emitSlot("act0", dAct0, expected.actSlot[0], actual.actSlot[0]);
+    emitSlot("act1", dAct1, expected.actSlot[1], actual.actSlot[1]);
+    emitSlot("old0", dOld0, expected.oldSlot[0], actual.oldSlot[0]);
+    emitSlot("old1", dOld1, expected.oldSlot[1], actual.oldSlot[1]);
+
+    auto emitSb = [&](const char* name, bool diff, const TasSyncBlendDiag& a, const TasSyncBlendDiag& b) noexcept {
+        if (diff) {
+            std::snprintf(tmp, sizeof(tmp),
+                          " *%s=(flg=0x%X->0x%X curA=%.4f/%.4f->%.4f/%.4f p=%.4f->%.4f np=%.4f->%.4f nn=%.4f->%.4f idx=%u,%u,%u->%u,%u,%u)",
+                          name, a.flags, b.flags,
+                          static_cast<double>(a.segCurA), static_cast<double>(a.segLenA),
+                          static_cast<double>(b.segCurA), static_cast<double>(b.segLenA),
+                          static_cast<double>(a.param), static_cast<double>(b.param),
+                          static_cast<double>(a.normPrev), static_cast<double>(b.normPrev),
+                          static_cast<double>(a.normNext), static_cast<double>(b.normNext),
+                          a.idx0, a.idx1, a.idx2, b.idx0, b.idx1, b.idx2);
+        } else {
+            std::snprintf(tmp, sizeof(tmp),
+                          " %s=(flg=0x%X curA=%.4f/%.4f p=%.4f nn=%.4f idx=%u,%u,%u)",
+                          name, a.flags,
+                          static_cast<double>(a.segCurA), static_cast<double>(a.segLenA),
+                          static_cast<double>(a.param), static_cast<double>(a.normNext),
+                          a.idx0, a.idx1, a.idx2);
+        }
+        emit(tmp);
+    };
+
+    emitSb("actSb", dActSb, expected.actSb, actual.actSb);
+    emitSb("oldSb", dOldSb, expected.oldSb, actual.oldSb);
+
+    return diffCount;
+}
+
 bool DumpPhase0ProbeSEH(std::uintptr_t exeBase,
                         std::uintptr_t exeEnd,
                         char* outBuf,

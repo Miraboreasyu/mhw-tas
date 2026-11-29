@@ -3468,6 +3468,99 @@ bool ResetPlayerPersistentBlendWalkActionsSEH(std::uintptr_t exeBase,
     }
 }
 
+// Reset stale `nAnimation::Motion` slot state on `uPlayer->mpAnimationLayer` (`uPlayer + 0x468`):
+// `uPlayer` & `cpAnimationLayer` are allocated once (`uCharacterModel::setup @ 0x141BFD760`) and
+// reused across quests/QuickRestarts. When a slot deactivates (`doAnimation(..., 0xFFFF)` @
+// `0x142369460`/`0x142369710`), Capcom never zeroes `overFrame (+0x24)` or resets `prevStep (+0x28)`.
+// Later `FUN_142588630` -> `FUN_14236A0D0` copies Active -> Old with bit 17 (`0x20000`) set and adds
+// stale `oldSlot.overFrame` (e.g. `2 * dt_anim = 1.3333f` @ 90fps) to `mFrame` while leaving
+// `startFrame (+0x20)` unshifted — causing an intermittent 2-state root-motion jump on the first
+// SyncBlend transition (e.g. F43 `1:4 cActRun -> 1:13 cActWalk`).
+// Triple vtable guard (`cpAnimationLayer::vft`, `MotionLayer::vft`, `nAnimation::Motion::vft`).
+// - On ALL 48 slots (6 layers x 4 Active + 4 Old): zero pre-F0 `overFrame (+0x24)` (ctor 0.0f).
+// - On INACTIVE slots (`motId == -1`) ONLY: also restore `prevStep = 1.0f`, `rotDelta = (0,0,0,1)`,
+//   `posDelta = (0,0,0,0)`, `mEvalFrame = 0.0f`, `mNextFrame = 0.0f` matching `Motion::ctor @ 0x1423B7F40`.
+bool ResetPlayerInactiveAnimSlotsSEH(std::uintptr_t exeBase,
+                                     std::uintptr_t uPlayer,
+                                     std::uint32_t* outInactiveResetCount = nullptr,
+                                     std::uint32_t* outInactiveNzOverCount = nullptr,
+                                     std::uint32_t* outActiveNzOverCount = nullptr,
+                                     float* outMaxOverFrame = nullptr) noexcept {
+    if (outInactiveResetCount)  *outInactiveResetCount  = 0U;
+    if (outInactiveNzOverCount) *outInactiveNzOverCount = 0U;
+    if (outActiveNzOverCount)   *outActiveNzOverCount   = 0U;
+    if (outMaxOverFrame)        *outMaxOverFrame        = 0.0f;
+    if (!exeBase || !IsUserPtr(uPlayer)) return false;
+    __try {
+        const std::uintptr_t animLayer = *reinterpret_cast<const std::uintptr_t*>(
+            uPlayer + addr::kOffPlAnimLayer);
+        if (!IsUserPtr(animLayer)) return false;
+        const std::uintptr_t expLayerVft = exeBase + static_cast<std::uintptr_t>(addr::kRvaCpAnimationLayerVft);
+        if (*reinterpret_cast<const std::uintptr_t*>(animLayer) != expLayerVft) return false;
+
+        const std::uintptr_t expMlVft  = exeBase + static_cast<std::uintptr_t>(addr::kRvaMotionLayerVft);
+        const std::uintptr_t expMotVft = exeBase + static_cast<std::uintptr_t>(addr::kRvaAnimationMotionVft);
+
+        std::uint32_t inactiveReset = 0U;
+        std::uint32_t inactiveNzOv  = 0U;
+        std::uint32_t activeNzOv    = 0U;
+        float         maxOver       = 0.0f;
+
+        for (std::uint32_t li = 0U; li < addr::kAnimLayerCount; ++li) {
+            const std::uintptr_t ml = animLayer + addr::kOffAnimLayerArrayBase +
+                                      static_cast<std::size_t>(li) * addr::kAnimLayerStride;
+            if (*reinterpret_cast<const std::uintptr_t*>(ml) != expMlVft) continue;
+
+            const std::size_t setBases[2] = {
+                addr::kOffMotionLayerActSlots,
+                addr::kOffMotionLayerOldSlots
+            };
+            for (std::uint32_t siSet = 0U; siSet < 2U; ++siSet) {
+                for (std::uint32_t s = 0U; s < addr::kAnimSlotCount; ++s) {
+                    const std::uintptr_t slot = ml + setBases[siSet] +
+                                                static_cast<std::size_t>(s) * addr::kAnimSlotStride;
+                    if (*reinterpret_cast<const std::uintptr_t*>(slot) != expMotVft) continue;
+
+                    const std::int16_t motId = *reinterpret_cast<const std::int16_t*>(
+                        slot + addr::kOffAnimSlotMotId);
+                    const float curOver = *reinterpret_cast<const float*>(
+                        slot + addr::kOffAnimSlotOverFrame);
+                    const bool overNz = (!std::isfinite(curOver) || curOver != 0.0f);
+                    if (overNz) {
+                        if (std::isfinite(curOver)) {
+                            const float absOv = std::fabs(curOver);
+                            if (absOv > maxOver) maxOver = absOv;
+                        }
+                        if (motId == -1) ++inactiveNzOv;
+                        else             ++activeNzOv;
+                    }
+                    // Always clear stale pre-F0 overFrame (+0x24) on all slots so neither
+                    // dormant slots nor an active slot cancelled on F0 can leak into Bit-17 `doAnimation`.
+                    *reinterpret_cast<volatile float*>(slot + addr::kOffAnimSlotOverFrame) = 0.0f;
+
+                    if (motId == -1) {
+                        *reinterpret_cast<volatile float*>(slot + addr::kOffAnimSlotPrevStep)  = 1.0f;
+                        auto* rot = reinterpret_cast<volatile float*>(slot + addr::kOffAnimSlotRotDelta);
+                        rot[0] = 0.0f; rot[1] = 0.0f; rot[2] = 0.0f; rot[3] = 1.0f;
+                        auto* pos = reinterpret_cast<volatile float*>(slot + addr::kOffAnimSlotPosDelta);
+                        pos[0] = 0.0f; pos[1] = 0.0f; pos[2] = 0.0f; pos[3] = 0.0f;
+                        *reinterpret_cast<volatile float*>(slot + addr::kOffAnimSlotEvalFrame) = 0.0f;
+                        *reinterpret_cast<volatile float*>(slot + addr::kOffAnimSlotNextFrame) = 0.0f;
+                        ++inactiveReset;
+                    }
+                }
+            }
+        }
+        if (outInactiveResetCount)  *outInactiveResetCount  = inactiveReset;
+        if (outInactiveNzOverCount) *outInactiveNzOverCount = inactiveNzOv;
+        if (outActiveNzOverCount)   *outActiveNzOverCount   = activeNzOv;
+        if (outMaxOverFrame)        *outMaxOverFrame        = maxOver;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
 void FlushCmdCtrlAndCameraSEH(std::uintptr_t exeBase,
                               std::uintptr_t uPlayer,
                               std::uintptr_t cmdCtrl,
@@ -3487,7 +3580,11 @@ void FlushCmdCtrlAndCameraSEH(std::uintptr_t exeBase,
                               bool* outUbaReset                 = nullptr,
                               std::uint32_t* outUbaJoints       = nullptr,
                               bool* outPendulumReset            = nullptr,
-                              std::uint32_t* outActBlendReset   = nullptr) noexcept {
+                              std::uint32_t* outActBlendReset   = nullptr,
+                              std::uint32_t* outAnimSlotsReset  = nullptr,
+                              std::uint32_t* outAnimNzOver      = nullptr,
+                              std::uint32_t* outAnimActNzOver   = nullptr,
+                              float* outAnimMaxOver             = nullptr) noexcept {
     bool wpReset = false;
     bool spReset = false;
     bool dtReset = false;
@@ -3503,6 +3600,10 @@ void FlushCmdCtrlAndCameraSEH(std::uintptr_t exeBase,
     std::uint32_t ubaJoints = 0U;
     bool pendReset = false;
     std::uint32_t actBlendReset = 0U;
+    std::uint32_t animSlotsReset = 0U;
+    std::uint32_t animNzOver     = 0U;
+    std::uint32_t animActNzOver  = 0U;
+    float         animMaxOver    = 0.0f;
     __try {
         SuppressLiveMouseAndKbCamSEH(exeBase, true);
         if (IsUserPtr(uPlayer)) {
@@ -3549,6 +3650,7 @@ void FlushCmdCtrlAndCameraSEH(std::uintptr_t exeBase,
     ubaReset        = ResetPlayerUpperBodyAdjustSEH(uPlayer, &ubaJoints);
     pendReset       = ResetPlayerPendulumSEH(uPlayer);
     (void)ResetPlayerPersistentBlendWalkActionsSEH(exeBase, uPlayer, &actBlendReset);
+    (void)ResetPlayerInactiveAnimSlotsSEH(exeBase, uPlayer, &animSlotsReset, &animNzOver, &animActNzOver, &animMaxOver);
     if (outWallProbeReset)    *outWallProbeReset    = wpReset;
     if (outCamSpringReset)    *outCamSpringReset    = spReset;
     if (outCamDtRingReset)    *outCamDtRingReset    = dtReset;
@@ -3564,6 +3666,10 @@ void FlushCmdCtrlAndCameraSEH(std::uintptr_t exeBase,
     if (outUbaJoints)         *outUbaJoints         = ubaJoints;
     if (outPendulumReset)     *outPendulumReset     = pendReset;
     if (outActBlendReset)     *outActBlendReset     = actBlendReset;
+    if (outAnimSlotsReset)    *outAnimSlotsReset    = animSlotsReset;
+    if (outAnimNzOver)        *outAnimNzOver        = animNzOver;
+    if (outAnimActNzOver)     *outAnimActNzOver     = animActNzOver;
+    if (outAnimMaxOver)       *outAnimMaxOver       = animMaxOver;
 }
 
 void ApplyCameraPreOrigSEH(std::uintptr_t exeBase, std::uintptr_t camUnit, const TasFrame& frame) noexcept {
@@ -3841,6 +3947,10 @@ struct QuestMultiplayerState {
     bool          isGuest            = false;
     bool          isVillage          = false;
     std::uint32_t questMemberCount   = 0U;
+    std::uint32_t hostIdx            = 0xFFFFFFFFU;
+    std::uint32_t selfIdx            = 0xFFFFFFFFU;
+    std::uint32_t aliveQuestPlayers  = 0U;
+    std::uint32_t localQuestPlayers  = 0U;
     std::uint32_t remoteQuestPlayers = 0U;
     bool          isMultiplayer      = false;
 };
@@ -3848,7 +3958,8 @@ struct QuestMultiplayerState {
 bool ReadQuestMultiplayerStateSEH(std::uintptr_t exeBase,
                                   std::uintptr_t exeEnd,
                                   bool inQuest,
-                                  QuestMultiplayerState& out) noexcept {
+                                  QuestMultiplayerState& out,
+                                  bool allowPlayerUnitScan = true) noexcept {
     out = QuestMultiplayerState{};
     if (!exeBase || exeEnd <= exeBase) return false;
     (void)ReadIsVillageSEH(exeBase, exeEnd, out.isVillage);
@@ -3869,7 +3980,9 @@ bool ReadQuestMultiplayerStateSEH(std::uintptr_t exeBase,
                             const std::uint32_t hostIdx = *reinterpret_cast<const std::uint32_t*>(qDb + addr::kOffSessionDbHostIdx);
                             const std::uint32_t selfIdx = *reinterpret_cast<const std::uint32_t*>(qDb + addr::kOffSessionDbSelfIdx);
                             out.questMemberCount = memCnt;
-                            if (hostIdx <= 15U && selfIdx <= 15U && hostIdx != selfIdx) {
+                            out.hostIdx          = hostIdx;
+                            out.selfIdx          = selfIdx;
+                            if (memCnt >= 1U && hostIdx <= 15U && selfIdx <= 15U && hostIdx != selfIdx) {
                                 out.isGuest = true;
                             }
                             if ((memCnt > 1U && memCnt <= 16U) || out.isGuest) {
@@ -3881,10 +3994,17 @@ bool ReadQuestMultiplayerStateSEH(std::uintptr_t exeBase,
             }
         }
 
-        // Signal 2 (quest map ONLY: `inQuest && !isVillage`): live remote human uPlayer* units in sPlayer+0xAE48.
-        // MUST skip while `isVillage == true`, because Gathering Hub holds up to 16 Hub players in sPlayer+0xAE48
-        // and `sQuest+0x38` flips to `2` BEFORE the Hub scene unloads when departing solo from an online Hub!
-        if (inQuest && !out.isVillage && (exeBase + addr::kRvaSPlayerPtr + 8U) <= exeEnd) {
+        // Signal 2 (quest map ONLY: `allowPlayerUnitScan && inQuest && !isVillage`):
+        // live remote human uPlayer* units in sPlayer+0xAE48.
+        // 1) MUST skip while `isVillage == true` (Gathering Hub holds up to 16 Hub players in sPlayer+0xAE48)
+        //    and while `allowPlayerUnitScan == false` (WaitingControl loading transition).
+        // 2) MUST require `aliveQuestPlayers > 1U && localQuestPlayers > 0U && remoteQuestPlayers > 0U`:
+        //    on quests with an opening CG (e.g. Q66845 Fatalis), right after `Auto-skipped opening quest CG`,
+        //    the newly spawned solo local uPlayer appears in sPlayer+0xAE48 for ~1-2 frames (~29ms) BEFORE
+        //    `0x1411A2860` runs its first tick to call `uHuman::setSpecialFlag(uPlayer, 0)` (setting bit 0 of
+        //    `uPlayer+0x8938`). Without requiring a live local player AND >=2 total alive players, that sole
+        //    uninitialized local uPlayer (`alive=1, local=0, remote=1`) falsely tripped multiplayer detection!
+        if (allowPlayerUnitScan && inQuest && !out.isVillage && (exeBase + addr::kRvaSPlayerPtr + 8U) <= exeEnd) {
             const std::uintptr_t sPl = *reinterpret_cast<const std::uintptr_t*>(exeBase + addr::kRvaSPlayerPtr);
             if (IsUserPtr(sPl)) {
                 std::uint32_t cnt = *reinterpret_cast<const std::uint32_t*>(sPl + addr::kOffSPlayerGlobalCnt);
@@ -3895,12 +4015,15 @@ bool ReadQuestMultiplayerStateSEH(std::uintptr_t exeBase,
                     if (!IsUserPtr(up)) continue;
                     const std::uint32_t alive = *reinterpret_cast<const std::uint32_t*>(up + addr::kOffUnitAliveFlags);
                     if ((alive & 0x0EU) == 0U) continue;
+                    ++out.aliveQuestPlayers;
                     const std::uint8_t plFlags = *reinterpret_cast<const std::uint8_t*>(up + addr::kOffPlMainFlags);
-                    if ((plFlags & 1U) == 0U) {
+                    if ((plFlags & 1U) != 0U) {
+                        ++out.localQuestPlayers;
+                    } else {
                         ++out.remoteQuestPlayers;
                     }
                 }
-                if (out.remoteQuestPlayers > 0U) {
+                if (out.aliveQuestPlayers > 1U && out.localQuestPlayers > 0U && out.remoteQuestPlayers > 0U) {
                     out.isMultiplayer = true;
                 }
             }
@@ -5460,6 +5583,20 @@ bool TasEngine::Init(const MhwRngHostApi* host, MhwRngPluginId selfId) noexcept 
     verify10CurStream_.clear();
     verify10RefSnaps_.clear();
     verify10CurSnaps_.clear();
+    f0PreAnimDiag_                 = TasAnimDiag{};
+    prevPlayAnimDiag_              = TasAnimDiag{};
+    curPlayAnimDiag_               = TasAnimDiag{};
+    verify10RefF0PreAnimDiag_      = TasAnimDiag{};
+    verify10CurF0PreAnimDiag_      = TasAnimDiag{};
+    verify10RefAnimDiags_.clear();
+    verify10CurAnimDiags_.clear();
+    hasF0PreAnimDiag_              = false;
+    hasPrevPlayAnimDiag_           = false;
+    hasCurPlayAnimDiag_            = false;
+    waitingControlPlTicks_         = 0U;
+    f0DispState_                   = 0U;
+    f0QuestTicks_                  = 0;
+    f0WaitTicks_                   = 0U;
     verify10ReportLines_.clear();
     verify10TargetFrames_          = kDefaultVerify10Frames;
     verify10ArenaFrame_            = 0xFFFFFFFFU;
@@ -8086,13 +8223,35 @@ bool TasEngine::RollAutoRecRandomSeedOnMainThread(const char* reasonTag) noexcep
 
 bool TasEngine::CheckMultiplayerQuestNow(bool inQuest,
                                          std::uint32_t* outMembers,
-                                         bool* outIsGuest) const noexcept {
+                                         bool* outIsGuest,
+                                         bool allowPlayerUnitScan,
+                                         char* outDiagBuf,
+                                         std::size_t diagBufSz) const noexcept {
     QuestMultiplayerState st{};
-    (void)ReadQuestMultiplayerStateSEH(exeBase_, exeEnd_, inQuest, st);
-    if (outMembers) *outMembers = (st.questMemberCount > st.remoteQuestPlayers)
-                                    ? st.questMemberCount
-                                    : (st.remoteQuestPlayers + 1U);
+    (void)ReadQuestMultiplayerStateSEH(exeBase_, exeEnd_, inQuest, st, allowPlayerUnitScan);
+    if (outMembers) {
+        const std::uint32_t plMembers =
+            (st.aliveQuestPlayers > 1U && st.localQuestPlayers > 0U && st.remoteQuestPlayers > 0U)
+                ? st.aliveQuestPlayers
+                : 0U;
+        *outMembers = (st.questMemberCount > plMembers) ? st.questMemberCount : plMembers;
+    }
     if (outIsGuest) *outIsGuest = st.isGuest;
+    if (outDiagBuf && diagBufSz > 0U) {
+        std::snprintf(outDiagBuf, diagBufSz,
+                      "sessOn=%d mem=%u host=%u self=%u guest=%d vil=%d inQ=%d scan=%d pl(alive=%u,local=%u,remote=%u)",
+                      st.questSessionOnline ? 1 : 0,
+                      st.questMemberCount,
+                      st.hostIdx,
+                      st.selfIdx,
+                      st.isGuest ? 1 : 0,
+                      st.isVillage ? 1 : 0,
+                      inQuest ? 1 : 0,
+                      allowPlayerUnitScan ? 1 : 0,
+                      st.aliveQuestPlayers,
+                      st.localQuestPlayers,
+                      st.remoteQuestPlayers);
+    }
     return st.isMultiplayer;
 }
 
@@ -9724,6 +9883,27 @@ void TasEngine::WriteDesyncLastFile(std::uint32_t frame,
                               fbits(cq[0]), fbits(cq[1]), fbits(cq[2]), fbits(cq[3]));
             }
             out += qHex;
+
+            // Read-only Animation / SyncBlend Layer-0 diagnostics (F0_pre, F-1, F)
+            char aLine[3072]{};
+            if (hasF0PreAnimDiag_) {
+                (void)FormatAnimDiagDiff(f0PreAnimDiag_, f0PreAnimDiag_, aLine, sizeof(aLine));
+                out += "anim[F0_pre]: ";
+                out += aLine;
+                out.push_back('\n');
+            }
+            if (frame > 0U && hasPrevPlayAnimDiag_) {
+                (void)FormatAnimDiagDiff(prevPlayAnimDiag_, prevPlayAnimDiag_, aLine, sizeof(aLine));
+                out += "anim[F-1]: ";
+                out += aLine;
+                out.push_back('\n');
+            }
+            if (hasCurPlayAnimDiag_) {
+                (void)FormatAnimDiagDiff(curPlayAnimDiag_, curPlayAnimDiag_, aLine, sizeof(aLine));
+                out += "anim[F  ]: ";
+                out += aLine;
+                out.push_back('\n');
+            }
         }
 
         if (frame > 0U && (frame - 1U) < frames_.size()) {
@@ -9920,6 +10100,16 @@ void TasEngine::FinalizePreviousActiveSimTick() noexcept {
         std::uint16_t liveCritSeq = 0U;
         QueryLiveThkCritSeq(liveThkSeq, liveCritSeq);
         const bool gotFp = CaptureFingerprintSEH(exeBase_, exeEnd_, lastActiveFrame_, liveThkSeq, liveCritSeq, fp, &snap, GetTargetFps());
+        TasAnimDiag curAnim{};
+        const bool gotAnim = gotFp && ReadPlayerAnimDiagSEH(
+            exeBase_, exeEnd_, curAnim,
+            turboActive_.load(std::memory_order_acquire),
+            static_cast<std::uint8_t>(ffMtCtrl_.Snapshot().maxEffThreads),
+            f0DispState_, f0QuestTicks_, f0WaitTicks_);
+        if (gotAnim) {
+            curPlayAnimDiag_    = curAnim;
+            hasCurPlayAnimDiag_ = true;
+        }
 
         if (curMode == EngineMode::Verify10 &&
             verify10Active_.load(std::memory_order_acquire) &&
@@ -9944,6 +10134,9 @@ void TasEngine::FinalizePreviousActiveSimTick() noexcept {
                 verify10CurStream_.push_back(fp);
                 if (verify10CurSnaps_.size() < 108000U) {
                     verify10CurSnaps_.push_back(snap);
+                }
+                if (verify10CurAnimDiags_.size() < 108000U) {
+                    verify10CurAnimDiags_.push_back(curAnim);
                 }
             } catch (...) {
             }
@@ -9993,9 +10186,11 @@ void TasEngine::FinalizePreviousActiveSimTick() noexcept {
                     }
                 }
             }
-            prevPlayFp_      = fp;
-            prevPlaySnap_    = snap;
-            hasPrevPlaySnap_ = true;
+            prevPlayFp_          = fp;
+            prevPlaySnap_        = snap;
+            hasPrevPlaySnap_     = true;
+            prevPlayAnimDiag_    = curAnim;
+            hasPrevPlayAnimDiag_ = gotAnim;
             PublishShmOnMainThread(&snap, &fp, /*forcePublish=*/false);
         } else if (gotFp) {
             try {
@@ -10024,9 +10219,11 @@ void TasEngine::FinalizePreviousActiveSimTick() noexcept {
                     }
                 }
             }
-            prevPlayFp_      = fp;
-            prevPlaySnap_    = snap;
-            hasPrevPlaySnap_ = true;
+            prevPlayFp_          = fp;
+            prevPlaySnap_        = snap;
+            hasPrevPlaySnap_     = true;
+            prevPlayAnimDiag_    = curAnim;
+            hasPrevPlayAnimDiag_ = gotAnim;
             if (condStepActive_.load(std::memory_order_acquire)) {
                 EvaluateCondStepAfterTick(snap, curMode);
             }
@@ -10664,7 +10861,7 @@ void TasEngine::ProcessPendingActionOnMainThread(std::uintptr_t mhMain) noexcept
                 }
             }
             if (effectiveVerifyQid == 0U) effectiveVerifyQid = addr::kQuestIdFatalis;
-            StartVerify10OnMainThread(mhMain, effectiveVerifyQid, cmd.argU32_2, cmd.verifyFf, cmd.argI32);
+            StartVerify10OnMainThread(mhMain, effectiveVerifyQid, cmd.argU32_2, cmd.verifyFf, cmd.argI32, cmd.argU32_3);
             break;
         }
         case PendingCmdKind::SetTurbo: {
@@ -11063,7 +11260,10 @@ void TasEngine::ExecuteFrame0SyncBarrier(std::uintptr_t mhMain) noexcept {
     // 0. Multiplayer gate (#69): if a 2nd hunter joined during loading (or we joined a co-op quest),
     //    NEVER engage Record (neither AutoRec nor Manual Record); restore native overrides cleanly!
     const PostRestartAction barrierPostAct = GetPostRestartAction();
-    if (barrierPostAct == PostRestartAction::Record && CheckMultiplayerQuestNow(/*inQuest=*/true)) {
+    char mpDiagF0[160]{};
+    if (barrierPostAct == PostRestartAction::Record &&
+        CheckMultiplayerQuestNow(/*inQuest=*/true, nullptr, nullptr, /*allowPlayerUnitScan=*/true,
+                                 mpDiagF0, sizeof(mpDiagF0))) {
         const bool wasAuto = autoRecActive_;
         autoRecActive_ = false;
         autoRecActiveAtomic_.store(false, std::memory_order_release);
@@ -11077,8 +11277,8 @@ void TasEngine::ExecuteFrame0SyncBarrier(std::uintptr_t mhMain) noexcept {
         shmDirty_.store(true, std::memory_order_release);
         if (host_ && host_->Log) {
             host_->Log(selfId_,
-                       "[tas] Frame-0 aborted: multiplayer quest detected (%s disabled for this quest).",
-                       wasAuto ? "Auto-Record" : "Manual Record");
+                       "[tas] Frame-0 aborted: multiplayer quest detected (%s disabled for this quest; %s).",
+                       wasAuto ? "Auto-Record" : "Manual Record", mpDiagF0);
         }
         if (host_ && host_->ChatPrintAsync) {
             host_->ChatPrintAsync(
@@ -11121,6 +11321,21 @@ void TasEngine::ExecuteFrame0SyncBarrier(std::uintptr_t mhMain) noexcept {
     std::uint32_t ubaJoints      = 0U;
     bool pendulumReset           = false;
     std::uint32_t actBlendReset  = 0U;
+    std::uint32_t animSlotsReset = 0U;
+    std::uint32_t animNzOver     = 0U;
+    std::uint32_t animActNzOver  = 0U;
+    float         animMaxOver    = 0.0f;
+    // Capture F0 barrier context & pre-reset player animation state BEFORE FlushCmdCtrlAndCameraSEH
+    // so any pre-F0 leaked `overFrame` is visible in `anim[F0_pre]` and Frame-0 logs!
+    f0DispState_ = 0U;
+    (void)ReadNativeLoadingDispStateSEH(exeBase_, exeEnd_, f0DispState_);
+    f0QuestTicks_ = ReadQuestElapsedTicksQuickSEH(exeBase_, exeEnd_);
+    f0WaitTicks_  = waitingControlPlTicks_;
+    hasF0PreAnimDiag_ = ReadPlayerAnimDiagSEH(
+        exeBase_, exeEnd_, f0PreAnimDiag_,
+        /*turboActive=*/false,
+        static_cast<std::uint8_t>(ffMtCtrl_.Snapshot().maxEffThreads),
+        f0DispState_, f0QuestTicks_, f0WaitTicks_);
     // Sync targetFps_ before Frame-0 camera dt-ring reset:
     //   - Record: keep user-selected targetFps_ and stamp into tapeMeta_.fps
     //   - Play / Verify10 / Pause(with tape): lock targetFps_ to loaded tapeMeta_.fps
@@ -11141,10 +11356,11 @@ void TasEngine::ExecuteFrame0SyncBarrier(std::uintptr_t mhMain) noexcept {
                              &camShoulderReset, &emoteReset, &camLerpReset, &hmProxReset,
                              &purgedCollNodes,
                              &lookAtReset, &lookAtJoints, &plLookAtCtrlReset,
-                             &ubaReset, &ubaJoints, &pendulumReset, &actBlendReset);
+                             &ubaReset, &ubaJoints, &pendulumReset, &actBlendReset,
+                             &animSlotsReset, &animNzOver, &animActNzOver, &animMaxOver);
     if (host_ && host_->Log) {
         host_->Log(selfId_,
-                   "[tas] Frame-0 camera/wall-probe/skeleton reset: wallProbe=%d camSpring=%d camDtRing=%d camShldr=%d camLerp=%d hmProx=%d emoteRst=%d purgedCollNodes=%u lookAt=%d(%u) plLookAt=%d uba=%d(%u) pend=%d actBlendRst=%u",
+                   "[tas] Frame-0 camera/wall-probe/skeleton/anim reset: wallProbe=%d camSpring=%d camDtRing=%d camShldr=%d camLerp=%d hmProx=%d emoteRst=%d purgedCollNodes=%u lookAt=%d(%u) plLookAt=%d uba=%d(%u) pend=%d actBlendRst=%u animSlotsRst=%u(nzOver=%u,actNzOver=%u,maxOver=%.3f,wT=%u)",
                    wallProbeReset ? 1 : 0, camSpringReset ? 1 : 0,
                    camDtRingReset ? 1 : 0, camShoulderReset ? 1 : 0,
                    camLerpReset ? 1 : 0, hmProxReset ? 1 : 0, emoteReset ? 1 : 0,
@@ -11152,7 +11368,9 @@ void TasEngine::ExecuteFrame0SyncBarrier(std::uintptr_t mhMain) noexcept {
                    lookAtReset ? 1 : 0, lookAtJoints,
                    plLookAtCtrlReset ? 1 : 0,
                    ubaReset ? 1 : 0, ubaJoints,
-                   pendulumReset ? 1 : 0, actBlendReset);
+                   pendulumReset ? 1 : 0, actBlendReset,
+                   animSlotsReset, animNzOver, animActNzOver,
+                   static_cast<double>(animMaxOver), f0WaitTicks_);
     }
     StopPadVibrationViaExeSEH(exeBase_, exeEnd_, true);
     ResetInputPlaybackTrackers();
@@ -11188,8 +11406,10 @@ void TasEngine::ExecuteFrame0SyncBarrier(std::uintptr_t mhMain) noexcept {
     recFingerprints_.clear();
     recFpCount_.store(0U, std::memory_order_release);
     recSnaps_.clear();
-    hasPrevPlaySnap_    = false;
-    restartExternalBiq_ = false;
+    hasPrevPlaySnap_     = false;
+    hasPrevPlayAnimDiag_ = false;
+    hasCurPlayAnimDiag_  = false;
+    restartExternalBiq_  = false;
     {
         BetterINQ_Status curBiSt{};
         prevRecBiqRestartStage_ = (betterInq_.IsConnected() && betterInq_.GetStatus(curBiSt))
@@ -11375,6 +11595,8 @@ void TasEngine::ExecuteFrame0SyncBarrier(std::uintptr_t mhMain) noexcept {
             ApplyTapeInitialUiState();
             verify10CurStream_.clear();
             verify10CurSnaps_.clear();
+            verify10CurAnimDiags_.clear();
+            verify10CurF0PreAnimDiag_ = f0PreAnimDiag_;
             verify10CurHasAnchorA_ = false;
             verify10CurHasArena_   = false;
             verify10CurArenaFrame_ = 0xFFFFFFFFU;
@@ -11424,7 +11646,8 @@ void TasEngine::StartVerify10OnMainThread(std::uintptr_t mhMain,
                                           std::uint32_t questId,
                                           std::uint32_t trialCount,
                                           VerifyFfMode ffMode,
-                                          std::int32_t biqSetId) noexcept {
+                                          std::int32_t biqSetId,
+                                          std::uint32_t maxFramesOverride) noexcept {
     const std::uint32_t clampedTrials = (trialCount >= 2U && trialCount <= 100U) ? trialCount : 10U;
     verify10Active_.store(true, std::memory_order_release);
     verify10Trial_.store(0U, std::memory_order_release);
@@ -11450,6 +11673,20 @@ void TasEngine::StartVerify10OnMainThread(std::uintptr_t mhMain,
     verify10CurStream_.clear();
     verify10RefSnaps_.clear();
     verify10CurSnaps_.clear();
+    f0PreAnimDiag_                 = TasAnimDiag{};
+    prevPlayAnimDiag_              = TasAnimDiag{};
+    curPlayAnimDiag_               = TasAnimDiag{};
+    verify10RefF0PreAnimDiag_      = TasAnimDiag{};
+    verify10CurF0PreAnimDiag_      = TasAnimDiag{};
+    verify10RefAnimDiags_.clear();
+    verify10CurAnimDiags_.clear();
+    hasF0PreAnimDiag_              = false;
+    hasPrevPlayAnimDiag_           = false;
+    hasCurPlayAnimDiag_            = false;
+    waitingControlPlTicks_         = 0U;
+    f0DispState_                   = 0U;
+    f0QuestTicks_                  = 0;
+    f0WaitTicks_                   = 0U;
     verify10ReportLines_.clear();
     verify10ArenaFrame_       = 0xFFFFFFFFU;
     std::string activeTape;
@@ -11463,11 +11700,12 @@ void TasEngine::StartVerify10OnMainThread(std::uintptr_t mhMain,
             }
         }
     }
-    verify10TargetFrames_        = !frames_.empty() ? frames_.size() : kDefaultVerify10Frames;
+    const std::uint32_t fullLen  = !frames_.empty() ? frames_.size() : kDefaultVerify10Frames;
+    verify10TargetFrames_        = (maxFramesOverride > 0U && maxFramesOverride < fullLen) ? maxFramesOverride : fullLen;
     verify10RefFpCheckActive_    = false;
     verify10RefFpDiffFound_      = false;
     verify10RefFpMatchedFrames_  = 0U;
-    verify10RefFpTotalFrames_    = frames_.size();
+    verify10RefFpTotalFrames_    = (verify10TargetFrames_ < frames_.size()) ? verify10TargetFrames_ : frames_.size();
     verify10RefFpFirstDiffFrame_ = 0U;
     verify10RefFpStatus_         = RefFpStatus::None;
     try {
@@ -12115,7 +12353,9 @@ void TasEngine::StepRecordingLifecycleOnMainThread(std::uintptr_t mhMain) noexce
     //    AutoReseed unsuppressed), and NEVER pollute `tas\auto\` or overwrite disk `.mtas`!
     std::uint32_t mpMembers = 0U;
     bool mpGuest = false;
-    if (CheckMultiplayerQuestNow(inQuest, &mpMembers, &mpGuest)) {
+    char mpDiagRec[160]{};
+    if (CheckMultiplayerQuestNow(inQuest, &mpMembers, &mpGuest, /*allowPlayerUnitScan=*/true,
+                                 mpDiagRec, sizeof(mpDiagRec))) {
         const bool wasAuto = autoRecActive_;
         lastTickWasActiveSim_ = false;
         lastTickWasRecording_ = false;
@@ -12141,8 +12381,8 @@ void TasEngine::StepRecordingLifecycleOnMainThread(std::uintptr_t mhMain) noexce
         shmDirty_.store(true, std::memory_order_release);
         if (host_ && host_->Log) {
             host_->Log(selfId_,
-                       "[tas] Multiplayer detected mid-recording (members=%u, guest=%d, wasAuto=%d) -> stopped & restored native overrides (disk untouched).",
-                       mpMembers, mpGuest ? 1 : 0, wasAuto ? 1 : 0);
+                       "[tas] Multiplayer detected mid-recording (members=%u, guest=%d, wasAuto=%d; %s) -> stopped & restored native overrides (disk untouched).",
+                       mpMembers, mpGuest ? 1 : 0, wasAuto ? 1 : 0, mpDiagRec);
         }
         if (host_ && host_->ChatPrintAsync) {
             host_->ChatPrintAsync("[tas] Multiplayer detected — TAS recording stopped (solo only).");
@@ -12320,6 +12560,16 @@ std::uint32_t TasEngine::ResetPlayerPersistentBlendWalkActionsForTest(std::uintp
     return cnt;
 }
 
+std::uint32_t TasEngine::ResetPlayerInactiveAnimSlotsForTest(std::uintptr_t exeBase,
+                                                             std::uintptr_t uPlayer,
+                                                             std::uint32_t* outNzOver,
+                                                             std::uint32_t* outActNzOver,
+                                                             float* outMaxOver) noexcept {
+    std::uint32_t cnt = 0U;
+    (void)ResetPlayerInactiveAnimSlotsSEH(exeBase, uPlayer, &cnt, outNzOver, outActNzOver, outMaxOver);
+    return cnt;
+}
+
 TasEngine::WaitingControlQuestAction TasEngine::EvaluateWaitingControlQuestMatch(
     const WaitingControlQuestInput& in) noexcept {
     if (!in.inQuest || in.enteredQuestId == 0U) {
@@ -12462,13 +12712,15 @@ void TasEngine::StepAutoRecWatchdogOnMainThread(std::uintptr_t mhMain) noexcept 
     // Multiplayer guard (#69): NEVER engage single-thread / TAKEOVER / seed roll on multiplayer quests!
     std::uint32_t mpMembers = 0U;
     bool mpGuest = false;
-    if (CheckMultiplayerQuestNow(inQuest, &mpMembers, &mpGuest)) {
+    char mpDiagDep[160]{};
+    if (CheckMultiplayerQuestNow(inQuest, &mpMembers, &mpGuest, /*allowPlayerUnitScan=*/true,
+                                 mpDiagDep, sizeof(mpDiagDep))) {
         if (!autoRecMultiWarned_) {
             autoRecMultiWarned_ = true;
             if (host_ && host_->Log) {
                 host_->Log(selfId_,
-                           "[tas] Multiplayer quest detected at departure (members=%u, guest=%d) — Auto-Record disabled for this quest.",
-                           mpMembers, mpGuest ? 1 : 0);
+                           "[tas] Multiplayer quest detected at departure (members=%u, guest=%d; %s) — Auto-Record disabled for this quest.",
+                           mpMembers, mpGuest ? 1 : 0, mpDiagDep);
             }
             if (host_ && host_->ChatPrintAsync) {
                 host_->ChatPrintAsync("[tas] Multiplayer quest detected — Auto-Record disabled for this quest.");
@@ -12527,6 +12779,7 @@ void TasEngine::StepAutoRecWatchdogOnMainThread(std::uintptr_t mhMain) noexcept 
         (void)ReadIsVillageSEH(exeBase_, exeEnd_, inVillageNow);
         prevCmdAllowed_ = inVillageNow ||
                           CheckPlayerControllableSEH(exeBase_, exeEnd_, curPl, cmdCtrl);
+        waitingControlPlTicks_ = 0U;
         SetRestartStage(RestartStage::WaitingControl);
     }
     mode_.store(static_cast<std::uint8_t>(EngineMode::Restarting), std::memory_order_release);
@@ -13500,6 +13753,7 @@ void TasEngine::StepRestartStateMachine(std::uintptr_t mhMain) noexcept {
             const bool gateNotLoading = restartUseEarlyCtrlAnchor_ ? (!isSolidLoading) : (!isLoading);
             prevCmdAllowed_ = (gateNotLoading && inQuest) &&
                               CheckPlayerControllableSEH(exeBase_, exeEnd_, curPl, cmdCtrl);
+            waitingControlPlTicks_ = 0U;
             SetRestartStage(RestartStage::WaitingControl);
             if (host_ && host_->Log) {
                 host_->Log(selfId_,
@@ -13586,16 +13840,24 @@ void TasEngine::StepRestartStateMachine(std::uintptr_t mhMain) noexcept {
         } else if (sawSolidLoadingAfterLeave_) {
             sawSolidLoadingExit_ = true;
         }
+        if (curPl != 0U && inQuest && !isSolidLoading) {
+            ++waitingControlPlTicks_;
+        }
 
         // Multiplayer guard during AutoRec/Record WaitingControl (#69): if 2nd player joins during load,
         // abort back to IDLE & restore native overrides immediately!
-        if (GetPostRestartAction() == PostRestartAction::Record && CheckMultiplayerQuestNow(inQuest)) {
+        // Skip Signal 2 (`sPlayer+0xAE48`) while `isLoading == true` so transient Hub/stage-teardown units
+        // never false-positive; Signal 1 (`sNetwork+0x258` Quest Session) still catches MP immediately.
+        char mpDiagWc[160]{};
+        if (GetPostRestartAction() == PostRestartAction::Record &&
+            CheckMultiplayerQuestNow(inQuest, nullptr, nullptr, /*allowPlayerUnitScan=*/!isLoading,
+                                     mpDiagWc, sizeof(mpDiagWc))) {
             const bool wasAuto = autoRecActive_;
             autoRecMultiWarned_ = true;
             if (host_ && host_->Log) {
                 host_->Log(selfId_,
-                           "[tas] Multiplayer quest detected during WaitingControl — %s disabled for this quest.",
-                           wasAuto ? "Auto-Record" : "Manual Record");
+                           "[tas] Multiplayer quest detected during WaitingControl — %s disabled for this quest (%s).",
+                           wasAuto ? "Auto-Record" : "Manual Record", mpDiagWc);
             }
             if (host_ && host_->ChatPrintAsync) {
                 host_->ChatPrintAsync(
@@ -13886,9 +14148,11 @@ void TasEngine::AdvanceVerify10Trial(std::uintptr_t mhMain) noexcept {
         verify10RefArenaSnap_   = verify10CurArenaSnap_;
         verify10RefArenaFrame_  = verify10CurArenaFrame_;
         verify10HasRefArena_    = verify10CurHasArena_;
+        verify10RefF0PreAnimDiag_ = verify10CurF0PreAnimDiag_;
         try {
-            verify10RefStream_ = verify10CurStream_;
-            verify10RefSnaps_  = verify10CurSnaps_;
+            verify10RefStream_    = verify10CurStream_;
+            verify10RefSnaps_     = verify10CurSnaps_;
+            verify10RefAnimDiags_ = verify10CurAnimDiags_;
         } catch (...) {
         }
         verify10HasRef_ = true;
@@ -14108,6 +14372,28 @@ void TasEngine::AdvanceVerify10Trial(std::uintptr_t mhMain) noexcept {
                                              dLine, sizeof(dLine));
                 entry += "\n  diag[F  ]: ";
                 entry += dLine;
+            }
+
+            // Read-only Animation / SyncBlend Layer-0 diff at F0_pre, F-1 & F
+            char aLine[3072]{};
+            if (verify10RefF0PreAnimDiag_.hasDiag != 0U || verify10CurF0PreAnimDiag_.hasDiag != 0U) {
+                (void)FormatAnimDiagDiff(verify10RefF0PreAnimDiag_, verify10CurF0PreAnimDiag_, aLine, sizeof(aLine));
+                entry += "\n  anim[F0_pre]: ";
+                entry += aLine;
+            }
+            if (divIdx > 0U && (divIdx - 1U) < verify10RefAnimDiags_.size() && (divIdx - 1U) < verify10CurAnimDiags_.size()) {
+                (void)FormatAnimDiagDiff(verify10RefAnimDiags_[divIdx - 1U],
+                                         verify10CurAnimDiags_[divIdx - 1U],
+                                         aLine, sizeof(aLine));
+                entry += "\n  anim[F-1]: ";
+                entry += aLine;
+            }
+            if (divIdx < verify10RefAnimDiags_.size() && divIdx < verify10CurAnimDiags_.size()) {
+                (void)FormatAnimDiagDiff(verify10RefAnimDiags_[divIdx],
+                                         verify10CurAnimDiags_[divIdx],
+                                         aLine, sizeof(aLine));
+                entry += "\n  anim[F  ]: ";
+                entry += aLine;
             }
 
             // Post-diff gameplay summary + final-frame comparison (#117)
@@ -15441,7 +15727,8 @@ bool TasEngine::StartVerify10(const char* tapeNameOrNull,
                               std::uint32_t questId,
                               std::uint32_t trialCount,
                               VerifyFfMode ffMode,
-                              std::int32_t biqSetId) {
+                              std::int32_t biqSetId,
+                              std::uint32_t maxFramesOverride) {
     if (!IsInitialized()) {
         if (host_ && host_->ChatPrint) host_->ChatPrint("[tas] verify failed: TAS engine not initialized.");
         return false;
@@ -15486,6 +15773,7 @@ bool TasEngine::StartVerify10(const char* tapeNameOrNull,
     cmd.kind     = PendingCmdKind::Verify10;
     cmd.argU32   = questId; // 0 = resolve from loaded tape's [meta] quest_id (fallback Fatalis)
     cmd.argU32_2 = trialCount;
+    cmd.argU32_3 = maxFramesOverride;
     cmd.verifyFf = ffMode;
     EnqueuePendingCmd(cmd);
     return true;

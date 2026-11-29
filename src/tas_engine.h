@@ -309,12 +309,13 @@ public:
                         PostRestartAction postAction = PostRestartAction::Pause,
                         std::int32_t biqSetId = kBiqSetAuto);
 
-    // Automated N-consecutive-restart determinism gate (`verify [N] [name] [--ff|--ff-all]`, default N=10)
+    // Automated N-consecutive-restart determinism gate (`verify [N] [name] [--ff|--ff-all] [--frames K]`, default N=10)
     bool StartVerify10(const char* tapeNameOrNull,
                        std::uint32_t questId = 0U,
                        std::uint32_t trialCount = 10U,
                        VerifyFfMode ffMode = VerifyFfMode::Off,
-                       std::int32_t biqSetId = kBiqSetAuto);
+                       std::int32_t biqSetId = kBiqSetAuto,
+                       std::uint32_t maxFramesOverride = 0U);
 
     // Tape & Fingerprint Sidecar persistence
     bool SaveTape(const char* tapeNameOrNull, std::string* outPath = nullptr, std::string* outErr = nullptr);
@@ -401,6 +402,11 @@ public:
 
     static std::uint32_t ResetPlayerPersistentBlendWalkActionsForTest(std::uintptr_t exeBase,
                                                                       std::uintptr_t uPlayer) noexcept;
+    static std::uint32_t ResetPlayerInactiveAnimSlotsForTest(std::uintptr_t exeBase,
+                                                             std::uintptr_t uPlayer,
+                                                             std::uint32_t* outNzOver = nullptr,
+                                                             std::uint32_t* outActNzOver = nullptr,
+                                                             float* outMaxOver = nullptr) noexcept;
     static bool          ApplyPatchP1ForTest(std::uintptr_t site,
                                              bool& outAppliedByUs,
                                              bool& outAlreadyPatched) noexcept;
@@ -607,7 +613,8 @@ private:
                                    std::uint32_t questId,
                                    std::uint32_t trialCount,
                                    VerifyFfMode ffMode,
-                                   std::int32_t biqSetId = kBiqSetAuto) noexcept;
+                                   std::int32_t biqSetId = kBiqSetAuto,
+                                   std::uint32_t maxFramesOverride = 0U) noexcept;
     void AdvanceVerify10Trial(std::uintptr_t mhMain) noexcept;
     void LoadConfigIni() noexcept;
     bool SaveConfigIni() const noexcept;
@@ -703,7 +710,12 @@ private:
     void SetKernelAutoReseedSuppressed(bool suppressed) noexcept;
     bool RollRandomMasterSeedIfAutoReseedEnabledOnMainThread(const char* reasonTag) noexcept;
     bool RollAutoRecRandomSeedOnMainThread(const char* reasonTag) noexcept;
-    bool CheckMultiplayerQuestNow(bool inQuest, std::uint32_t* outMembers = nullptr, bool* outIsGuest = nullptr) const noexcept;
+    bool CheckMultiplayerQuestNow(bool inQuest,
+                                  std::uint32_t* outMembers = nullptr,
+                                  bool* outIsGuest = nullptr,
+                                  bool allowPlayerUnitScan = true,
+                                  char* outDiagBuf = nullptr,
+                                  std::size_t diagBufSz = 0U) const noexcept;
 
     enum class PendingCmdKind : std::uint8_t {
         None            = 0,
@@ -732,6 +744,7 @@ private:
         PendingCmdKind    kind       = PendingCmdKind::None;
         std::uint32_t     argU32     = 0U;
         std::uint32_t     argU32_2   = 0U;
+        std::uint32_t     argU32_3   = 0U;
         std::int32_t      argI32     = kBiqSetAuto;
         bool              argBool    = false;
         bool              argBool2   = false;
@@ -861,6 +874,13 @@ private:
     std::vector<TasDesyncFingerprint> verify10CurStream_;
     std::vector<TasTelemetrySnapshot> verify10RefSnaps_;
     std::vector<TasTelemetrySnapshot> verify10CurSnaps_;
+    TasAnimDiag                       f0PreAnimDiag_{};
+    TasAnimDiag                       prevPlayAnimDiag_{};
+    TasAnimDiag                       curPlayAnimDiag_{};
+    TasAnimDiag                       verify10RefF0PreAnimDiag_{};
+    TasAnimDiag                       verify10CurF0PreAnimDiag_{};
+    std::vector<TasAnimDiag>          verify10RefAnimDiags_;
+    std::vector<TasAnimDiag>          verify10CurAnimDiags_;
     std::vector<std::string>          verify10ReportLines_;
     std::string                       verify10RefFpDetail_;
 
@@ -893,6 +913,10 @@ private:
     std::uint32_t               watchdogRechainAttempts_ = 0U;
     std::uint32_t               postRestartFfTargetFrame_ = 0xFFFFFFFFU;
     std::uint32_t               lastActiveFrame_       = 0U;
+    std::uint32_t               waitingControlPlTicks_ = 0U;
+    std::uint32_t               f0DispState_           = 0U;
+    std::int32_t                f0QuestTicks_          = 0;
+    std::uint32_t               f0WaitTicks_           = 0U;
     std::uint32_t               savedThreadNum_             = 0U;
     std::uint32_t               savedReqThreadNum_          = 0U;
     std::uint32_t               savedRngMode_               = kMhwRngModeSelective;
@@ -1046,6 +1070,9 @@ private:
     bool                        hasSavedUserArenaShortcutPage_ = false;
     bool                        virtualClockAnchored_  = false;
     bool                        hasPrevPlaySnap_       = false;
+    bool                        hasF0PreAnimDiag_      = false;
+    bool                        hasPrevPlayAnimDiag_   = false;
+    bool                        hasCurPlayAnimDiag_    = false;
     bool                        sawRestartActive_      = false;
     bool                        sawRestartLeave_       = false;
     bool                        sawLoadingAfterLeave_  = false;

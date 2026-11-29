@@ -15793,10 +15793,24 @@ bool Test_AutoRecUnifiedAutoSaveAndMultiplayerGuards() {
     setQuestNet(true, 1U, 0U, 1U); // Guest in another hunter's quest
     EXPECT(eng.IsMultiplayerQuestLive() && !eng.StartRecord("mp_guest", false),
            "Test 47(G2): Guest-in-quest must be detected as multiplayer!");
-    setQuestNet(false, 0U, 0U, 0U); // Offline net, but 2nd remote uPlayer unit spawned in sPlayer+0xAE48[1]
-    setRemotePlayerSpawned(true);
+    // Regression (Q66845 Fatalis post-CG-skip 29ms window): a newly spawned solo local uPlayer appears in
+    // sPlayer+0xAE48 (cnt=1) BEFORE 0x1411A2860 runs its first tick to set bit 0 of uPlayer+0x8938.
+    // Must NEVER false-positive as multiplayer when aliveQuestPlayers <= 1 or localQuestPlayers == 0,
+    // nor when an uninitialized Quest Session 0 has memberCount == 0!
+    setQuestNet(true, 0U, 0U, 1U);
+    setRemotePlayerSpawned(false);
+    EXPECT(!eng.IsMultiplayerQuestLive(),
+           "Test 47(G2): Empty uninitialized Quest Session 0 (memCnt=0) must NOT false-positive!");
+    setQuestNet(false, 0U, 0U, 0U);
+    *reinterpret_cast<std::uint8_t*>(localPlPtr + tas::addr::kOffPlMainFlags) = 0x00U;
+    EXPECT(!eng.IsMultiplayerQuestLive(),
+           "Test 47(G2): Sole uninitialized local uPlayer (cnt=1, +0x8938 bit0=0) must NOT false-positive!");
+    setRemotePlayerSpawned(true); // cnt=2, local=0, remote=2 (neither initialized yet)
+    EXPECT(!eng.IsMultiplayerQuestLive(),
+           "Test 47(G2): Uninitialized sPlayer list (local=0) must NOT false-positive!");
+    *reinterpret_cast<std::uint8_t*>(localPlPtr + tas::addr::kOffPlMainFlags) = 0x01U; // local player ready -> real 2nd hunter!
     EXPECT(eng.IsMultiplayerQuestLive() && !eng.StartRecord("mp_unit", false),
-           "Test 47(G2): Remote in-quest uPlayer must be detected as multiplayer!");
+           "Test 47(G2): Remote in-quest uPlayer alongside initialized local uPlayer must be detected as multiplayer!");
     // TakeOverRecord refused in multiplayer too
     setRemotePlayerSpawned(false);
     setQuestNet(true, 1U, 0U, 0U);
@@ -24268,6 +24282,163 @@ bool Test_WwiseQueue1BackpressureAndSafetyFixes() {
     return true;
 }
 
+// ---- Test 62: Frame-0 `cpAnimationLayer` stale `overFrame` / inactive-slot reset & `TasAnimDiag` diff ----
+bool Test_Frame0AnimSlotOverFrameResetAndAnimDiag() {
+    // 1. Verify `nAnimation::Motion::ctor` & `cpAnimationLayer::ctor` vtable LEAs against real `text_1523.bin`
+    char textBinEnv[512]{};
+    const DWORD envLen = ::GetEnvironmentVariableA("MHW_TEXT_BIN", textBinEnv, sizeof(textBinEnv));
+    if (envLen > 0U && envLen < sizeof(textBinEnv)) {
+        std::FILE* fp = nullptr;
+        if (::fopen_s(&fp, textBinEnv, "rb") == 0 && fp != nullptr) {
+            constexpr std::uint32_t kTextBaseRva = 0x1000U;
+            auto checkLea = [&](std::uint32_t leaRva, const std::uint8_t expBytes[7], std::uint32_t expTargetRva, const char* name) -> bool {
+                std::uint8_t got[7]{};
+                if (::fseek(fp, static_cast<long>(leaRva - kTextBaseRva), SEEK_SET) != 0 ||
+                    std::fread(got, 1U, 7U, fp) != 7U) {
+                    return false;
+                }
+                if (std::memcmp(got, expBytes, 7U) != 0) {
+                    std::printf("[FAIL] Test 62: %s LEA bytes mismatch @ +0x%X\n", name, leaRva);
+                    return false;
+                }
+                std::int32_t disp = 0;
+                std::memcpy(&disp, got + 3U, 4U);
+                const std::uint32_t resolved = static_cast<std::uint32_t>(
+                    static_cast<std::int64_t>(leaRva + 7U) + static_cast<std::int64_t>(disp));
+                if (resolved != expTargetRva) {
+                    std::printf("[FAIL] Test 62: %s resolved vft RVA 0x%X != 0x%X\n", name, resolved, expTargetRva);
+                    return false;
+                }
+                return true;
+            };
+            EXPECT(checkLea(tas::addr::kRvaAnimMotionCtorVftLea, tas::addr::kAnimMotionCtorVftLeaBytes,
+                            tas::addr::kRvaAnimationMotionVft, "nAnimation::Motion::ctor"),
+                   "Test 62: Motion::ctor vft LEA check failed");
+            EXPECT(checkLea(tas::addr::kRvaAnimLayerCtorVftLea, tas::addr::kAnimLayerCtorVftLeaBytes,
+                            tas::addr::kRvaCpAnimationLayerVft, "cpAnimationLayer::ctor"),
+                   "Test 62: cpAnimationLayer::ctor vft LEA check failed");
+            std::fclose(fp);
+        }
+    }
+
+    // 2. Build mock `uPlayer` -> `cpAnimationLayer` with 6 MotionLayers x (4 Active + 4 Old) slots
+    constexpr std::uintptr_t kFakeExeBase = 0x140000000ULL;
+    std::vector<std::uint8_t> fakePlayer(0x1000U, 0U);
+    std::vector<std::uint8_t> fakeAnimLayer(0xE300U, 0U);
+    const auto plPtr    = reinterpret_cast<std::uintptr_t>(fakePlayer.data());
+    const auto layerPtr = reinterpret_cast<std::uintptr_t>(fakeAnimLayer.data());
+
+    *reinterpret_cast<std::uintptr_t*>(plPtr + tas::addr::kOffPlAnimLayer) = layerPtr;
+    *reinterpret_cast<std::uintptr_t*>(layerPtr) = kFakeExeBase + tas::addr::kRvaCpAnimationLayerVft;
+
+    for (std::uint32_t li = 0U; li < tas::addr::kAnimLayerCount; ++li) {
+        const std::uintptr_t ml = layerPtr + tas::addr::kOffAnimLayerArrayBase +
+                                  static_cast<std::size_t>(li) * tas::addr::kAnimLayerStride;
+        *reinterpret_cast<std::uintptr_t*>(ml) = kFakeExeBase + tas::addr::kRvaMotionLayerVft;
+        const std::size_t setBases[2] = {
+            tas::addr::kOffMotionLayerActSlots,
+            tas::addr::kOffMotionLayerOldSlots
+        };
+        for (std::uint32_t siSet = 0U; siSet < 2U; ++siSet) {
+            for (std::uint32_t s = 0U; s < tas::addr::kAnimSlotCount; ++s) {
+                const std::uintptr_t slot = ml + setBases[siSet] +
+                                            static_cast<std::size_t>(s) * tas::addr::kAnimSlotStride;
+                *reinterpret_cast<std::uintptr_t*>(slot) = kFakeExeBase + tas::addr::kRvaAnimationMotionVft;
+                *reinterpret_cast<std::int16_t*>(slot + tas::addr::kOffAnimSlotMotId)     = -1;
+                *reinterpret_cast<float*>(slot + tas::addr::kOffAnimSlotOverFrame)        = 0.0f;
+                *reinterpret_cast<float*>(slot + tas::addr::kOffAnimSlotPrevStep)         = 1.0f;
+            }
+        }
+    }
+
+    // Active slot (L0 act0): playing motId=0x12 with non-zero pre-F0 overFrame=0.25f and live state
+    const std::uintptr_t l0Act0 = layerPtr + tas::addr::kOffAnimLayerArrayBase + tas::addr::kOffMotionLayerActSlots;
+    *reinterpret_cast<std::int16_t*>(l0Act0 + tas::addr::kOffAnimSlotMotId)     = 0x0012;
+    *reinterpret_cast<float*>(l0Act0 + tas::addr::kOffAnimSlotOverFrame)        = 0.25f;
+    *reinterpret_cast<float*>(l0Act0 + tas::addr::kOffAnimSlotPrevStep)         = 0.6666667f;
+    *reinterpret_cast<float*>(l0Act0 + tas::addr::kOffAnimSlotFrame)            = 7.5f;
+    reinterpret_cast<float*>(l0Act0 + tas::addr::kOffAnimSlotPosDelta)[0]       = 1.25f;
+
+    // Dormant leaked slot (L0 old0): motId=-1, overFrame = 2 * (60/90) = 1.3333334f (exact F43 bug state!)
+    const std::uintptr_t l0Old0 = layerPtr + tas::addr::kOffAnimLayerArrayBase + tas::addr::kOffMotionLayerOldSlots;
+    *reinterpret_cast<std::int16_t*>(l0Old0 + tas::addr::kOffAnimSlotMotId)     = -1;
+    *reinterpret_cast<float*>(l0Old0 + tas::addr::kOffAnimSlotOverFrame)        = 1.3333334f;
+    *reinterpret_cast<float*>(l0Old0 + tas::addr::kOffAnimSlotPrevStep)         = 0.6666667f;
+    reinterpret_cast<float*>(l0Old0 + tas::addr::kOffAnimSlotRotDelta)[0]       = 0.1f;
+    reinterpret_cast<float*>(l0Old0 + tas::addr::kOffAnimSlotRotDelta)[3]       = 0.9f;
+    reinterpret_cast<float*>(l0Old0 + tas::addr::kOffAnimSlotPosDelta)[0]       = 5.0f;
+    *reinterpret_cast<float*>(l0Old0 + tas::addr::kOffAnimSlotEvalFrame)        = 9.0f;
+    *reinterpret_cast<float*>(l0Old0 + tas::addr::kOffAnimSlotNextFrame)        = 10.0f;
+
+    // Second dormant leaked slot (L3 old2)
+    const std::uintptr_t l3Old2 = layerPtr + tas::addr::kOffAnimLayerArrayBase +
+                                  3U * tas::addr::kAnimLayerStride + tas::addr::kOffMotionLayerOldSlots +
+                                  2U * tas::addr::kAnimSlotStride;
+    *reinterpret_cast<float*>(l3Old2 + tas::addr::kOffAnimSlotOverFrame)        = 0.6666667f;
+
+    // Bad vtable guard check (L5 old3): must NOT be modified
+    const std::uintptr_t l5Old3 = layerPtr + tas::addr::kOffAnimLayerArrayBase +
+                                  5U * tas::addr::kAnimLayerStride + tas::addr::kOffMotionLayerOldSlots +
+                                  3U * tas::addr::kAnimSlotStride;
+    *reinterpret_cast<std::uintptr_t*>(l5Old3)                                  = kFakeExeBase + 0x1234U;
+    *reinterpret_cast<float*>(l5Old3 + tas::addr::kOffAnimSlotOverFrame)        = 9.0f;
+
+    std::uint32_t nzOver = 0U, actNzOver = 0U;
+    float maxOver = 0.0f;
+    const std::uint32_t resetCnt = tas::TasEngine::ResetPlayerInactiveAnimSlotsForTest(
+        kFakeExeBase, plPtr, &nzOver, &actNzOver, &maxOver);
+
+    EXPECT(resetCnt == 46U && nzOver == 2U && actNzOver == 1U && std::fabs(maxOver - 1.3333334f) < 1e-5f,
+           "Test 62: unexpected reset stats (resetCnt=%u nzOver=%u actNzOver=%u maxOver=%.6f)",
+           resetCnt, nzOver, actNzOver, static_cast<double>(maxOver));
+
+    // Verify L0 old0 restored to clean Motion::ctor state
+    EXPECT(*reinterpret_cast<const float*>(l0Old0 + tas::addr::kOffAnimSlotOverFrame) == 0.0f &&
+           *reinterpret_cast<const float*>(l0Old0 + tas::addr::kOffAnimSlotPrevStep) == 1.0f &&
+           reinterpret_cast<const float*>(l0Old0 + tas::addr::kOffAnimSlotRotDelta)[0] == 0.0f &&
+           reinterpret_cast<const float*>(l0Old0 + tas::addr::kOffAnimSlotRotDelta)[3] == 1.0f &&
+           reinterpret_cast<const float*>(l0Old0 + tas::addr::kOffAnimSlotPosDelta)[0] == 0.0f &&
+           *reinterpret_cast<const float*>(l0Old0 + tas::addr::kOffAnimSlotEvalFrame) == 0.0f &&
+           *reinterpret_cast<const float*>(l0Old0 + tas::addr::kOffAnimSlotNextFrame) == 0.0f,
+           "Test 62: L0 old0 not cleanly reset to Motion::ctor state");
+
+    // Verify L0 act0 had overFrame cleared while live fields stayed untouched
+    EXPECT(*reinterpret_cast<const float*>(l0Act0 + tas::addr::kOffAnimSlotOverFrame) == 0.0f &&
+           *reinterpret_cast<const std::int16_t*>(l0Act0 + tas::addr::kOffAnimSlotMotId) == 0x0012 &&
+           *reinterpret_cast<const float*>(l0Act0 + tas::addr::kOffAnimSlotFrame) == 7.5f &&
+           std::fabs(*reinterpret_cast<const float*>(l0Act0 + tas::addr::kOffAnimSlotPrevStep) - 0.6666667f) < 1e-6f &&
+           reinterpret_cast<const float*>(l0Act0 + tas::addr::kOffAnimSlotPosDelta)[0] == 1.25f,
+           "Test 62: L0 act0 active fields must remain untouched except overFrame=0");
+
+    // Verify bad vtable slot was untouched
+    EXPECT(*reinterpret_cast<const float*>(l5Old3 + tas::addr::kOffAnimSlotOverFrame) == 9.0f,
+           "Test 62: bad vtable guard failed — slot was mutated!");
+
+    // 3. Verify `FormatAnimDiagDiff` reports zero diffs on equal & exact hex diff on `oldSlot[0].overFrame`
+    tas::TasAnimDiag a{}, b{};
+    a.hasDiag = 0x7U;
+    a.actSlot[0].motId = 0x16;
+    a.oldSlot[0].motId = -1;
+    a.oldSlot[0].overFrame = 0.0f;
+    b = a;
+
+    char buf[2048]{};
+    const std::uint32_t d0 = tas::FormatAnimDiagDiff(a, b, buf, sizeof(buf));
+    EXPECT(d0 == 0U && std::strstr(buf, "DIFFS=[NONE]") != nullptr,
+           "Test 62: FormatAnimDiagDiff equal failed: d=%u buf=%s", d0, buf);
+
+    b.oldSlot[0].overFrame = 1.3333334f; // 0x3FAAAAAB
+    const std::uint32_t d1 = tas::FormatAnimDiagDiff(a, b, buf, sizeof(buf));
+    EXPECT(d1 == 1U &&
+           std::strstr(buf, "DIFFS=[old0]") != nullptr &&
+           std::strstr(buf, "*old0=") != nullptr &&
+           std::strstr(buf, "0x3FAAAAAB") != nullptr,
+           "Test 62: FormatAnimDiagDiff old0 diff failed: d=%u buf=%s", d1, buf);
+
+    std::printf("[PASS] Test 62: Frame-0 cpAnimationLayer inactive-slot/overFrame reset (triple vft guard + text_1523.bin) & TasAnimDiag diff verified!\n");
+    return true;
+}
+
 } // namespace
 
 int main() {
@@ -24335,11 +24506,12 @@ int main() {
     ok &= Test_Phase3_Wave1B_QueueDrainAndLine15CompWhitelist();
     ok &= Test_Phase3_Wave2_FastBypassAndNonPreviewRenderSkips();
     ok &= Test_WwiseQueue1BackpressureAndSafetyFixes();
+    ok &= Test_Frame0AnimSlotOverFrameResetAndAnimDiag();
 
     if (!ok || g_failed > 0) {
         std::printf("=== FAILED (%d failures) ===\n", g_failed);
         return 1;
     }
-    std::printf("=== ALL 61 OFFLINE TEST SUITES PASSED ===\n");
+    std::printf("=== ALL 62 OFFLINE TEST SUITES PASSED ===\n");
     return 0;
 }

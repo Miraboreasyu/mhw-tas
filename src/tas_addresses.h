@@ -964,6 +964,98 @@ constexpr std::size_t kOffSPlayerGlobalArr             = 0xAE48U; // uPlayer*[4]
 constexpr std::size_t kOffSPlayerGlobalCnt             = 0xAEC8U; // uint32_t
 constexpr std::size_t kOffPlLookAt                     = 0x09C0U; // cpLookAt* (uHuman::FUN_141F79E20 @ 0x141F7A6C1)
 constexpr std::size_t kOffPlUpperBodyAdjust            = 0x0A00U; // cpUpperBodyAdjust* (uHuman::FUN_141F79E20 @ 0x141F7A6BC)
+constexpr std::size_t kOffPlAnimLayer                  = 0x0468U; // cpAnimationLayer* (uCharacterModel::setup @ 0x141BFD760)
+constexpr std::size_t kOffPlAnimTree                   = 0x0470U; // cpAnimationTree*  (uCharacterModel::setup @ 0x141BFD760)
+constexpr std::size_t kOffPlLastMotId                  = 0x55B8U; // uint32_t last callLmt/callAT motion ID
+constexpr std::size_t kOffPlLastMotOvr                 = 0x55BCU; // uint32_t last callLmt/callAT override ID
+constexpr std::size_t kOffPlSlopeAngle                 = 0x8E90U; // float ground slope angle (cActRun AT 0x16 blend param)
+constexpr std::size_t kOffPlMotSpeedBase               = 0xE214U; // float[3] (+0xE214/+0xE218/+0xE21C)
+constexpr std::size_t kOffPlSavedRunWalkPhase          = 0xEB70U; // float saved mFrame/mFrameMax on cActRun::onEnd
+
+// cpAnimationLayer / nAnimation::Layer::MotionLayer / nAnimation::Motion / cpAnimationTree (verified in text_1523.bin):
+//   `nAnimation::Motion::ctor`        @ 0x1423B7F40 -> vft `0x14351FE18` (+0x0351FE18)
+//   `MotionLayer::ctor`               @ 0x142367F50 -> vft `0x1435193B8` (+0x035193B8)
+//   `cpAnimationLayer::ctor`          @ 0x142245880 -> vft `0x1435067E0` (+0x035067E0)
+//   `cpAnimationTree::ctor`           @ 0x142251B40 -> vft `0x143506DE0` (+0x03506DE0)
+// `nAnimation::Layer::MotionLayer::doAnimation(..., 0xFFFF)` (0x142369460 / 0x142369710) clears `motId` to -1
+// WITHOUT zeroing `overFrame (+0x24)` or resetting `prevStep (+0x28)`; later `FUN_142588630` -> `FUN_14236A0D0`
+// copies Active -> Old with bit 17 (`0x20000`) set and adds stale `oldSlot.overFrame` to `mFrame` while leaving
+// `startFrame (+0x20)` unshifted, causing a deterministic 2-state root-motion jump on the first SyncBlend transition!
+constexpr std::uint32_t kRvaAnimationMotionVft         = 0x0351FE18U; // nAnimation::Motion::vft
+constexpr std::uint32_t kRvaMotionLayerVft             = 0x035193B8U; // nAnimation::Layer::MotionLayer::vft
+constexpr std::uint32_t kRvaCpAnimationLayerVft        = 0x035067E0U; // cpAnimationLayer::vft
+constexpr std::uint32_t kRvaCpAnimationTreeVft         = 0x03506DE0U; // cpAnimationTree::vft
+constexpr std::uint32_t kRvaAnimMotionCtorVftLea       = 0x023B7F51U; // 48 8D 05 C0 7E 16 01 -> 0x14351FE18
+constexpr std::uint32_t kRvaAnimLayerCtorVftLea        = 0x022458A4U; // 48 8D 05 35 0F 2C 01 -> 0x1435067E0
+inline constexpr std::uint8_t kAnimMotionCtorVftLeaBytes[7] = { 0x48, 0x8D, 0x05, 0xC0, 0x7E, 0x16, 0x01 };
+inline constexpr std::uint8_t kAnimLayerCtorVftLeaBytes[7]  = { 0x48, 0x8D, 0x05, 0x35, 0x0F, 0x2C, 0x01 };
+
+constexpr std::size_t   kOffAnimLayerArrayBase         = 0x0080U; // MotionLayer[6] inside cpAnimationLayer
+constexpr std::size_t   kAnimLayerStride               = 0x2570U; // sizeof(nAnimation::Layer::MotionLayer)
+constexpr std::uint32_t kAnimLayerCount                = 6U;
+constexpr std::uint32_t kAnimSlotCount                 = 4U;
+constexpr std::size_t   kAnimSlotStride                = 0x01B0U; // sizeof(nAnimation::Motion)
+constexpr std::size_t   kOffAnimLayerRootMoveDelta     = 0xE250U; // float[3] cpAnimationLayer accumulated root delta
+constexpr std::size_t   kOffAnimLayerFrameSkip         = 0xE278U; // uint32_t frame skip counter
+constexpr std::size_t   kOffAnimLayerDtAccum           = 0xE27CU; // float anim dt scale (60Hz frames/tick)
+
+constexpr std::size_t   kOffMotionLayerActFlags        = 0x0008U; // uint32_t active layer flags
+constexpr std::size_t   kOffMotionLayerActSlots        = 0x0030U; // nAnimation::Motion[4] active slots
+constexpr std::size_t   kOffMotionLayerActSyncBlend    = 0x06F8U; // SyncBlendManager (active)
+constexpr std::size_t   kOffMotionLayerTransState      = 0x0758U; // TransitionManager (+0x7D8 from cpAnimLayer)
+constexpr std::size_t   kOffMotionLayerOldFlags        = 0x12D8U; // uint32_t old layer flags
+constexpr std::size_t   kOffMotionLayerOldSlots        = 0x12F0U; // nAnimation::Motion[4] old slots
+constexpr std::size_t   kOffMotionLayerOldSyncBlend    = 0x24F0U; // SyncBlendManager (old)
+
+constexpr std::size_t   kOffAnimSlotMotId              = 0x000AU; // int16_t (-1 == 0xFFFF inactive)
+constexpr std::size_t   kOffAnimSlotState              = 0x000CU; // uint16_t state flags
+constexpr std::size_t   kOffAnimSlotPrevState          = 0x000EU; // uint16_t prev state flags
+constexpr std::size_t   kOffAnimSlotFlags              = 0x0018U; // uint64_t motion flags (bit16/17 = 0x30000)
+constexpr std::size_t   kOffAnimSlotStartFrame         = 0x0020U; // float startFrame
+constexpr std::size_t   kOffAnimSlotOverFrame          = 0x0024U; // float overFrame (ctor 0.0f; LEAKS across motId=-1!)
+constexpr std::size_t   kOffAnimSlotPrevStep           = 0x0028U; // float prevStep  (ctor 1.0f; LEAKS across motId=-1!)
+constexpr std::size_t   kOffAnimSlotRotDelta           = 0x0030U; // float[4] quat   (ctor 0,0,0,1)
+constexpr std::size_t   kOffAnimSlotPosDelta           = 0x0040U; // float[4] vec3+0 (ctor 0,0,0,0)
+constexpr std::size_t   kOffAnimSlotWeight             = 0x0058U; // float weight
+constexpr std::size_t   kOffAnimSlotFrame              = 0x005CU; // float mFrame
+constexpr std::size_t   kOffAnimSlotPrevFrame          = 0x0060U; // float mPrevFrame
+constexpr std::size_t   kOffAnimSlotFrameMax           = 0x0064U; // float mFrameMax
+constexpr std::size_t   kOffAnimSlotSpeed              = 0x006CU; // float mSpeed
+constexpr std::size_t   kOffAnimSlotEvalFrame          = 0x0074U; // float mEvalFrame (ctor 0.0f)
+constexpr std::size_t   kOffAnimSlotNextFrame          = 0x0078U; // float mNextFrame (ctor 0.0f)
+constexpr std::size_t   kOffAnimSlotPrevRootPos        = 0x00C0U; // float[3] mPrevRootPos
+
+constexpr std::size_t   kOffSyncBlendFlags             = 0x0008U; // uint32_t
+constexpr std::size_t   kOffSyncBlendSegLenA           = 0x0010U; // float
+constexpr std::size_t   kOffSyncBlendSegLenB           = 0x0014U; // float
+constexpr std::size_t   kOffSyncBlendSegCurA           = 0x0018U; // float
+constexpr std::size_t   kOffSyncBlendSegCurB           = 0x001CU; // float
+constexpr std::size_t   kOffSyncBlendParam             = 0x0024U; // float
+constexpr std::size_t   kOffSyncBlendNormPrev          = 0x0034U; // float
+constexpr std::size_t   kOffSyncBlendNormNext          = 0x0038U; // float
+constexpr std::size_t   kOffSyncBlendIdx0              = 0x003CU; // uint32_t
+constexpr std::size_t   kOffSyncBlendIdx1              = 0x0040U; // uint32_t
+constexpr std::size_t   kOffSyncBlendIdx2              = 0x0044U; // uint32_t
+
+constexpr std::size_t   kOffTransStateFlags            = 0x0008U; // uint32_t (L0 + 0x760)
+constexpr std::size_t   kOffTransStateDur              = 0x000CU; // float    (L0 + 0x764)
+constexpr std::size_t   kOffTransStateElap             = 0x0010U; // float    (L0 + 0x768)
+constexpr std::size_t   kOffTransStateWeight           = 0x0014U; // float    (L0 + 0x76C)
+constexpr std::size_t   kOffTransStateSyncPhase        = 0x001CU; // float    (L0 + 0x774)
+constexpr std::size_t   kOffTransStateNewIdx           = 0x0020U; // uint32_t (L0 + 0x778)
+constexpr std::size_t   kOffTransStateOldIdx           = 0x0024U; // uint32_t (L0 + 0x77C)
+
+constexpr std::size_t   kOffAnimTreeCurState0          = 0x04A8U; // nAnimation::Tree::State* (layer 0)
+constexpr std::size_t   kOffAnimTreeOldState0          = 0x04B0U; // nAnimation::Tree::State* (layer 0)
+constexpr std::size_t   kOffAnimTreeElap0              = 0x04B8U; // float
+constexpr std::size_t   kOffAnimTreeBlendDur0          = 0x04C0U; // float
+constexpr std::size_t   kOffAnimTreeStateFlags         = 0x0008U; // uint32_t
+constexpr std::size_t   kOffAnimTreeStateId            = 0x0018U; // uint32_t (& 0x1FF)
+
+constexpr std::size_t   kOffUnitDeltaFrame             = 0x006CU; // float cUnit::mDeltaFrame
+constexpr std::size_t   kOffActCtrlFlags               = 0x00D0U; // uint64_t (uPlayer + 0x6298 = 0x61C8 + 0xD0)
+constexpr std::size_t   kOffActSubMode                 = 0x0030U; // int32_t cActRun/Walk subMode
+constexpr std::size_t   kOffActSubPhase                = 0x0034U; // int32_t cActRun/Walk phase
 constexpr std::size_t kOffPlMantleCtrl                 = 0x14F8U; // cHumanControllerPlMaster* (mantle active ID at +0x0E04)
 constexpr std::size_t kOffPlHealthMgr                  = 0x7630U; // cpHealthManager*
 constexpr std::size_t kOffPlPendulum                   = 0x7648U; // cpPendulum* (uHuman::ctor, cActTaxiEm013AreaMove)

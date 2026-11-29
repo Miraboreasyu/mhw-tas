@@ -103,6 +103,25 @@ std::uint32_t FormatEmoteCamDiagDiff(const TasEmoteCamDiag& expected,
                                      char* outBuf,
                                      std::size_t outCap) noexcept;
 
+// Pure read-only SEH reader for player `cpAnimationLayer` / `cpAnimationTree` / `SyncBlend`
+// Layer-0 state (slots, `overFrame`, `prevStep`, `posDelta`, `prevRootPos`, `TransState`, `SyncBlend`).
+bool ReadPlayerAnimDiagSEH(std::uintptr_t exeBase,
+                           std::uintptr_t exeEnd,
+                           TasAnimDiag& out,
+                           bool turboActive = false,
+                           std::uint8_t ffMtThreads = 1U,
+                           std::uint32_t f0DispState = 0U,
+                           std::int32_t f0QuestTicks = 0,
+                           std::uint32_t f0WaitTicks = 0U) noexcept;
+
+// Formats a compact IEEE-754 hex diff/dump comparing `expected` vs `actual` `TasAnimDiag`.
+// Pass the same struct for both arguments to emit a single-snapshot dump (`DIFFS=[NONE]`).
+// Returns the number of differing diagnostic field groups.
+std::uint32_t FormatAnimDiagDiff(const TasAnimDiag& expected,
+                                 const TasAnimDiag& actual,
+                                 char* outBuf,
+                                 std::size_t outCap) noexcept;
+
 // Logs/formats live values for the 4 Phase-0 micro-constants into `outBuf`:
 //   1. `cWp00Param` (`*(uPlayer + 0x7810)`) Lv1..Lv3 charge thresholds (+0x800..+0x868)
 //   2. `PlMotionInput` (`*(uPlayer + 0xE480)`) active GS derive bit indices (0..255)
