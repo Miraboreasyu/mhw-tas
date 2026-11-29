@@ -139,6 +139,8 @@ struct TasStatusSnapshot {
     std::string          tapeBiqSetName;
     std::string          tapeBiqFoodName;
     bool                 autoSkipCg           = true;
+    bool                 joinBlockEnabled     = true;
+    std::uint8_t         joinBlockLockedMask  = 0U; // bit 0 = Quest (Session 0), bit 1 = Hub Lobby (Session 1)
     bool                 autoVerifyArmed      = false;
     bool                 autoRecEnabled       = false;
     bool                 autoRecActive        = false;
@@ -242,13 +244,22 @@ public:
     TasFfMode     GetFfMode() const noexcept { return static_cast<TasFfMode>(ffMode_.load(std::memory_order_acquire)); }
     std::uint16_t GetFfPreviewMs() const noexcept { return ffPreviewMs_.load(std::memory_order_acquire); }
     bool          IsRenderSkipActive() const noexcept { return renderSkipActive_.load(std::memory_order_acquire); }
+    bool          IsRenderSkipQueuedThisTick() const noexcept { return renderSkipCtrl_.ShouldSkipQueuedThisTick(); }
+    std::uint64_t GetShadowCullSkippedCount() const noexcept { return renderSkipCtrl_.ShadowCullSkippedCount(); }
+    std::uint64_t GetDrawModelSkippedCount() const noexcept { return renderSkipCtrl_.DrawModelSkippedCount(); }
+    std::uint64_t GetNetworkMoveSkippedCount() const noexcept { return renderSkipCtrl_.NetworkMoveSkippedCount(); }
     float         GetLiveSimFps() const noexcept { return liveSimFps_.load(std::memory_order_acquire); }
 
-    // Deterministic Scope-MT Fast-Forward (`$rng tas ffmt [off|tier1a|tier1b|on|all|status|reset] [threads]`)
+    // Deterministic Scope-MT Fast-Forward (`$rng tas ffmt [off|tier1a|tier1b|on|all|vfx|status|reset] [threads]`)
     TasFfMtMode        GetFfMtMode() const noexcept { return ffMtCtrl_.ConfigMode(); }
     std::uint32_t      GetFfMtRequestedThreads() const noexcept { return ffMtCtrl_.RequestedThreads(); }
     std::uint32_t      GetFfMtEffectiveThreads() const noexcept { return ffMtCtrl_.EffectiveThreads(); }
+    bool               GetFfMtVfxLinesEnabled() const noexcept { return ffMtCtrl_.VfxLinesEnabled(); }
+    bool               SetFfMtVfxLinesEnabled(bool enable);
     bool               IsFfMtActive() const noexcept { return ffMtCtrl_.IsActive(); }
+    bool               IsFfMtObserverRegistered() const noexcept {
+        return ffMtRngObserverHandle_.load(std::memory_order_acquire) != kMhwRngInvalidHandle;
+    }
     bool               IsFfMtTripwireTripped() const noexcept { return ffMtCtrl_.IsTripwireTripped(); }
     std::uint32_t      GetFfMtTripwireRva() const noexcept { return ffMtCtrl_.TripwireRva(); }
     FfMtStatusSnapshot GetFfMtStatusSnapshot() const noexcept { return ffMtCtrl_.Snapshot(); }
@@ -261,13 +272,14 @@ public:
     std::string        FormatFfMtTripDiag(const FfMtTripDiag& diag, bool resolveNonExeModules) const;
     std::uint32_t      GetFfMtActiveScopeMaskForTest() const noexcept { return ffMtScopeState_.ActiveMask(); }
 
-    // ---- Opt-in phase profiler (`$rng tas prof [on [period_us]|off|dump|reset|status]`) ----
+    // ---- Opt-in phase profiler (`$rng tas prof [on [period_us]|off|dump|reset|status|classes <line>]`) ----
     // Off by default; when off every hook pays exactly one relaxed atomic load.
     // Read-only: QPC stamps in existing hooks + hook-less return-slot sampler thread.
     bool ProfStart(std::uint32_t samplePeriodUs, std::string* outMsg);
     bool ProfStop(std::string* outPath, std::string* outBrief);   // stops sampler, then dumps
     void ProfReset() noexcept;
     bool ProfDump(std::string* outPath, std::string* outBrief);
+    bool ProfCaptureLineClasses(std::uint32_t lineIdx, std::string* outMsg);
     bool IsProfEnabled() const noexcept { return profEnabled_.load(std::memory_order_acquire); }
     std::uint32_t GetProfPeriodUs() const noexcept { return profPeriodUs_.load(std::memory_order_acquire); }
     bool          SetFfMode(TasFfMode mode, std::uint32_t previewMs = 0U, std::string* outErr = nullptr);
@@ -311,8 +323,11 @@ public:
     std::string GetTasDirectory() const;
 
     // Persistent config (`mhw_tas.ini`)
-    bool GetAutoSkipCg() const noexcept { return autoSkipCg_.load(std::memory_order_acquire); }
-    bool SetAutoSkipCg(bool enable);
+    bool         GetAutoSkipCg() const noexcept { return autoSkipCg_.load(std::memory_order_acquire); }
+    bool         SetAutoSkipCg(bool enable);
+    bool         GetJoinBlockEnabled() const noexcept { return joinBlockEnabled_.load(std::memory_order_acquire); }
+    bool         SetJoinBlockEnabled(bool enable);
+    std::uint8_t GetJoinBlockLockedMask() const noexcept { return joinBlockLockedMask_.load(std::memory_order_acquire); }
 
     // Auto-Record Mode (`tas/auto/`, solo-only, fresh random seed per quest/reset)
     static constexpr std::uint32_t kDefaultAutoRecMaxResets = 20U;
@@ -377,9 +392,44 @@ public:
     static bool          RestorePatchP1ForTest(std::uintptr_t site) noexcept;
     void                 SimulateGlobalRngObserverForTest(const MhwRngDrawContext* ctx) noexcept;
     static std::uint32_t GetGuiObjEffectDrawDepthForTest() noexcept;
+    static std::uint32_t GetVfxUnitMoveDepthForTest() noexcept;
     static bool          CaptureMoveLineCensusForTest(std::uintptr_t exeBase,
                                                       std::uintptr_t exeEnd,
                                                       prof::MoveLineCensusSnapshot& outSnap) noexcept;
+    using ExecuteJobFn      = void(__fastcall*)(std::uintptr_t sMain,
+                                                std::uint32_t flags,
+                                                void* jobs,
+                                                std::uint32_t count,
+                                                std::uintptr_t arg5);
+    using UnitGenericMoveFn = void(__fastcall*)(std::uintptr_t unit);
+    void                 SetUnitMoveLineTargetsForTest(ExecuteJobFn execFn,
+                                                       UnitGenericMoveFn genMoveFn) noexcept {
+        testExecuteJobFn_      = execFn;
+        testUnitGenericMoveFn_ = genMoveFn;
+    }
+    void                 BackdateLastNetMoveMsForTest(std::uint64_t deltaMs) noexcept {
+        lastNetMoveMs_ = (lastNetMoveMs_ > deltaMs) ? (lastNetMoveMs_ - deltaMs) : 1ULL;
+    }
+    std::string          GetLastClassProfileReportForTest() const;
+    using SteamSessionApplyLobbyTypeFn = void(__fastcall*)(std::uintptr_t steamSession, std::uint32_t lobbyType);
+    void                 SetSteamSessionApplyLobbyTypeForTest(SteamSessionApplyLobbyTypeFn fn) noexcept {
+        testApplyLobbyTypeFn_ = fn;
+    }
+    bool                 GetProfLevel2OkForTest(std::size_t idx) const noexcept {
+        return (idx < prof::kLevel2SpecCount) ? profL2Ok_[idx] : false;
+    }
+    std::uint32_t        GetProfLevel2OkCountForTest() const noexcept { return profL2OkCount_; }
+    void                 ProfValidateLevel2ForTest(std::uintptr_t mhMain) noexcept { ProfValidateLevel2(mhMain); }
+    void                 ProfSampleOnceForTest() noexcept { ProfSampleOnce(); }
+    void                 ProfSetMainSlotForTest(std::uintptr_t s1,
+                                                std::uintptr_t stackLimit,
+                                                std::uintptr_t stackBase) noexcept {
+        profMainStackLimit_.store(stackLimit, std::memory_order_release);
+        profMainStackBase_.store(stackBase, std::memory_order_release);
+        profMainSlot_.store(s1, std::memory_order_release);
+    }
+    void                 ProfSetEnabledForTest(bool en) noexcept;
+    std::uint32_t        GetProfLevel2SampleCountForTest(std::size_t l2Idx, std::uint32_t ra2Rva) const;
 
     enum class WaitingControlQuestAction : std::uint8_t {
         Matched       = 0,
@@ -420,7 +470,7 @@ private:
     TasEngine(const TasEngine&) = delete;
     TasEngine& operator=(const TasEngine&) = delete;
 
-    // 16 Static Hook Trampolines + MIRA RNG Condition Hook & Global Observer
+    // 21 Static Hook Trampolines + MIRA RNG Condition Hook & Global Observer
     static void __fastcall Hook_MainUpdateTiming(std::uintptr_t mhMain);
     static void __fastcall Hook_UnitSortMoveLine(std::uintptr_t moveLine,
                                                  std::uintptr_t outJobArray,
@@ -442,6 +492,17 @@ private:
     static void __fastcall Hook_SMhSpeedTreeMove(std::uintptr_t sMhSpeedTree);
     static void __fastcall Hook_SMhUnitMoveAfterLine(std::uintptr_t sUnit, std::uint32_t lineIdx);
     static void __fastcall Hook_GuiObjEffectDraw(std::uintptr_t guiObjEffect, std::uintptr_t guiDrawCtx);
+    static std::uint8_t __fastcall Hook_UmbraShadowCull2(std::uintptr_t sUmbra,
+                                                         std::uintptr_t camData,
+                                                         std::uintptr_t shadowData);
+    static void __fastcall Hook_BaseModelDrawModel(std::uintptr_t model,
+                                                   std::uintptr_t cDraw,
+                                                   std::uintptr_t modelRes,
+                                                   std::uintptr_t matRes,
+                                                   std::uintptr_t drawCtx);
+    static void __fastcall Hook_SMhInstancingV50(std::uintptr_t sMhInstancing);
+    static void __fastcall Hook_NetworkMove(std::uintptr_t sNet);
+    static void __fastcall Hook_UnitMoveLine(std::uintptr_t sUnit, std::uint32_t lineIdx);
     static void __fastcall OnObjColTieBreakRngPre(const MhwRngDrawContext* ctx,
                                                   MhwRngHookDecision*      ioDecision,
                                                   void*                    userData);
@@ -461,6 +522,8 @@ private:
                            bool activeSim,
                            EngineMode curMode,
                            bool approachingStop) noexcept;
+    bool SyncFfMtTripwireObserverOnMainThread(bool wantRegistered) noexcept;
+    bool IsRngTakeoverActiveForFfMt() const noexcept;
     bool ShouldParallelizeUnitMoveAfterLineOnMainThread(std::uintptr_t sUnit, std::uint32_t lineIdx) const noexcept;
     void UpdateLiveSimFpsOnMainThread(bool activeSim) noexcept;
     bool IsActiveTasSimTickForHooks() const noexcept;
@@ -503,6 +566,11 @@ private:
 
     void EnsureSingleThreadEnabled(std::uintptr_t mhMain) noexcept;
     void RestoreSingleThreadIfSaved(std::uintptr_t mhMain) noexcept;
+    void EnsureParallelContactsDisabled(std::uintptr_t mhMain) noexcept;
+    void RestoreParallelContactsIfSaved(std::uintptr_t mhMain) noexcept;
+    bool ShouldBlockJoinsForCurrentMode() const noexcept;
+    void SyncJoinBlockOnMainThread(bool wantBlock) noexcept;
+    void RestoreJoinBlocksIfSaved() noexcept;
     void EnsureRngTakeoverEnabled(bool resetEpoch) noexcept;
     void RestoreRngModeIfSaved() noexcept;
     bool SnapshotLiveRngProfile(TasRngProfile& outProfile) const noexcept;
@@ -665,6 +733,8 @@ private:
     std::atomic<bool>          hasUnsavedEdits_{ false };
     std::atomic<bool>          restartInProgress_{ false };
     std::atomic<bool>          autoSkipCg_{ true };
+    std::atomic<bool>          joinBlockEnabled_{ true };
+    std::atomic<std::uint8_t>  joinBlockLockedMask_{ 0U };
     std::atomic<bool>          autoRecEnabled_{ false };
     std::atomic<bool>          autoRecActiveAtomic_{ false };
     std::atomic<std::uint32_t> autoRecMaxResets_{ kDefaultAutoRecMaxResets };
@@ -759,6 +829,7 @@ private:
     std::uint64_t               restartNextRetryMs_    = 0ULL;
     std::uint64_t               verify10TrialStartMs_  = 0ULL;
     std::uint64_t               lastAutoSkipPulseTick_ = 0ULL;
+    std::uint64_t               lastNetMoveMs_         = 0ULL; // main-thread Hook #19 online-lobby 10Hz throttle clock
     std::uint64_t               autoVerifyReadySinceMs_= 0ULL;
     AutoVerifyJobConfig         autoVerifyJob_{};
     ProcessExitCallback         customExitCb_          = nullptr;
@@ -810,7 +881,9 @@ private:
     RenderSkipController        renderSkipCtrl_{};
     PreserveComputeKeySet       preserveComputeKeys_{};
     FfMtController              ffMtCtrl_{};
-    MhwRngHookHandle            ffMtRngObserverHandle_ = kMhwRngInvalidHandle;
+    std::mutex                  ffMtObserverMx_;
+    std::atomic<MhwRngHookHandle> ffMtRngObserverHandle_{ kMhwRngInvalidHandle };
+    bool                        ffMtObserverFailLogged_ = false; // guarded by ffMtObserverMx_
     std::atomic<std::uint32_t>  ffMtMainTid_{ 0U };
     FfMtScopeState              ffMtScopeState_{};
     std::atomic<bool>           patchP1Applied_{ false };
@@ -843,22 +916,48 @@ private:
     void*                       profStopEvent_         = nullptr; // guarded by profLifecycleMx_
     std::uint64_t               profQpcFreq_           = 1ULL;
     std::mutex                  profLifecycleMx_;      // ProfStart / ProfStop / Shutdown ONLY (never taken by hooks/sampler)
-    std::mutex                  profMx_;               // guards profFrames_ / profSamples_ / profCensus_
+    mutable std::mutex          profMx_;               // guards profFrames_ / profSamples_ / profCensus_
     prof::FrameAggregator       profFrames_{};
     prof::SampleAggregator      profSamples_{};
     std::atomic<bool>           profCensusNeeded_{ false };
     prof::MoveLineCensusSnapshot profCensus_{};
-    bool                        profFfMtBaseValid_     = false; // guarded by profMx_
-    FfMtStatusSnapshot          profFfMtBase_{};                // guarded by profMx_
+    bool                        profFfMtBaseValid_       = false; // guarded by profMx_
+    FfMtStatusSnapshot          profFfMtBase_{};                  // guarded by profMx_
+    std::uint64_t               profShadowCullSkipBase_  = 0ULL;  // guarded by profMx_
+    std::uint64_t               profDrawModelSkipBase_   = 0ULL;  // guarded by profMx_
+    std::uint64_t               profNetworkMoveSkipBase_ = 0ULL;  // guarded by profMx_
+    std::atomic<std::uint32_t>  profActiveMoveLine_{ 0xFFFFFFFFU };
+    std::atomic<std::uint32_t>  profClassCaptureLine_{ 0xFFFFFFFFU };
+    std::uint32_t               profClassCaptureRetries_ = 0U;    // main thread only
+    std::string                 profLastClassReport_;             // guarded by profMx_
+    std::vector<UnitJobItem>    l15PureJobs_;                     // main thread only (reusable Line 15 MT batch)
+    std::vector<std::uintptr_t> l15SerialUnits_;                  // main thread only (reusable Line 15 serial tail)
+    ExecuteJobFn                testExecuteJobFn_        = nullptr;
+    UnitGenericMoveFn           testUnitGenericMoveFn_   = nullptr;
     std::atomic<std::uint32_t>  profFfMtWindowMaxEff_{ 1U };
     std::atomic<std::uint8_t>   profFfMtWindowTurboBlocked_{ static_cast<std::uint8_t>(FfMtBlockReason::None) };
     prof::FrameMarks            profMarks_{};          // main thread only
     prof::FrameExtras           profExtras_{};         // main thread only (render-thread parts via atomics)
     std::uint32_t               profContactsDepth_     = 0U; // main thread only
     bool                        profL2Ok_[prof::kLevel2SpecCount]{};
+    bool                        profL2Hooked_[prof::kLevel2SpecCount]{};
+    std::atomic<std::uintptr_t> profHookedL2Slot_[prof::kLevel2SpecCount]{};
     std::int16_t                profSiteL2_[prof::kStSiteCount]{};
     bool                        profLineL3Ok_          = false;
     std::uint32_t               profL2OkCount_         = 0U;
+    // Main-thread owned cpuopt parallel_contacts neutralizer & temporary Steam session join-block state
+    struct SavedSessionLock {
+        bool          valid         = false;
+        bool          lockedByTas   = false;
+        std::uint8_t  origLocked    = 0U;
+        std::uint32_t origLobbyType = 0U;
+        std::uint64_t lobbyId       = 0ULL;
+    };
+    SavedSessionLock             savedSessionLocks_[2]{};
+    SteamSessionApplyLobbyTypeFn testApplyLobbyTypeFn_          = nullptr;
+    bool                         hasSavedParallelContacts_      = false;
+    std::uint8_t                 savedParallelContacts_[3]{};
+    bool                         parallelContactsNeutralizedLogged_ = false;
     std::uint64_t               simFpsWindowStartMs_   = 0ULL;
     std::uint32_t               simFpsWindowFrames_    = 0U;
     bool                        pendingAutoPause_      = false;

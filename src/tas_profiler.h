@@ -83,6 +83,7 @@ constexpr std::size_t   kOffMoveLineFirstUnit    = 0x48U;   // cUnit* head (0x14
 constexpr std::size_t   kOffMoveLineFlags        = 0x60U;   // u32, bit3 = line disabled (0x14221AD3D)
 constexpr std::size_t   kOffMoveLineUnitCount    = 0x62U;   // u16 (0x14221B1F3 / sortMoveLine 0x14221BF86)
 constexpr std::size_t   kOffMoveLineMoveUs       = 0x70U;   // u32 µs, written 0x14221B333
+constexpr std::size_t   kOffMoveLineAfterUs      = 0x74U;   // u32 µs, written 0x14221B627 (sMhUnit.v50 / moveAfter)
 constexpr std::size_t   kOffRenderGameWaitMs     = 0x1F5C8U; // float, written 0x14229CD00 after WaitForSingleObject(+0x1C0)
 
 // ---------------------------------------------------------------------------
@@ -235,6 +236,7 @@ inline constexpr Level2Spec kLevel2Specs[] = {
     { 0x01AF3C8FU, 0xAF8D8U, 0x30U, 0x01AC42F0U, 0x148U, 19U, { 0x48,0x8B,0xC4,0x48,0x89,0x58,0x20,0x55,0x48,0x8D,0x68,0xB8,0x48,0x81,0xEC,0x40,0x01,0x00,0x00 } },
     { 0x01AF3CDBU, 0xAFA08U, 0x30U, 0x0248D760U, 0x138U, 13U, { 0x48,0x89,0x5C,0x24,0x20,0x56,0x48,0x81,0xEC,0x30,0x01,0x00,0x00 } },
     { 0x01AF3CE8U, 0xAFA10U, 0x30U, 0x01B20030U, 0x078U,  8U, { 0x40,0x56,0x41,0x55,0x48,0x83,0xEC,0x68 } },
+    { 0x01AF3D0FU, 0xAF800U, 0x30U, 0x01B05440U, 0x078U,  6U, { 0x40,0x53,0x48,0x83,0xEC,0x70 } },
     { 0x01AF3D4FU, 0U,       0x00U, 0x024A1F60U, 0x088U,  8U, { 0x40,0x55,0x41,0x54,0x48,0x83,0xEC,0x78 } },
     { 0x01AF3D5CU, 0xAF828U, 0x30U, 0x01B19E10U, 0x038U,  4U, { 0x48,0x83,0xEC,0x38 } },
     { 0x01AF3D69U, 0xAF988U, 0x50U, 0x022E2210U, 0x038U, 10U, { 0x48,0x89,0x5C,0x24,0x20,0x57,0x48,0x83,0xEC,0x30 } },
@@ -265,6 +267,9 @@ struct Level2Label {
 };
 
 inline constexpr Level2Label kLevel2Labels[] = {
+    { 0x01B05778U, "sNetwork::move (Steam/socket/QoS)" },
+    { 0x01B05914U, "sMhNetwork FUN_141B05DB0" },
+    { 0x01B05AC8U, "sMhNetwork FUN_140FB2790" },
     { 0x0221B3BBU, "per-line move 0x14221ACE0 (invokeSetup/remove/executeJob/genericMove)" },
     { 0x0221B3D4U, "per-line post vft+0x10" },
     { 0x022980CEU, "timer FUN_142C763E0" },
@@ -277,6 +282,11 @@ inline constexpr Level2Label kLevel2Labels[] = {
     { 0x022983DFU, "cD3DRender::present" },
     { 0x022983F2U, "FUN_142298420 (deferred resource deletes)" },
     { 0x022983FAU, "sRender::finishScreenShot" },
+    { 0x0229A353U, "sCamera::draw (all viewports / models / shadows)" },
+    { 0x0229A477U, "sMhGUI::draw" },
+    { 0x0229A4F0U, "sRender::copyToBackBuffer" },
+    { 0x0229A562U, "sPrimitive::postDraw" },
+    { 0x0229A581U, "cDraw sort & merge" },
 };
 
 inline const char* FindLevel2Label(std::uint32_t raRva) noexcept {
@@ -378,6 +388,7 @@ struct FrameExtras {
     std::uint32_t lineCount           = 0U;
     std::uint64_t lineValidMask       = 0ULL;
     std::uint32_t lineUs[kMoveLineMax]{};
+    std::uint32_t lineAfterUs[kMoveLineMax]{};
     std::uint16_t lineUnits[kMoveLineMax]{};
 };
 
@@ -441,10 +452,12 @@ public:
             if (n > maxLineCount_) maxLineCount_ = n;
             for (std::uint32_t i = 0U; i < n; ++i) {
                 if (((ex.lineValidMask >> i) & 1ULL) == 0ULL) continue;
-                lineUsSum_[i]    += ex.lineUs[i];
-                lineUnitsSum_[i] += ex.lineUnits[i];
+                lineUsSum_[i]      += ex.lineUs[i];
+                lineAfterUsSum_[i] += ex.lineAfterUs[i];
+                lineUnitsSum_[i]   += ex.lineUnits[i];
                 ++lineValidFrames_[i];
                 if (ex.lineUs[i] > lineUsMax_[i]) lineUsMax_[i] = ex.lineUs[i];
+                if (ex.lineAfterUs[i] > lineAfterUsMax_[i]) lineAfterUsMax_[i] = ex.lineAfterUs[i];
             }
         }
 
@@ -488,9 +501,11 @@ public:
     std::uint64_t LineFrames()           const noexcept { return lineFrames_; }
     std::uint32_t MaxLineCount()         const noexcept { return maxLineCount_; }
     std::uint64_t LineUsSum(std::uint32_t i)       const noexcept { return (i < kMoveLineMax) ? lineUsSum_[i] : 0ULL; }
+    std::uint64_t LineAfterUsSum(std::uint32_t i)  const noexcept { return (i < kMoveLineMax) ? lineAfterUsSum_[i] : 0ULL; }
     std::uint64_t LineUnitsSum(std::uint32_t i)    const noexcept { return (i < kMoveLineMax) ? lineUnitsSum_[i] : 0ULL; }
     std::uint64_t LineValidFrames(std::uint32_t i) const noexcept { return (i < kMoveLineMax) ? lineValidFrames_[i] : 0ULL; }
     std::uint32_t LineUsMax(std::uint32_t i)       const noexcept { return (i < kMoveLineMax) ? lineUsMax_[i] : 0U; }
+    std::uint32_t LineAfterUsMax(std::uint32_t i)  const noexcept { return (i < kMoveLineMax) ? lineAfterUsMax_[i] : 0U; }
     std::uint32_t RingFill()             const noexcept { return ringFill_; }
 
     double TicksToMs(std::uint64_t t) const noexcept {
@@ -565,9 +580,11 @@ private:
     std::uint64_t lineFrames_ = 0ULL;
     std::uint32_t maxLineCount_ = 0U;
     std::uint64_t lineUsSum_[kMoveLineMax]{};
+    std::uint64_t lineAfterUsSum_[kMoveLineMax]{};
     std::uint64_t lineUnitsSum_[kMoveLineMax]{};
     std::uint64_t lineValidFrames_[kMoveLineMax]{};
     std::uint32_t lineUsMax_[kMoveLineMax]{};
+    std::uint32_t lineAfterUsMax_[kMoveLineMax]{};
     RingEntry     ring_[kRing]{};
     std::uint32_t ringPos_ = 0U;
     std::uint32_t ringFill_ = 0U;
@@ -671,27 +688,50 @@ private:
 };
 
 // ---------------------------------------------------------------------------
-//  [D] Main-thread MoveLine DTI Census (Line 15, Line 34, uWaterWave scan)
+//  [D] Main-thread MoveLine DTI Census (Top 9 MoveLines + lateMove + L15 purity + uWaterWave)
 // ---------------------------------------------------------------------------
+inline constexpr std::uint32_t kCensusTopLines[] = { 6U, 8U, 10U, 12U, 14U, 15U, 19U, 20U, 34U };
+constexpr std::size_t kCensusLineCount = sizeof(kCensusTopLines) / sizeof(kCensusTopLines[0]);
+
+inline int FindCensusLineSlot(std::uint32_t lineIdx) noexcept {
+    for (std::size_t i = 0U; i < kCensusLineCount; ++i) {
+        if (kCensusTopLines[i] == lineIdx) return static_cast<int>(i);
+    }
+    return -1;
+}
+
 struct MoveLineDtiEntry {
     char          name[64]{};
     std::uint32_t count = 0U;
 };
 
 struct MoveLineCensusLine {
-    static constexpr std::size_t kCap = 16U;
-    std::uint32_t    lineIdx             = 0U;
-    std::uint16_t    declaredUnits       = 0U;
-    std::uint32_t    walkedUnits         = 0U;
-    std::uint32_t    used                = 0U;
-    std::uint32_t    otherUnits          = 0U;
-    std::uint32_t    collCheckedUnits    = 0U; // recognized vft[9] (uAnimalInstance::move / uMhModel::move)
-    std::uint32_t    activeCollFlagUnits = 0U; // (*(uint8_t*)(col+0x5C) & 1) != 0
-    std::uint32_t    activeCollNodeUnits = 0U; // active flag && (*(uint32_t*)(col+0x158) > 0)
-    std::uint32_t    activeCollNodesSum  = 0U; // sum of *(uint32_t*)(col+0x158) over active colliders
-    bool             truncated           = false;
-    bool             hasData             = false;
+    static constexpr std::size_t kCap        = 16U;
+    static constexpr std::size_t kRejCompCap = 8U;
+    std::uint32_t    lineIdx                    = 0U;
+    std::uint16_t    declaredUnits              = 0U;
+    std::uint32_t    walkedUnits                = 0U;
+    std::uint32_t    lateMoveCount              = 0U; // MoveLine+0xB8 (mLateMoveArray.count)
+    std::uint32_t    used                       = 0U;
+    std::uint32_t    otherUnits                 = 0U;
+    std::uint32_t    collCheckedUnits           = 0U; // recognized vft[9] (uAnimalInstance::move / uMhModel::move)
+    std::uint32_t    activeCollFlagUnits        = 0U; // (*(uint8_t*)(col+0x5C) & 1) != 0
+    std::uint32_t    activeCollNodeUnits        = 0U; // active flag && (*(uint32_t*)(col+0x158) > 0)
+    std::uint32_t    activeCollNodesSum         = 0U; // sum of *(uint32_t*)(col+0x158) over active colliders
+    std::uint32_t    gimmickModelTotal          = 0U; // Line 15 uGimmickModel secondary-field audit
+    std::uint32_t    gimmickModelCompNonNull    = 0U; // *(uintptr_t*)(u+0x88) != 0
+    std::uint32_t    gimmickModelSecCtrlNonNull = 0U; // *(uintptr_t*)(u+0x6B0) != 0
+    std::uint32_t    gimmickModelPreCbNonZero   = 0U; // *(uint64_t*)(u+0x920) != 0
+    std::uint32_t    gimmickModelPostCbNonZero  = 0U; // *(uint64_t*)(u+0x950) != 0
+    std::uint32_t    gimmickModelTailCbNonZero  = 0U; // *(uint64_t*)(u+0x980) != 0
+    std::uint32_t    gimmickModelCustomMode     = 0U; // *(uint8_t*)(u+0x561) != 0
+    std::uint32_t    line15PureEligible         = 0U; // units passing IsLine15UnitPureForMt (Line 15 & Line 10)
+    std::uint32_t    rejectedCompUsed           = 0U;
+    std::uint32_t    rejectedCompOther          = 0U;
+    bool             truncated                  = false;
+    bool             hasData                    = false;
     MoveLineDtiEntry entries[kCap]{};
+    MoveLineDtiEntry rejectedComps[kRejCompCap]{};
 
     void AddClass(const char* dtiName) noexcept {
         const char* safe = (dtiName && dtiName[0] != '\0') ? dtiName : "(unknown)";
@@ -715,8 +755,39 @@ struct MoveLineCensusLine {
         ++otherUnits;
     }
 
+    void AddRejectedComp(const char* dtiName) noexcept {
+        const char* safe = (dtiName && dtiName[0] != '\0') ? dtiName : "(unknown)";
+        for (std::uint32_t i = 0U; i < rejectedCompUsed; ++i) {
+            if (std::strncmp(rejectedComps[i].name, safe, sizeof(rejectedComps[i].name) - 1U) == 0) {
+                ++rejectedComps[i].count;
+                return;
+            }
+        }
+        if (rejectedCompUsed < kRejCompCap) {
+            std::size_t n = 0U;
+            while (n + 1U < sizeof(rejectedComps[rejectedCompUsed].name) && safe[n] != '\0') {
+                rejectedComps[rejectedCompUsed].name[n] = safe[n];
+                ++n;
+            }
+            rejectedComps[rejectedCompUsed].name[n] = '\0';
+            rejectedComps[rejectedCompUsed].count   = 1U;
+            ++rejectedCompUsed;
+            return;
+        }
+        ++rejectedCompOther;
+    }
+
     std::vector<MoveLineDtiEntry> Sorted() const {
         std::vector<MoveLineDtiEntry> v(entries, entries + used);
+        std::sort(v.begin(), v.end(), [](const MoveLineDtiEntry& a, const MoveLineDtiEntry& b) {
+            if (a.count != b.count) return a.count > b.count;
+            return std::strcmp(a.name, b.name) < 0;
+        });
+        return v;
+    }
+
+    std::vector<MoveLineDtiEntry> SortedRejectedComps() const {
+        std::vector<MoveLineDtiEntry> v(rejectedComps, rejectedComps + rejectedCompUsed);
         std::sort(v.begin(), v.end(), [](const MoveLineDtiEntry& a, const MoveLineDtiEntry& b) {
             if (a.count != b.count) return a.count > b.count;
             return std::strcmp(a.name, b.name) < 0;
@@ -728,12 +799,150 @@ struct MoveLineCensusLine {
 struct MoveLineCensusSnapshot {
     bool               captured       = false;
     std::uint32_t      lineCount      = 0U;
-    MoveLineCensusLine line15{};
-    MoveLineCensusLine line34{};
+    MoveLineCensusLine lines[kCensusLineCount]{};
+    std::uint32_t      lateMoveCounts[kMoveLineMax]{};
     std::uint64_t      waterWaveMask  = 0ULL;
     std::uint32_t      waterWaveTotal = 0U;
     std::uint16_t      waterWaveCounts[kMoveLineMax]{};
+
+    MoveLineCensusLine* FindLine(std::uint32_t lineIdx) noexcept {
+        const int slot = FindCensusLineSlot(lineIdx);
+        return (slot >= 0) ? &lines[slot] : nullptr;
+    }
+
+    const MoveLineCensusLine* FindLine(std::uint32_t lineIdx) const noexcept {
+        const int slot = FindCensusLineSlot(lineIdx);
+        return (slot >= 0) ? &lines[slot] : nullptr;
+    }
 };
+
+// ---------------------------------------------------------------------------
+//  [E] 1-shot Opt-in Per-Class MoveLine CPU Micro-Profiler (`$rng tas prof classes <line>`)
+// ---------------------------------------------------------------------------
+struct MoveLineClassTimingEntry {
+    char          name[64]{};
+    std::uint32_t count      = 0U;
+    std::uint64_t totalTicks = 0ULL; // QPC ticks when qpcMode==true, else microseconds (cUnit+0x28 delta)
+    std::uint64_t maxTicks   = 0ULL;
+};
+
+struct MoveLineClassProfile {
+    static constexpr std::size_t kCap = 32U;
+    std::uint32_t            lineIdx       = 0U;
+    std::uint64_t            qpcFreq       = 1ULL;
+    bool                     qpcMode       = true; // true = QPC per genericMove; false = cUnit+0x28 delta fallback
+    std::uint32_t            totalUnits    = 0U;
+    std::uint32_t            used          = 0U;
+    std::uint32_t            otherUnits    = 0U;
+    std::uint64_t            otherTicks    = 0ULL;
+    std::uint64_t            lineTotalTicks = 0ULL;
+    bool                     truncated     = false;
+    MoveLineClassTimingEntry entries[kCap]{};
+
+    void AddUnit(const char* dtiName, std::uint64_t ticks) noexcept {
+        ++totalUnits;
+        const char* safe = (dtiName && dtiName[0] != '\0') ? dtiName : "(unknown)";
+        for (std::uint32_t i = 0U; i < used; ++i) {
+            if (std::strncmp(entries[i].name, safe, sizeof(entries[i].name) - 1U) == 0) {
+                ++entries[i].count;
+                entries[i].totalTicks += ticks;
+                if (ticks > entries[i].maxTicks) entries[i].maxTicks = ticks;
+                return;
+            }
+        }
+        if (used < kCap) {
+            std::size_t n = 0U;
+            while (n + 1U < sizeof(entries[used].name) && safe[n] != '\0') {
+                entries[used].name[n] = safe[n];
+                ++n;
+            }
+            entries[used].name[n]    = '\0';
+            entries[used].count      = 1U;
+            entries[used].totalTicks = ticks;
+            entries[used].maxTicks   = ticks;
+            ++used;
+            return;
+        }
+        ++otherUnits;
+        otherTicks += ticks;
+    }
+
+    double TicksToUs(std::uint64_t t) const noexcept {
+        if (!qpcMode) return static_cast<double>(t);
+        const std::uint64_t f = (qpcFreq > 0ULL) ? qpcFreq : 1ULL;
+        return static_cast<double>(t) * 1.0e6 / static_cast<double>(f);
+    }
+
+    std::vector<MoveLineClassTimingEntry> Sorted() const {
+        std::vector<MoveLineClassTimingEntry> v(entries, entries + used);
+        std::sort(v.begin(), v.end(), [](const MoveLineClassTimingEntry& a, const MoveLineClassTimingEntry& b) {
+            if (a.totalTicks != b.totalTicks) return a.totalTicks > b.totalTicks;
+            if (a.count != b.count) return a.count > b.count;
+            return std::strcmp(a.name, b.name) < 0;
+        });
+        return v;
+    }
+};
+
+inline std::string FormatClassProfileReport(const MoveLineClassProfile& p, std::string* outBrief = nullptr) {
+    std::string out;
+    out.reserve(4096U);
+    char buf[512];
+
+    const double lineMs = p.TicksToUs(p.lineTotalTicks) / 1000.0;
+    std::uint64_t sumTicks = p.otherTicks;
+    for (std::uint32_t i = 0U; i < p.used; ++i) sumTicks += p.entries[i].totalTicks;
+    const double sumMs = p.TicksToUs(sumTicks) / 1000.0;
+
+    std::snprintf(buf, sizeof(buf),
+                  "=== rng_tas 1-shot MoveLine %u per-class CPU profile (mode=%s, units=%u, classes=%u%s) ===\n"
+                  "line_total=%.3f ms | sum_classes=%.3f ms\n"
+                  "  %-40s %6s %9s %7s %9s %9s\n",
+                  static_cast<unsigned>(p.lineIdx),
+                  p.qpcMode ? "qpc" : "cUnit+0x28",
+                  static_cast<unsigned>(p.totalUnits),
+                  static_cast<unsigned>(p.used),
+                  p.truncated ? ", TRUNCATED" : "",
+                  lineMs, sumMs,
+                  "DTI Class", "Units", "Total(ms)", "Share%", "Avg(us)", "Max(us)");
+    out += buf;
+
+    const std::vector<MoveLineClassTimingEntry> sorted = p.Sorted();
+    std::string brief;
+    std::snprintf(buf, sizeof(buf), "L%u(%s,%uu,%.3fms)",
+                  static_cast<unsigned>(p.lineIdx),
+                  p.qpcMode ? "qpc" : "u28",
+                  static_cast<unsigned>(p.totalUnits),
+                  lineMs);
+    brief = buf;
+
+    const double denomUs = (sumTicks > 0ULL) ? p.TicksToUs(sumTicks) : 0.0;
+    for (std::size_t i = 0U; i < sorted.size(); ++i) {
+        const MoveLineClassTimingEntry& e = sorted[i];
+        const double totUs = p.TicksToUs(e.totalTicks);
+        const double maxUs = p.TicksToUs(e.maxTicks);
+        const double avgUs = (e.count > 0U) ? (totUs / static_cast<double>(e.count)) : 0.0;
+        const double pct   = (denomUs > 0.0) ? (100.0 * totUs / denomUs) : 0.0;
+        std::snprintf(buf, sizeof(buf), "  %-40s %6u %9.3f %6.1f%% %9.2f %9.2f\n",
+                      e.name, static_cast<unsigned>(e.count), totUs / 1000.0, pct, avgUs, maxUs);
+        out += buf;
+        if (i < 4U) {
+            std::snprintf(buf, sizeof(buf), " %s:%ux/%.3fms(%.0f%%)",
+                          e.name, static_cast<unsigned>(e.count), totUs / 1000.0, pct);
+            brief += buf;
+        }
+    }
+    if (p.otherUnits > 0U) {
+        const double totUs = p.TicksToUs(p.otherTicks);
+        const double avgUs = totUs / static_cast<double>(p.otherUnits);
+        const double pct   = (denomUs > 0.0) ? (100.0 * totUs / denomUs) : 0.0;
+        std::snprintf(buf, sizeof(buf), "  %-40s %6u %9.3f %6.1f%% %9.2f %9s\n",
+                      "(other classes)", static_cast<unsigned>(p.otherUnits), totUs / 1000.0, pct, avgUs, "-");
+        out += buf;
+    }
+    if (outBrief) *outBrief = brief;
+    return out;
+}
 
 // ---------------------------------------------------------------------------
 //  Report
@@ -886,6 +1095,43 @@ inline std::string FormatReport(const FrameAggregator& fa,
         }
     }
 
+    // ---- [B2] ----
+    detail::AppendLine(out, "");
+    std::snprintf(buf, sizeof(buf),
+                  "[B2] MOVE-AFTER (v50) LINES (game-measured QPC us at sMhUnit+0x38+i*0xF8+0x74; %llu active frames)",
+                  static_cast<unsigned long long>(fa.LineFrames()));
+    detail::AppendLine(out, buf);
+    {
+        struct AfterRow { std::uint32_t idx; double msAvg; double msPerFrame; double units; double maxMs; };
+        std::vector<AfterRow> rows;
+        double totalPerFrame = 0.0;
+        const double lf = static_cast<double>(fa.LineFrames());
+        for (std::uint32_t i = 0U; i < fa.MaxLineCount(); ++i) {
+            if (fa.LineValidFrames(i) == 0ULL || lf <= 0.0) continue;
+            const double vf = static_cast<double>(fa.LineValidFrames(i));
+            AfterRow r{};
+            r.idx        = i;
+            r.msAvg      = static_cast<double>(fa.LineAfterUsSum(i)) / vf / 1000.0;
+            r.msPerFrame = static_cast<double>(fa.LineAfterUsSum(i)) / lf / 1000.0;
+            r.units      = static_cast<double>(fa.LineUnitsSum(i)) / vf;
+            r.maxMs      = fa.LineAfterUsMax(i) / 1000.0;
+            totalPerFrame += r.msPerFrame;
+            rows.push_back(r);
+        }
+        std::sort(rows.begin(), rows.end(), [](const AfterRow& a, const AfterRow& b) { return a.msPerFrame > b.msPerFrame; });
+        const double activeAvgFrame = (fa.ActiveFrames() > 0ULL) ? fa.TicksToMs(fa.FrameTicksActive()) / static_cast<double>(fa.ActiveFrames()) : 0.0;
+        std::snprintf(buf, sizeof(buf), "  total of all v50 lines: %.3f ms/frame (%.1f%% of active frame %.3f ms)",
+                      totalPerFrame, (activeAvgFrame > 0.0) ? 100.0 * totalPerFrame / activeAvgFrame : 0.0, activeAvgFrame);
+        detail::AppendLine(out, buf);
+        for (const AfterRow& r : rows) {
+            if (r.msPerFrame < 0.0005) continue;
+            std::snprintf(buf, sizeof(buf), "  line %2u  %8.3f ms/frame %6.2f%%  (avg %.3f ms when run, max %.3f, units %.1f)",
+                          r.idx, r.msPerFrame, (activeAvgFrame > 0.0) ? 100.0 * r.msPerFrame / activeAvgFrame : 0.0,
+                          r.msAvg, r.maxMs, r.units);
+            detail::AppendLine(out, buf);
+        }
+    }
+
     // ---- [C] ----
     detail::AppendLine(out, "");
     const double sWallMs = fa.TicksToMs(opt.samplerWallTicks);
@@ -982,11 +1228,13 @@ inline std::string FormatReport(const FrameAggregator& fa,
                       static_cast<unsigned>(opt.census->lineCount));
         detail::AppendLine(out, buf);
         auto emitLine = [&](const MoveLineCensusLine& cl, bool includeColl) {
+            if (!cl.hasData) return;
             std::snprintf(buf, sizeof(buf),
-                          "  line %2u: walked=%u declared=%u classes=%u%s%s",
+                          "  line %2u: walked=%u declared=%u lateMove=%u classes=%u%s%s",
                           static_cast<unsigned>(cl.lineIdx),
                           static_cast<unsigned>(cl.walkedUnits),
                           static_cast<unsigned>(cl.declaredUnits),
+                          static_cast<unsigned>(cl.lateMoveCount),
                           static_cast<unsigned>(cl.used),
                           (cl.otherUnits > 0U) ? " (+other)" : "",
                           cl.truncated ? " [TRUNCATED]" : "");
@@ -1002,6 +1250,25 @@ inline std::string FormatReport(const FrameAggregator& fa,
                               "(other classes)", static_cast<unsigned>(cl.otherUnits));
                 detail::AppendLine(out, buf);
             }
+            auto emitRejectedComps = [&](const MoveLineCensusLine& rline) {
+                if (rline.rejectedCompUsed == 0U && rline.rejectedCompOther == 0U) return;
+                std::string rcLine = "    rejectedComp(+88): ";
+                const std::vector<MoveLineDtiEntry> rsorted = rline.SortedRejectedComps();
+                for (std::size_t ri = 0U; ri < rsorted.size(); ++ri) {
+                    std::snprintf(buf, sizeof(buf), "%s%s x%u",
+                                  (ri == 0U) ? "" : ", ",
+                                  rsorted[ri].name,
+                                  static_cast<unsigned>(rsorted[ri].count));
+                    rcLine += buf;
+                }
+                if (rline.rejectedCompOther > 0U) {
+                    std::snprintf(buf, sizeof(buf), "%s(other) x%u",
+                                  rsorted.empty() ? "" : ", ",
+                                  static_cast<unsigned>(rline.rejectedCompOther));
+                    rcLine += buf;
+                }
+                detail::AppendLine(out, rcLine.c_str());
+            };
             if (includeColl) {
                 std::snprintf(buf, sizeof(buf),
                               "    cpObjCollision (recognized vft): checked=%u | activeFlag(+0x5C&1)=%u | withNodes(+0x158>0)=%u | totalNodes=%u",
@@ -1010,10 +1277,52 @@ inline std::string FormatReport(const FrameAggregator& fa,
                               static_cast<unsigned>(cl.activeCollNodeUnits),
                               static_cast<unsigned>(cl.activeCollNodesSum));
                 detail::AppendLine(out, buf);
+                std::snprintf(buf, sizeof(buf),
+                              "    uGimmickModel fields (n=%u): comp(+88)=%u secCtrl(+6B0)=%u preCb(+920)=%u postCb(+950)=%u tailCb(+980)=%u custom(+561)=%u | pureMtEligible=%u/%u",
+                              static_cast<unsigned>(cl.gimmickModelTotal),
+                              static_cast<unsigned>(cl.gimmickModelCompNonNull),
+                              static_cast<unsigned>(cl.gimmickModelSecCtrlNonNull),
+                              static_cast<unsigned>(cl.gimmickModelPreCbNonZero),
+                              static_cast<unsigned>(cl.gimmickModelPostCbNonZero),
+                              static_cast<unsigned>(cl.gimmickModelTailCbNonZero),
+                              static_cast<unsigned>(cl.gimmickModelCustomMode),
+                              static_cast<unsigned>(cl.line15PureEligible),
+                              static_cast<unsigned>(cl.walkedUnits));
+                detail::AppendLine(out, buf);
+                emitRejectedComps(cl);
+            } else if (cl.lineIdx == 10U) {
+                std::snprintf(buf, sizeof(buf),
+                              "    split-pass MT audit: pureMtEligible=%u/%u",
+                              static_cast<unsigned>(cl.line15PureEligible),
+                              static_cast<unsigned>(cl.walkedUnits));
+                detail::AppendLine(out, buf);
+                emitRejectedComps(cl);
             }
         };
-        emitLine(opt.census->line15, /*includeColl=*/true);
-        emitLine(opt.census->line34, /*includeColl=*/false);
+        for (std::size_t ci = 0U; ci < kCensusLineCount; ++ci) {
+            const MoveLineCensusLine& cl = opt.census->lines[ci];
+            emitLine(cl, /*includeColl=*/(cl.lineIdx == 15U));
+        }
+        {
+            std::string lm;
+            std::uint32_t lmTotal = 0U;
+            for (std::uint32_t i = 0U; i < kMoveLineMax; ++i) {
+                if (opt.census->lateMoveCounts[i] == 0U) continue;
+                lmTotal += opt.census->lateMoveCounts[i];
+                std::snprintf(buf, sizeof(buf), "%sL%u=%u",
+                              lm.empty() ? "" : ", ",
+                              static_cast<unsigned>(i),
+                              static_cast<unsigned>(opt.census->lateMoveCounts[i]));
+                lm += buf;
+            }
+            if (lmTotal == 0U) {
+                detail::AppendLine(out, "  mLateMoveArray (+0xB8): none across lines 0..63");
+            } else {
+                std::snprintf(buf, sizeof(buf), "  mLateMoveArray (+0xB8): total=%u | %s",
+                              static_cast<unsigned>(lmTotal), lm.c_str());
+                detail::AppendLine(out, buf);
+            }
+        }
         if (opt.census->waterWaveTotal == 0U) {
             std::snprintf(buf, sizeof(buf),
                           "  uWaterWave (vft +0x03523AD0): none across lines 0..%u (mask=0x0)",

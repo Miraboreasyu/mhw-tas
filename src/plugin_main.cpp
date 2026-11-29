@@ -30,7 +30,7 @@ const MhwRngPluginDescriptor g_descriptor = {
     "tas",
     "MHW:I 15.23 Deterministic TAS Core",
     "0.1.0",
-    "16-hook deterministic TAS core (Pad + full KBM/Mouse + F1-F4/1-8, GPU-safe Turbo Tier-2 Scene-Skip + Deterministic Scope-MT FF, Frame-0 sync, verify10, telemetry)"
+    "21-hook deterministic TAS core (Pad + full KBM/Mouse + F1-F4/1-8, GPU-safe Turbo Tier-2 Scene-Skip + Deterministic Scope-MT FF, Frame-0 sync, verify10, telemetry)"
 };
 
 bool StrIEq(const char* a, const char* b) noexcept {
@@ -217,7 +217,7 @@ void PrintHelp(const MhwRngHostApi* host) {
     const bool en = MhwRng_HostIsEnglish(host);
     if (en) {
         host->ChatPrint("[tas] Commands ($rng tas <cmd>):");
-        host->ChatPrint("  status | probe | fps [30|60|90|120|144|165|240] | config [auto_skip_cg on|off | auto_rec_max_resets N] | help");
+        host->ChatPrint("  status | probe | fps [30|60|90|120|144|165|240] | joinblock [on|off|status] | config [auto_skip_cg on|off | join_block on|off | auto_rec_max_resets N] | help");
         host->ChatPrint("  record [-r] [name] | autorec [on|off|status] | play [-r] [name] | takeover [slowN|paused] | stop | abort");
         host->ChatPrint("  pause | resume | step [N] | stepuntil <cond> [arg] [maxF] | ff [-r <name>] [frame|marker|off] | ffmode [render|skip] [preview_ms] | ffmt [off|tier1a|tier1b|status|reset] [threads] | slow <N>");
         host->ChatPrint("  restart [questId] [pause|rec|play] | rerun <frame> [1x|turbo] [questId] | verify [N] [name] [--ff|--ff-all] | rebaseline");
@@ -227,10 +227,10 @@ void PrintHelp(const MhwRngHostApi* host) {
         host->ChatPrint("  latch stick <lx> <ly> [rx ry] [lt rt] | latch cam <p> <y>|off");
         host->ChatPrint("  sweetspot [status|vanilla|always|never|seq <pat> [loop|hold|vanilla]|rate <0..100>|reset]");
         host->ChatPrint("  save [name] | load [name]");
-        host->ChatPrint("  prof [on [period_us]|off|dump|reset|status]  (phase profiler -> tas\\prof_last.txt)");
+        host->ChatPrint("  prof [on [period_us]|off|dump|reset|status|classes <line>]  (phase profiler -> tas\\prof_last.txt)");
     } else {
         host->ChatPrint(u8"[tas] 指令列表 ($rng tas <指令>):");
-        host->ChatPrint(u8"  status (状态) | probe (Phase0探测) | fps [30|60|90|120|144|165|240] | config [auto_skip_cg on|off | auto_rec_max_resets N] | help (帮助)");
+        host->ChatPrint(u8"  status (状态) | probe (Phase0探测) | fps [30|60|90|120|144|165|240] | joinblock [on|off|status] (临时拒加) | config [auto_skip_cg on|off | join_block on|off | auto_rec_max_resets N] | help (帮助)");
         host->ChatPrint(u8"  record [-r] [名] | autorec [on|off|status] (自动录制) | play [-r] [名] | takeover [慢放N|paused] (接管续录) | stop (停止) | abort (放弃录制不覆盖)");
         host->ChatPrint(u8"  pause | resume | step [N] | stepuntil <条件> [参数] [最大帧] | ff [-r <录像名>] [目标帧|标记|off] | ffmode [render|skip] [预览ms] | ffmt [off|tier1a|tier1b|status|reset] [线程数] | slow <N>");
         host->ChatPrint(u8"  restart [任务ID] [pause|rec|play] | rerun <目标帧> [1x|turbo] [任务ID] | verify [次数] [名] [--ff|--ff-all] | rebaseline (更新基准)");
@@ -240,7 +240,7 @@ void PrintHelp(const MhwRngHostApi* host) {
         host->ChatPrint(u8"  latch stick <lx> <ly> [rx ry] [lt rt] | latch cam <p> <y>|off");
         host->ChatPrint(u8"  sweetspot (刃中运) [status|vanilla|always|never|seq <序列> [loop|hold|vanilla]|rate <0..100>|reset]");
         host->ChatPrint(u8"  save [名] | load [名]");
-        host->ChatPrint(u8"  prof [on [采样周期us]|off|dump|reset|status] (性能分段分析 -> tas\\prof_last.txt)");
+        host->ChatPrint(u8"  prof [on [采样周期us]|off|dump|reset|status|classes <线>] (性能分段分析 -> tas\\prof_last.txt)");
     }
 }
 
@@ -250,8 +250,8 @@ void PrintStatus(const MhwRngHostApi* host) {
     const bool en = MhwRng_HostIsEnglish(host);
 
     host->ChatPrintf(
-        en ? "[tas] Mode=%s%s | Tape='%s' F=%u/%u (%.0fFPS, Sim=%.1fFPS, F0=%s) | FF=%s[%s/%ums%s,MT=%s/%uT%s](tgt=%s%u) | Slow=1/%u | Hooks=0x%04X(H0=%s,ticks=%llu,rech=%u) | thr=%s%u | RNG=%s"
-           : u8"[tas] 模式=%s%s | 录像='%s' 帧=%u/%u (%.0fFPS, 实时=%.1fFPS, F0=%s) | 加速=%s[%s/%ums%s,MT=%s/%uT%s](目标=%s%u) | 慢放=1/%u | Hooks=0x%04X(H0=%s,ticks=%llu,rech=%u) | 线程=%s%u | RNG=%s",
+        en ? "[tas] Mode=%s%s | Tape='%s' F=%u/%u (%.0fFPS, Sim=%.1fFPS, F0=%s) | FF=%s[%s/%ums%s,MT=%s/%uT%s](tgt=%s%u) | Slow=1/%u | Hooks=0x%06X(H0=%s,ticks=%llu,rech=%u) | thr=%s%u | RNG=%s"
+           : u8"[tas] 模式=%s%s | 录像='%s' 帧=%u/%u (%.0fFPS, 实时=%.1fFPS, F0=%s) | 加速=%s[%s/%ums%s,MT=%s/%uT%s](目标=%s%u) | 慢放=1/%u | Hooks=0x%06X(H0=%s,ticks=%llu,rech=%u) | 线程=%s%u | RNG=%s",
         tas::TasEngine::ModeName(st.mode),
         st.paused ? " (PAUSED)" : "",
         st.tapeName.c_str(),
@@ -285,8 +285,19 @@ void PrintStatus(const MhwRngHostApi* host) {
             static_cast<unsigned long long>(st.mainTimingTicks));
     }
 
+    char jbTag[32]{};
+    if (!st.joinBlockEnabled) {
+        std::snprintf(jbTag, sizeof(jbTag), "OFF");
+    } else if (st.joinBlockLockedMask != 0U) {
+        std::snprintf(jbTag, sizeof(jbTag), "ON(%s%s%s)",
+                      (st.joinBlockLockedMask & 1U) ? "Q" : "",
+                      (st.joinBlockLockedMask == 3U) ? "+" : "",
+                      (st.joinBlockLockedMask & 2U) ? "H" : "");
+    } else {
+        std::snprintf(jbTag, sizeof(jbTag), "ON");
+    }
     host->ChatPrintf(
-        "[tas] BetterINQ=%s (stage=%u activeSet=%d applied=%d ready=%u en=%u link=%u load=%u rst=%d) | TapeSet=#%d '%s' (eq=%d item=%d food=%d) | AutoSkipCG=%s%s | FPs rec=%u ref=%u | Latch=%s(btn=0x%X/0x%X kbm=0x%03X/0x%03X)",
+        "[tas] BetterINQ=%s (stage=%u activeSet=%d applied=%d ready=%u en=%u link=%u load=%u rst=%d) | TapeSet=#%d '%s' (eq=%d item=%d food=%d) | AutoSkipCG=%s | JoinBlock=%s%s | FPs rec=%u ref=%u | Latch=%s(btn=0x%X/0x%X kbm=0x%03X/0x%03X)",
         st.biqConnected ? "OK" : tas::BetterInqClient::ResultName(st.biqLastErr),
         st.biqStatus.stage, st.biqStatus.activeSet, st.biqAppliedSetId,
         st.biqStatus.ready, st.biqStatus.enabled, st.biqStatus.characterLinked,
@@ -294,6 +305,7 @@ void PrintStatus(const MhwRngHostApi* host) {
         st.tapeBiqSetId, st.tapeBiqSetName.empty() ? "-" : st.tapeBiqSetName.c_str(),
         st.tapeBiqEquip, st.tapeBiqItemStore, st.tapeBiqFoodId,
         st.autoSkipCg ? "ON" : "OFF",
+        jbTag,
         st.autoVerifyArmed ? " | AutoVerify=ARMED" : "",
         st.recFingerprintCount, st.refFingerprintCount,
         st.latch.armed ? "ARMED" : "OFF",
@@ -812,9 +824,10 @@ void __fastcall Cmd_Tas(int argc, const char* const* argv, const char* /*rawArgS
             }
             ChatPrintfSafe(
                 host,
-                "[tas] FF-MT=%s | active=%s | threads=req:%s/eff:%u/maxEffThreads:%u | liveWorkers=%u | gateBlockedReason=%s(turbo=%s) | PatchP1=%s",
+                "[tas] FF-MT=%s | active=%s | vfxLines=%s | threads=req:%s/eff:%u/maxEffThreads:%u | liveWorkers=%u | gateBlockedReason=%s(turbo=%s) | PatchP1=%s",
                 tas::FfMtModeName(ms.configMode),
                 ms.activeThisTick ? "ON" : "OFF",
+                ms.vfxLinesEnabled ? "on" : "off",
                 reqBuf,
                 static_cast<unsigned>(ms.effectiveThreads),
                 static_cast<unsigned>(ms.maxEffThreads),
@@ -824,13 +837,29 @@ void __fastcall Cmd_Tas(int argc, const char* const* argv, const char* /*rawArgS
                 eng.IsPatchP1Active() ? "OK" : "OFF");
             ChatPrintfSafe(
                 host,
-                "[tas] FF-MT scopeHits[Render=%llu,UmbraSh=%llu,UmbraCam=%llu,Scene=%llu,SpeedTree=%llu,UnitV50=%llu] | tripwire=%s(rva=+0x%08X,hits=%llu,snowExempt=%llu,vfxExempt=%llu)",
+                "[tas] FF-MT scopeHits[Render=%llu,UmbraSh=%llu,UmbraCam=%llu,Scene=%llu,SpeedTree=%llu,UnitV50=%llu,InstV50=%llu,MoveL15=%llu,MoveL10=%llu,MoveL19=%llu,MoveL34=%llu] | l15Split[mt=%llu,ser=%llu] l10Split[mt=%llu,ser=%llu] l19Split[mt=%llu,ser=%llu] l34Split[mt=%llu,ser=%llu] | skipHits[shadowCull=%llu,drawModel=%llu,netMove=%llu] | tripwire=%s(rva=+0x%08X,hits=%llu,snowExempt=%llu,vfxExempt=%llu)",
                 static_cast<unsigned long long>(ms.scopeEntries[tas::kFfMtScopeRenderMove]),
                 static_cast<unsigned long long>(ms.scopeEntries[tas::kFfMtScopeUmbraShadow]),
                 static_cast<unsigned long long>(ms.scopeEntries[tas::kFfMtScopeUmbraCamera]),
                 static_cast<unsigned long long>(ms.scopeEntries[tas::kFfMtScopeSceneMove]),
                 static_cast<unsigned long long>(ms.scopeEntries[tas::kFfMtScopeSpeedTree]),
                 static_cast<unsigned long long>(ms.scopeEntries[tas::kFfMtScopeUnitMoveAfter]),
+                static_cast<unsigned long long>(ms.scopeEntries[tas::kFfMtScopeInstancingV50]),
+                static_cast<unsigned long long>(ms.scopeEntries[tas::kFfMtScopeMoveLine15]),
+                static_cast<unsigned long long>(ms.scopeEntries[tas::kFfMtScopeMoveLine10]),
+                static_cast<unsigned long long>(ms.scopeEntries[tas::kFfMtScopeMoveLine19]),
+                static_cast<unsigned long long>(ms.scopeEntries[tas::kFfMtScopeMoveLine34]),
+                static_cast<unsigned long long>(ms.l15MtUnits),
+                static_cast<unsigned long long>(ms.l15SerialUnits),
+                static_cast<unsigned long long>(ms.l10MtUnits),
+                static_cast<unsigned long long>(ms.l10SerialUnits),
+                static_cast<unsigned long long>(ms.l19MtUnits),
+                static_cast<unsigned long long>(ms.l19SerialUnits),
+                static_cast<unsigned long long>(ms.l34MtUnits),
+                static_cast<unsigned long long>(ms.l34SerialUnits),
+                static_cast<unsigned long long>(eng.GetShadowCullSkippedCount()),
+                static_cast<unsigned long long>(eng.GetDrawModelSkippedCount()),
+                static_cast<unsigned long long>(eng.GetNetworkMoveSkippedCount()),
                 ms.tripwireTripped ? "TRIPPED" : "ARMED",
                 ms.tripwireRva,
                 static_cast<unsigned long long>(ms.tripwireHits),
@@ -840,6 +869,26 @@ void __fastcall Cmd_Tas(int argc, const char* const* argv, const char* /*rawArgS
                 const std::string diagStr = eng.FormatFfMtTripDiag(ms.tripDiag, true);
                 ChatPrintfSafe(host, "[tas] FF-MT tripDiag: %s", diagStr.c_str());
             }
+            return;
+        }
+        if (StrIEq(argv[1], "vfx") || StrIEq(argv[1], "vfx_lines") || StrIEq(argv[1], "vfxlines")) {
+            if (argc < 3 || StrIEq(argv[2], "status")) {
+                ChatPrintfSafe(host, "[tas] FF-MT opt-in VFX lines (L19/L34 uMhEffect/uBindMhEffect) = %s (requires TAKEOVER).",
+                               eng.GetFfMtVfxLinesEnabled() ? "ON" : "OFF");
+                return;
+            }
+            bool enable = false;
+            if (StrIEq(argv[2], "on") || StrIEq(argv[2], "1") || StrIEq(argv[2], "true")) {
+                enable = true;
+            } else if (StrIEq(argv[2], "off") || StrIEq(argv[2], "0") || StrIEq(argv[2], "false")) {
+                enable = false;
+            } else {
+                ChatPrintfSafe(host, "[tas] Invalid ffmt vfx arg '%s' (expected on|off|status).", argv[2]);
+                return;
+            }
+            const bool saved = eng.SetFfMtVfxLinesEnabled(enable);
+            ChatPrintfSafe(host, "[tas] FF-MT VFX lines (L19/L34) -> %s (%s).",
+                           enable ? "ON" : "OFF", saved ? "saved to mhw_tas.ini" : "in-memory only");
             return;
         }
         if (StrIEq(argv[1], "reset") || StrIEq(argv[1], "rearm")) {
@@ -1216,11 +1265,22 @@ void __fastcall Cmd_Tas(int argc, const char* const* argv, const char* /*rawArgS
         } else if (StrIEq(act, "reset")) {
             eng.ProfReset();
             ChatPrintSafe(host, "[tas] prof: counters reset.");
+        } else if (StrIEq(act, "classes") || StrIEq(act, "cls")) {
+            std::uint32_t lineIdx = 15U;
+            if (argc >= 3) {
+                if (!ParseU32(argv[2], lineIdx) || lineIdx >= tas::prof::kMoveLineMax) {
+                    ChatPrintfSafe(host, "[tas] Invalid MoveLine '%s' (expected 0..63).", argv[2]);
+                    return;
+                }
+            }
+            std::string msg;
+            const bool ok = eng.ProfCaptureLineClasses(lineIdx, &msg);
+            ChatPrintfSafe(host, "[tas] prof classes: %s", msg.empty() ? (ok ? "armed" : "failed") : msg.c_str());
         } else if (StrIEq(act, "status")) {
-            ChatPrintfSafe(host, "[tas] prof=%s (period %u us). Usage: $rng tas prof [on [period_us]|off|dump|reset|status] -> tas\\prof_last.txt + mhw_rng.log",
+            ChatPrintfSafe(host, "[tas] prof=%s (period %u us). Usage: $rng tas prof [on [period_us]|off|dump|reset|status|classes <line>] -> tas\\prof_last.txt + mhw_rng.log",
                            eng.IsProfEnabled() ? "ON" : "OFF", static_cast<unsigned>(eng.GetProfPeriodUs()));
         } else {
-            ChatPrintSafe(host, "[tas] Usage: $rng tas prof [on [period_us]|off|dump|reset|status]");
+            ChatPrintSafe(host, "[tas] Usage: $rng tas prof [on [period_us]|off|dump|reset|status|classes <line>]");
         }
         return;
     }
@@ -1273,10 +1333,36 @@ void __fastcall Cmd_Tas(int argc, const char* const* argv, const char* /*rawArgS
         return;
     }
 
+    if (StrIEq(sub, "joinblock") || StrIEq(sub, "join_block") || StrIEq(sub, "blockjoin")) {
+        if (argc < 2 || StrIEq(argv[1], "status")) {
+            const std::uint8_t mask = eng.GetJoinBlockLockedMask();
+            ChatPrintfSafe(host,
+                           "[tas] JoinBlock=%s | locked: Quest=%s, HubLobby=%s (auto-locks hosted sessions during active solo TAS, restores exact original privacy on Idle/Stop)",
+                           eng.GetJoinBlockEnabled() ? "ON" : "OFF",
+                           (mask & 1U) ? "LOCKED" : "open",
+                           (mask & 2U) ? "LOCKED" : "open");
+            return;
+        }
+        bool enable = true;
+        if (StrIEq(argv[1], "on") || StrIEq(argv[1], "1") || StrIEq(argv[1], "true")) {
+            enable = true;
+        } else if (StrIEq(argv[1], "off") || StrIEq(argv[1], "0") || StrIEq(argv[1], "false")) {
+            enable = false;
+        } else {
+            ChatPrintSafe(host, "[tas] Usage: $rng tas joinblock [on|off|status]");
+            return;
+        }
+        const bool saved = eng.SetJoinBlockEnabled(enable);
+        ChatPrintfSafe(host, "[tas] JoinBlock = %s (%s).",
+                       enable ? "ON" : "OFF", saved ? "saved to mhw_tas.ini" : "in-memory only");
+        return;
+    }
+
     if (StrIEq(sub, "config") || StrIEq(sub, "cfg")) {
         if (argc < 2) {
-            ChatPrintfSafe(host, "[tas] Config: auto_skip_cg=%s | auto_rec=%s | auto_rec_max_resets=%u | target_fps=%.2f | ff_mode=%s | ff_preview_ms=%u | ff_mt_mode=%s | ff_mt_threads=%u (%s\\mhw_tas.ini)",
+            ChatPrintfSafe(host, "[tas] Config: auto_skip_cg=%s | join_block=%s | auto_rec=%s | auto_rec_max_resets=%u | target_fps=%.2f | ff_mode=%s | ff_preview_ms=%u | ff_mt_mode=%s | ff_mt_threads=%u | ff_mt_vfx_lines=%s (%s\\mhw_tas.ini)",
                            eng.GetAutoSkipCg() ? "ON" : "OFF",
+                           eng.GetJoinBlockEnabled() ? "ON" : "OFF",
                            eng.GetAutoRecEnabled() ? "ON" : "OFF",
                            eng.GetAutoRecMaxResets(),
                            static_cast<double>(eng.GetTargetFps()),
@@ -1284,6 +1370,7 @@ void __fastcall Cmd_Tas(int argc, const char* const* argv, const char* /*rawArgS
                            static_cast<unsigned>(eng.GetFfPreviewMs()),
                            tas::FfMtModeName(eng.GetFfMtMode()),
                            static_cast<unsigned>(eng.GetFfMtRequestedThreads()),
+                           eng.GetFfMtVfxLinesEnabled() ? "ON" : "OFF",
                            eng.GetTasDirectory().c_str());
             return;
         }
@@ -1306,6 +1393,25 @@ void __fastcall Cmd_Tas(int argc, const char* const* argv, const char* /*rawArgS
                            val ? "ON" : "OFF", saved ? "saved to mhw_tas.ini" : "in-memory only");
             return;
         }
+        if (StrIEq(argv[1], "join_block") || StrIEq(argv[1], "joinblock") || StrIEq(argv[1], "blockjoin")) {
+            if (argc < 3) {
+                ChatPrintfSafe(host, "[tas] Config join_block = %s", eng.GetJoinBlockEnabled() ? "ON" : "OFF");
+                return;
+            }
+            bool val = true;
+            if (StrIEq(argv[2], "on") || StrIEq(argv[2], "1") || StrIEq(argv[2], "true")) {
+                val = true;
+            } else if (StrIEq(argv[2], "off") || StrIEq(argv[2], "0") || StrIEq(argv[2], "false")) {
+                val = false;
+            } else {
+                ChatPrintfSafe(host, "[tas] Invalid value '%s' for join_block (expected on|off).", argv[2]);
+                return;
+            }
+            const bool saved = eng.SetJoinBlockEnabled(val);
+            ChatPrintfSafe(host, "[tas] Config join_block = %s (%s).",
+                           val ? "ON" : "OFF", saved ? "saved to mhw_tas.ini" : "in-memory only");
+            return;
+        }
         if (StrIEq(argv[1], "auto_rec_max_resets") || StrIEq(argv[1], "autorec_max_resets")) {
             if (argc < 3) {
                 ChatPrintfSafe(host, "[tas] Config auto_rec_max_resets = %u", eng.GetAutoRecMaxResets());
@@ -1322,7 +1428,26 @@ void __fastcall Cmd_Tas(int argc, const char* const* argv, const char* /*rawArgS
                            eng.GetAutoRecMaxResets(), saved ? "saved to mhw_tas.ini" : "in-memory only");
             return;
         }
-        ChatPrintfSafe(host, "[tas] Unknown config key '%s'. Supported: auto_skip_cg [on|off], auto_rec_max_resets [1..500]", argv[1]);
+        if (StrIEq(argv[1], "ff_mt_vfx_lines") || StrIEq(argv[1], "mt_vfx_lines") || StrIEq(argv[1], "ffmt_vfx")) {
+            if (argc < 3) {
+                ChatPrintfSafe(host, "[tas] Config ff_mt_vfx_lines = %s", eng.GetFfMtVfxLinesEnabled() ? "ON" : "OFF");
+                return;
+            }
+            bool val = false;
+            if (StrIEq(argv[2], "on") || StrIEq(argv[2], "1") || StrIEq(argv[2], "true")) {
+                val = true;
+            } else if (StrIEq(argv[2], "off") || StrIEq(argv[2], "0") || StrIEq(argv[2], "false")) {
+                val = false;
+            } else {
+                ChatPrintfSafe(host, "[tas] Invalid value '%s' for ff_mt_vfx_lines (expected on|off).", argv[2]);
+                return;
+            }
+            const bool saved = eng.SetFfMtVfxLinesEnabled(val);
+            ChatPrintfSafe(host, "[tas] Config ff_mt_vfx_lines = %s (%s).",
+                           val ? "ON" : "OFF", saved ? "saved to mhw_tas.ini" : "in-memory only");
+            return;
+        }
+        ChatPrintfSafe(host, "[tas] Unknown config key '%s'. Supported: auto_skip_cg [on|off], join_block [on|off], ff_mt_vfx_lines [on|off], auto_rec_max_resets [1..500]", argv[1]);
         return;
     }
 
@@ -1377,7 +1502,7 @@ void __fastcall Complete_Tas(const char* /*subcmd*/,
         static constexpr const char* kTop[] = {
             "status", "record", "autorec", "takeover", "stop", "abort", "play", "ff", "ffmode", "ffmt", "slow", "fps", "pause", "resume",
             "step", "stepuntil", "rerun", "marker", "restart", "verify", "verify10", "rebaseline",
-            "sweetspot", "config", "probe", "latch", "save", "load", "prof", "help"
+            "sweetspot", "joinblock", "config", "probe", "latch", "save", "load", "prof", "help"
         };
         for (const char* c : kTop) addCand(c, sinkCtx);
         return;
@@ -1433,14 +1558,17 @@ void __fastcall Complete_Tas(const char* /*subcmd*/,
             addCand("skip", sinkCtx);
             addCand("render", sinkCtx);
         } else if (StrIEq(argv[0], "ffmt") || StrIEq(argv[0], "ff_mt") || StrIEq(argv[0], "mtff")) {
-            static constexpr const char* kFfMt[] = { "status", "tier1a", "tier1b", "off", "reset", "auto", "4", "8", "15" };
+            static constexpr const char* kFfMt[] = { "status", "tier1a", "tier1b", "off", "vfx", "reset", "auto", "4", "8", "15" };
             for (const char* c : kFfMt) addCand(c, sinkCtx);
-        } else if (StrIEq(argv[0], "autorec") || StrIEq(argv[0], "auto_rec") || StrIEq(argv[0], "ar")) {
+        } else if (StrIEq(argv[0], "autorec") || StrIEq(argv[0], "auto_rec") || StrIEq(argv[0], "ar") ||
+                   StrIEq(argv[0], "joinblock") || StrIEq(argv[0], "join_block") || StrIEq(argv[0], "blockjoin")) {
             addCand("on", sinkCtx);
             addCand("off", sinkCtx);
             addCand("status", sinkCtx);
         } else if (StrIEq(argv[0], "config") || StrIEq(argv[0], "cfg")) {
             addCand("auto_skip_cg", sinkCtx);
+            addCand("join_block", sinkCtx);
+            addCand("ff_mt_vfx_lines", sinkCtx);
             addCand("auto_rec_max_resets", sinkCtx);
         } else if (StrIEq(argv[0], "record") || StrIEq(argv[0], "play")) {
             addCand("-r", sinkCtx);
@@ -1479,16 +1607,25 @@ void __fastcall Complete_Tas(const char* /*subcmd*/,
     }
 
     if (argc == 2 && argv && argv[0] && argv[1] &&
-        (StrIEq(argv[0], "ffmt") || StrIEq(argv[0], "ff_mt") || StrIEq(argv[0], "mtff")) &&
-        (StrIEq(argv[1], "tier1a") || StrIEq(argv[1], "tier1b") || StrIEq(argv[1], "on") || StrIEq(argv[1], "all"))) {
-        static constexpr const char* kThreads[] = { "auto", "2", "4", "8", "15" };
-        for (const char* c : kThreads) addCand(c, sinkCtx);
-        return;
+        (StrIEq(argv[0], "ffmt") || StrIEq(argv[0], "ff_mt") || StrIEq(argv[0], "mtff"))) {
+        if (StrIEq(argv[1], "vfx") || StrIEq(argv[1], "vfx_lines") || StrIEq(argv[1], "vfxlines")) {
+            addCand("on", sinkCtx);
+            addCand("off", sinkCtx);
+            addCand("status", sinkCtx);
+            return;
+        }
+        if (StrIEq(argv[1], "tier1a") || StrIEq(argv[1], "tier1b") || StrIEq(argv[1], "on") || StrIEq(argv[1], "all")) {
+            static constexpr const char* kThreads[] = { "auto", "2", "4", "8", "15" };
+            for (const char* c : kThreads) addCand(c, sinkCtx);
+            return;
+        }
     }
 
     if (argc == 2 && argv && argv[0] && argv[1] &&
         (StrIEq(argv[0], "config") || StrIEq(argv[0], "cfg")) &&
-        (StrIEq(argv[1], "auto_skip_cg") || StrIEq(argv[1], "autoskipcg") || StrIEq(argv[1], "skipcg"))) {
+        (StrIEq(argv[1], "auto_skip_cg") || StrIEq(argv[1], "autoskipcg") || StrIEq(argv[1], "skipcg") ||
+         StrIEq(argv[1], "join_block") || StrIEq(argv[1], "joinblock") || StrIEq(argv[1], "blockjoin") ||
+         StrIEq(argv[1], "ff_mt_vfx_lines") || StrIEq(argv[1], "mt_vfx_lines") || StrIEq(argv[1], "ffmt_vfx"))) {
         addCand("on", sinkCtx);
         addCand("off", sinkCtx);
         return;
@@ -1561,8 +1698,8 @@ MHW_RNG_PLUGIN_EXPORT bool __cdecl MhwRngPlugin_Init(const MhwRngHostApi* host, 
         host, selfId,
         u8"MHW:I 15.23 确定性 TAS 内核",
         "MHW:I 15.23 Deterministic TAS Core",
-        u8"16-Hook 确定性 TAS 运行时（支持手柄 + 完整键鼠/F1-F4/1-8 快捷栏、GPU 安全 Turbo Tier-2 跳场景渲染 + 确定性多线程快进、自动 RNG Takeover、Frame-0 同步与 verify10）",
-        "16-hook deterministic TAS runtime (Pad + full KBM/Mouse/F1-F4/1-8, GPU-safe Turbo Tier-2 Scene-Skip + Deterministic Scope-MT FF, auto RNG takeover, Frame-0 sync & verify10)");
+        u8"21-Hook 确定性 TAS 运行时（支持手柄 + 完整键鼠/F1-F4/1-8 快捷栏、GPU 安全 Turbo Tier-2 跳场景渲染 + 确定性多线程快进、自动 RNG Takeover、Frame-0 同步与 verify10）",
+        "21-hook deterministic TAS runtime (Pad + full KBM/Mouse/F1-F4/1-8, GPU-safe Turbo Tier-2 Scene-Skip + Deterministic Scope-MT FF, auto RNG takeover, Frame-0 sync & verify10)");
 
     if (!tas::TasEngine::Instance().Init(host, selfId)) {
         g_host   = nullptr;

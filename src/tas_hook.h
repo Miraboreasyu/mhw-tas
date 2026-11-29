@@ -55,9 +55,11 @@ public:
     bool           LastUninstallPinned() const noexcept { return lastUninstallPinned_.load(std::memory_order_acquire); }
     std::uintptr_t ChainedTarget()  const noexcept { return chainedTarget_; }
     std::uintptr_t RelayAddr()      const noexcept { return slotAddr_; }
-    void*          OriginalPtr()    const noexcept { return origTramp_.load(std::memory_order_acquire); }
-    std::uintptr_t Site()           const noexcept { return site_; }
-    std::uint32_t  InFlightCount()  const noexcept { return inFlight_.load(std::memory_order_acquire); }
+    void*               OriginalPtr()   const noexcept { return origTramp_.load(std::memory_order_acquire); }
+    std::uintptr_t      Site()          const noexcept { return site_; }
+    std::uint32_t       InFlightCount() const noexcept { return inFlight_.load(std::memory_order_acquire); }
+    const std::uint8_t* OriginalBytes() const noexcept { return origBytes_; }
+    std::size_t         PatchLen()      const noexcept { return patchLen_; }
 
     // Live site inspection helpers for Hook #0 liveness watchdog & diagnostics
     bool           MatchesInstalledPatchAtSite() const noexcept;
@@ -100,9 +102,9 @@ private:
     std::uint8_t               patchBytes_[16]{};
 };
 
-// Pre-reserves a single 64KB (16 x isolated 4KB W^X pages) arena inside the common
+// Pre-reserves a single 128KB (32 x isolated 4KB W^X pages) arena inside the common
 // +/-2GB rel32 intersection of `[minSite, maxSite]`, guaranteeing all hooks in that
-// range share one 64KB VA reservation (even on late hot-reload near 0x1C0000000).
+// range share one 128KB VA reservation (even on late hot-reload near 0x1C0000000).
 // Returns the reserved arena base address (or 0 on failure).
 std::uintptr_t ReserveHookArena(std::uintptr_t minSite, std::uintptr_t maxSite) noexcept;
 

@@ -328,29 +328,42 @@ class RenderSkipController {
 public:
     void Reset() noexcept {
         active_             = false;
-        skipQueuedThisTick_ = false;
+        skipQueuedThisTick_.store(false, std::memory_order_release);
         hasLastPreview_     = false;
         lastPreviewMs_      = 0ULL;
         previewFrameCount_  = 0ULL;
         skipForParity_[0].store(0U, std::memory_order_release);
         skipForParity_[1].store(0U, std::memory_order_release);
         skippedFrameCount_.store(0ULL, std::memory_order_release);
+        shadowCullSkipped_.store(0ULL, std::memory_order_release);
+        drawModelSkipped_.store(0ULL, std::memory_order_release);
+        networkMoveSkipped_.store(0ULL, std::memory_order_release);
     }
 
     void ClearPendingSkips() noexcept {
+        skipQueuedThisTick_.store(false, std::memory_order_release);
         skipForParity_[0].store(0U, std::memory_order_release);
         skipForParity_[1].store(0U, std::memory_order_release);
     }
 
     void ResetCounters() noexcept {
         skippedFrameCount_.store(0ULL, std::memory_order_release);
+        shadowCullSkipped_.store(0ULL, std::memory_order_release);
+        drawModelSkipped_.store(0ULL, std::memory_order_release);
+        networkMoveSkipped_.store(0ULL, std::memory_order_release);
         previewFrameCount_ = 0ULL;
     }
 
     bool IsActive() const noexcept { return active_; }
-    bool ShouldSkipQueuedThisTick() const noexcept { return skipQueuedThisTick_; }
+    bool ShouldSkipQueuedThisTick() const noexcept { return skipQueuedThisTick_.load(std::memory_order_acquire); }
     std::uint64_t SkippedFrameCount() const noexcept { return skippedFrameCount_.load(std::memory_order_acquire); }
     std::uint64_t PreviewFrameCount() const noexcept { return previewFrameCount_; }
+    std::uint64_t ShadowCullSkippedCount() const noexcept { return shadowCullSkipped_.load(std::memory_order_acquire); }
+    std::uint64_t DrawModelSkippedCount() const noexcept { return drawModelSkipped_.load(std::memory_order_acquire); }
+    std::uint64_t NetworkMoveSkippedCount() const noexcept { return networkMoveSkipped_.load(std::memory_order_acquire); }
+    void NoteShadowCullSkipped() noexcept { shadowCullSkipped_.fetch_add(1ULL, std::memory_order_relaxed); }
+    void NoteDrawModelSkipped() noexcept { drawModelSkipped_.fetch_add(1ULL, std::memory_order_relaxed); }
+    void NoteNetworkMoveSkipped() noexcept { networkMoveSkipped_.fetch_add(1ULL, std::memory_order_relaxed); }
     std::uint64_t LastPreviewMs() const noexcept { return lastPreviewMs_; }
     std::uint8_t  PeekParitySlotForTest(std::uint32_t parity) const noexcept {
         return skipForParity_[parity & 1U].load(std::memory_order_acquire);
@@ -387,10 +400,9 @@ public:
     void OnMainTick(const RenderSkipTickInput& in) noexcept {
         const bool wantSkip = EvaluateWantRenderSkip(in);
         if (!wantSkip || in.pendingAutoPause || in.approachingStop) {
-            active_             = false;
-            skipQueuedThisTick_ = false;
-            hasLastPreview_     = false;
-            lastPreviewMs_      = 0ULL;
+            active_         = false;
+            hasLastPreview_ = false;
+            lastPreviewMs_  = 0ULL;
             ClearPendingSkips();
             return;
         }
@@ -402,13 +414,13 @@ public:
                                  ((in.nowMs - lastPreviewMs_) >= static_cast<std::uint64_t>(iv));
         const std::uint32_t writeParity = ComputeTargetWriteParity(in.drawBufParity, in.renderingBusy);
         if (previewDue) {
-            skipQueuedThisTick_ = false;
+            skipQueuedThisTick_.store(false, std::memory_order_release);
             hasLastPreview_     = true;
             lastPreviewMs_      = in.nowMs;
             ++previewFrameCount_;
             skipForParity_[writeParity].store(0U, std::memory_order_release);
         } else {
-            skipQueuedThisTick_ = true;
+            skipQueuedThisTick_.store(true, std::memory_order_release);
             skipForParity_[writeParity].store(1U, std::memory_order_release);
         }
     }
@@ -427,12 +439,16 @@ public:
 
 private:
     bool                       active_             = false;
-    bool                       skipQueuedThisTick_ = false;
     bool                       hasLastPreview_     = false;
+    std::atomic<bool>          skipQueuedThisTick_{ false };
+    std::uint8_t               padReadWrite_[61]{}; // Separates read-mostly skipQueuedThisTick_ from hot atomic counters (0 C4324)
     std::uint64_t              lastPreviewMs_      = 0ULL;
     std::uint64_t              previewFrameCount_  = 0ULL;
     std::atomic<std::uint8_t>  skipForParity_[2]{ { 0U }, { 0U } };
     std::atomic<std::uint64_t> skippedFrameCount_{ 0ULL };
+    std::atomic<std::uint64_t> shadowCullSkipped_{ 0ULL };
+    std::atomic<std::uint64_t> drawModelSkipped_{ 0ULL };
+    std::atomic<std::uint64_t> networkMoveSkipped_{ 0ULL };
 };
 
 } // namespace tas

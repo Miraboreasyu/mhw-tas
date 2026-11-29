@@ -20,16 +20,18 @@ constexpr std::size_t      kRelayOffset      = 0x00U;
 constexpr std::size_t      kRelayTargetOff   = 0x08U; // Naturally 8-byte aligned inside 16-byte relay
 constexpr std::size_t      kTrampolineOffset = 0x20U;
 constexpr std::size_t      kHookPageSize     = 0x1000U;  // Isolated strict-W^X 4KB page per hook
-constexpr std::size_t      kArenaReserveSize = 0x10000U; // Single 64KB OS reservation = 16 isolated 4KB pages
-constexpr std::uint32_t    kPagesPerArena    = static_cast<std::uint32_t>(kArenaReserveSize / kHookPageSize); // 16
+constexpr std::size_t      kArenaReserveSize = 0x20000U; // Single 128KB OS reservation = 32 isolated 4KB pages
+constexpr std::uint32_t    kPagesPerArena    = static_cast<std::uint32_t>(kArenaReserveSize / kHookPageSize); // 32
 constexpr std::uint32_t    kMaxArenas        = 16U;
-constexpr std::uintptr_t   kMaxRel32Span     = 0x7FFF0000ULL; // Clears 0x1C0000000 even from lowest hook 0x140485D90!
+constexpr std::uintptr_t   kMaxRel32Span     = 0x7FFD0000ULL; // 128KB safety margin; still clears 0x1C0000000 from 0x140485D90
 constexpr int              kMaxCasRetries    = 4;
 
+static_assert(kPagesPerArena == 32U, "SharedReserveArena expects 32 isolated 4KB pages per 128KB arena");
+
 struct SharedReserveArena {
-    std::uintptr_t base       = 0U; // 64KB MEM_RESERVE base
-    std::uint16_t  activeMask = 0U; // Bit i = 4KB page i currently committed & owned by a live detour
-    std::uint16_t  leakedMask = 0U; // Bit i = 4KB page i retained alive for 3-layer unload passthrough
+    std::uintptr_t base       = 0U; // 128KB MEM_RESERVE base
+    std::uint32_t  activeMask = 0U; // Bit i = 4KB page i currently committed & owned by a live detour
+    std::uint32_t  leakedMask = 0U; // Bit i = 4KB page i retained alive for 3-layer unload passthrough
 };
 
 std::mutex         g_arenaMx;
@@ -200,20 +202,21 @@ bool AllocIsolatedHookPage(std::uintptr_t site,
 
     std::lock_guard<std::mutex> lk(g_arenaMx);
 
-    // 1. Commit an isolated 4KB page inside an existing 64KB arena within +/-2GB of `site`
+    // 1. Commit an isolated 4KB page inside an existing 128KB arena within +/-2GB of `site`
     for (std::uint32_t a = 0U; a < kMaxArenas; ++a) {
         SharedReserveArena& ar = g_arenas[a];
         if (!ar.base) continue;
-        const std::uint16_t used = static_cast<std::uint16_t>(ar.activeMask | ar.leakedMask);
-        if (used == 0xFFFFU) continue;
+        const std::uint32_t used = ar.activeMask | ar.leakedMask;
+        if (used == 0xFFFFFFFFU) continue;
         for (std::uint32_t p = 0U; p < kPagesPerArena; ++p) {
-            if ((used & static_cast<std::uint16_t>(1U << p)) != 0U) continue;
+            const std::uint32_t bit = (1U << p);
+            if ((used & bit) != 0U) continue;
             const std::uintptr_t pageAddr = ar.base + static_cast<std::uintptr_t>(p) * kHookPageSize;
             if (!InRel32(site + 5U, pageAddr + kRelayOffset)) continue;
             if (::VirtualAlloc(reinterpret_cast<void*>(pageAddr), kHookPageSize,
                                MEM_COMMIT, PAGE_READWRITE)) {
                 std::memset(reinterpret_cast<void*>(pageAddr), 0xCC, kHookPageSize);
-                ar.activeMask = static_cast<std::uint16_t>(ar.activeMask | (1U << p));
+                ar.activeMask |= bit;
                 outArenaIdx   = a;
                 outPageIdx    = p;
                 outPageAddr   = pageAddr;
@@ -222,7 +225,7 @@ bool AllocIsolatedHookPage(std::uintptr_t site,
         }
     }
 
-    // 2. Reserve one new 64KB arena within +/-0x7FFF0000 of `site` and commit page 0
+    // 2. Reserve one new 128KB arena within +/-0x7FFD0000 of `site` and commit page 0
     std::uint32_t freeArena = kMaxArenas;
     for (std::uint32_t a = 0U; a < kMaxArenas; ++a) {
         if (!g_arenas[a].base) {
@@ -291,10 +294,10 @@ void ReleaseIsolatedHookPage(std::uint32_t arenaIdx, std::uint32_t pageIdx, bool
     if (arenaIdx >= kMaxArenas || pageIdx >= kPagesPerArena) return;
     SharedReserveArena& ar = g_arenas[arenaIdx];
     if (!ar.base) return;
-    const std::uint16_t bit = static_cast<std::uint16_t>(1U << pageIdx);
-    ar.activeMask = static_cast<std::uint16_t>(ar.activeMask & ~bit);
+    const std::uint32_t bit = (1U << pageIdx);
+    ar.activeMask &= ~bit;
     if (retainLeaked) {
-        ar.leakedMask = static_cast<std::uint16_t>(ar.leakedMask | bit);
+        ar.leakedMask |= bit;
         return;
     }
     const std::uintptr_t pageAddr = ar.base + static_cast<std::uintptr_t>(pageIdx) * kHookPageSize;
@@ -730,7 +733,7 @@ std::uintptr_t ReserveHookArena(std::uintptr_t minSite, std::uintptr_t maxSite) 
     for (std::uint32_t a = 0U; a < kMaxArenas; ++a) {
         const SharedReserveArena& ar = g_arenas[a];
         if (!ar.base) continue;
-        if (static_cast<std::uint16_t>(ar.activeMask | ar.leakedMask) == 0xFFFFU) continue;
+        if ((ar.activeMask | ar.leakedMask) == 0xFFFFFFFFU) continue;
         if (InRel32(minSite + 5U, ar.base + kArenaReserveSize - kHookPageSize) &&
             InRel32(maxSite + 5U, ar.base)) {
             return ar.base;
