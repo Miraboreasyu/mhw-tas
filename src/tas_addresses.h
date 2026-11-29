@@ -1,8 +1,8 @@
 #pragma once
 // ============================================================================
 //  MHW:I 15.23 (Steam Build 15539686, ImageBase 0x140000000) Verified RVAs,
-//  9-Hook Prologues & Struct Offsets for `rng_tas.dll`
-//  Every hook prologue verified byte-for-byte against `text_1523.bin`.
+//  16-Hook Prologues, Patch P1 & Struct Offsets for `rng_tas.dll`
+//  Every hook prologue & Patch P1 verified byte-for-byte against `text_1523.bin`.
 // ============================================================================
 #include "tas_hook.h"
 
@@ -12,7 +12,7 @@
 namespace tas::addr {
 
 // ============================================================================
-//  1. Verified 9-Hook Specifications (ALL 16B-aligned, ZERO RIP-rel bytes)
+//  1. Verified 16-Hook Specifications (ALL 16B-aligned, ZERO RIP-rel bytes)
 // ============================================================================
 enum HookIndex : std::size_t {
     kHookMainUpdateTiming      = 0,
@@ -24,7 +24,14 @@ enum HookIndex : std::size_t {
     kHookMouseMove             = 6,
     kHookObjColConsumeContacts = 7,
     kHookDispatchRenderWorkers = 8,
-    kHookCount                 = 9
+    kHookSMhRenderMove         = 9,
+    kHookUmbraShadowCull       = 10,
+    kHookUmbraCameraCull       = 11,
+    kHookSMhSceneMove          = 12,
+    kHookSMhSpeedTreeMove      = 13,
+    kHookSMhUnitMoveAfterLine  = 14,
+    kHookGuiObjEffectDraw      = 15,
+    kHookCount                 = 16
 };
 
 constexpr std::uint32_t kRvaMainUpdateTiming      = 0x0225F9F0U; // sMain::updateTiming(sMain*)
@@ -36,6 +43,13 @@ constexpr std::uint32_t kRvaCameraMove            = 0x01FA37E0U; // uMhCamera::m
 constexpr std::uint32_t kRvaSMhMouseMove          = 0x00489800U; // sMhMouse::move(sMhMouse*)
 constexpr std::uint32_t kRvaObjColConsumeContacts = 0x012DEF10U; // cpObjCollision::consumeContacts(cpObjCollision*)
 constexpr std::uint32_t kRvaDispatchRenderWorkers = 0x0229CD20U; // sRender::dispatchRenderWorkers(sMhRender*)
+constexpr std::uint32_t kRvaSMhRenderMove         = 0x0229A080U; // sMhRender::move(sMhRender*)
+constexpr std::uint32_t kRvaUmbraShadowCull       = 0x026E4280U; // uint8_t sUmbra::shadowCull(sUmbra*, camData*, shadowData*)
+constexpr std::uint32_t kRvaUmbraCameraCull       = 0x026E3D20U; // uint8_t sUmbra::cameraCull(sUmbra*, camData*)
+constexpr std::uint32_t kRvaSMhSceneMove          = 0x02283BA0U; // sMhScene::move(sMhScene*)
+constexpr std::uint32_t kRvaSMhSpeedTreeMove      = 0x026D9090U; // sMhSpeedTree.v30(sMhSpeedTree*)
+constexpr std::uint32_t kRvaSMhUnitMoveAfterLine  = 0x0221B400U; // sMhUnit.v50(sUnit*, uint32_t lineIdx)
+constexpr std::uint32_t kRvaGuiObjEffectDraw      = 0x00B964A0U; // cGUIObjEffect::vft+0x78(cGUIObjEffect*, nGUI::Draw*)
 
 inline constexpr tas::HookSpec kHookSpecs[kHookCount] = {
     // 0: sMain::updateTiming (patchLen=5: mov [rsp+0x10], rbx)
@@ -100,7 +114,71 @@ inline constexpr tas::HookSpec kHookSpecs[kHookCount] = {
         kRvaDispatchRenderWorkers,
         5U,
         { 0x48, 0x89, 0x5C, 0x24, 0x10, 0x57, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x8B, 0xF9, 0xE8, 0xFE, 0xC8 }
+    },
+    // 9: sMhRender::move (patchLen=5: mov [rsp+0x10], rbx)
+    {
+        "sMhRender::move",
+        kRvaSMhRenderMove,
+        5U,
+        { 0x48, 0x89, 0x5C, 0x24, 0x10, 0x48, 0x89, 0x6C, 0x24, 0x18, 0x56, 0x57, 0x41, 0x56, 0x48, 0x83 }
+    },
+    // 10: sUmbra::shadowCull (patchLen=5: push rbx; push rsi; push r13)
+    {
+        "sUmbra::shadowCull",
+        kRvaUmbraShadowCull,
+        5U,
+        { 0x40, 0x53, 0x56, 0x41, 0x55, 0x48, 0x83, 0xEC, 0x40, 0x49, 0x8B, 0xF0, 0x4C, 0x8B, 0xEA, 0x45 }
+    },
+    // 11: sUmbra::cameraCull (patchLen=5: mov [rsp+0x18], rbx)
+    {
+        "sUmbra::cameraCull",
+        kRvaUmbraCameraCull,
+        5U,
+        { 0x48, 0x89, 0x5C, 0x24, 0x18, 0x56, 0x48, 0x83, 0xEC, 0x20, 0x8B, 0x82, 0x20, 0x0A, 0x01, 0x00 }
+    },
+    // 12: sMhScene::move (patchLen=12: sub rsp, 0x38; movss xmm0, [rcx+0xE948])
+    {
+        "sMhScene::move",
+        kRvaSMhSceneMove,
+        12U,
+        { 0x48, 0x83, 0xEC, 0x38, 0xF3, 0x0F, 0x10, 0x81, 0x48, 0xE9, 0x00, 0x00, 0x0F, 0x2F, 0x05, 0xA5 }
+    },
+    // 13: sMhSpeedTree.v30 (patchLen=5: mov [rsp+0x10], rbx)
+    {
+        "sMhSpeedTree.v30",
+        kRvaSMhSpeedTreeMove,
+        5U,
+        { 0x48, 0x89, 0x5C, 0x24, 0x10, 0x57, 0x48, 0x83, 0xEC, 0x30, 0x48, 0x8B, 0xF9, 0x48, 0x8B, 0x0D }
+    },
+    // 14: sMhUnit.v50 (patchLen=6: push rdi; sub rsp, 0x70)
+    {
+        "sMhUnit.v50",
+        kRvaSMhUnitMoveAfterLine,
+        6U,
+        { 0x40, 0x57, 0x48, 0x83, 0xEC, 0x70, 0x48, 0x8B, 0x05, 0x3B, 0x8D, 0xFA, 0x02, 0x48, 0x8B, 0xF9 }
+    },
+    // 15: cGUIObjEffect::draw (patchLen=5: push rbp; push rbx; push rsi; push rdi)
+    {
+        "cGUIObjEffect::draw",
+        kRvaGuiObjEffectDraw,
+        5U,
+        { 0x40, 0x55, 0x53, 0x56, 0x57, 0x48, 0x8D, 0x6C, 0x24, 0xD8, 0x48, 0x81, 0xEC, 0x28, 0x01, 0x00 }
     }
+};
+
+// Patch P1 (`cUnit::stampCurFrameDrawnPassMask @ 0x1422290F0`, 16B-aligned):
+//   Vanilla : 0F B7 82 52 01 00 00  09 41 54     C3 CC CC CC CC CC
+//             movzx eax, word [rdx+0x152]; or [rcx+0x54], eax; ret
+//   Patched : 0F B7 82 52 01 00 00  F0 09 41 54  C3 CC CC CC CC
+//             movzx eax, word [rdx+0x152]; lock or [rcx+0x54], eax; ret
+// Eliminates the vanilla non-atomic RMW race on `cUnit+0x54` across parallel
+// camera passes during `sMhRender::move` MT fast-forward (single 16B CAS).
+constexpr std::uint32_t kRvaStampCurFrameDrawnPassMask = 0x022290F0U;
+inline constexpr std::uint8_t kPatchP1OrigBytes[16] = {
+    0x0F, 0xB7, 0x82, 0x52, 0x01, 0x00, 0x00, 0x09, 0x41, 0x54, 0xC3, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC
+};
+inline constexpr std::uint8_t kPatchP1PatchedBytes[16] = {
+    0x0F, 0xB7, 0x82, 0x52, 0x01, 0x00, 0x00, 0xF0, 0x09, 0x41, 0x54, 0xC3, 0xCC, 0xCC, 0xCC, 0xCC
 };
 
 // ============================================================================
@@ -182,6 +260,22 @@ constexpr std::size_t kOffMainGlobalSpeed              = 0x00A4U; // float (1.0f
 constexpr std::size_t kOffMainDeltaAccum               = 0x00A8U; // float (delta remainder -> locked 0.0f)
 constexpr std::size_t kOffMainThreadNum                = 0x00CCU; // uint32_t (active thread count)
 constexpr std::size_t kOffMainRequestThreadNum         = 0x00D0U; // uint32_t (TAS = 1 -> single-threaded)
+// sMain worker slot table (`sMain + 0x9E8F0 + i*0x48`, i=0..31, zeroed in sMain::ctor @ 0x14225C561;
+// workers i=1..(mThreadNum-1) populated in sMain::executeJob @ 0x14225E8B4..0x14225E940 & worker proc @ 0x14225F2B0):
+//   +0x9E8F8 + i*0x48 : Win32 HANDLE hThread from CreateThread (0x1421F5BE0) — small handle (< 0x10000), NOT a user ptr!
+//   +0x9E900 + i*0x48 : uint32_t threadId (GetCurrentThreadId(), written before SetEvent @ 0x14225F2C3)
+//   +0x9E908 + i*0x48 : HANDLE* eventBox (16B-aligned heap ptr holding CreateEventW handle, 0x14225E902)
+//   +0x9E928 + i*0x48 : uint32_t workerIdx (== i, 0x14225E8BF)
+//   +0x9E92C + i*0x48 : uint32_t activeFlag (== 1, 0x14225E91E)
+//   +0x9E930 + i*0x48 : uint8_t  shutdownFlag (== 0 while running, checked @ 0x14225F2F8)
+constexpr std::size_t kOffMainWorkerSlotBase           = 0x9E8F8U; // HANDLE hThread (i=1..31, stride 0x48, first @ +0x9E940)
+constexpr std::size_t kOffMainWorkerThreadIdOff        = 0x9E900U; // uint32_t threadId (first @ +0x9E948)
+constexpr std::size_t kOffMainWorkerEventBoxOff        = 0x9E908U; // HANDLE* eventBox (first @ +0x9E950)
+constexpr std::size_t kOffMainWorkerIndexOff           = 0x9E928U; // uint32_t workerIdx == i (first @ +0x9E970)
+constexpr std::size_t kOffMainWorkerActiveOff          = 0x9E92CU; // uint32_t activeFlag == 1 (first @ +0x9E974)
+constexpr std::size_t kOffMainWorkerShutdownOff        = 0x9E930U; // uint8_t  shutdownFlag == 0 (first @ +0x9E978)
+constexpr std::size_t kMainWorkerSlotStride            = 0x0048U;
+constexpr std::uint32_t kMainWorkerSlotMax             = 31U;
 constexpr std::size_t kOffMhMainUnit                   = 0xAF8D0U; // sMhUnit*
 constexpr std::size_t kOffMhMainCamera                 = 0xAF8D8U; // sMhCamera*
 constexpr std::size_t kOffMhMainEventDemo              = 0xAF940U; // sEventDemo* (sizeof = 0x6B0, #137)
@@ -207,6 +301,35 @@ constexpr std::size_t kOffRenderTotalDrawItems         = 0x1F3CCU; // uint32_t  
 constexpr std::size_t kOffRenderSwapInterval           = 0x1F51CU; // uint32_t     mSwapInterval (0=VSync OFF)
 constexpr std::size_t kOffRenderDx12FlatEntries        = 0x7AF18U; // uintptr_t    DX12 flattened DrawCmdEntry* array
 constexpr std::size_t kOffRenderDx12FlatCount          = 0x7AF28U; // uint32_t     DX12 flattened DrawCmdEntry count
+
+// sUmbra worker-pool & worker-count offsets (verified @ 0x1426E318D..0x1426E327C init,
+// 0x1426E5441 dispatch, 0x1426E3D54 cameraCull & 0x1426E4377 shadowCull)
+constexpr std::size_t kOffUmbraWorkerSlots             = 0x30A358U; // sUmbra::JobThread*[4] (all 4 deref'd by dispatch!)
+constexpr std::size_t kOffUmbraActiveThreads           = 0x30A418U; // uint32_t active worker count (1 under ST)
+constexpr std::size_t kOffUmbraMaxThreads              = 0x30A41CU; // uint32_t allocated pool max (4 in vanilla)
+
+// sMhUnit move-line & moveAfter offsets (verified @ 0x14221ACE0, 0x14221B360, 0x14221B400)
+constexpr std::size_t kOffUnitMoveLineBase             = 0x0038U; // sMhUnit + 0x38 + lineIdx*0xF8
+constexpr std::size_t kUnitMoveLineStride              = 0x00F8U;
+constexpr std::size_t kOffUnitMoveLineHead             = 0x0080U; // cUnit* head (0x38 + 0x48)
+constexpr std::size_t kOffUnitMoveLineFlags            = 0x0098U; // uint32_t flags (0x38 + 0x60)
+constexpr std::size_t kOffUnitMoveLineUnitCount        = 0x009AU; // uint16_t unit count (0x38 + 0x62)
+constexpr std::size_t kOffUnitMoveLineMoveUs           = 0x00A8U; // uint32_t moveLine last QPC us (0x38 + 0x70)
+constexpr std::size_t kOffUnitMoveLineAfterUs          = 0x00ACU; // uint32_t moveAfter last QPC us (0x38 + 0x74; cmp @ 0x14221B47E)
+constexpr std::size_t kOffUnitMoveLineCount            = 0x3E38U; // uint32_t active line count (<= 64)
+constexpr std::size_t kOffUnitParallelThresholdUs      = 0x4A58U; // uint32_t moveAfter MT threshold us (cmp @ 0x14221B47E)
+
+// cUnit / MtDTI / MoveLine census & uWaterWave offsets
+constexpr std::size_t   kOffUnitNext                   = 0x0030U; // cUnit* intrusive linked-list next
+constexpr std::size_t   kOffUnitDrawnPassMask          = 0x0054U; // uint32_t stamped by 0x1422290F0 (Patch P1 target)
+constexpr std::size_t   kOffUnitVftGetDti              = 0x0020U; // vtable slot 4: MtDTI* getDti()
+constexpr std::size_t   kOffUnitVftMove                = 0x0048U; // vtable slot 9: void move()
+constexpr std::size_t   kOffDtiName                    = 0x0008U; // const char* MtDTI::mName (verified @ 0x14216ED99)
+constexpr std::uint32_t kRvaWaterWaveVft               = 0x03523AD0U; // uWaterWave::vft (dynamic Hook #14 exclusion)
+constexpr std::uint32_t kRvaAnimalInstMove             = 0x01FBD970U; // uAnimalInstance::move (vft[9] guard for +0x880)
+constexpr std::uint32_t kRvaMhModelMove                = 0x01FBCCD0U; // uMhModel::move (vft[9] guard for +0x6A8)
+constexpr std::size_t   kOffAnimalInstColl             = 0x0880U; // uAnimalInstance -> cpObjCollision*
+constexpr std::size_t   kOffObjCollActiveFlag          = 0x005CU; // cpObjCollision+0x5C bit 0 = collision active
 
 // ============================================================================
 //  5. Input Offsets (`sMhPad`, `sMhKeyboard`, `sMouse`, `sMhMouse`, `cmdCtrl`)

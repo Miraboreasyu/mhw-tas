@@ -87,7 +87,10 @@ private:
     void PollConnectionAndShm();
     void RefreshBetterInqSets(bool forceAutoMatch = false);
     void EvaluateBiqAutoMatch(bool forceResetSelection);
-    void SyncFramesFromRemote(bool clearUndo = false, std::uint32_t overrideTotal = 0xFFFFFFFFU);
+    void FinalizeRemoteLoadUi(const char* loadedTapeName);
+    void SyncFramesFromRemote(bool clearUndo = false,
+                              std::uint32_t overrideTotal = 0xFFFFFFFFU,
+                              const char* overrideTapeName = nullptr);
     void SyncRecordingTailFromRemote(std::uint32_t remoteTotal);
     void ScanLocalTapeList();
     void RefreshBranches();
@@ -197,6 +200,7 @@ private:
 
     // RNG / Marker inputs
     void RefreshSelectedTapeRngHeader(bool force = false);
+    void OnTapeSelectionChangedInUi();
     char                       markerNameBuf_[64]  = "p1_hit";
     int                        markerFrameInput_   = 0;
     char                       swspSeqBuf_[64]     = "10110";
@@ -231,6 +235,7 @@ private:
     std::int32_t                        lastTapeBiqSigId_  = -999;
     std::int32_t                        lastLiveBiqActiveSetId_ = -999;
     std::string                         lastTapeBiqSigName_;
+    std::string                         lastTapeBiqSigTapeName_;
 
     // Safety guardrails: Rec-overwrite protection modal & rolling backup restore
     bool                                openRecGuardModal_  = false;
@@ -240,6 +245,11 @@ private:
     float                               recGuardOrigFps_    = 60.0f;
     bool                                openBackupsModal_   = false;
     std::vector<BackupEntry>            backups_;
+
+    // Launch MHW button state (throttled process probe + 5s click debounce)
+    std::uint32_t                       detectedMhwPid_     = 0U;
+    std::uint64_t                       lastMhwProbeMs_     = 0ULL;
+    std::uint64_t                       lastLaunchMhwMs_    = 0ULL;
 };
 
 } // namespace studio

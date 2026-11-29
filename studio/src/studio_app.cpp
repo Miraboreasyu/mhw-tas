@@ -10,6 +10,7 @@
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <shellapi.h>
 
 #include <algorithm>
 #include <cmath>
@@ -830,13 +831,7 @@ bool TasStudioApp::RestoreBackupEntry(const BackupEntry& bk) {
     if (ipc_.IsConnected()) {
         std::string msg;
         if (ipc_.LoadTape(bk.origTapeName.c_str(), &msg)) {
-            hasSyncedOnce_ = false;
-            SyncFramesFromRemote(/*clearUndo=*/true, ipc_.LastRespTotalFrames());
-            RefreshSelectedTapeRngHeader(/*force=*/true);
-            if (hasCachedTapeRng_ && cachedTapeRngMeta_.questId > 0U) {
-                questIdInput_      = static_cast<int>(cachedTapeRngMeta_.questId);
-                questIdUserEdited_ = false;
-            }
+            FinalizeRemoteLoadUi(bk.origTapeName.c_str());
         }
     } else {
         LoadOfflineTapeByName(bk.origTapeName.c_str());
@@ -993,8 +988,35 @@ bool TasStudioApp::SaveOfflineTapeByName(const char* nameOrPath) {
 
 void TasStudioApp::EvaluateBiqAutoMatch(bool forceResetSelection) {
     const bool conn = ipc_.IsConnected() && hasShm_;
-    const std::int32_t tapeSetId = conn ? shm_.tapeBiqSetId : offlineMeta_.biqSetId;
-    const std::string  tapeSetName = conn ? std::string(shm_.tapeBiqSetName) : offlineMeta_.biqSetName;
+    const bool sameLoadedTape = conn && (std::strcmp(tapeNameBuf_, shm_.tapeName) == 0);
+    const bool hasSelectedDiskMeta = hasCachedTapeRng_ && (cachedTapeRngName_ == tapeNameBuf_);
+
+    // When the user picked a different tape in the dropdown without clicking Load yet,
+    // preview/match against that selected tape's on-disk header instead of the previously
+    // loaded engine tape; once loaded (sameLoadedTape), live SHM reflects Bind-to-Tape edits.
+    std::int32_t tapeSetId = -1;
+    std::string  tapeSetName;
+    if (conn) {
+        if (sameLoadedTape) {
+            tapeSetId   = shm_.tapeBiqSetId;
+            tapeSetName = std::string(shm_.tapeBiqSetName);
+        } else if (hasSelectedDiskMeta) {
+            tapeSetId   = cachedTapeRngMeta_.biqSetId;
+            tapeSetName = cachedTapeRngMeta_.biqSetName;
+        } else {
+            tapeSetId   = shm_.tapeBiqSetId;
+            tapeSetName = std::string(shm_.tapeBiqSetName);
+        }
+    } else {
+        tapeSetId   = offlineMeta_.biqSetId;
+        tapeSetName = offlineMeta_.biqSetName;
+    }
+
+    const std::uint32_t activeTapeQuestId = conn
+        ? ((hasSelectedDiskMeta && cachedTapeRngMeta_.questId > 0U) ? cachedTapeRngMeta_.questId : 0U)
+        : ((!frames_.empty() && offlineMeta_.questId > 0U)
+               ? offlineMeta_.questId
+               : ((hasSelectedDiskMeta && cachedTapeRngMeta_.questId > 0U) ? cachedTapeRngMeta_.questId : 0U));
 
     biqMatchState_     = BiqMatchState::None;
     biqMatchedLocalId_ = -1;
@@ -1038,12 +1060,19 @@ void TasStudioApp::EvaluateBiqAutoMatch(bool forceResetSelection) {
             // Cross-user or missing loadout: NEVER silently auto-equip a wrong local set!
             selectedBiqSetId_ = tas::kBiqSetSkip;
         } else {
-            // No loadout recorded in tape (e.g. before Rec -r): default to live activeSet if present
+            // No loadout recorded in tape (e.g. before Rec -r or pre-#126 AutoRec tape):
+            // Default to live activeSet ONLY when it does not belong to a DIFFERENT quest
+            // than the selected tape (avoids silently applying a Q66845 loadout onto a Q651 tape!).
             selectedBiqSetId_ = tas::kBiqSetSkip;
             if (conn && shm_.biqActiveSetId > 0) {
                 for (const auto& s : biqSets_) {
                     if (s.id == shm_.biqActiveSetId) {
-                        selectedBiqSetId_ = s.id;
+                        const bool questConflict = (activeTapeQuestId > 0U &&
+                                                    s.quest > 0 &&
+                                                    static_cast<std::uint32_t>(s.quest) != activeTapeQuestId);
+                        if (!questConflict) {
+                            selectedBiqSetId_ = s.id;
+                        }
                         break;
                     }
                 }
@@ -1052,10 +1081,8 @@ void TasStudioApp::EvaluateBiqAutoMatch(bool forceResetSelection) {
     }
 
     // Auto-sync `Q` box from selected Better-IN-Q set's quest when user hasn't manually edited `Q`
-    // and no loaded tape with an explicit questId is active.
-    const bool hasLoadedTapeQuest = conn
-        ? (!frames_.empty() && hasCachedTapeRng_ && cachedTapeRngMeta_.questId > 0U)
-        : (!frames_.empty() && offlineMeta_.questId > 0U);
+    // and no tape with an explicit questId is selected/loaded.
+    const bool hasLoadedTapeQuest = (activeTapeQuestId > 0U);
     if (!questIdUserEdited_ && !hasLoadedTapeQuest && selectedBiqSetId_ > 0) {
         for (const auto& s : biqSets_) {
             if (s.id == selectedBiqSetId_ && s.quest > 0) {
@@ -1064,6 +1091,39 @@ void TasStudioApp::EvaluateBiqAutoMatch(bool forceResetSelection) {
             }
         }
     }
+}
+
+void TasStudioApp::OnTapeSelectionChangedInUi() {
+    RefreshSelectedTapeRngHeader(/*force=*/true);
+    if (hasCachedTapeRng_ && cachedTapeRngMeta_.questId > 0U) {
+        questIdInput_      = static_cast<int>(cachedTapeRngMeta_.questId);
+        questIdUserEdited_ = false;
+    }
+    biqUserPicked_ = false;
+    EvaluateBiqAutoMatch(/*forceResetSelection=*/true);
+}
+
+void TasStudioApp::FinalizeRemoteLoadUi(const char* loadedTapeName) {
+    // Poll SHM immediately (engine publishes synchronously in TasIpcOp::LoadTape) so
+    // `shm_.tapeName` & `shm_.tapeBiqSetId` are never stale before SyncFramesFromRemote.
+    if (ipc_.PollShm(shm_)) {
+        hasShm_ = true;
+    }
+    hasSyncedOnce_ = false;
+    SyncFramesFromRemote(/*clearUndo=*/true, ipc_.LastRespTotalFrames(), loadedTapeName);
+    RefreshSelectedTapeRngHeader(/*force=*/true);
+    if (hasCachedTapeRng_ && cachedTapeRngMeta_.questId > 0U) {
+        questIdInput_      = static_cast<int>(cachedTapeRngMeta_.questId);
+        questIdUserEdited_ = false;
+    }
+    if (hasShm_) {
+        lastTapeBiqSigId_       = shm_.tapeBiqSetId;
+        lastTapeBiqSigName_     = std::string(shm_.tapeBiqSetName);
+        lastTapeBiqSigTapeName_ = std::string(shm_.tapeName);
+        lastLiveBiqActiveSetId_ = shm_.biqActiveSetId;
+    }
+    biqUserPicked_ = false;
+    EvaluateBiqAutoMatch(/*forceResetSelection=*/true);
 }
 
 void TasStudioApp::RefreshBetterInqSets(bool forceAutoMatch) {
@@ -1087,14 +1147,22 @@ void TasStudioApp::PollConnectionAndShm() {
     if (!ipc_.IsConnected()) {
         hasShm_            = false;
         biqSetsLoadedOnce_ = false;
+        bool probedThisTick = false;
         if (autoConnect_ && (nowMs - lastReconnectMs_) >= 500ULL) {
             lastReconnectMs_ = nowMs;
             const std::uint32_t pid = (startupPid_ != 0U)
                 ? startupPid_
                 : StudioIpcClient::FindMhwProcessId();
+            if (startupPid_ == 0U) {
+                detectedMhwPid_ = pid;
+                lastMhwProbeMs_ = nowMs;
+                probedThisTick  = true;
+            }
             if (pid != 0U) {
                 const char* suf = startupSuffix_.empty() ? nullptr : startupSuffix_.c_str();
                 if (ipc_.Connect(pid, suf)) {
+                    detectedMhwPid_  = pid;
+                    lastLaunchMhwMs_ = 0ULL;
                     if (ipc_.RemoteInfo().tasDir[0] != '\0') {
                         tasDir_ = ipc_.RemoteInfo().tasDir;
                         ScanLocalTapeList();
@@ -1108,12 +1176,20 @@ void TasStudioApp::PollConnectionAndShm() {
                     lastTapeBiqSigId_       = -999;
                     lastLiveBiqActiveSetId_ = -999;
                     lastTapeBiqSigName_.clear();
+                    lastTapeBiqSigTapeName_.clear();
                     SetStatusBanner("Connected to MonsterHunterWorld.exe (PID " + std::to_string(pid) + ")");
                 }
             }
         }
+        if (!ipc_.IsConnected() && !probedThisTick &&
+            (lastMhwProbeMs_ == 0ULL || (nowMs - lastMhwProbeMs_) >= 1000ULL)) {
+            detectedMhwPid_ = StudioIpcClient::FindMhwProcessId();
+            lastMhwProbeMs_ = nowMs;
+        }
         return;
     }
+    detectedMhwPid_  = ipc_.ConnectedPid();
+    lastLaunchMhwMs_ = 0ULL;
 
     if (ipc_.PollShm(shm_)) {
         hasShm_ = true;
@@ -1157,11 +1233,16 @@ void TasStudioApp::PollConnectionAndShm() {
         }
 
         const std::string curTapeBiqName(shm_.tapeBiqSetName);
-        if (shm_.tapeBiqSetId != lastTapeBiqSigId_ || curTapeBiqName != lastTapeBiqSigName_) {
+        const std::string curTapeName(shm_.tapeName);
+        if (shm_.tapeBiqSetId != lastTapeBiqSigId_ ||
+            curTapeBiqName != lastTapeBiqSigName_ ||
+            curTapeName != lastTapeBiqSigTapeName_) {
             lastTapeBiqSigId_       = shm_.tapeBiqSetId;
             lastTapeBiqSigName_     = curTapeBiqName;
+            lastTapeBiqSigTapeName_ = curTapeName;
             lastLiveBiqActiveSetId_ = shm_.biqActiveSetId;
             biqUserPicked_          = false;
+            RefreshSelectedTapeRngHeader(/*force=*/false);
             EvaluateBiqAutoMatch(/*forceResetSelection=*/true);
         } else if (biqOnline && shm_.biqActiveSetId != lastLiveBiqActiveSetId_) {
             lastLiveBiqActiveSetId_ = shm_.biqActiveSetId;
@@ -1174,6 +1255,7 @@ void TasStudioApp::PollConnectionAndShm() {
         biqSetsLoadedOnce_      = false;
         lastAutoRecActive_      = false;
         lastLiveBiqActiveSetId_ = -999;
+        lastTapeBiqSigTapeName_.clear();
         SetStatusBanner(ipc_.LastError(), true);
     }
 }
@@ -1196,7 +1278,9 @@ void TasStudioApp::SyncRecordingTailFromRemote(std::uint32_t remoteTotal) {
     lastSyncedEditGen_ = ipc_.LastRespEditGen();
 }
 
-void TasStudioApp::SyncFramesFromRemote(bool clearUndo, std::uint32_t overrideTotal) {
+void TasStudioApp::SyncFramesFromRemote(bool clearUndo,
+                                        std::uint32_t overrideTotal,
+                                        const char* overrideTapeName) {
     if (!ipc_.IsConnected()) return;
 
     const std::uint32_t total = (overrideTotal != 0xFFFFFFFFU) ? overrideTotal : shm_.totalFrames;
@@ -1224,8 +1308,10 @@ void TasStudioApp::SyncFramesFromRemote(bool clearUndo, std::uint32_t overrideTo
     hasSyncedOnce_     = true;
     offlineDirty_      = false;
 
-    const std::string remoteName = shm_.tapeName[0] ? std::string(shm_.tapeName)
-                                                    : std::string(ipc_.RemoteInfo().tapeName);
+    const std::string remoteName = (overrideTapeName && overrideTapeName[0] != '\0')
+        ? std::string(overrideTapeName)
+        : (shm_.tapeName[0] ? std::string(shm_.tapeName)
+                            : std::string(ipc_.RemoteInfo().tapeName));
     if (clearUndo || (!remoteName.empty() && remoteName != lastSyncedTapeName_)) {
         undoStack_.clear();
         redoStack_.clear();
@@ -1777,7 +1863,9 @@ void TasStudioApp::RenderMenuAndToolbar() {
     const float liveSimFps      = (conn && hasShm_ && shm_.liveSimFps > 0.0f && std::isfinite(shm_.liveSimFps))
         ? shm_.liveSimFps
         : 0.0f;
-    const bool dirty            = conn ? (hasShm_ && ((shm_.flags & tas::kShmFlagHasUnsavedRec) != 0U)) : offlineDirty_;
+    const bool dirty            = conn
+        ? (hasShm_ && ((shm_.flags & (tas::kShmFlagHasUnsavedRec | tas::kShmFlagHasUnsavedEdits)) != 0U))
+        : offlineDirty_;
     const bool isRestarting     = conn && hasShm_ && (shm_.mode == 4U || shm_.mode == 5U);
 
     // Responsive group wrap helper: stays on the same line with optional `|` separator if enough
@@ -1831,6 +1919,43 @@ void TasStudioApp::RenderMenuAndToolbar() {
         }
         ImGui::SameLine();
         ImGui::Checkbox("Auto", &autoConnect_);
+        ImGui::SameLine();
+        const std::uint64_t nowLaunchMs = ::GetTickCount64();
+        const bool launchCooldown = (lastLaunchMhwMs_ != 0ULL) && ((nowLaunchMs - lastLaunchMhwMs_) < 5000ULL);
+        const bool mhwRunning     = (detectedMhwPid_ != 0U);
+        const bool launchDisabled = mhwRunning || launchCooldown;
+        ImGui::BeginDisabled(launchDisabled);
+        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.18f, 0.52f, 0.30f, 1.0f));
+        if (ImGui::SmallButton(launchCooldown ? "Launching...##LaunchMhw" : "Launch MHW##LaunchMhw")) {
+            const std::uint32_t livePid = StudioIpcClient::FindMhwProcessId();
+            detectedMhwPid_ = livePid;
+            lastMhwProbeMs_ = nowLaunchMs;
+            if (livePid != 0U) {
+                SetStatusBanner("MonsterHunterWorld.exe is already running (PID " + std::to_string(livePid) + ")");
+            } else {
+                const HINSTANCE shRes = ::ShellExecuteW(
+                    nullptr, L"open", L"steam://rungameid/582010", nullptr, nullptr, SW_SHOWNORMAL);
+                const auto shCode = reinterpret_cast<std::intptr_t>(shRes);
+                if (shCode > 32) {
+                    lastLaunchMhwMs_ = nowLaunchMs;
+                    autoConnect_     = true;
+                    SetStatusBanner("Launching Monster Hunter: World via Steam... (Auto-attach enabled)");
+                } else {
+                    SetStatusBanner("Failed to launch MHW via Steam (ShellExecute error " + std::to_string(shCode) + ")", true);
+                }
+            }
+        }
+        ImGui::PopStyleColor();
+        ImGui::EndDisabled();
+        if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+            if (mhwRunning) {
+                ImGui::SetTooltip("MHW is already running (connecting...)");
+            } else if (launchCooldown) {
+                ImGui::SetTooltip("Steam launch requested — waiting for MonsterHunterWorld.exe...");
+            } else {
+                ImGui::SetTooltip("Launch Monster Hunter: World via Steam (steam://rungameid/582010)");
+            }
+        }
     }
 
     sameLineOrWrap(autoRecSuspended ? (365.0f * uiScale)
@@ -1978,6 +2103,7 @@ void TasStudioApp::RenderMenuAndToolbar() {
                 const bool sel = (t == tapeNameBuf_);
                 if (ImGui::Selectable(t.c_str(), sel)) {
                     std::snprintf(tapeNameBuf_, sizeof(tapeNameBuf_), "%s", t.c_str());
+                    OnTapeSelectionChangedInUi();
                 }
             }
             if (manualCnt == 0U && tapeListFilter_ == 1) {
@@ -2007,6 +2133,7 @@ void TasStudioApp::RenderMenuAndToolbar() {
                     if (!manualStem.empty()) {
                         std::snprintf(forkNameBuf_, sizeof(forkNameBuf_), "%s", manualStem.c_str());
                     }
+                    OnTapeSelectionChangedInUi();
                 }
             }
             if (autoCnt == 0U && tapeListFilter_ == 2) {
@@ -2023,15 +2150,10 @@ void TasStudioApp::RenderMenuAndToolbar() {
     if (ImGui::SmallButton("Load")) {
         if (conn) {
             std::string msg;
-            const bool ok = ipc_.LoadTape(tapeNameBuf_, &msg);
+            const std::string requestedName(tapeNameBuf_);
+            const bool ok = ipc_.LoadTape(requestedName.c_str(), &msg);
             if (ok) {
-                hasSyncedOnce_ = false;
-                SyncFramesFromRemote(/*clearUndo=*/true, ipc_.LastRespTotalFrames());
-                RefreshSelectedTapeRngHeader(/*force=*/true);
-                if (hasCachedTapeRng_ && cachedTapeRngMeta_.questId > 0U) {
-                    questIdInput_      = static_cast<int>(cachedTapeRngMeta_.questId);
-                    questIdUserEdited_ = false;
-                }
+                FinalizeRemoteLoadUi(requestedName.c_str());
                 if (IsAutoTapeName(std::string(tapeNameBuf_))) {
                     const std::string manualStem = SanitizeBranchNameStudio(tapeNameBuf_);
                     if (!manualStem.empty()) {
@@ -2115,6 +2237,8 @@ void TasStudioApp::RenderMenuAndToolbar() {
         const bool ok = ipc_.Stop(&msg);
         SetStatusBanner(ok ? msg : ipc_.LastError(), !ok);
     }
+    // Only show `Abort Rec` for active/paused/unsaved recordings (`kShmFlagHasUnsavedRec`),
+    // NEVER for metadata/frame edits (`kShmFlagHasUnsavedEdits`, which only highlights `Save*`).
     const bool isRecOrPausedRec = conn && hasShm_ &&
         (shm_.mode == 1U ||
          (shm_.mode == 3U && ((shm_.flags & tas::kShmFlagPausedFromRec) != 0U)) ||
@@ -2140,10 +2264,15 @@ void TasStudioApp::RenderMenuAndToolbar() {
     ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.18f, 0.56f, 0.32f, 1.0f));
     if (ImGui::Button("Play -r")) {
         std::string msg;
+        RefreshSelectedTapeRngHeader(/*force=*/false);
         const bool sameLoadedTape = hasShm_ && (std::strcmp(tapeNameBuf_, shm_.tapeName) == 0);
+        const bool hasSelDiskMeta = hasCachedTapeRng_ && (cachedTapeRngName_ == tapeNameBuf_);
+        // Never let stale `questIdInput_` misdirect replay: pass tape's `[meta] quest_id` (or 0=auto).
+        const std::uint32_t playQuestId = (hasSelDiskMeta && cachedTapeRngMeta_.questId > 0U)
+            ? cachedTapeRngMeta_.questId
+            : 0U;
         const std::int32_t playSetId = (biqUserPicked_ || sameLoadedTape) ? selectedBiqSetId_ : tas::kBiqSetAuto;
-        const bool ok = ipc_.StartPlay(tapeNameBuf_, true, static_cast<std::uint32_t>(questIdInput_),
-                                       &msg, playSetId);
+        const bool ok = ipc_.StartPlay(tapeNameBuf_, true, playQuestId, &msg, playSetId);
         if (ok && biqMatchState_ == BiqMatchState::Mismatch && playSetId == tas::kBiqSetSkip) {
             SetStatusBanner("Playing with current gear (-1): tape loadout not matched — pick your local Better-IN-Q loadout below if needed", false);
         } else {
@@ -2309,8 +2438,14 @@ void TasStudioApp::RenderMenuAndToolbar() {
     ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.16f, 0.48f, 0.78f, 1.0f));
     if (ImGui::Button(rerunLbl)) {
         std::string msg;
-        const bool ok = ipc_.RerunTo(rerunTarget, rerunTurbo_, static_cast<std::uint32_t>(questIdInput_),
-                                     &msg, selectedBiqSetId_);
+        const bool sameLoadedTape = hasShm_ && (std::strcmp(tapeNameBuf_, shm_.tapeName) == 0);
+        const bool hasSelDiskMeta = hasCachedTapeRng_ && (cachedTapeRngName_ == tapeNameBuf_);
+        const std::uint32_t rerunQuestId = (sameLoadedTape && hasSelDiskMeta && cachedTapeRngMeta_.questId > 0U)
+            ? cachedTapeRngMeta_.questId
+            : 0U;
+        const std::int32_t rerunSetId = (biqUserPicked_ || sameLoadedTape) ? selectedBiqSetId_ : tas::kBiqSetAuto;
+        const bool ok = ipc_.RerunTo(rerunTarget, rerunTurbo_, rerunQuestId,
+                                     &msg, rerunSetId);
         SetStatusBanner(ok ? msg : ipc_.LastError(), !ok);
     }
     ImGui::PopStyleColor();
@@ -2572,9 +2707,13 @@ void TasStudioApp::RenderMenuAndToolbar() {
         SetStatusBanner("Refreshed Better-IN-Q sets (" + std::to_string(biqSets_.size()) + " found)");
     }
     ImGui::SameLine();
-    const bool canBind = conn && hasShm_ && (shm_.mode == 0U || shm_.mode == 3U);
+    const bool sameLoadedForBind = conn && hasShm_ &&
+                                   (std::strcmp(tapeNameBuf_, shm_.tapeName) == 0) &&
+                                   (shm_.totalFrames > 0U);
+    const bool canBind = sameLoadedForBind && (shm_.mode == 0U || shm_.mode == 3U);
     ImGui::BeginDisabled(!canBind);
     if (ImGui::SmallButton("Bind to Tape")) {
+        const bool dirtyBeforeBind = dirty;
         tas::TasIpcSetTapeBiqReq req{};
         req.setId  = tas::kBiqSetSkip;
         req.foodId = -1;
@@ -2590,23 +2729,61 @@ void TasStudioApp::RenderMenuAndToolbar() {
         const bool ok = ipc_.SetTapeBiqMeta(req, &msg);
         if (ok) {
             lastSyncedEditGen_ = ipc_.LastRespEditGen();
+            (void)ipc_.PollShm(shm_);
+            if (shm_.mode == 0U && !dirtyBeforeBind) {
+                std::string saveMsg;
+                const bool saved = ipc_.SaveTape(tapeNameBuf_, &saveMsg);
+                if (saved) {
+                    (void)ipc_.PollShm(shm_);
+                    branchesDirty_ = true;
+                    RefreshSelectedTapeRngHeader(/*force=*/true);
+                    if (selEntry) {
+                        SetStatusBanner("Bound #" + std::to_string(selEntry->id) + " \"" +
+                                        std::string(selEntry->name) + "\" & saved");
+                    } else {
+                        SetStatusBanner("Cleared tape [betterinq] & saved");
+                    }
+                } else {
+                    SetStatusBanner("Bound loadout in memory, but auto-save failed (" + ipc_.LastError() + "; click Save*)", true);
+                }
+            } else {
+                SetStatusBanner("Tape [betterinq] updated (" + std::string(selEntry ? selEntry->name : "cleared") + "; Ctrl+S to save)");
+            }
+        } else {
+            SetStatusBanner(ipc_.LastError(), true);
         }
-        SetStatusBanner(ok ? ("Tape [betterinq] updated (" + std::string(selEntry ? selEntry->name : "cleared") + "; Ctrl+S to save)")
-                           : ipc_.LastError(), !ok);
     }
     if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
-        ImGui::SetTooltip("Bind the selected local Better-IN-Q loadout (ID, name, equip, item_store, food) into the active tape's [betterinq] metadata");
+        if (!conn || !hasShm_) {
+            ImGui::SetTooltip("Connect to the running game to bind a loadout to the loaded tape.");
+        } else if (!sameLoadedForBind) {
+            ImGui::SetTooltip("Click Load first to load '%s' before binding a Better-IN-Q loadout to it.", tapeNameBuf_);
+        } else if (shm_.mode != 0U && shm_.mode != 3U) {
+            ImGui::SetTooltip("Bind to Tape is available only while IDLE or PAUSED.");
+        } else {
+            ImGui::SetTooltip("Bind the selected local Better-IN-Q loadout (ID, name, equip, item_store, food) into the active tape's [betterinq] metadata.\n"
+                              "When IDLE with no unsaved edits/recording, automatically saves to disk.");
+        }
     }
     ImGui::EndDisabled();
     ImGui::EndDisabled();
 
     // Right-side Tape [betterinq] Metadata & Cross-User Match Indicator (auto-wraps onto next row if needed)
-    const std::int32_t tapeSetId    = (conn && hasShm_) ? shm_.tapeBiqSetId     : offlineMeta_.biqSetId;
-    const std::int32_t tapeEquip    = (conn && hasShm_) ? shm_.tapeBiqEquip     : offlineMeta_.biqEquip;
-    const std::int32_t tapeItem     = (conn && hasShm_) ? shm_.tapeBiqItemStore : offlineMeta_.biqItemStore;
-    const std::int32_t tapeFoodId   = (conn && hasShm_) ? shm_.tapeBiqFoodId    : offlineMeta_.biqFoodId;
-    const std::string  tapeSetName  = (conn && hasShm_) ? std::string(shm_.tapeBiqSetName)  : offlineMeta_.biqSetName;
-    const std::string  tapeFoodName = (conn && hasShm_) ? std::string(shm_.tapeBiqFoodName) : offlineMeta_.biqFoodName;
+    const bool previewOtherTape = conn && hasShm_ &&
+                                  (std::strcmp(tapeNameBuf_, shm_.tapeName) != 0) &&
+                                  hasCachedTapeRng_ && (cachedTapeRngName_ == tapeNameBuf_);
+    const std::int32_t tapeSetId    = previewOtherTape ? cachedTapeRngMeta_.biqSetId
+                                    : ((conn && hasShm_) ? shm_.tapeBiqSetId     : offlineMeta_.biqSetId);
+    const std::int32_t tapeEquip    = previewOtherTape ? cachedTapeRngMeta_.biqEquip
+                                    : ((conn && hasShm_) ? shm_.tapeBiqEquip     : offlineMeta_.biqEquip);
+    const std::int32_t tapeItem     = previewOtherTape ? cachedTapeRngMeta_.biqItemStore
+                                    : ((conn && hasShm_) ? shm_.tapeBiqItemStore : offlineMeta_.biqItemStore);
+    const std::int32_t tapeFoodId   = previewOtherTape ? cachedTapeRngMeta_.biqFoodId
+                                    : ((conn && hasShm_) ? shm_.tapeBiqFoodId    : offlineMeta_.biqFoodId);
+    const std::string  tapeSetName  = previewOtherTape ? cachedTapeRngMeta_.biqSetName
+                                    : ((conn && hasShm_) ? std::string(shm_.tapeBiqSetName)  : offlineMeta_.biqSetName);
+    const std::string  tapeFoodName = previewOtherTape ? cachedTapeRngMeta_.biqFoodName
+                                    : ((conn && hasShm_) ? std::string(shm_.tapeBiqFoodName) : offlineMeta_.biqFoodName);
 
     if (tapeSetId > 0) {
         char tapeInfoBuf[256]{};
@@ -4573,13 +4750,7 @@ void TasStudioApp::RenderRngMarkersDesyncPanel() {
                         std::string m;
                         const bool ok = ipc_.LoadTape(pendingLoad.c_str(), &m);
                         if (ok) {
-                            hasSyncedOnce_ = false;
-                            SyncFramesFromRemote(/*clearUndo=*/true, ipc_.LastRespTotalFrames());
-                            RefreshSelectedTapeRngHeader(/*force=*/true);
-                            if (hasCachedTapeRng_ && cachedTapeRngMeta_.questId > 0U) {
-                                questIdInput_      = static_cast<int>(cachedTapeRngMeta_.questId);
-                                questIdUserEdited_ = false;
-                            }
+                            FinalizeRemoteLoadUi(pendingLoad.c_str());
                         }
                         SetStatusBanner(ok ? ("Loaded tape '" + pendingLoad + "'") : ipc_.LastError(), !ok);
                     } else {

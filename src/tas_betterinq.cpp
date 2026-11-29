@@ -256,6 +256,36 @@ bool BetterInqClient::SupportsPouchRefill() const noexcept {
     return m_connected && m_session != 0ULL && m_api.RequestPouchRefill != nullptr;
 }
 
+bool BetterInqClient::SupportsPatchSessionConfig() const noexcept {
+    std::lock_guard<std::mutex> lk(m_mx);
+    return m_connected && m_session != 0ULL && m_api.PatchSessionConfig != nullptr;
+}
+
+bool BetterInqClient::PatchSessionConfig(const BetterINQ_ConfigPatch& patch,
+                                         std::uint64_t* outReqId,
+                                         std::int32_t* outApiErr) noexcept {
+    if (outReqId) *outReqId = 0ULL;
+    if (outApiErr) *outApiErr = BETTERINQ_ERR_NOT_FOUND;
+
+    std::lock_guard<std::mutex> lk(m_mx);
+    if (!EnsureConnectedLocked() || !m_api.PatchSessionConfig) {
+        if (outApiErr) *outApiErr = m_connected ? BETTERINQ_ERR_BAD_VERSION : m_lastAcquireErr;
+        return false;
+    }
+
+    BetterINQ_ConfigPatch copy = patch;
+    copy.structSize = sizeof(BetterINQ_ConfigPatch);
+    std::uint64_t reqId = 0ULL;
+    const std::int32_t res = m_api.PatchSessionConfig(m_session, &copy, &reqId);
+    if (outApiErr) *outApiErr = res;
+    if (res != BETTERINQ_OK) {
+        if (IsSessionRevokedError(res)) ClearSessionLocal();
+        return false;
+    }
+    if (outReqId) *outReqId = reqId;
+    return true;
+}
+
 bool BetterInqClient::RequestApplyLoadout(const BetterINQ_LoadoutParams& params,
                                           std::uint64_t* outReqId,
                                           std::int32_t* outApiErr) noexcept {

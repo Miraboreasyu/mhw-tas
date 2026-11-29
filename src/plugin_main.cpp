@@ -30,7 +30,7 @@ const MhwRngPluginDescriptor g_descriptor = {
     "tas",
     "MHW:I 15.23 Deterministic TAS Core",
     "0.1.0",
-    "9-hook deterministic TAS core (Pad + full KBM/Mouse + F1-F4/1-8, GPU-safe Turbo Tier-2 Scene-Skip, Frame-0 sync, verify10, telemetry)"
+    "16-hook deterministic TAS core (Pad + full KBM/Mouse + F1-F4/1-8, GPU-safe Turbo Tier-2 Scene-Skip + Deterministic Scope-MT FF, Frame-0 sync, verify10, telemetry)"
 };
 
 bool StrIEq(const char* a, const char* b) noexcept {
@@ -219,7 +219,7 @@ void PrintHelp(const MhwRngHostApi* host) {
         host->ChatPrint("[tas] Commands ($rng tas <cmd>):");
         host->ChatPrint("  status | probe | fps [30|60|90|120|144|165|240] | config [auto_skip_cg on|off | auto_rec_max_resets N] | help");
         host->ChatPrint("  record [-r] [name] | autorec [on|off|status] | play [-r] [name] | takeover [slowN|paused] | stop | abort");
-        host->ChatPrint("  pause | resume | step [N] | stepuntil <cond> [arg] [maxF] | ff [-r <name>] [frame|marker|off] | ffmode [render|skip] [preview_ms] | slow <N>");
+        host->ChatPrint("  pause | resume | step [N] | stepuntil <cond> [arg] [maxF] | ff [-r <name>] [frame|marker|off] | ffmode [render|skip] [preview_ms] | ffmt [off|tier1a|tier1b|status|reset] [threads] | slow <N>");
         host->ChatPrint("  restart [questId] [pause|rec|play] | rerun <frame> [1x|turbo] [questId] | verify [N] [name] [--ff|--ff-all] | rebaseline");
         host->ChatPrint("  marker [list|add <name> [frame]|del <name>]");
         host->ChatPrint("  latch status|clear | latch btn <Y+B> [pulse|hold]");
@@ -227,11 +227,12 @@ void PrintHelp(const MhwRngHostApi* host) {
         host->ChatPrint("  latch stick <lx> <ly> [rx ry] [lt rt] | latch cam <p> <y>|off");
         host->ChatPrint("  sweetspot [status|vanilla|always|never|seq <pat> [loop|hold|vanilla]|rate <0..100>|reset]");
         host->ChatPrint("  save [name] | load [name]");
+        host->ChatPrint("  prof [on [period_us]|off|dump|reset|status]  (phase profiler -> tas\\prof_last.txt)");
     } else {
         host->ChatPrint(u8"[tas] 指令列表 ($rng tas <指令>):");
         host->ChatPrint(u8"  status (状态) | probe (Phase0探测) | fps [30|60|90|120|144|165|240] | config [auto_skip_cg on|off | auto_rec_max_resets N] | help (帮助)");
         host->ChatPrint(u8"  record [-r] [名] | autorec [on|off|status] (自动录制) | play [-r] [名] | takeover [慢放N|paused] (接管续录) | stop (停止) | abort (放弃录制不覆盖)");
-        host->ChatPrint(u8"  pause | resume | step [N] | stepuntil <条件> [参数] [最大帧] | ff [-r <录像名>] [目标帧|标记|off] | ffmode [render|skip] [预览ms] | slow <N>");
+        host->ChatPrint(u8"  pause | resume | step [N] | stepuntil <条件> [参数] [最大帧] | ff [-r <录像名>] [目标帧|标记|off] | ffmode [render|skip] [预览ms] | ffmt [off|tier1a|tier1b|status|reset] [线程数] | slow <N>");
         host->ChatPrint(u8"  restart [任务ID] [pause|rec|play] | rerun <目标帧> [1x|turbo] [任务ID] | verify [次数] [名] [--ff|--ff-all] | rebaseline (更新基准)");
         host->ChatPrint(u8"  marker [list|add <名> [帧]|del <名>]");
         host->ChatPrint(u8"  latch status|clear | latch btn <Y+B> [pulse|hold]");
@@ -239,6 +240,7 @@ void PrintHelp(const MhwRngHostApi* host) {
         host->ChatPrint(u8"  latch stick <lx> <ly> [rx ry] [lt rt] | latch cam <p> <y>|off");
         host->ChatPrint(u8"  sweetspot (刃中运) [status|vanilla|always|never|seq <序列> [loop|hold|vanilla]|rate <0..100>|reset]");
         host->ChatPrint(u8"  save [名] | load [名]");
+        host->ChatPrint(u8"  prof [on [采样周期us]|off|dump|reset|status] (性能分段分析 -> tas\\prof_last.txt)");
     }
 }
 
@@ -248,8 +250,8 @@ void PrintStatus(const MhwRngHostApi* host) {
     const bool en = MhwRng_HostIsEnglish(host);
 
     host->ChatPrintf(
-        en ? "[tas] Mode=%s%s | Tape='%s' F=%u/%u (%.0fFPS, Sim=%.1fFPS, F0=%s) | FF=%s[%s/%ums%s](tgt=%s%u) | Slow=1/%u | Hooks=0x%03X(H0=%s,ticks=%llu,rech=%u) | thr=%s%u | RNG=%s"
-           : u8"[tas] 模式=%s%s | 录像='%s' 帧=%u/%u (%.0fFPS, 实时=%.1fFPS, F0=%s) | 加速=%s[%s/%ums%s](目标=%s%u) | 慢放=1/%u | Hooks=0x%03X(H0=%s,ticks=%llu,rech=%u) | 线程=%s%u | RNG=%s",
+        en ? "[tas] Mode=%s%s | Tape='%s' F=%u/%u (%.0fFPS, Sim=%.1fFPS, F0=%s) | FF=%s[%s/%ums%s,MT=%s/%uT%s](tgt=%s%u) | Slow=1/%u | Hooks=0x%04X(H0=%s,ticks=%llu,rech=%u) | thr=%s%u | RNG=%s"
+           : u8"[tas] 模式=%s%s | 录像='%s' 帧=%u/%u (%.0fFPS, 实时=%.1fFPS, F0=%s) | 加速=%s[%s/%ums%s,MT=%s/%uT%s](目标=%s%u) | 慢放=1/%u | Hooks=0x%04X(H0=%s,ticks=%llu,rech=%u) | 线程=%s%u | RNG=%s",
         tas::TasEngine::ModeName(st.mode),
         st.paused ? " (PAUSED)" : "",
         st.tapeName.c_str(),
@@ -261,6 +263,9 @@ void PrintStatus(const MhwRngHostApi* host) {
         tas::FfModeName(st.ffMode),
         static_cast<unsigned>(st.ffPreviewMs),
         st.renderSkipActive ? "/SKIP" : "",
+        tas::FfMtModeName(st.ffMtMode),
+        static_cast<unsigned>(st.ffMtEffectiveThreads),
+        st.ffMtTripwireTripped ? "/TRIP" : (st.ffMtActive ? "/ACT" : ""),
         st.hasFfTarget ? "F" : "none/",
         st.hasFfTarget ? st.ffTargetFrame : 0U,
         st.slowFactor,
@@ -645,7 +650,7 @@ void __fastcall Cmd_Tas(int argc, const char* const* argv, const char* /*rawArgS
                 name = argv[i];
             }
         }
-        if (eng.StartPlay(name, viaRestart, tas::addr::kQuestIdFatalis, biqSetId)) {
+        if (eng.StartPlay(name, viaRestart, 0U, biqSetId)) {
             ChatPrintfSafe(host, "[tas] Playback %s (tape='%s', set=%d)...",
                            viaRestart ? "queued after Frame-0 restart" : "started",
                            name ? name : "current", biqSetId);
@@ -796,6 +801,107 @@ void __fastcall Cmd_Tas(int argc, const char* const* argv, const char* /*rawArgS
         return;
     }
 
+    if (StrIEq(sub, "ffmt") || StrIEq(sub, "ff_mt") || StrIEq(sub, "mtff")) {
+        if (argc < 2 || StrIEq(argv[1], "status")) {
+            const tas::FfMtStatusSnapshot ms = eng.GetFfMtStatusSnapshot();
+            char reqBuf[16]{};
+            if (ms.requestedThreads == tas::kFfMtThreadsAuto) {
+                std::snprintf(reqBuf, sizeof(reqBuf), "auto");
+            } else {
+                std::snprintf(reqBuf, sizeof(reqBuf), "%u", static_cast<unsigned>(ms.requestedThreads));
+            }
+            ChatPrintfSafe(
+                host,
+                "[tas] FF-MT=%s | active=%s | threads=req:%s/eff:%u/maxEffThreads:%u | liveWorkers=%u | gateBlockedReason=%s(turbo=%s) | PatchP1=%s",
+                tas::FfMtModeName(ms.configMode),
+                ms.activeThisTick ? "ON" : "OFF",
+                reqBuf,
+                static_cast<unsigned>(ms.effectiveThreads),
+                static_cast<unsigned>(ms.maxEffThreads),
+                static_cast<unsigned>(ms.liveWorkers),
+                tas::FfMtBlockReasonName(ms.gateBlockedReason),
+                tas::FfMtBlockReasonName(ms.turboBlockedReason),
+                eng.IsPatchP1Active() ? "OK" : "OFF");
+            ChatPrintfSafe(
+                host,
+                "[tas] FF-MT scopeHits[Render=%llu,UmbraSh=%llu,UmbraCam=%llu,Scene=%llu,SpeedTree=%llu,UnitV50=%llu] | tripwire=%s(rva=+0x%08X,hits=%llu,snowExempt=%llu,vfxExempt=%llu)",
+                static_cast<unsigned long long>(ms.scopeEntries[tas::kFfMtScopeRenderMove]),
+                static_cast<unsigned long long>(ms.scopeEntries[tas::kFfMtScopeUmbraShadow]),
+                static_cast<unsigned long long>(ms.scopeEntries[tas::kFfMtScopeUmbraCamera]),
+                static_cast<unsigned long long>(ms.scopeEntries[tas::kFfMtScopeSceneMove]),
+                static_cast<unsigned long long>(ms.scopeEntries[tas::kFfMtScopeSpeedTree]),
+                static_cast<unsigned long long>(ms.scopeEntries[tas::kFfMtScopeUnitMoveAfter]),
+                ms.tripwireTripped ? "TRIPPED" : "ARMED",
+                ms.tripwireRva,
+                static_cast<unsigned long long>(ms.tripwireHits),
+                static_cast<unsigned long long>(ms.exemptSnowHits),
+                static_cast<unsigned long long>(ms.exemptVfxHits));
+            if (ms.tripDiag.valid) {
+                const std::string diagStr = eng.FormatFfMtTripDiag(ms.tripDiag, true);
+                ChatPrintfSafe(host, "[tas] FF-MT tripDiag: %s", diagStr.c_str());
+            }
+            return;
+        }
+        if (StrIEq(argv[1], "reset") || StrIEq(argv[1], "rearm")) {
+            eng.ResetFfMtTripwire();
+            ChatPrintSafe(host, "[tas] FF-MT foreign-thread RNG tripwire reset & re-armed.");
+            return;
+        }
+        tas::TasFfMtMode reqMode = eng.GetFfMtMode();
+        bool             updateThreads = false;
+        std::uint32_t    reqThreads    = eng.GetFfMtRequestedThreads();
+        int              nextArg       = 1;
+
+        tas::TasFfMtMode parsedMode = tas::TasFfMtMode::Tier1a;
+        if (tas::ParseFfMtMode(argv[1], parsedMode)) {
+            reqMode = parsedMode;
+            nextArg = 2;
+        } else if (StrIEq(argv[1], "auto")) {
+            updateThreads = true;
+            reqThreads    = tas::kFfMtThreadsAuto;
+            nextArg       = 2;
+        } else {
+            std::uint32_t parsedThr = 0U;
+            if (ParseU32(argv[1], parsedThr) && (parsedThr == 0U || (parsedThr >= 2U && parsedThr <= tas::kFfMtMaxThreads))) {
+                updateThreads = true;
+                reqThreads    = parsedThr;
+                nextArg       = 2;
+            } else {
+                ChatPrintfSafe(host, "[tas] Invalid ffmt arg '%s' (usage: $rng tas ffmt [off|tier1a|tier1b|on|all|status|reset] [auto|2..15]).", argv[1]);
+                return;
+            }
+        }
+        if (argc > nextArg) {
+            if (StrIEq(argv[nextArg], "auto")) {
+                updateThreads = true;
+                reqThreads    = tas::kFfMtThreadsAuto;
+            } else {
+                std::uint32_t parsedThr = 0U;
+                if (!ParseU32(argv[nextArg], parsedThr) || (parsedThr != 0U && (parsedThr < 2U || parsedThr > tas::kFfMtMaxThreads))) {
+                    ChatPrintfSafe(host, "[tas] Invalid ffmt threads '%s' (expected auto, 0, or 2..15).", argv[nextArg]);
+                    return;
+                }
+                updateThreads = true;
+                reqThreads    = parsedThr;
+            }
+        }
+        std::string err;
+        if (eng.SetFfMtConfig(reqMode, updateThreads, reqThreads, &err)) {
+            const std::uint32_t storedThr = eng.GetFfMtRequestedThreads();
+            if (storedThr == tas::kFfMtThreadsAuto) {
+                ChatPrintfSafe(host, "[tas] FF-MT -> %s (threads=auto, saved to mhw_tas.ini).",
+                               tas::FfMtModeName(eng.GetFfMtMode()));
+            } else {
+                ChatPrintfSafe(host, "[tas] FF-MT -> %s (threads=%u, saved to mhw_tas.ini).",
+                               tas::FfMtModeName(eng.GetFfMtMode()),
+                               static_cast<unsigned>(storedThr));
+            }
+        } else {
+            ChatPrintfSafe(host, "[tas] FF-MT update failed: %s", err.empty() ? "invalid arguments" : err.c_str());
+        }
+        return;
+    }
+
     if (StrIEq(sub, "fps")) {
         if (argc < 2 || StrIEq(argv[1], "status")) {
             ChatPrintfSafe(host, "[tas] Target fixed FPS = %.2f (supported: 30..240, e.g. 60, 90, 120, 144, 165, 240)",
@@ -901,7 +1007,7 @@ void __fastcall Cmd_Tas(int argc, const char* const* argv, const char* /*rawArgS
             return;
         }
         bool useTurbo = true;
-        std::uint32_t qid = tas::addr::kQuestIdFatalis;
+        std::uint32_t qid = 0U;
         std::int32_t biqSetId = tas::kBiqSetAuto;
         for (int i = 2; i < argc; ++i) {
             std::int32_t parsedSet = tas::kBiqSetAuto;
@@ -917,8 +1023,13 @@ void __fastcall Cmd_Tas(int argc, const char* const* argv, const char* /*rawArgS
             }
         }
         if (eng.RerunTo(targetFrame, useTurbo, qid, biqSetId)) {
-            ChatPrintfSafe(host, "[tas] In-memory Rerun queued -> auto-pause @ F%u (%s, Q%u)...",
-                           targetFrame, useTurbo ? "Turbo Tier-1" : "1x", qid);
+            if (qid > 0U) {
+                ChatPrintfSafe(host, "[tas] In-memory Rerun queued -> auto-pause @ F%u (%s, Q%u)...",
+                               targetFrame, useTurbo ? "Turbo Tier-1" : "1x", qid);
+            } else {
+                ChatPrintfSafe(host, "[tas] In-memory Rerun queued -> auto-pause @ F%u (%s, tape quest)...",
+                               targetFrame, useTurbo ? "Turbo Tier-1" : "1x");
+            }
             WarnIfHook0Stalled(host, eng, "rerun");
         }
         return;
@@ -1059,17 +1170,57 @@ void __fastcall Cmd_Tas(int argc, const char* const* argv, const char* /*rawArgS
                 name = argv[i];
             }
         }
-        if (eng.StartVerify10(name, tas::addr::kQuestIdFatalis, trials, ffMode)) {
-            ChatPrintfSafe(host, "[tas] verify (%u trials, ff=%s) queued (tape='%s', Q%u)...",
+        if (eng.StartVerify10(name, 0U, trials, ffMode)) {
+            ChatPrintfSafe(host, "[tas] verify (%u trials, ff=%s) queued (tape='%s', Q=auto)...",
                            trials, tas::TasEngine::VerifyFfModeName(ffMode),
-                           name ? name : "current", tas::addr::kQuestIdFatalis);
+                           name ? name : "current");
             if (host->Log) {
-                host->Log(g_selfId, "[tas] CLI verify queued (trials=%u, ff=%s, tape='%s', Q%u, ticks=%llu)",
+                host->Log(g_selfId, "[tas] CLI verify queued (trials=%u, ff=%s, tape='%s', Q=auto, ticks=%llu)",
                           trials, tas::TasEngine::VerifyFfModeName(ffMode),
-                          name ? name : "current", tas::addr::kQuestIdFatalis,
+                          name ? name : "current",
                           static_cast<unsigned long long>(eng.GetMainTimingTicks()));
             }
             WarnIfHook0Stalled(host, eng, sub);
+        }
+        return;
+    }
+
+    if (StrIEq(sub, "prof") || StrIEq(sub, "profile") || StrIEq(sub, "profiler")) {
+        const char* act = (argc >= 2) ? argv[1] : "status";
+        if (StrIEq(act, "on") || StrIEq(act, "start") || StrIEq(act, "1")) {
+            std::uint32_t periodUs = 500U;
+            if (argc >= 3) {
+                std::uint32_t v = 0U;
+                if (!ParseU32(argv[2], v) || v < 100U || v > 20000U) {
+                    ChatPrintfSafe(host, "[tas] Invalid sample period '%s' (expected 100..20000 us, default 500).", argv[2]);
+                    return;
+                }
+                periodUs = v;
+            }
+            std::string msg;
+            const bool ok = eng.ProfStart(periodUs, &msg);
+            ChatPrintfSafe(host, "[tas] prof: %s", msg.empty() ? (ok ? "ON" : "failed") : msg.c_str());
+            if (ok) WarnIfHook0Stalled(host, eng, "prof");
+        } else if (StrIEq(act, "off") || StrIEq(act, "stop") || StrIEq(act, "0")) {
+            std::string path, brief;
+            const bool ok = eng.ProfStop(&path, &brief);
+            if (ok) {
+                ChatPrintfSafe(host, "[tas] prof OFF -> %s | %s", path.c_str(), brief.c_str());
+            } else {
+                ChatPrintfSafe(host, "[tas] prof OFF (%s)", brief.empty() ? "no dump" : brief.c_str());
+            }
+        } else if (StrIEq(act, "dump")) {
+            std::string path, brief;
+            const bool ok = eng.ProfDump(&path, &brief);
+            ChatPrintfSafe(host, "[tas] prof dump %s -> %s | %s", ok ? "OK" : "FAILED", path.c_str(), brief.c_str());
+        } else if (StrIEq(act, "reset")) {
+            eng.ProfReset();
+            ChatPrintSafe(host, "[tas] prof: counters reset.");
+        } else if (StrIEq(act, "status")) {
+            ChatPrintfSafe(host, "[tas] prof=%s (period %u us). Usage: $rng tas prof [on [period_us]|off|dump|reset|status] -> tas\\prof_last.txt + mhw_rng.log",
+                           eng.IsProfEnabled() ? "ON" : "OFF", static_cast<unsigned>(eng.GetProfPeriodUs()));
+        } else {
+            ChatPrintSafe(host, "[tas] Usage: $rng tas prof [on [period_us]|off|dump|reset|status]");
         }
         return;
     }
@@ -1124,13 +1275,15 @@ void __fastcall Cmd_Tas(int argc, const char* const* argv, const char* /*rawArgS
 
     if (StrIEq(sub, "config") || StrIEq(sub, "cfg")) {
         if (argc < 2) {
-            ChatPrintfSafe(host, "[tas] Config: auto_skip_cg=%s | auto_rec=%s | auto_rec_max_resets=%u | target_fps=%.2f | ff_mode=%s | ff_preview_ms=%u (%s\\mhw_tas.ini)",
+            ChatPrintfSafe(host, "[tas] Config: auto_skip_cg=%s | auto_rec=%s | auto_rec_max_resets=%u | target_fps=%.2f | ff_mode=%s | ff_preview_ms=%u | ff_mt_mode=%s | ff_mt_threads=%u (%s\\mhw_tas.ini)",
                            eng.GetAutoSkipCg() ? "ON" : "OFF",
                            eng.GetAutoRecEnabled() ? "ON" : "OFF",
                            eng.GetAutoRecMaxResets(),
                            static_cast<double>(eng.GetTargetFps()),
                            tas::FfModeName(eng.GetFfMode()),
                            static_cast<unsigned>(eng.GetFfPreviewMs()),
+                           tas::FfMtModeName(eng.GetFfMtMode()),
+                           static_cast<unsigned>(eng.GetFfMtRequestedThreads()),
                            eng.GetTasDirectory().c_str());
             return;
         }
@@ -1222,15 +1375,20 @@ void __fastcall Complete_Tas(const char* /*subcmd*/,
     if (!addCand) return;
     if (argc <= 0) {
         static constexpr const char* kTop[] = {
-            "status", "record", "autorec", "takeover", "stop", "abort", "play", "ff", "ffmode", "slow", "fps", "pause", "resume",
+            "status", "record", "autorec", "takeover", "stop", "abort", "play", "ff", "ffmode", "ffmt", "slow", "fps", "pause", "resume",
             "step", "stepuntil", "rerun", "marker", "restart", "verify", "verify10", "rebaseline",
-            "sweetspot", "config", "probe", "latch", "save", "load", "help"
+            "sweetspot", "config", "probe", "latch", "save", "load", "prof", "help"
         };
         for (const char* c : kTop) addCand(c, sinkCtx);
         return;
     }
 
     if (argc == 1 && argv && argv[0]) {
+        if (StrIEq(argv[0], "prof") || StrIEq(argv[0], "profile") || StrIEq(argv[0], "profiler")) {
+            static constexpr const char* kProf[] = { "on", "off", "dump", "reset", "status" };
+            for (const char* c : kProf) addCand(c, sinkCtx);
+            return;
+        }
         if (StrIEq(argv[0], "latch")) {
             static constexpr const char* kLatch[] = { "status", "clear", "btn", "hotbar", "stick", "cam" };
             for (const char* c : kLatch) addCand(c, sinkCtx);
@@ -1274,6 +1432,9 @@ void __fastcall Complete_Tas(const char* /*subcmd*/,
             addCand("status", sinkCtx);
             addCand("skip", sinkCtx);
             addCand("render", sinkCtx);
+        } else if (StrIEq(argv[0], "ffmt") || StrIEq(argv[0], "ff_mt") || StrIEq(argv[0], "mtff")) {
+            static constexpr const char* kFfMt[] = { "status", "tier1a", "tier1b", "off", "reset", "auto", "4", "8", "15" };
+            for (const char* c : kFfMt) addCand(c, sinkCtx);
         } else if (StrIEq(argv[0], "autorec") || StrIEq(argv[0], "auto_rec") || StrIEq(argv[0], "ar")) {
             addCand("on", sinkCtx);
             addCand("off", sinkCtx);
@@ -1314,6 +1475,14 @@ void __fastcall Complete_Tas(const char* /*subcmd*/,
         (StrIEq(argv[1], "skip") || StrIEq(argv[1], "render"))) {
         static constexpr const char* kPreviewMs[] = { "50", "100", "200", "500" };
         for (const char* c : kPreviewMs) addCand(c, sinkCtx);
+        return;
+    }
+
+    if (argc == 2 && argv && argv[0] && argv[1] &&
+        (StrIEq(argv[0], "ffmt") || StrIEq(argv[0], "ff_mt") || StrIEq(argv[0], "mtff")) &&
+        (StrIEq(argv[1], "tier1a") || StrIEq(argv[1], "tier1b") || StrIEq(argv[1], "on") || StrIEq(argv[1], "all"))) {
+        static constexpr const char* kThreads[] = { "auto", "2", "4", "8", "15" };
+        for (const char* c : kThreads) addCand(c, sinkCtx);
         return;
     }
 
@@ -1392,8 +1561,8 @@ MHW_RNG_PLUGIN_EXPORT bool __cdecl MhwRngPlugin_Init(const MhwRngHostApi* host, 
         host, selfId,
         u8"MHW:I 15.23 确定性 TAS 内核",
         "MHW:I 15.23 Deterministic TAS Core",
-        u8"9-Hook 确定性 TAS 运行时（支持手柄 + 完整键鼠/F1-F4/1-8 快捷栏、GPU 安全 Turbo Tier-2 跳场景渲染、自动 RNG Takeover、Frame-0 同步与 verify10）",
-        "9-hook deterministic TAS runtime (Pad + full KBM/Mouse/F1-F4/1-8, GPU-safe Turbo Tier-2 Scene-Skip, auto RNG takeover, Frame-0 sync & verify10)");
+        u8"16-Hook 确定性 TAS 运行时（支持手柄 + 完整键鼠/F1-F4/1-8 快捷栏、GPU 安全 Turbo Tier-2 跳场景渲染 + 确定性多线程快进、自动 RNG Takeover、Frame-0 同步与 verify10）",
+        "16-hook deterministic TAS runtime (Pad + full KBM/Mouse/F1-F4/1-8, GPU-safe Turbo Tier-2 Scene-Skip + Deterministic Scope-MT FF, auto RNG takeover, Frame-0 sync & verify10)");
 
     if (!tas::TasEngine::Instance().Init(host, selfId)) {
         g_host   = nullptr;
@@ -1411,9 +1580,9 @@ MHW_RNG_PLUGIN_EXPORT bool __cdecl MhwRngPlugin_Init(const MhwRngHostApi* host, 
     MhwRng_RegisterSubcommandBi(
         host, selfId,
         "tas",
-        "tas <status|record|autorec|play|takeover|stop|pause|resume|step|stepuntil|rerun|ff|ffmode|slow|restart|marker|verify|verify10|sweetspot|config|probe|latch|save|load|help>",
-        u8"确定性 TAS 控制（录制/回放/帧进/跳渲染加速/刃中运/快捷栏锁存/BetterINQ Frame-0 重开/自动跳CG/verify）",
-        "Deterministic TAS control (record/play/step/render-skip FF/sweetspot/latch/BetterINQ Frame-0 restart/auto-skip CG/verify)",
+        "tas <status|record|autorec|play|takeover|stop|pause|resume|step|stepuntil|rerun|ff|ffmode|ffmt|slow|restart|marker|verify|verify10|sweetspot|config|probe|latch|save|load|prof|help>",
+        u8"确定性 TAS 控制（录制/回放/帧进/跳渲染与多线程快进/刃中运/快捷栏锁存/BetterINQ Frame-0 重开/自动跳CG/verify）",
+        "Deterministic TAS control (record/play/step/render-skip & scope-MT FF/sweetspot/latch/BetterINQ Frame-0 restart/auto-skip CG/verify)",
         &Cmd_Tas, nullptr);
 
     MhwRng_RegisterSubcommandCompleter(host, selfId, "tas", &Complete_Tas, nullptr);

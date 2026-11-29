@@ -62,8 +62,14 @@ public:
     bool RequestPouchRefill(std::uint64_t* outReqId = nullptr,
                             std::int32_t* outApiErr = nullptr) noexcept;
 
+    // Enqueues an async ephemeral session-only config patch (`BetterINQ_ApiV1::PatchSessionConfig`; never writes INI).
+    bool PatchSessionConfig(const BetterINQ_ConfigPatch& patch,
+                            std::uint64_t* outReqId = nullptr,
+                            std::int32_t* outApiErr = nullptr) noexcept;
+
     bool SupportsApplyLoadout() const noexcept;
     bool SupportsPouchRefill() const noexcept;
+    bool SupportsPatchSessionConfig() const noexcept;
 
     // Enqueues an async quest restart via `BetterINQ_ApiV1::RequestRestart`.
     // IMPORTANT: Caller (`tas_engine`) MUST unfreeze `sMain` & disarm input overrides BEFORE calling this!

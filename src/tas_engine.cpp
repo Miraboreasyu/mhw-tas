@@ -7,6 +7,7 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#include <intrin.h>
 
 #include <algorithm>
 #include <cerrno>
@@ -14,6 +15,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <new>
 
 namespace tas {
@@ -86,6 +88,16 @@ using PlCmdCtrlUpdateFn        = void(__fastcall*)(std::uintptr_t cmdCtrl);
 using CameraMoveFn             = void(__fastcall*)(std::uintptr_t camUnit);
 using ObjColConsumeContactsFn  = void(__fastcall*)(std::uintptr_t cpObjCol);
 using DispatchRenderWorkersFn  = void(__fastcall*)(std::uintptr_t sMhRender);
+using SMhRenderMoveFn          = void(__fastcall*)(std::uintptr_t sMhRender);
+using UmbraShadowCullFn        = std::uint8_t(__fastcall*)(std::uintptr_t sUmbra,
+                                                           std::uintptr_t camData,
+                                                           std::uintptr_t shadowData);
+using UmbraCameraCullFn        = std::uint8_t(__fastcall*)(std::uintptr_t sUmbra,
+                                                           std::uintptr_t camData);
+using SMhSceneMoveFn           = void(__fastcall*)(std::uintptr_t sMhScene);
+using SMhSpeedTreeMoveFn       = void(__fastcall*)(std::uintptr_t sMhSpeedTree);
+using SMhUnitMoveAfterLineFn   = void(__fastcall*)(std::uintptr_t sUnit, std::uint32_t lineIdx);
+using GuiObjEffectDrawFn       = void(__fastcall*)(std::uintptr_t guiObjEffect, std::uintptr_t guiDrawCtx);
 using IsCommandAllowedFn       = std::uint8_t(__fastcall*)(std::uintptr_t cmdCtrl, std::int32_t cmdId);
 
 inline bool HostSupportsEngineMode(const MhwRngHostApi* host) noexcept {
@@ -125,6 +137,497 @@ inline float StickMag(float x, float y) noexcept {
 }
 
 // ---- Pure SEH-Safe Low-Level Game Memory Helpers (ZERO C++ unwind objects!) ----
+
+// Patch P1 (`cUnit::stampCurFrameDrawnPassMask @ 0x1422290F0`, 16B-aligned):
+// Atomic 16-byte CAS converting `or [rcx+0x54], eax; ret` -> `lock or [rcx+0x54], eax; ret`.
+bool ApplyPatchP1AtomicSEH(std::uintptr_t site,
+                           bool& outAppliedByUs,
+                           bool& outAlreadyPatched) noexcept {
+    outAppliedByUs    = false;
+    outAlreadyPatched = false;
+    if (!IsUserPtr(site) || (site & 0xFULL) != 0ULL) return false;
+
+    std::uint8_t cur[16]{};
+    __try {
+        std::memcpy(cur, reinterpret_cast<const void*>(site), 16U);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+
+    if (std::memcmp(cur, addr::kPatchP1PatchedBytes, 16U) == 0) {
+        outAlreadyPatched = true;
+        return true;
+    }
+    if (std::memcmp(cur, addr::kPatchP1OrigBytes, 16U) != 0) {
+        return false;
+    }
+
+    DWORD oldProt = 0UL;
+    void* ptr = reinterpret_cast<void*>(site);
+    if (!::VirtualProtect(ptr, 16U, PAGE_EXECUTE_READWRITE, &oldProt)) {
+        return false;
+    }
+
+    alignas(16) long long expected[2]{};
+    alignas(16) long long desired[2]{};
+    std::memcpy(expected, addr::kPatchP1OrigBytes, 16U);
+    std::memcpy(desired, addr::kPatchP1PatchedBytes, 16U);
+
+    unsigned char ok = 0U;
+    __try {
+        ok = _InterlockedCompareExchange128(reinterpret_cast<volatile long long*>(site),
+                                            desired[1], desired[0], expected);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        ok = 0U;
+    }
+
+    DWORD dummyProt = 0UL;
+    (void)::VirtualProtect(ptr, 16U, oldProt, &dummyProt);
+    (void)::FlushInstructionCache(::GetCurrentProcess(), ptr, 16U);
+
+    if (ok != 0U) {
+        outAppliedByUs = true;
+        return true;
+    }
+    if (std::memcmp(expected, addr::kPatchP1PatchedBytes, 16U) == 0) {
+        outAlreadyPatched = true;
+        return true;
+    }
+    return false;
+}
+
+bool RestorePatchP1AtomicSEH(std::uintptr_t site) noexcept {
+    if (!IsUserPtr(site) || (site & 0xFULL) != 0ULL) return false;
+
+    std::uint8_t cur[16]{};
+    __try {
+        std::memcpy(cur, reinterpret_cast<const void*>(site), 16U);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+    if (std::memcmp(cur, addr::kPatchP1OrigBytes, 16U) == 0) {
+        return true;
+    }
+    if (std::memcmp(cur, addr::kPatchP1PatchedBytes, 16U) != 0) {
+        return false;
+    }
+
+    DWORD oldProt = 0UL;
+    void* ptr = reinterpret_cast<void*>(site);
+    if (!::VirtualProtect(ptr, 16U, PAGE_EXECUTE_READWRITE, &oldProt)) {
+        return false;
+    }
+
+    alignas(16) long long expected[2]{};
+    alignas(16) long long desired[2]{};
+    std::memcpy(expected, addr::kPatchP1PatchedBytes, 16U);
+    std::memcpy(desired, addr::kPatchP1OrigBytes, 16U);
+
+    unsigned char ok = 0U;
+    __try {
+        ok = _InterlockedCompareExchange128(reinterpret_cast<volatile long long*>(site),
+                                            desired[1], desired[0], expected);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        ok = 0U;
+    }
+
+    DWORD dummyProt = 0UL;
+    (void)::VirtualProtect(ptr, 16U, oldProt, &dummyProt);
+    (void)::FlushInstructionCache(::GetCurrentProcess(), ptr, 16U);
+    return (ok != 0U) || (std::memcmp(expected, addr::kPatchP1OrigBytes, 16U) == 0);
+}
+
+bool CountLiveMainWorkersSEH(std::uintptr_t mhMain, std::uint32_t& outLiveWorkers) noexcept {
+    outLiveWorkers = 0U;
+    if (!IsUserPtr(mhMain)) return false;
+    __try {
+        std::uint32_t cnt = 0U;
+        for (std::uint32_t i = 1U; i <= addr::kMainWorkerSlotMax; ++i) {
+            const std::uintptr_t slotBase =
+                mhMain + static_cast<std::uintptr_t>(i) * addr::kMainWorkerSlotStride;
+            // sMain::executeJob @ 0x14225E8B4..0x14225E940 stores a Win32 CreateThread HANDLE
+            // (small kernel handle like 0x0A4C < 0x10000, 4B-aligned — NOT an IsUserPtr!) at
+            // +0x9E8F8+i*0x48, alongside workerIdx==i (+0x9E928), activeFlag==1 (+0x9E92C),
+            // shutdownFlag==0 (+0x9E930), 16B-aligned heap eventBox* (+0x9E908), and the
+            // worker's Win32 threadId (+0x9E900, written by worker proc @ 0x14225F2C3 before SetEvent).
+            const std::uintptr_t hThread     = *reinterpret_cast<const volatile std::uintptr_t*>(slotBase + addr::kOffMainWorkerSlotBase);
+            const std::uint32_t  threadId    = *reinterpret_cast<const volatile std::uint32_t*>(slotBase + addr::kOffMainWorkerThreadIdOff);
+            const std::uintptr_t eventBox    = *reinterpret_cast<const volatile std::uintptr_t*>(slotBase + addr::kOffMainWorkerEventBoxOff);
+            const std::uint32_t  workerIdx   = *reinterpret_cast<const volatile std::uint32_t*>(slotBase + addr::kOffMainWorkerIndexOff);
+            const std::uint32_t  activeFlag  = *reinterpret_cast<const volatile std::uint32_t*>(slotBase + addr::kOffMainWorkerActiveOff);
+            const std::uint8_t   shutdownFlg = *reinterpret_cast<const volatile std::uint8_t*>(slotBase + addr::kOffMainWorkerShutdownOff);
+            if (hThread == 0U || hThread == static_cast<std::uintptr_t>(-1) ||
+                threadId == 0U || !IsUserPtr(eventBox) ||
+                workerIdx != i || activeFlag != 1U || shutdownFlg != 0U) {
+                break;
+            }
+            ++cnt;
+        }
+        outLiveWorkers = cnt;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        outLiveWorkers = 0U;
+        return false;
+    }
+}
+
+bool TryRaiseMainThreadNumForScopeSEH(std::uintptr_t mhMain,
+                                      std::uint32_t targetThreads,
+                                      std::uint32_t& outSavedCC) noexcept {
+    outSavedCC = 1U;
+    if (!IsUserPtr(mhMain) || targetThreads < kFfMtMinThreads || targetThreads > kFfMtMaxThreads) {
+        return false;
+    }
+    __try {
+        const std::uint8_t created = *reinterpret_cast<const volatile std::uint8_t*>(mhMain + addr::kOffMainThreadsCreated);
+        if (created == 0U) return false;
+        const std::uint32_t cur = *reinterpret_cast<const volatile std::uint32_t*>(mhMain + addr::kOffMainThreadNum);
+        if (cur != 1U) return false; // Only raise from locked ST=1 (never clobber nested/external value)
+        outSavedCC = cur;
+        // Transiently raise ONLY sMain+0xCC mThreadNum; NEVER touch +0xD0 mRequestThreadNum!
+        *reinterpret_cast<volatile std::uint32_t*>(mhMain + addr::kOffMainThreadNum) = targetThreads;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+void RestoreMainThreadNumAfterScopeSEH(std::uintptr_t mhMain, std::uint32_t savedCC) noexcept {
+    if (!IsUserPtr(mhMain)) return;
+    __try {
+        *reinterpret_cast<volatile std::uint32_t*>(mhMain + addr::kOffMainThreadNum) = savedCC;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+}
+
+void InvokeMainThreadScope1ArgSEH(void(__fastcall* orig)(std::uintptr_t),
+                                  std::uintptr_t arg,
+                                  std::uintptr_t mhMain,
+                                  std::uint32_t targetThreads,
+                                  FfMtScopeState* scopeState,
+                                  FfMtScope scope,
+                                  bool& outRaised) {
+    outRaised = false;
+    std::uint32_t savedCC = 1U;
+    const bool raised = TryRaiseMainThreadNumForScopeSEH(mhMain, targetThreads, savedCC);
+    if (!raised) {
+        orig(arg);
+        return;
+    }
+    outRaised = true;
+    if (scopeState) scopeState->Enter(scope);
+    __try {
+        orig(arg);
+    } __finally {
+        RestoreMainThreadNumAfterScopeSEH(mhMain, savedCC);
+        if (scopeState) scopeState->Leave(scope);
+    }
+}
+
+bool TryRaiseUmbraThreadsForScopeSEH(std::uintptr_t sUmbra,
+                                     std::uint32_t maxTargetThreads,
+                                     std::uint32_t& outSavedActive) noexcept {
+    outSavedActive = 1U;
+    if (!IsUserPtr(sUmbra) || maxTargetThreads < kFfMtMinThreads) return false;
+    __try {
+        const std::uint32_t curActive = *reinterpret_cast<const volatile std::uint32_t*>(sUmbra + addr::kOffUmbraActiveThreads);
+        const std::uint32_t maxPool   = *reinterpret_cast<const volatile std::uint32_t*>(sUmbra + addr::kOffUmbraMaxThreads);
+        if (curActive != 1U || maxPool < kFfMtMinThreads || maxPool > kFfMtMaxUmbraThreads) {
+            return false;
+        }
+        // `sUmbra::dispatch @ 0x1426E5441` unconditionally iterates all 4 worker slots (`ebp = 4`)
+        // at `sUmbra + 0x30A358 + j*8`; verify all 4 pointers are valid before enabling MT dispatch.
+        for (std::uint32_t j = 0U; j < kFfMtMaxUmbraThreads; ++j) {
+            const std::uintptr_t jobThr = *reinterpret_cast<const volatile std::uintptr_t*>(
+                sUmbra + addr::kOffUmbraWorkerSlots + static_cast<std::uintptr_t>(j) * sizeof(std::uintptr_t));
+            if (!IsUserPtr(jobThr)) return false;
+        }
+        const std::uint32_t desired = (maxTargetThreads < maxPool) ? maxTargetThreads : maxPool;
+        if (desired < kFfMtMinThreads) return false;
+        outSavedActive = curActive;
+        *reinterpret_cast<volatile std::uint32_t*>(sUmbra + addr::kOffUmbraActiveThreads) = desired;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+void RestoreUmbraThreadsAfterScopeSEH(std::uintptr_t sUmbra, std::uint32_t savedActive) noexcept {
+    if (!IsUserPtr(sUmbra)) return;
+    __try {
+        *reinterpret_cast<volatile std::uint32_t*>(sUmbra + addr::kOffUmbraActiveThreads) = savedActive;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+}
+
+std::uint8_t InvokeUmbraShadowScopeSEH(UmbraShadowCullFn orig,
+                                       std::uintptr_t sUmbra,
+                                       std::uintptr_t camData,
+                                       std::uintptr_t shadowData,
+                                       std::uint32_t maxTargetThreads,
+                                       FfMtScopeState* scopeState,
+                                       bool& outRaised) {
+    outRaised = false;
+    std::uint32_t savedActive = 1U;
+    const bool raised = TryRaiseUmbraThreadsForScopeSEH(sUmbra, maxTargetThreads, savedActive);
+    if (!raised) {
+        return orig(sUmbra, camData, shadowData);
+    }
+    outRaised = true;
+    std::uint8_t ret = 0U;
+    if (scopeState) scopeState->Enter(kFfMtScopeUmbraShadow);
+    __try {
+        ret = orig(sUmbra, camData, shadowData);
+    } __finally {
+        RestoreUmbraThreadsAfterScopeSEH(sUmbra, savedActive);
+        if (scopeState) scopeState->Leave(kFfMtScopeUmbraShadow);
+    }
+    return ret;
+}
+
+std::uint8_t InvokeUmbraCameraScopeSEH(UmbraCameraCullFn orig,
+                                       std::uintptr_t sUmbra,
+                                       std::uintptr_t camData,
+                                       std::uint32_t maxTargetThreads,
+                                       FfMtScopeState* scopeState,
+                                       bool& outRaised) {
+    outRaised = false;
+    std::uint32_t savedActive = 1U;
+    const bool raised = TryRaiseUmbraThreadsForScopeSEH(sUmbra, maxTargetThreads, savedActive);
+    if (!raised) {
+        return orig(sUmbra, camData);
+    }
+    outRaised = true;
+    std::uint8_t ret = 0U;
+    if (scopeState) scopeState->Enter(kFfMtScopeUmbraCamera);
+    __try {
+        ret = orig(sUmbra, camData);
+    } __finally {
+        RestoreUmbraThreadsAfterScopeSEH(sUmbra, savedActive);
+        if (scopeState) scopeState->Leave(kFfMtScopeUmbraCamera);
+    }
+    return ret;
+}
+
+void InvokeGuiObjEffectDrawSEH(GuiObjEffectDrawFn orig,
+                               std::uintptr_t guiObjEffect,
+                               std::uintptr_t guiDrawCtx,
+                               std::uint32_t* depthSlot) {
+    ++(*depthSlot);
+    __try {
+        orig(guiObjEffect, guiDrawCtx);
+    } __finally {
+        --(*depthSlot);
+    }
+}
+
+bool ReadUnitMoveLineMetaSEH(std::uintptr_t sUnit,
+                             std::uint32_t lineIdx,
+                             std::uintptr_t& outHead,
+                             std::uint32_t& outFlags,
+                             std::uint16_t& outCount) noexcept {
+    outHead  = 0U;
+    outFlags = 0U;
+    outCount = 0U;
+    if (!IsUserPtr(sUnit) || lineIdx >= kFfMtMoveLineMax) return false;
+    __try {
+        const std::uintptr_t off = static_cast<std::uintptr_t>(lineIdx) * addr::kUnitMoveLineStride;
+        outHead  = *reinterpret_cast<const volatile std::uintptr_t*>(sUnit + off + addr::kOffUnitMoveLineHead);
+        outFlags = *reinterpret_cast<const volatile std::uint32_t*>(sUnit + off + addr::kOffUnitMoveLineFlags);
+        outCount = *reinterpret_cast<const volatile std::uint16_t*>(sUnit + off + addr::kOffUnitMoveLineUnitCount);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        outHead  = 0U;
+        outFlags = 0U;
+        outCount = 0U;
+        return false;
+    }
+}
+
+bool ScanUnitLineForWaterWaveSEH(std::uintptr_t head,
+                                 std::uintptr_t waterWaveVft,
+                                 bool& outHasWaterWave) noexcept {
+    outHasWaterWave = false;
+    if (head == 0U) return true;
+    if (!IsUserPtr(head)) {
+        outHasWaterWave = true; // Fail-safe to serial on suspicious pointer
+        return false;
+    }
+    __try {
+        std::uintptr_t cur = head;
+        for (std::uint32_t iter = 0U; iter < 4096U && cur != 0U; ++iter) {
+            if (!IsUserPtr(cur)) {
+                outHasWaterWave = true;
+                return false;
+            }
+            const std::uintptr_t vft = *reinterpret_cast<const volatile std::uintptr_t*>(cur);
+            if (vft == waterWaveVft) {
+                outHasWaterWave = true;
+                return true;
+            }
+            cur = *reinterpret_cast<const volatile std::uintptr_t*>(cur + addr::kOffUnitNext);
+        }
+        if (cur != 0U) {
+            // List exceeded sanity cap -> fail-safe to serial
+            outHasWaterWave = true;
+        }
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        outHasWaterWave = true;
+        return false;
+    }
+}
+
+bool TryRaiseUnitMoveAfterScopeSEH(std::uintptr_t mhMain,
+                                   std::uintptr_t sUnit,
+                                   std::uint32_t lineIdx,
+                                   std::uint32_t targetThreads,
+                                   std::uint32_t& outSavedCC,
+                                   std::uint32_t& outSavedThresh,
+                                   std::uint32_t& outSavedAfterUs) noexcept {
+    outSavedCC      = 1U;
+    outSavedThresh  = 0U;
+    outSavedAfterUs = 0U;
+    if (!IsUserPtr(mhMain) || !IsUserPtr(sUnit) || lineIdx >= kFfMtMoveLineMax ||
+        targetThreads < kFfMtMinThreads || targetThreads > kFfMtMaxThreads) {
+        return false;
+    }
+    __try {
+        const std::uint8_t created = *reinterpret_cast<const volatile std::uint8_t*>(mhMain + addr::kOffMainThreadsCreated);
+        if (created == 0U) return false;
+        const std::uint32_t curCC = *reinterpret_cast<const volatile std::uint32_t*>(mhMain + addr::kOffMainThreadNum);
+        if (curCC != 1U) return false;
+
+        const std::uintptr_t afterUsAddr = sUnit + static_cast<std::uintptr_t>(lineIdx) * addr::kUnitMoveLineStride + addr::kOffUnitMoveLineAfterUs;
+        const std::uint32_t savedThresh  = *reinterpret_cast<const volatile std::uint32_t*>(sUnit + addr::kOffUnitParallelThresholdUs);
+        const std::uint32_t savedAfterUs = *reinterpret_cast<const volatile std::uint32_t*>(afterUsAddr);
+
+        outSavedCC      = curCC;
+        outSavedThresh  = savedThresh;
+        outSavedAfterUs = savedAfterUs;
+
+        *reinterpret_cast<volatile std::uint32_t*>(mhMain + addr::kOffMainThreadNum) = targetThreads;
+        *reinterpret_cast<volatile std::uint32_t*>(sUnit + addr::kOffUnitParallelThresholdUs) = 0U;
+        if (savedAfterUs == 0U) {
+            // `0x14221B47E` uses `jbe` (`afterUs > threshold`), so ensure 1 > 0 even on Frame 0!
+            *reinterpret_cast<volatile std::uint32_t*>(afterUsAddr) = 1U;
+        }
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+void RestoreUnitMoveAfterScopeSEH(std::uintptr_t mhMain,
+                                  std::uintptr_t sUnit,
+                                  std::uint32_t lineIdx,
+                                  std::uint32_t savedCC,
+                                  std::uint32_t savedThresh,
+                                  std::uint32_t savedAfterUs) noexcept {
+    __try {
+        if (IsUserPtr(sUnit) && lineIdx < kFfMtMoveLineMax) {
+            const std::uintptr_t afterUsAddr = sUnit + static_cast<std::uintptr_t>(lineIdx) * addr::kUnitMoveLineStride + addr::kOffUnitMoveLineAfterUs;
+            *reinterpret_cast<volatile std::uint32_t*>(sUnit + addr::kOffUnitParallelThresholdUs) = savedThresh;
+            *reinterpret_cast<volatile std::uint32_t*>(afterUsAddr) = savedAfterUs;
+        }
+        if (IsUserPtr(mhMain)) {
+            *reinterpret_cast<volatile std::uint32_t*>(mhMain + addr::kOffMainThreadNum) = savedCC;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+}
+
+void InvokeUnitMoveAfterScopeSEH(SMhUnitMoveAfterLineFn orig,
+                                 std::uintptr_t sUnit,
+                                 std::uint32_t lineIdx,
+                                 std::uintptr_t mhMain,
+                                 std::uint32_t targetThreads,
+                                 FfMtScopeState* scopeState,
+                                 bool& outRaised) {
+    outRaised = false;
+    std::uint32_t savedCC      = 1U;
+    std::uint32_t savedThresh  = 0U;
+    std::uint32_t savedAfterUs = 0U;
+    const bool raised = TryRaiseUnitMoveAfterScopeSEH(mhMain, sUnit, lineIdx, targetThreads,
+                                                      savedCC, savedThresh, savedAfterUs);
+    if (!raised) {
+        orig(sUnit, lineIdx);
+        return;
+    }
+    outRaised = true;
+    std::uint32_t prevLine = 0xFFFFFFFFU;
+    if (scopeState) {
+        prevLine = scopeState->activeUnitV50Line.exchange(lineIdx, std::memory_order_acq_rel);
+        scopeState->Enter(kFfMtScopeUnitMoveAfter);
+    }
+    __try {
+        orig(sUnit, lineIdx);
+    } __finally {
+        RestoreUnitMoveAfterScopeSEH(mhMain, sUnit, lineIdx, savedCC, savedThresh, savedAfterUs);
+        if (scopeState) {
+            scopeState->Leave(kFfMtScopeUnitMoveAfter);
+            scopeState->activeUnitV50Line.store(prevLine, std::memory_order_release);
+        }
+    }
+}
+
+void CaptureTripMainInfoSEH(std::uintptr_t mhMain,
+                            std::uint32_t curTid,
+                            std::uint32_t& outCC,
+                            std::uint32_t& outD0,
+                            std::uint32_t& outWorkerIdx) noexcept {
+    outCC        = 0U;
+    outD0        = 0U;
+    outWorkerIdx = 0U;
+    if (!IsUserPtr(mhMain)) return;
+    __try {
+        outCC = *reinterpret_cast<const volatile std::uint32_t*>(mhMain + addr::kOffMainThreadNum);
+        outD0 = *reinterpret_cast<const volatile std::uint32_t*>(mhMain + addr::kOffMainRequestThreadNum);
+        for (std::uint32_t i = 1U; i <= addr::kMainWorkerSlotMax; ++i) {
+            const std::uintptr_t slotBase =
+                mhMain + static_cast<std::uintptr_t>(i) * addr::kMainWorkerSlotStride;
+            const std::uintptr_t hThread = *reinterpret_cast<const volatile std::uintptr_t*>(
+                slotBase + addr::kOffMainWorkerSlotBase);
+            const std::uint32_t threadId = *reinterpret_cast<const volatile std::uint32_t*>(
+                slotBase + addr::kOffMainWorkerThreadIdOff);
+            const std::uint32_t workerIdx = *reinterpret_cast<const volatile std::uint32_t*>(
+                slotBase + addr::kOffMainWorkerIndexOff);
+            const std::uint32_t activeFlag = *reinterpret_cast<const volatile std::uint32_t*>(
+                slotBase + addr::kOffMainWorkerActiveOff);
+            const std::uint8_t shutdownFlg = *reinterpret_cast<const volatile std::uint8_t*>(
+                slotBase + addr::kOffMainWorkerShutdownOff);
+            if (hThread == 0U || hThread == static_cast<std::uintptr_t>(-1) ||
+                workerIdx != i || activeFlag != 1U || shutdownFlg != 0U) {
+                continue;
+            }
+            if (threadId == curTid) {
+                outWorkerIdx = i;
+                break;
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+}
+
+std::uint32_t CaptureTripStackBackTraceSEH(std::uintptr_t* outFrames,
+                                           std::uint32_t maxFrames) noexcept {
+    if (!outFrames || maxFrames == 0U) return 0U;
+    const std::uint32_t cap = (maxFrames > kFfMtMaxTripFrames)
+        ? static_cast<std::uint32_t>(kFfMtMaxTripFrames)
+        : maxFrames;
+    void* raw[kFfMtMaxTripFrames]{};
+    std::uint32_t count = 0U;
+    __try {
+        const USHORT n = ::RtlCaptureStackBackTrace(0U, static_cast<DWORD>(cap), raw, nullptr);
+        count = (n > cap) ? cap : static_cast<std::uint32_t>(n);
+        for (std::uint32_t i = 0U; i < count; ++i) {
+            outFrames[i] = reinterpret_cast<std::uintptr_t>(raw[i]);
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        count = 0U;
+    }
+    return count;
+}
 
 bool ReadMainTimingFieldsSEH(std::uintptr_t mhMain,
                              std::uint64_t& outWallMs,
@@ -321,6 +824,9 @@ bool EnforceFixedFpsAndVirtualClockSEH(std::uintptr_t mhMain,
 thread_local int            g_consumeContactsDepth    = 0;
 thread_local bool           g_consumeContactsIsCombat = true;
 thread_local std::uintptr_t g_consumeContactsObjCol   = 0U;
+
+// Per-thread GUI VFX draw scope for Hook #15 (`cGUIObjEffect::vft+0x78 @ 0x140B964A0`) -> `OnGlobalRngObserver`
+thread_local std::uint32_t  g_guiObjEffectDrawDepth   = 0U;
 
 bool IsUnitInEnemyList(std::uintptr_t unit, std::uintptr_t sEnemy) noexcept {
     if (!IsUserPtr(unit) || !IsUserPtr(sEnemy)) return false;
@@ -3011,10 +3517,13 @@ bool TasEngine::CheckCanEnableFastForward(EngineMode curM, bool asyncChat) const
 
 void TasEngine::AttachCustomBetterInqForTest(const BetterINQ_ApiV1& api, BetterINQ_Session session) noexcept {
     betterInq_.AttachCustomApiForTest(api, session);
-    lastAppliedBiqSetId_    = -1;
-    cachedShmBiqStatus_     = BetterINQ_Status{};
-    lastShmBiqPollMs_       = 0ULL;
-    lastShmBiqConnectTryMs_ = 0ULL;
+    lastAppliedBiqSetId_       = -1;
+    lastObservedBiqActiveSet_  = -1;
+    biqActiveSetPatchedToNone_ = false;
+    biqSawPatchedNone_         = false;
+    cachedShmBiqStatus_        = BetterINQ_Status{};
+    lastShmBiqPollMs_          = 0ULL;
+    lastShmBiqConnectTryMs_    = 0ULL;
 }
 
 void TasEngine::SetCustomProcessExitForTest(ProcessExitCallback cb, void* userCtx) noexcept {
@@ -3109,6 +3618,8 @@ void TasEngine::LoadConfigIni() noexcept {
     targetFps_.store(kFixedFps, std::memory_order_release);
     ffMode_.store(static_cast<std::uint8_t>(TasFfMode::RenderSkip), std::memory_order_release);
     ffPreviewMs_.store(kTasFfPreviewDefaultMs, std::memory_order_release);
+    ffMtCtrl_.SetConfigMode(TasFfMtMode::Tier1a);
+    ffMtCtrl_.SetRequestedThreads(kFfMtThreadsAuto);
     try {
         const std::string cfgPath = tasDir_ + "\\mhw_tas.ini";
         std::string content;
@@ -3159,18 +3670,34 @@ void TasEngine::LoadConfigIni() noexcept {
                 if (endp && endp != val.c_str() && parsed > 0UL) {
                     ffPreviewMs_.store(ClampFfPreviewMs(static_cast<std::uint32_t>(parsed)), std::memory_order_release);
                 }
+            } else if (StrIEqAscii(key, "ff_mt_mode")) {
+                TasFfMtMode parsedMt = TasFfMtMode::Tier1a;
+                if (ParseFfMtMode(val.c_str(), parsedMt)) {
+                    ffMtCtrl_.SetConfigMode(parsedMt);
+                }
+            } else if (StrIEqAscii(key, "ff_mt_threads")) {
+                if (StrIEqAscii(val, "auto")) {
+                    ffMtCtrl_.SetRequestedThreads(kFfMtThreadsAuto);
+                } else {
+                    std::uint32_t parsed = 0U;
+                    if (ParseIniDecU32(val, parsed)) {
+                        ffMtCtrl_.SetRequestedThreads(ClampFfMtRequestedThreads(parsed));
+                    }
+                }
             }
         }
         if (host_ && host_->Log) {
             host_->Log(selfId_,
-                       "[tas] Loaded %s (auto_skip_cg=%d, auto_rec=%d, auto_rec_max_resets=%u, target_fps=%.1f, ff_mode=%s, ff_preview_ms=%u)",
+                       "[tas] Loaded %s (auto_skip_cg=%d, auto_rec=%d, auto_rec_max_resets=%u, target_fps=%.1f, ff_mode=%s, ff_preview_ms=%u, ff_mt_mode=%s, ff_mt_threads=%u)",
                        cfgPath.c_str(),
                        autoSkipCg_.load(std::memory_order_acquire) ? 1 : 0,
                        autoRecEnabled_.load(std::memory_order_acquire) ? 1 : 0,
                        autoRecMaxResets_.load(std::memory_order_acquire),
                        static_cast<double>(GetTargetFps()),
                        FfModeName(GetFfMode()),
-                       static_cast<unsigned>(GetFfPreviewMs()));
+                       static_cast<unsigned>(GetFfPreviewMs()),
+                       FfMtModeName(GetFfMtMode()),
+                       static_cast<unsigned>(GetFfMtRequestedThreads()));
         }
     } catch (...) {
     }
@@ -3190,13 +3717,17 @@ bool TasEngine::SaveConfigIni() const noexcept {
                       "auto_rec_max_resets = %u\n"
                       "target_fps = %.2f\n"
                       "ff_mode = %s\n"
-                      "ff_preview_ms = %u\n",
+                      "ff_preview_ms = %u\n"
+                      "ff_mt_mode = %s\n"
+                      "ff_mt_threads = %u\n",
                       autoSkipCg_.load(std::memory_order_acquire) ? 1 : 0,
                       autoRecEnabled_.load(std::memory_order_acquire) ? 1 : 0,
                       autoRecMaxResets_.load(std::memory_order_acquire),
                       static_cast<double>(GetTargetFps()),
                       FfModeName(GetFfMode()),
-                      static_cast<unsigned>(GetFfPreviewMs()));
+                      static_cast<unsigned>(GetFfPreviewMs()),
+                      FfMtModeName(GetFfMtMode()),
+                      static_cast<unsigned>(GetFfMtRequestedThreads()));
         return WriteTextFileAtomic(cfgPath, buf);
     } catch (...) {
         return false;
@@ -3687,6 +4218,9 @@ bool TasEngine::Init(const MhwRngHostApi* host, MhwRngPluginId selfId) noexcept 
     questMismatchSinceMs_          = 0ULL;
     questMismatchGraceMs_          = kDefaultQuestMismatchGraceMs;
     lastAppliedBiqSetId_           = -1;
+    lastObservedBiqActiveSet_      = -1;
+    biqActiveSetPatchedToNone_     = false;
+    biqSawPatchedNone_             = false;
     cachedShmBiqStatus_            = BetterINQ_Status{};
     lastShmBiqPollMs_              = 0ULL;
     lastShmBiqConnectTryMs_        = 0ULL;
@@ -3757,7 +4291,30 @@ bool TasEngine::Init(const MhwRngHostApi* host, MhwRngPluginId selfId) noexcept 
     // once BEFORE installing Hook #8 (graceful empty fallback if page unmapped in offline tests).
     (void)ReadPreserveComputeKeysSEH(exeBase_, exeEnd_, preserveComputeKeys_);
 
-    // Install all 9 verified hooks atomically; rollback cleanly on any failure
+    // Reset FF-MT runtime state (config mode/threads already loaded by LoadConfigIni).
+    // IMPORTANT: Do NOT apply Patch P1 here on InitWorker! `mhw_rng.dll` initializes
+    // plugins on a background thread while `sMhRender::move` -> `sUnit::draw` may
+    // concurrently execute `0x1422290F0` (shifting `ret` from +0x0A to +0x0B under live
+    // RIP=+0x0A would fetch `54 C3` = `push rsp; ret`). Patch P1 is applied lazily once
+    // on the main sim thread inside `OnMainUpdateTiming` (top of frame, strictly outside
+    // `sMhRender::move`).
+    ffMtCtrl_.Deactivate();
+    ffMtCtrl_.ResetTripwire();
+    ffMtCtrl_.ResetCounters();
+    {
+        std::lock_guard<std::mutex> lk(profMx_);
+        profFfMtBaseValid_ = false;
+        profFfMtBase_      = FfMtStatusSnapshot{};
+    }
+    profFfMtWindowMaxEff_.store(1U, std::memory_order_release);
+    profFfMtWindowTurboBlocked_.store(static_cast<std::uint8_t>(FfMtBlockReason::None), std::memory_order_release);
+    ffMtScopeState_.Reset();
+    ffMtMainTid_.store(0U, std::memory_order_release);
+    patchP1Applied_.store(false, std::memory_order_release);
+    patchP1AlreadyPatched_.store(false, std::memory_order_release);
+    patchP1AttemptedOnMain_ = false;
+
+    // Install all 16 verified hooks atomically; rollback cleanly on any failure
     const void* hookFns[addr::kHookCount] = {
         reinterpret_cast<const void*>(&TasEngine::Hook_MainUpdateTiming),
         reinterpret_cast<const void*>(&TasEngine::Hook_UnitSortMoveLine),
@@ -3767,11 +4324,18 @@ bool TasEngine::Init(const MhwRngHostApi* host, MhwRngPluginId selfId) noexcept 
         reinterpret_cast<const void*>(&TasEngine::Hook_CameraMove),
         reinterpret_cast<const void*>(&TasEngine::Hook_SMhMouseMove),
         reinterpret_cast<const void*>(&TasEngine::Hook_ObjColConsumeContacts),
-        reinterpret_cast<const void*>(&TasEngine::Hook_DispatchRenderWorkers)
+        reinterpret_cast<const void*>(&TasEngine::Hook_DispatchRenderWorkers),
+        reinterpret_cast<const void*>(&TasEngine::Hook_SMhRenderMove),
+        reinterpret_cast<const void*>(&TasEngine::Hook_UmbraShadowCull),
+        reinterpret_cast<const void*>(&TasEngine::Hook_UmbraCameraCull),
+        reinterpret_cast<const void*>(&TasEngine::Hook_SMhSceneMove),
+        reinterpret_cast<const void*>(&TasEngine::Hook_SMhSpeedTreeMove),
+        reinterpret_cast<const void*>(&TasEngine::Hook_SMhUnitMoveAfterLine),
+        reinterpret_cast<const void*>(&TasEngine::Hook_GuiObjEffectDraw)
     };
 
     // Pre-reserve ONE 64KB (16 x isolated 4KB W^X pages) arena inside the common +/-2GB
-    // intersection of all 8 hooks so even late hot-reload (`0x1C0000000+`) succeeds in <1ms!
+    // intersection of all 16 hooks so even late hot-reload (`0x1C0000000+`) succeeds in <1ms!
     std::uintptr_t minHookSite = exeBase_ + addr::kHookSpecs[0].rva;
     std::uintptr_t maxHookSite = minHookSite;
     for (std::size_t i = 1U; i < addr::kHookCount; ++i) {
@@ -3801,6 +4365,7 @@ bool TasEngine::Init(const MhwRngHostApi* host, MhwRngPluginId selfId) noexcept 
                 hooks_[j - 1U].Uninstall(500U);
             }
             installedHookMask_.store(0U, std::memory_order_release);
+            profL2Ready_.store(false, std::memory_order_release);
             return false;
         }
         mask |= (1U << i);
@@ -3839,6 +4404,19 @@ bool TasEngine::Init(const MhwRngHostApi* host, MhwRngPluginId selfId) noexcept 
         }
     }
 
+    // Register MIRA v3.5 Global RNG Observer as foreign-thread RNG tripwire for FF-MT scopes.
+    // Fast-path is a single atomic load (`ffMtScopeDepth_ == 0`) outside FF-MT scopes.
+    if (host_->structSize >= (offsetof(MhwRngHostApi, UnregisterGlobalObserver) + sizeof(host_->UnregisterGlobalObserver)) &&
+        host_->RegisterGlobalObserver != nullptr) {
+        ffMtRngObserverHandle_ = host_->RegisterGlobalObserver(
+            selfId_, /*rvaFilterOrZero=*/0U, /*sourceKindMask=*/0U,
+            &TasEngine::OnGlobalRngObserver, this);
+        if (host_->Log) {
+            host_->Log(selfId_, "[tas] Registered FF-MT foreign-thread RNG observer tripwire (handle=%u)",
+                       ffMtRngObserverHandle_);
+        }
+    }
+
     // Attempt opportunistic Better-IN-Q session acquire (non-fatal if BetterINQ not loaded yet)
     if (betterInq_.EnsureConnected()) {
         if (host_->Log) host_->Log(selfId_, "[tas] Better-IN-Q ApiV1 session acquired.");
@@ -3868,8 +4446,16 @@ void TasEngine::Shutdown() noexcept {
     if (!initialized_.exchange(false, std::memory_order_acq_rel)) return;
 
     shuttingDown_.store(true, std::memory_order_release);
+    // Opt-in profiler: serialize against concurrent ProfStart/ProfStop and join sampler thread
+    // BEFORE anything else so no code of this module keeps running once the DLL may be unmapped.
+    {
+        std::lock_guard<std::mutex> lifeLk(profLifecycleMx_);
+        profEnabled_.store(false, std::memory_order_release);
+        ProfStopSamplerThreadLocked(5000U, /*pinOnTimeout=*/true);
+    }
     renderSkipCtrl_.ClearPendingSkips();
     renderSkipActive_.store(false, std::memory_order_release);
+    ffMtCtrl_.Deactivate();
     liveSimFps_.store(0.0f, std::memory_order_release);
     CancelCondStepInternal();
     // Signal IPC pipe thread to stop early (non-blocking); join/unmap SHM ONLY AFTER
@@ -3891,7 +4477,7 @@ void TasEngine::Shutdown() noexcept {
         ::Sleep(1);
     }
 
-    // 0b. Unregister MIRA RNG condition hook on RVA 0x012DF4E9 cleanly before unloading (#236/#237)
+    // 0b. Unregister MIRA RNG condition hook & FF-MT global observer cleanly before unloading
     if (objColRngHookHandle_ != kMhwRngInvalidHandle) {
         if (host_ &&
             host_->structSize >= (offsetof(MhwRngHostApi, UnregisterSlotHookHandle) + sizeof(host_->UnregisterSlotHookHandle)) &&
@@ -3900,8 +4486,16 @@ void TasEngine::Shutdown() noexcept {
         }
         objColRngHookHandle_ = kMhwRngInvalidHandle;
     }
+    if (ffMtRngObserverHandle_ != kMhwRngInvalidHandle) {
+        if (host_ &&
+            host_->structSize >= (offsetof(MhwRngHostApi, UnregisterGlobalObserver) + sizeof(host_->UnregisterGlobalObserver)) &&
+            host_->UnregisterGlobalObserver != nullptr) {
+            host_->UnregisterGlobalObserver(selfId_, ffMtRngObserverHandle_);
+        }
+        ffMtRngObserverHandle_ = kMhwRngInvalidHandle;
+    }
 
-    // 1. Quiescence-unpatch & drain ALL 8 hooks FIRST so no sim thread can race
+    // 1. Quiescence-unpatch & drain ALL 16 hooks FIRST so no sim thread can race
     //    and re-write Pause/Turbo/ThreadNum registers or mutate frames_ while we save/restore.
     for (std::size_t i = addr::kHookCount; i > 0U; --i) {
         const std::size_t idx = i - 1U;
@@ -3924,6 +4518,36 @@ void TasEngine::Shutdown() noexcept {
         }
     }
     installedHookMask_.store(0U, std::memory_order_release);
+    profL2Ready_.store(false, std::memory_order_release);
+
+    // 1a. Restore Patch P1 ONLY if provably quiescent on the main sim thread and
+    //     Hook #9 (`sMhRender::move`) did NOT pin. Off-main-thread restoration could
+    //     race a live `sUnit::draw` worker at RIP=+0x0B -> restored `0xCC` (`int3`);
+    //     leaving the self-contained `lock or [rcx+0x54], eax; ret` intact is 100% safe
+    //     with zero reference to `rng_tas.dll`.
+    const std::uint32_t savedMainTid = ffMtMainTid_.load(std::memory_order_acquire);
+    const bool onMainThread = (savedMainTid != 0U) &&
+                              (static_cast<std::uint32_t>(::GetCurrentThreadId()) == savedMainTid);
+    if (patchP1Applied_.load(std::memory_order_acquire) && exeBase_ != 0U) {
+        if (onMainThread && !hooks_[addr::kHookSMhRenderMove].LastUninstallPinned()) {
+            const bool restoredP1 = RestorePatchP1AtomicSEH(exeBase_ + addr::kRvaStampCurFrameDrawnPassMask);
+            if (host_ && host_->Log) {
+                host_->Log(selfId_, "[tas] Patch P1 (@ +0x%X) restored on main thread (ok=%d)",
+                           addr::kRvaStampCurFrameDrawnPassMask, restoredP1 ? 1 : 0);
+            }
+        } else if (host_ && host_->Log) {
+            host_->Log(selfId_,
+                       "[tas] Patch P1 (@ +0x%X) left intact (onMain=%d, pinned=%d; self-contained lock or, zero DLL ref)",
+                       addr::kRvaStampCurFrameDrawnPassMask,
+                       onMainThread ? 1 : 0,
+                       hooks_[addr::kHookSMhRenderMove].LastUninstallPinned() ? 1 : 0);
+        }
+    }
+    patchP1Applied_.store(false, std::memory_order_release);
+    patchP1AlreadyPatched_.store(false, std::memory_order_release);
+    patchP1AttemptedOnMain_ = false;
+    ffMtScopeState_.Reset();
+    ffMtMainTid_.store(0U, std::memory_order_release);
 
     // 1b. Now that watchdog & all 8 hooks have drained, safely join IPC thread and unmap SHM
     ipcServer_.JoinAndCleanup();
@@ -3951,9 +4575,12 @@ void TasEngine::Shutdown() noexcept {
 
     // 4. Release Better-IN-Q ApiV1 session cleanly before DLL unload.
     betterInq_.Shutdown();
-    lastAppliedBiqSetId_    = -1;
-    restartLoadoutPrepared_ = false;
-    cachedShmBiqStatus_     = BetterINQ_Status{};
+    lastAppliedBiqSetId_       = -1;
+    lastObservedBiqActiveSet_  = -1;
+    biqActiveSetPatchedToNone_ = false;
+    biqSawPatchedNone_         = false;
+    restartLoadoutPrepared_    = false;
+    cachedShmBiqStatus_        = BetterINQ_Status{};
 
     {
         std::lock_guard<std::mutex> lk(stateMx_);
@@ -4171,7 +4798,10 @@ void __fastcall TasEngine::Hook_MainUpdateTiming(std::uintptr_t mhMain) {
         orig(mhMain);
         return;
     }
+    const bool prof = self.profEnabled_.load(std::memory_order_relaxed);
+    if (prof) self.ProfOnFrameStart(mhMain, _AddressOfReturnAddress());
     self.OnMainUpdateTiming(mhMain);
+    if (prof) self.profMarks_.h0Exit = ProfNow();
 }
 
 void __fastcall TasEngine::Hook_UnitSortMoveLine(std::uintptr_t moveLine,
@@ -4180,13 +4810,21 @@ void __fastcall TasEngine::Hook_UnitSortMoveLine(std::uintptr_t moveLine,
     TasEngine& self = Instance();
     AtomicDetour& d = self.hooks_[addr::kHookUnitSortMoveLine];
     AtomicDetour::ScopedCall callGuard(d);
+    const bool prof = self.profEnabled_.load(std::memory_order_relaxed) && self.ProfOnMainThread();
+    if (prof) {
+        const std::uint64_t t = ProfNow();
+        if (self.profMarks_.sortFirstEnter == 0ULL) self.profMarks_.sortFirstEnter = t;
+        ++self.profExtras_.sortCalls;
+    }
     if (!d.IsShuttingDown() &&
         !self.shuttingDown_.load(std::memory_order_acquire) &&
         self.determinismActive_.load(std::memory_order_acquire)) {
+        if (prof) self.profMarks_.sortLastExit = ProfNow();
         return; // Eliminate QPC-driven qsort unit reordering during TAS
     }
     const auto orig = d.Original<UnitSortMoveLineFn>();
     if (orig) orig(moveLine, outJobArray, outJobCount);
+    if (prof) self.profMarks_.sortLastExit = ProfNow();
 }
 
 void __fastcall TasEngine::Hook_SMhPadMove(std::uintptr_t sMhPad) {
@@ -4200,6 +4838,9 @@ void __fastcall TasEngine::Hook_SMhPadMove(std::uintptr_t sMhPad) {
         return;
     }
     self.OnSMhPadMove(sMhPad);
+    if (self.profEnabled_.load(std::memory_order_relaxed) && self.ProfOnMainThread()) {
+        self.profMarks_.inputExit = ProfNow();
+    }
 }
 
 void __fastcall TasEngine::Hook_SMhKeyboardMove(std::uintptr_t sMhKb) {
@@ -4208,6 +4849,10 @@ void __fastcall TasEngine::Hook_SMhKeyboardMove(std::uintptr_t sMhKb) {
     AtomicDetour::ScopedCall callGuard(d);
     const auto orig = d.Original<SMhKeyboardMoveFn>();
     if (!orig) return;
+    if (self.profEnabled_.load(std::memory_order_relaxed) && self.ProfOnMainThread() &&
+        self.profMarks_.kbEnter == 0ULL) {
+        self.profMarks_.kbEnter = ProfNow();
+    }
     if (d.IsShuttingDown() || self.shuttingDown_.load(std::memory_order_acquire)) {
         orig(sMhKb);
         return;
@@ -4225,7 +4870,10 @@ void __fastcall TasEngine::Hook_PlCmdCtrlUpdate(std::uintptr_t cmdCtrl) {
         orig(cmdCtrl);
         return;
     }
+    const bool prof = self.profEnabled_.load(std::memory_order_relaxed) && self.ProfOnMainThread();
+    const std::uint64_t t0 = prof ? ProfNow() : 0ULL;
     self.OnPlCmdCtrlUpdate(cmdCtrl);
+    if (prof) self.profExtras_.plCmdTicks += ProfNow() - t0;
 }
 
 void __fastcall TasEngine::Hook_CameraMove(std::uintptr_t camUnit) {
@@ -4238,7 +4886,10 @@ void __fastcall TasEngine::Hook_CameraMove(std::uintptr_t camUnit) {
         orig(camUnit);
         return;
     }
+    const bool prof = self.profEnabled_.load(std::memory_order_relaxed) && self.ProfOnMainThread();
+    const std::uint64_t t0 = prof ? ProfNow() : 0ULL;
     self.OnCameraMove(camUnit);
+    if (prof) self.profExtras_.camMoveTicks += ProfNow() - t0;
 }
 
 void __fastcall TasEngine::Hook_SMhMouseMove(std::uintptr_t sMhMouse) {
@@ -4250,6 +4901,9 @@ void __fastcall TasEngine::Hook_SMhMouseMove(std::uintptr_t sMhMouse) {
     orig(sMhMouse);
     if (d.IsShuttingDown() || self.shuttingDown_.load(std::memory_order_acquire)) return;
     self.OnSMhMouseMove(sMhMouse);
+    if (self.profEnabled_.load(std::memory_order_relaxed) && self.ProfOnMainThread()) {
+        self.profMarks_.inputExit = ProfNow();
+    }
 }
 
 void __fastcall TasEngine::Hook_ObjColConsumeContacts(std::uintptr_t cpObjCol) {
@@ -4258,6 +4912,29 @@ void __fastcall TasEngine::Hook_ObjColConsumeContacts(std::uintptr_t cpObjCol) {
     AtomicDetour::ScopedCall callGuard(d);
     const auto orig = d.Original<ObjColConsumeContactsFn>();
     if (!orig) return;
+    // Opt-in profiler: top-level duration only (main thread), zero effect on the call itself.
+    struct ProfContactsScope {
+        TasEngine&    s;
+        bool          counted = false;
+        bool          top     = false;
+        std::uint64_t t0      = 0ULL;
+        explicit ProfContactsScope(TasEngine& e) noexcept : s(e) {
+            if (s.profEnabled_.load(std::memory_order_relaxed) && s.ProfOnMainThread()) {
+                counted = true;
+                top     = (s.profContactsDepth_ == 0U);
+                ++s.profContactsDepth_;
+                if (top) t0 = ProfNow();
+            }
+        }
+        ~ProfContactsScope() noexcept {
+            if (!counted) return;
+            if (s.profContactsDepth_ > 0U) --s.profContactsDepth_;
+            if (top) {
+                s.profExtras_.contactsTicks += ProfNow() - t0;
+                ++s.profExtras_.contactsCalls;
+            }
+        }
+    } profScope(self);
     if (!d.IsShuttingDown() && !self.shuttingDown_.load(std::memory_order_acquire) &&
         (self.IsActiveTasSimTickForHooks() || self.IsSweetspotSteeringActive())) {
         struct ScopedConsumeContext {
@@ -4394,6 +5071,33 @@ void __fastcall TasEngine::Hook_DispatchRenderWorkers(std::uintptr_t sMhRender) 
     const auto orig = d.Original<DispatchRenderWorkersFn>();
     if (!orig) return;
 
+    struct ProfDispatchScope {
+        TasEngine&    s;
+        bool          on;
+        bool          isMain;
+        std::uint64_t t0;
+        explicit ProfDispatchScope(TasEngine& e) noexcept
+            : s(e), on(e.profEnabled_.load(std::memory_order_relaxed)), isMain(false), t0(0ULL) {
+            if (on) {
+                isMain = s.ProfOnMainThread();
+                if (!isMain) s.profRenderThreadActive_.store(true, std::memory_order_relaxed);
+                t0 = ProfNow();
+            }
+        }
+        ~ProfDispatchScope() noexcept {
+            if (!on) return;
+            const std::uint64_t dt = ProfNow() - t0;
+            if (isMain) {
+                s.profExtras_.dispatchMainTicks += dt;
+                ++s.profExtras_.dispatchMainCalls;
+            } else {
+                s.profRenderThreadActive_.store(false, std::memory_order_relaxed);
+                s.profRenderDispTicks_.fetch_add(dt, std::memory_order_relaxed);
+                s.profRenderDispCalls_.fetch_add(1ULL, std::memory_order_relaxed);
+            }
+        }
+    } profDispatch(self);
+
     if (!d.IsShuttingDown() &&
         !self.shuttingDown_.load(std::memory_order_acquire) &&
         IsUserPtr(sMhRender)) {
@@ -4412,6 +5116,353 @@ void __fastcall TasEngine::Hook_DispatchRenderWorkers(std::uintptr_t sMhRender) 
     // ALWAYS forward to orig(sMhRender): DX12 workers/barriers/cmdList closes, DX11 executor,
     // System_CopyToBackBuffer (sortKey == 0x8FFFFFFF), and SPL/ImGui run 100% vanilla.
     orig(sMhRender);
+}
+
+// ---- Hooks #9..#14: Deterministic Scope-MT Fast-Forward Wrappers ----
+
+void __fastcall TasEngine::Hook_SMhRenderMove(std::uintptr_t sMhRender) {
+    TasEngine& self = Instance();
+    AtomicDetour& d = self.hooks_[addr::kHookSMhRenderMove];
+    AtomicDetour::ScopedCall callGuard(d);
+    const auto orig = d.Original<SMhRenderMoveFn>();
+    if (!orig) return;
+
+    if (!d.IsShuttingDown() &&
+        !self.shuttingDown_.load(std::memory_order_acquire) &&
+        self.ffMtCtrl_.AllowsRenderMove(self.IsPatchP1Active()) &&
+        static_cast<std::uint32_t>(::GetCurrentThreadId()) == self.ffMtMainTid_.load(std::memory_order_relaxed)) {
+        const std::uintptr_t mhMain = self.cachedMhMain_.load(std::memory_order_acquire);
+        const std::uint32_t  effThr = self.ffMtCtrl_.EffectiveThreads();
+        bool raised = false;
+        InvokeMainThreadScope1ArgSEH(orig, sMhRender, mhMain, effThr,
+                                     &self.ffMtScopeState_, kFfMtScopeRenderMove, raised);
+        if (raised) self.ffMtCtrl_.NoteScopeEntry(kFfMtScopeRenderMove);
+        return;
+    }
+    orig(sMhRender);
+}
+
+std::uint8_t __fastcall TasEngine::Hook_UmbraShadowCull(std::uintptr_t sUmbra,
+                                                        std::uintptr_t camData,
+                                                        std::uintptr_t shadowData) {
+    TasEngine& self = Instance();
+    AtomicDetour& d = self.hooks_[addr::kHookUmbraShadowCull];
+    AtomicDetour::ScopedCall callGuard(d);
+    const auto orig = d.Original<UmbraShadowCullFn>();
+    if (!orig) return 0U;
+
+    if (!d.IsShuttingDown() &&
+        !self.shuttingDown_.load(std::memory_order_acquire) &&
+        self.ffMtCtrl_.AllowsTier1a() &&
+        static_cast<std::uint32_t>(::GetCurrentThreadId()) == self.ffMtMainTid_.load(std::memory_order_relaxed)) {
+        const std::uint32_t effThr = self.ffMtCtrl_.EffectiveThreads();
+        bool raised = false;
+        const std::uint8_t ret = InvokeUmbraShadowScopeSEH(orig, sUmbra, camData, shadowData,
+                                                           effThr, &self.ffMtScopeState_, raised);
+        if (raised) self.ffMtCtrl_.NoteScopeEntry(kFfMtScopeUmbraShadow);
+        return ret;
+    }
+    return orig(sUmbra, camData, shadowData);
+}
+
+std::uint8_t __fastcall TasEngine::Hook_UmbraCameraCull(std::uintptr_t sUmbra,
+                                                        std::uintptr_t camData) {
+    TasEngine& self = Instance();
+    AtomicDetour& d = self.hooks_[addr::kHookUmbraCameraCull];
+    AtomicDetour::ScopedCall callGuard(d);
+    const auto orig = d.Original<UmbraCameraCullFn>();
+    if (!orig) return 0U;
+
+    // Strictly Tier 1b ONLY (Tier 1a keeps cameraCull serial!)
+    if (!d.IsShuttingDown() &&
+        !self.shuttingDown_.load(std::memory_order_acquire) &&
+        self.ffMtCtrl_.AllowsTier1b() &&
+        static_cast<std::uint32_t>(::GetCurrentThreadId()) == self.ffMtMainTid_.load(std::memory_order_relaxed)) {
+        const std::uint32_t effThr = self.ffMtCtrl_.EffectiveThreads();
+        bool raised = false;
+        const std::uint8_t ret = InvokeUmbraCameraScopeSEH(orig, sUmbra, camData,
+                                                           effThr, &self.ffMtScopeState_, raised);
+        if (raised) self.ffMtCtrl_.NoteScopeEntry(kFfMtScopeUmbraCamera);
+        return ret;
+    }
+    return orig(sUmbra, camData);
+}
+
+void __fastcall TasEngine::Hook_SMhSceneMove(std::uintptr_t sMhScene) {
+    TasEngine& self = Instance();
+    AtomicDetour& d = self.hooks_[addr::kHookSMhSceneMove];
+    AtomicDetour::ScopedCall callGuard(d);
+    const auto orig = d.Original<SMhSceneMoveFn>();
+    if (!orig) return;
+
+    if (!d.IsShuttingDown() &&
+        !self.shuttingDown_.load(std::memory_order_acquire) &&
+        self.ffMtCtrl_.AllowsTier1a() &&
+        static_cast<std::uint32_t>(::GetCurrentThreadId()) == self.ffMtMainTid_.load(std::memory_order_relaxed)) {
+        const std::uintptr_t mhMain = self.cachedMhMain_.load(std::memory_order_acquire);
+        const std::uint32_t  effThr = self.ffMtCtrl_.EffectiveThreads();
+        bool raised = false;
+        InvokeMainThreadScope1ArgSEH(orig, sMhScene, mhMain, effThr,
+                                     &self.ffMtScopeState_, kFfMtScopeSceneMove, raised);
+        if (raised) self.ffMtCtrl_.NoteScopeEntry(kFfMtScopeSceneMove);
+        return;
+    }
+    orig(sMhScene);
+}
+
+void __fastcall TasEngine::Hook_SMhSpeedTreeMove(std::uintptr_t sMhSpeedTree) {
+    TasEngine& self = Instance();
+    AtomicDetour& d = self.hooks_[addr::kHookSMhSpeedTreeMove];
+    AtomicDetour::ScopedCall callGuard(d);
+    const auto orig = d.Original<SMhSpeedTreeMoveFn>();
+    if (!orig) return;
+
+    if (!d.IsShuttingDown() &&
+        !self.shuttingDown_.load(std::memory_order_acquire) &&
+        self.ffMtCtrl_.AllowsTier1a() &&
+        static_cast<std::uint32_t>(::GetCurrentThreadId()) == self.ffMtMainTid_.load(std::memory_order_relaxed)) {
+        const std::uintptr_t mhMain = self.cachedMhMain_.load(std::memory_order_acquire);
+        const std::uint32_t  effThr = self.ffMtCtrl_.EffectiveThreads();
+        bool raised = false;
+        InvokeMainThreadScope1ArgSEH(orig, sMhSpeedTree, mhMain, effThr,
+                                     &self.ffMtScopeState_, kFfMtScopeSpeedTree, raised);
+        if (raised) self.ffMtCtrl_.NoteScopeEntry(kFfMtScopeSpeedTree);
+        return;
+    }
+    orig(sMhSpeedTree);
+}
+
+bool TasEngine::ShouldParallelizeUnitMoveAfterLineOnMainThread(std::uintptr_t sUnit,
+                                                               std::uint32_t lineIdx) const noexcept {
+    if (lineIdx >= kFfMtMoveLineMax || exeBase_ == 0U) return false;
+    std::uintptr_t head  = 0U;
+    std::uint32_t  flags = 0U;
+    std::uint16_t  count = 0U;
+    if (!ReadUnitMoveLineMetaSEH(sUnit, lineIdx, head, flags, count)) {
+        return false; // Fail-safe to serial if unreadable
+    }
+    // Mirror `sMhUnit.v50 @ 0x14221B400` early-outs & serial guards:
+    //   - disabled line: `(flags >> 3) & 1`
+    //   - empty line: `head == 0`
+    //   - serial-only line: `(flags & 1) == 0`
+    //   - fewer than 2 units: `count < 2`
+    if (head == 0U || count < 2U || (flags & 1U) == 0U || ((flags >> 3U) & 1U) != 0U) {
+        return false;
+    }
+    // Directly scan qualifying parallel line for `uWaterWave` (`vft RVA 0x03523AD0`) —
+    // zero cache aliasing even on mid-list swap with identical (head, tail, count).
+    bool hasWw = false;
+    if (!ScanUnitLineForWaterWaveSEH(head, exeBase_ + addr::kRvaWaterWaveVft, hasWw) || hasWw) {
+        return false;
+    }
+    return true;
+}
+
+void __fastcall TasEngine::Hook_SMhUnitMoveAfterLine(std::uintptr_t sUnit, std::uint32_t lineIdx) {
+    TasEngine& self = Instance();
+    AtomicDetour& d = self.hooks_[addr::kHookSMhUnitMoveAfterLine];
+    AtomicDetour::ScopedCall callGuard(d);
+    const auto orig = d.Original<SMhUnitMoveAfterLineFn>();
+    if (!orig) return;
+
+    if (!d.IsShuttingDown() &&
+        !self.shuttingDown_.load(std::memory_order_acquire) &&
+        self.ffMtCtrl_.AllowsTier1a() &&
+        IsUnitMoveAfterLineStaticAllowed(lineIdx) &&
+        static_cast<std::uint32_t>(::GetCurrentThreadId()) == self.ffMtMainTid_.load(std::memory_order_relaxed) &&
+        self.ShouldParallelizeUnitMoveAfterLineOnMainThread(sUnit, lineIdx)) {
+        const std::uintptr_t mhMain = self.cachedMhMain_.load(std::memory_order_acquire);
+        const std::uint32_t  effThr = self.ffMtCtrl_.EffectiveThreads();
+        bool raised = false;
+        InvokeUnitMoveAfterScopeSEH(orig, sUnit, lineIdx, mhMain, effThr, &self.ffMtScopeState_, raised);
+        if (raised) self.ffMtCtrl_.NoteScopeEntry(kFfMtScopeUnitMoveAfter);
+        return;
+    }
+    orig(sUnit, lineIdx);
+}
+
+// ---- Hook #15: cGUIObjEffect::vft+0x78 (`0x140B964A0`) — Render-only VFX TLS Scope ----
+void __fastcall TasEngine::Hook_GuiObjEffectDraw(std::uintptr_t guiObjEffect,
+                                                 std::uintptr_t guiDrawCtx) {
+    TasEngine& self = Instance();
+    AtomicDetour& d = self.hooks_[addr::kHookGuiObjEffectDraw];
+    AtomicDetour::ScopedCall callGuard(d);
+    const auto orig = d.Original<GuiObjEffectDrawFn>();
+    if (!orig) return;
+
+    // Ultra-fast single acquire load when outside FF-MT scopes (100% of 1x / Record / Idle / serial sim)
+    if (d.IsShuttingDown() ||
+        self.shuttingDown_.load(std::memory_order_acquire) ||
+        self.ffMtScopeState_.Depth() == 0U) {
+        orig(guiObjEffect, guiDrawCtx);
+        return;
+    }
+
+    InvokeGuiObjEffectDrawSEH(orig, guiObjEffect, guiDrawCtx, &g_guiObjEffectDrawDepth);
+}
+
+std::string TasEngine::FormatFfMtTripDiag(const FfMtTripDiag& diag, bool resolveNonExeModules) const {
+    if (!diag.valid) return {};
+    char scopeBuf[64]{};
+    FormatFfMtScopeMask(diag.scopeMask, scopeBuf, sizeof(scopeBuf));
+    char linePart[24]{};
+    if (diag.unitV50Line != 0xFFFFFFFFU) {
+        std::snprintf(linePart, sizeof(linePart), "(L%u)", static_cast<unsigned>(diag.unitV50Line));
+    }
+
+    char head[320]{};
+    std::snprintf(head, sizeof(head),
+                  "scope=0x%02X(%s%s) depth=%u tid=%u(main=%u,workerIdx=%u) sMain[CC=%u,D0=%u] rva=+0x%08X(orig=+0x%08X,src=%u) stack[%u]=[",
+                  static_cast<unsigned>(diag.scopeMask),
+                  scopeBuf,
+                  linePart,
+                  static_cast<unsigned>(diag.scopeDepth),
+                  static_cast<unsigned>(diag.tid),
+                  static_cast<unsigned>(diag.mainTid),
+                  static_cast<unsigned>(diag.workerIdx),
+                  static_cast<unsigned>(diag.mainThreadsCC),
+                  static_cast<unsigned>(diag.mainThreadsD0),
+                  diag.rva,
+                  diag.origRva,
+                  static_cast<unsigned>(diag.srcKind),
+                  static_cast<unsigned>(diag.frameCount));
+
+    std::string out(head);
+    const std::uint32_t count = (diag.frameCount > kFfMtMaxTripFrames)
+        ? static_cast<std::uint32_t>(kFfMtMaxTripFrames)
+        : diag.frameCount;
+    for (std::uint32_t i = 0U; i < count; ++i) {
+        if (i > 0U) out += ",";
+        const std::uintptr_t ip = diag.frames[i];
+        char fbuf[128]{};
+        if (exeBase_ != 0U && ip >= exeBase_ && ip < exeEnd_) {
+            std::snprintf(fbuf, sizeof(fbuf), "+0x%08X", static_cast<std::uint32_t>(ip - exeBase_));
+        } else if (resolveNonExeModules && ip != 0U) {
+            HMODULE hMod = nullptr;
+            if (::GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                                         GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                                     reinterpret_cast<LPCSTR>(ip), &hMod) &&
+                hMod != nullptr) {
+                char pathBuf[MAX_PATH]{};
+                const DWORD nLen = ::GetModuleFileNameA(hMod, pathBuf, MAX_PATH);
+                const char* baseName = "mod";
+                if (nLen > 0U && nLen < MAX_PATH) {
+                    baseName = pathBuf;
+                    for (const char* p = pathBuf; *p; ++p) {
+                        if (*p == '\\' || *p == '/') baseName = p + 1;
+                    }
+                }
+                const auto modBase = reinterpret_cast<std::uintptr_t>(hMod);
+                std::snprintf(fbuf, sizeof(fbuf), "%s+0x%llX",
+                              baseName,
+                              static_cast<unsigned long long>(ip >= modBase ? (ip - modBase) : 0ULL));
+            } else {
+                std::snprintf(fbuf, sizeof(fbuf), "0x%llX", static_cast<unsigned long long>(ip));
+            }
+        } else {
+            std::snprintf(fbuf, sizeof(fbuf), "0x%llX", static_cast<unsigned long long>(ip));
+        }
+        out += fbuf;
+    }
+    out += "]";
+    return out;
+}
+
+void __fastcall TasEngine::OnGlobalRngObserver(const MhwRngDrawContext* ctx, void* userData) {
+    static_assert(kFfMtMtRandomSrcMin == static_cast<std::uint32_t>(kMhwRngSrcMtNrandGlobal) &&
+                  kFfMtMtRandomSrcMax == static_cast<std::uint32_t>(kMhwRngSrcMtSphere) &&
+                  static_cast<std::uint32_t>(kMhwRngSrcMtNrandPrivate) >= kFfMtMtRandomSrcMin &&
+                  static_cast<std::uint32_t>(kMhwRngSrcMtCtorSeed)     >= kFfMtMtRandomSrcMin &&
+                  static_cast<std::uint32_t>(kMhwRngSrcMtCtorDefault)  >= kFfMtMtRandomSrcMin &&
+                  static_cast<std::uint32_t>(kMhwRngSrcMtSrand)        <= kFfMtMtRandomSrcMax &&
+                  static_cast<std::uint32_t>(kMhwRngSrcUnknown)         < kFfMtMtRandomSrcMin &&
+                  static_cast<std::uint32_t>(kMhwRngSrcStdRandomDevice) > kFfMtMtRandomSrcMax &&
+                  static_cast<std::uint32_t>(kMhwRngSrcMt19937Range)    > kFfMtMtRandomSrcMax &&
+                  static_cast<std::uint32_t>(kMhwRngSrcMt19937HeapInit) > kFfMtMtRandomSrcMax &&
+                  static_cast<std::uint32_t>(kMhwRngSrcMt19937HeapDraw) > kFfMtMtRandomSrcMax &&
+                  static_cast<std::uint32_t>(kMhwRngSrcCrtRand)         > kFfMtMtRandomSrcMax,
+                  "kFfMtMtRandomSrcMin..Max must match MIRA MtRandom family (1..6) exclusively");
+    auto* self = static_cast<TasEngine*>(userData);
+    if (!self) return;
+    // Ultra-fast single-load exit when outside FF-MT scopes (100% of 1x / Record / Idle / serial sim)
+    const std::uint32_t depth = self->ffMtScopeState_.Depth();
+    if (depth == 0U) return;
+    if (self->shuttingDown_.load(std::memory_order_acquire)) return;
+
+    const std::uint32_t mainTid = self->ffMtMainTid_.load(std::memory_order_relaxed);
+    const std::uint32_t curTid  = static_cast<std::uint32_t>(::GetCurrentThreadId());
+    if (mainTid == 0U || curTid == mainTid) return;
+
+    const std::uint32_t rva     = ctx ? ctx->callSiteRva : 0U;
+    const std::uint32_t origRva = ctx ? ctx->origReturnRva : 0U;
+    if (IsFfMtExemptSnowRngRva(rva) || IsFfMtExemptSnowRngRva(origRva)) {
+        self->ffMtCtrl_.NoteExemptSnowHit();
+        return;
+    }
+
+    // Snapshot active scope mask BEFORE exemption/tripping (and before main thread can leave scope).
+    const std::uint32_t scopeMask   = self->ffMtScopeState_.ActiveMask();
+    const std::uint32_t srcKind     = ctx ? static_cast<std::uint32_t>(ctx->sourceKind) : 0U;
+    if (IsFfMtExemptGuiEffectVfxRng(srcKind, scopeMask, g_guiObjEffectDrawDepth)) {
+        self->ffMtCtrl_.NoteExemptVfxHit();
+        return;
+    }
+
+    const std::uint32_t unitV50Line = self->ffMtScopeState_.ActiveUnitV50Line();
+    if (self->ffMtCtrl_.TripForeignRng(rva, srcKind)) {
+        FfMtTripDiag diag{};
+        diag.valid       = true;
+        diag.rva         = rva;
+        diag.origRva     = origRva;
+        diag.srcKind     = srcKind;
+        diag.scopeMask   = scopeMask;
+        diag.scopeDepth  = depth;
+        diag.unitV50Line = unitV50Line;
+        diag.tid         = curTid;
+        diag.mainTid     = mainTid;
+        CaptureTripMainInfoSEH(self->cachedMhMain_.load(std::memory_order_acquire),
+                               curTid, diag.mainThreadsCC, diag.mainThreadsD0, diag.workerIdx);
+        diag.frameCount = CaptureTripStackBackTraceSEH(
+            diag.frames, static_cast<std::uint32_t>(kFfMtMaxTripFrames));
+        self->ffMtCtrl_.PublishTripDiag(diag);
+
+        // Lock-free formatting on worker thread (resolveNonExeModules=false: ZERO loader locks!).
+        // Main thread logs the full GetModuleHandleExA-resolved stack on next tick.
+        const std::string rawDiag = self->FormatFfMtTripDiag(diag, /*resolveNonExeModules=*/false);
+        if (self->host_ && self->host_->Log) {
+            self->host_->Log(self->selfId_,
+                             "[tas] WARNING: FF-MT foreign-thread RNG tripwire tripped! %s — FF-MT auto-disabled; run '$rng tas ffmt reset' to re-arm.",
+                             rawDiag.c_str());
+        }
+        if (self->host_ && self->host_->ChatPrintfAsync) {
+            char scopeBuf[64]{};
+            FormatFfMtScopeMask(scopeMask, scopeBuf, sizeof(scopeBuf));
+            self->host_->ChatPrintfAsync(
+                "[tas] WARNING: FF-MT tripwire (+0x%08X, src=%u, scope=0x%02X[%s], tid=%u, workerIdx=%u, CC=%u/D0=%u) — FF-MT auto-disabled! Run '$rng tas ffmt status' for stack.",
+                rva, srcKind,
+                static_cast<unsigned>(scopeMask), scopeBuf,
+                static_cast<unsigned>(curTid), static_cast<unsigned>(diag.workerIdx),
+                static_cast<unsigned>(diag.mainThreadsCC), static_cast<unsigned>(diag.mainThreadsD0));
+        }
+    }
+}
+
+bool TasEngine::ApplyPatchP1ForTest(std::uintptr_t site,
+                                    bool& outAppliedByUs,
+                                    bool& outAlreadyPatched) noexcept {
+    return ApplyPatchP1AtomicSEH(site, outAppliedByUs, outAlreadyPatched);
+}
+
+bool TasEngine::RestorePatchP1ForTest(std::uintptr_t site) noexcept {
+    return RestorePatchP1AtomicSEH(site);
+}
+
+void TasEngine::SimulateGlobalRngObserverForTest(const MhwRngDrawContext* ctx) noexcept {
+    OnGlobalRngObserver(ctx, this);
+}
+
+std::uint32_t TasEngine::GetGuiObjEffectDrawDepthForTest() noexcept {
+    return g_guiObjEffectDrawDepth;
 }
 
 bool TasEngine::IsActiveTasSimTickForHooks() const noexcept {
@@ -5415,6 +6466,7 @@ void TasEngine::ApplyPauseRegisters(std::uintptr_t mhMain, bool freeze, std::int
 void TasEngine::RestoreAllEngineOverrides(std::uintptr_t mhMain) noexcept {
     renderSkipCtrl_.Reset();
     renderSkipActive_.store(false, std::memory_order_release);
+    ffMtCtrl_.Deactivate();
     StopPadVibrationViaExeSEH(exeBase_, exeEnd_, true);
     ClearPreRestartInputBlockSEH(exeBase_, exeEnd_);
     if (IsUserPtr(mhMain)) {
@@ -5953,10 +7005,12 @@ void TasEngine::WriteVerify10ReportFile(bool announceToChat, const char* statusL
 
         std::string out;
         out.reserve(4096U + verify10ReportLines_.size() * 384U);
-        char lineBuf[1024]{};
+        char lineBuf[1536]{};
 
         const char* refFpStatStr = RefFpStatusName(verify10RefFpStatus_);
         const char* refFpDetStr  = verify10RefFpDetail_.empty() ? "not_loaded" : verify10RefFpDetail_.c_str();
+
+        const FfMtStatusSnapshot ffMtSnap = ffMtCtrl_.Snapshot();
 
         std::snprintf(lineBuf, sizeof(lineBuf),
                       "# MHW:I 15.23 rng_tas verify Determinism Report\n"
@@ -5968,6 +7022,14 @@ void TasEngine::WriteVerify10ReportFile(bool announceToChat, const char* statusL
                       "ff_mode = %s\n"
                       "turbo_ff_mode = %s\n"
                       "turbo_preview_ms = %u\n"
+                      "ff_mt_mode = %s\n"
+                      "ff_mt_threads = %u\n"
+                      "ff_mt_live_workers = %u\n"
+                      "ff_mt_max_eff_threads = %u\n"
+                      "ff_mt_gate_blocked = %s(turbo=%s)\n"
+                      "ff_mt_patch_p1 = %s\n"
+                      "ff_mt_tripwire = %s(rva=+0x%08X,hits=%llu,snowExempt=%llu,vfxExempt=%llu)\n"
+                      "ff_mt_scopes = Render:%llu UmbraSh:%llu UmbraCam:%llu Scene:%llu SpeedTree:%llu UnitV50:%llu\n"
                       "trials_completed = %u / %u\n"
                       "trials_passed = %u / %u\n"
                       "ref_fp_status = %s\n"
@@ -5981,6 +7043,24 @@ void TasEngine::WriteVerify10ReportFile(bool announceToChat, const char* statusL
                       VerifyFfModeName(verify10FfMode_),
                       FfModeName(GetFfMode()),
                       static_cast<unsigned>(GetFfPreviewMs()),
+                      FfMtModeName(ffMtSnap.configMode),
+                      static_cast<unsigned>(ffMtSnap.requestedThreads),
+                      static_cast<unsigned>(ffMtSnap.liveWorkers),
+                      static_cast<unsigned>(ffMtSnap.maxEffThreads),
+                      FfMtBlockReasonName(ffMtSnap.gateBlockedReason),
+                      FfMtBlockReasonName(ffMtSnap.turboBlockedReason),
+                      IsPatchP1Active() ? "OK" : "OFF",
+                      ffMtSnap.tripwireTripped ? "TRIPPED" : "ARMED",
+                      ffMtSnap.tripwireRva,
+                      static_cast<unsigned long long>(ffMtSnap.tripwireHits),
+                      static_cast<unsigned long long>(ffMtSnap.exemptSnowHits),
+                      static_cast<unsigned long long>(ffMtSnap.exemptVfxHits),
+                      static_cast<unsigned long long>(ffMtSnap.scopeEntries[kFfMtScopeRenderMove]),
+                      static_cast<unsigned long long>(ffMtSnap.scopeEntries[kFfMtScopeUmbraShadow]),
+                      static_cast<unsigned long long>(ffMtSnap.scopeEntries[kFfMtScopeUmbraCamera]),
+                      static_cast<unsigned long long>(ffMtSnap.scopeEntries[kFfMtScopeSceneMove]),
+                      static_cast<unsigned long long>(ffMtSnap.scopeEntries[kFfMtScopeSpeedTree]),
+                      static_cast<unsigned long long>(ffMtSnap.scopeEntries[kFfMtScopeUnitMoveAfter]),
                       curTrial, totalTrials, passedCnt, curTrial,
                       refFpStatStr, verify10RefFpMatchedFrames_, verify10RefFpTotalFrames_,
                       verify10RequireRefFp_ ? 1 : 0,
@@ -5988,6 +7068,11 @@ void TasEngine::WriteVerify10ReportFile(bool announceToChat, const char* statusL
                       cov.totalFrames, cov.padFrames, cov.cmdFrames, cov.kbmFullFrames,
                       cov.hotbarFrames, cov.mouseFrames, cov.camFrames);
         out += lineBuf;
+        if (ffMtSnap.tripDiag.valid) {
+            out += "ff_mt_trip_diag = ";
+            out += FormatFfMtTripDiag(ffMtSnap.tripDiag, /*resolveNonExeModules=*/true);
+            out += "\n";
+        }
         out += "ref_fp_detail = ";
         out += refFpDetStr;
         out += "\n\n";
@@ -6982,7 +8067,27 @@ void TasEngine::ProcessPendingActionOnMainThread(std::uintptr_t mhMain) noexcept
             }
             const bool isVer = (cmd.postAction == PostRestartAction::Verify10);
             verify10Active_.store(isVer, std::memory_order_release);
-            BeginRestartSequence(cmd.argU32, cmd.postAction, cmd.argI32);
+            // Replay quest-ID authority (#175/#180): once the replay tape is loaded, ALWAYS prefer
+            // its `[meta] quest_id` over a stale caller `cmd.argU32` (a tape recorded on Q651 can
+            // never validly replay on Q66845). Record & Pause ("Restart F0") keep caller `cmd.argU32`.
+            std::uint32_t effectiveQuestId = cmd.argU32;
+            if (cmd.postAction == PostRestartAction::Play) {
+                std::uint32_t tapeQid = 0U;
+                {
+                    std::lock_guard<std::mutex> lk(stateMx_);
+                    tapeQid = tapeMeta_.questId;
+                }
+                if (tapeQid > 0U) {
+                    if (cmd.argU32 > 0U && cmd.argU32 != tapeQid && host_ && host_->Log) {
+                        host_->Log(selfId_,
+                                   "[tas] WARNING: Restart-Play using tape quest_id Q%u (overriding mismatched caller Q%u)",
+                                   tapeQid, cmd.argU32);
+                    }
+                    effectiveQuestId = tapeQid;
+                }
+            }
+            if (effectiveQuestId == 0U) effectiveQuestId = addr::kQuestIdFatalis;
+            BeginRestartSequence(effectiveQuestId, cmd.postAction, cmd.argI32);
             postRestartTurbo_         = wantPostTurbo;
             postRestartHasFfTarget_   = wantPostTarget;
             postRestartFfTargetFrame_ = postFrame;
@@ -7068,7 +8173,24 @@ void TasEngine::ProcessPendingActionOnMainThread(std::uintptr_t mhMain) noexcept
                     break;
                 }
             }
-            StartVerify10OnMainThread(mhMain, cmd.argU32, cmd.argU32_2, cmd.verifyFf, cmd.argI32);
+            std::uint32_t effectiveVerifyQid = cmd.argU32;
+            if (!frames_.empty()) {
+                std::uint32_t tapeQid = 0U;
+                {
+                    std::lock_guard<std::mutex> lk(stateMx_);
+                    tapeQid = tapeMeta_.questId;
+                }
+                if (tapeQid > 0U) {
+                    if (cmd.argU32 > 0U && cmd.argU32 != tapeQid && host_ && host_->Log) {
+                        host_->Log(selfId_,
+                                   "[tas] WARNING: Verify10 using tape quest_id Q%u (overriding mismatched caller Q%u)",
+                                   tapeQid, cmd.argU32);
+                    }
+                    effectiveVerifyQid = tapeQid;
+                }
+            }
+            if (effectiveVerifyQid == 0U) effectiveVerifyQid = addr::kQuestIdFatalis;
+            StartVerify10OnMainThread(mhMain, effectiveVerifyQid, cmd.argU32_2, cmd.verifyFf, cmd.argI32);
             break;
         }
         case PendingCmdKind::SetTurbo: {
@@ -7239,7 +8361,23 @@ void TasEngine::ProcessPendingActionOnMainThread(std::uintptr_t mhMain) noexcept
                 }
                 break;
             }
-            const std::uint32_t qid     = (cmd.argU32 > 0U) ? cmd.argU32 : addr::kQuestIdFatalis;
+            std::uint32_t qid = cmd.argU32;
+            {
+                std::uint32_t tapeQid = 0U;
+                {
+                    std::lock_guard<std::mutex> lk(stateMx_);
+                    tapeQid = tapeMeta_.questId;
+                }
+                if (tapeQid > 0U) {
+                    if (cmd.argU32 > 0U && cmd.argU32 != tapeQid && host_ && host_->Log) {
+                        host_->Log(selfId_,
+                                   "[tas] WARNING: RerunTo using tape quest_id Q%u (overriding mismatched caller Q%u)",
+                                   tapeQid, cmd.argU32);
+                    }
+                    qid = tapeQid;
+                }
+            }
+            if (qid == 0U) qid = addr::kQuestIdFatalis;
             const bool          useTrb  = cmd.argBool;
             const std::uint32_t tgtF    = cmd.argU32_2;
             verify10Active_.store(false, std::memory_order_release);
@@ -8015,6 +9153,28 @@ void TasEngine::BeginRestartSequence(std::uint32_t questId,
     warnedNativeChatOpen_      = false;
 }
 
+void TasEngine::ObserveBiqStatus(const BetterINQ_Status& st) noexcept {
+    if (st.activeSet > 0) {
+        lastObservedBiqActiveSet_ = st.activeSet;
+        if (biqSawPatchedNone_) {
+            biqActiveSetPatchedToNone_ = false;
+            biqSawPatchedNone_         = false;
+        }
+    } else if (biqActiveSetPatchedToNone_) {
+        biqSawPatchedNone_ = true;
+    }
+}
+
+std::int32_t TasEngine::EffectiveBiqActiveSet(const BetterINQ_Status& st) const noexcept {
+    if (st.activeSet > 0) {
+        return st.activeSet;
+    }
+    if (biqActiveSetPatchedToNone_ && lastObservedBiqActiveSet_ > 0) {
+        return lastObservedBiqActiveSet_;
+    }
+    return -1;
+}
+
 std::int32_t TasEngine::ResolveTargetBiqSetIdOnMainThread(PostRestartAction postAct,
                                                           std::int32_t reqSetId,
                                                           const BetterINQ_Status& st,
@@ -8051,20 +9211,21 @@ std::int32_t TasEngine::ResolveTargetBiqSetIdOnMainThread(PostRestartAction post
 
         // kBiqSetAuto (-2)
         if (postAct == PostRestartAction::Record) {
-            if (st.activeSet <= 0) {
+            const std::int32_t effActive = EffectiveBiqActiveSet(st);
+            if (effActive <= 0) {
                 return kBiqSetSkip;
             }
             std::vector<BetterINQ_SetInfo> sets;
             if (betterInq_.ListSets(sets)) {
                 for (const auto& s : sets) {
-                    if (s.id == st.activeSet) {
+                    if (s.id == effActive) {
                         if (outResolvedName) *outResolvedName = s.nameUtf8;
                         return s.id;
                     }
                 }
                 return kBiqSetSkip;
             }
-            return st.activeSet;
+            return effActive;
         }
 
         // Play / Verify10 / Pause / AutoVerifyWarmup: match tape's [betterinq] loadout safely.
@@ -8153,12 +9314,16 @@ void TasEngine::SnapshotBetterInqIntoTapeMetaOnMainThread(std::int32_t preferred
 
         BetterINQ_Status st{};
         const bool gotSt = betterInq_.GetStatus(st);
+        if (gotSt) {
+            ObserveBiqStatus(st);
+        }
+        const std::int32_t effActive = gotSt ? EffectiveBiqActiveSet(st) : -1;
         std::int32_t effSetId = preferredSetId;
         if (effSetId <= 0) {
             if (lastAppliedBiqSetId_ > 0) {
                 effSetId = lastAppliedBiqSetId_;
-            } else if (gotSt && st.activeSet > 0) {
-                effSetId = st.activeSet;
+            } else if (effActive > 0) {
+                effSetId = effActive;
             } else {
                 effSetId = -1;
             }
@@ -8307,11 +9472,15 @@ void TasEngine::CheckExternalBetterInqRestartDuringRecord(std::uintptr_t mhMain)
         targetQid = restartQuestId_;
     }
 
+    ObserveBiqStatus(biSt);
+    const std::int32_t extEffActive = EffectiveBiqActiveSet(biSt);
     std::int32_t effSetId = kBiqSetAuto;
     if (biSt.activeSet > 0) {
         effSetId = biSt.activeSet;
     } else if (lastAppliedBiqSetId_ > 0) {
         effSetId = lastAppliedBiqSetId_;
+    } else if (extEffActive > 0) {
+        effSetId = extEffActive;
     }
 
     // Check multiplayer before setting up next restart (#69)
@@ -8984,6 +10153,7 @@ void TasEngine::StepRestartStateMachine(std::uintptr_t mhMain) noexcept {
             AbortRestartOnMainThread(mhMain, "ABORTED_BIQ_NOT_READY", "BetterINQ not ready or disabled");
             return;
         }
+        ObserveBiqStatus(st);
 
         // Pre-issue readiness wait (#110): wait for characterLinked, startupReady, loading==0,
         // restartStage==0, and retry backoff instead of firing into ERR_BUSY / CantQ().
@@ -9072,8 +10242,9 @@ void TasEngine::StepRestartStateMachine(std::uintptr_t mhMain) noexcept {
                 // Issue 2B (#126/#127): Hub departure with `set_id = -1` (AutoRec/legacy/cross-user tape or `-1 Keep Current`)
                 // still refills the player's item pouch (and meal if set) via `RequestApplyLoadout(equip=0, ...)` / `RequestPouchRefill`
                 // strictly BEFORE `RequestRestart(Q, setId=-1)` (which zeroes `g.departureItem` & `g.itemLoadout`).
-                if (isInHub && st.activeSet > 0 &&
-                    (betterInq_.SupportsApplyLoadout() || betterInq_.SupportsPouchRefill())) {
+                const std::int32_t hubActiveSet = EffectiveBiqActiveSet(st);
+                if (isInHub && hubActiveSet > 0 &&
+                    (betterInq_.SupportsApplyLoadout() || (st.activeSet > 0 && betterInq_.SupportsPouchRefill()))) {
                     std::vector<BetterINQ_SetInfo> hubSets;
                     const bool gotHubSets = betterInq_.ListSets(hubSets);
                     bool shouldRefill = false;
@@ -9082,19 +10253,19 @@ void TasEngine::StepRestartStateMachine(std::uintptr_t mhMain) noexcept {
                     bool refillLinkRadial   = false;
                     if (gotHubSets) {
                         for (const auto& s : hubSets) {
-                            if (s.id == st.activeSet) {
+                            if (s.id == hubActiveSet) {
                                 if ((s.itemStore > 0 || s.food > 0) && betterInq_.SupportsApplyLoadout()) {
                                     shouldRefill     = true;
                                     refillItem       = (s.itemStore > 0) ? s.itemStore : 0;
                                     refillFood       = (s.food > 0) ? s.food : 0;
                                     refillLinkRadial = (s.linkRadial != 0U);
-                                } else if (s.itemStore > 0 && betterInq_.SupportsPouchRefill()) {
+                                } else if (st.activeSet > 0 && s.itemStore > 0 && betterInq_.SupportsPouchRefill()) {
                                     shouldRefill = true;
                                 }
                                 break;
                             }
                         }
-                    } else if (betterInq_.SupportsPouchRefill()) {
+                    } else if (st.activeSet > 0 && betterInq_.SupportsPouchRefill()) {
                         shouldRefill = true;
                     }
                     if (shouldRefill) {
@@ -9109,7 +10280,7 @@ void TasEngine::StepRestartStateMachine(std::uintptr_t mhMain) noexcept {
                         if (host_ && host_->Log) {
                             host_->Log(selfId_,
                                        "[tas] Hub departure (setId=-1): refilling item pouch from BetterINQ activeSet #%d (item=#%d, food=%d, equip=0) before Q%u...",
-                                       st.activeSet, refillItem, refillFood, restartQuestId_);
+                                       hubActiveSet, refillItem, refillFood, restartQuestId_);
                         }
                         SetRestartStage(RestartStage::HubApplyLoadout);
                         shmDirty_.store(true, std::memory_order_release);
@@ -9139,7 +10310,8 @@ void TasEngine::StepRestartStateMachine(std::uintptr_t mhMain) noexcept {
                 }
 
                 if (isInQuest) {
-                    const std::int32_t currentSetId = (lastAppliedBiqSetId_ > 0) ? lastAppliedBiqSetId_ : st.activeSet;
+                    const std::int32_t effActiveSet = EffectiveBiqActiveSet(st);
+                    const std::int32_t currentSetId = (lastAppliedBiqSetId_ > 0) ? lastAppliedBiqSetId_ : effActiveSet;
                     if (currentSetId == targetSet) {
                         lastAppliedBiqSetId_    = targetSet;
                         restartLoadoutPrepared_ = true;
@@ -9227,6 +10399,117 @@ void TasEngine::StepRestartStateMachine(std::uintptr_t mhMain) noexcept {
         sawLoadingFallToZero_   = false;
         prevCmdAllowed_         = false;
 
+        // Workaround for BetterINQ.dll v0.7.4.2 bug (#194):
+        //   Api::RequestRestart copies `questId`/`reset`/`acceptOnly`/`wyvern` into a temporary `runCfg`,
+        //   but `inq::RequestRestart` (0x180013870) ignores all 4 fields and never calls `inq::ApplyConfig`
+        //   (0x18000e390), leaving `inq::Tick` reading stale global `g.questId` (0x18019a358) — which
+        //   `ApplyConfig` also unconditionally overwrites with `activeSet.Quest` whenever `activeSet > 0`.
+        //   Enqueueing ephemeral `PatchSessionConfig(activeSet=-1, questId=Q, reset=0, acceptOnly=0 [, food])`
+        //   strictly before `RequestRestart` executes first in the same FIFO command queue (`0x180019670`),
+        //   locking `g.questId == Q` without writing INI on disk.
+        const std::int32_t desiredQuest = static_cast<std::int32_t>(restartQuestId_);
+        const bool needBiqSessionPatch =
+            betterInq_.SupportsPatchSessionConfig() &&
+            desiredQuest >= 101 && desiredQuest <= 67809 &&
+            (st.activeSet != -1 || st.questId != desiredQuest || st.reset != 0U || st.acceptOnly != 0U);
+        if (needBiqSessionPatch) {
+            BetterINQ_ConfigPatch patch{};
+            patch.structSize = sizeof(BetterINQ_ConfigPatch);
+            patch.fieldMask  = BETTERINQ_PATCH_ACTIVE_SET |
+                               BETTERINQ_PATCH_QUEST_ID   |
+                               BETTERINQ_PATCH_RESET      |
+                               BETTERINQ_PATCH_ACCEPT_ONLY;
+            patch.activeSet  = -1;
+            patch.questId    = desiredQuest;
+            patch.food       = -1;
+            patch.reset      = 0U;
+            patch.acceptOnly = 0U;
+            patch.wyvern     = 0U;
+
+            // Preserve set-specific custom meal (`set.food`) so patching `activeSet=-1` does not
+            // revert `g.food` (0x18019a35c) back to global `BetterINQ.ini` Food during in-quest/quest-load.
+            std::int32_t preservedFood = -1;
+            const std::int32_t mealSrcSet = (restartResolvedBiqSetId_ > 0)
+                ? restartResolvedBiqSetId_
+                : ((lastAppliedBiqSetId_ > 0) ? lastAppliedBiqSetId_ : EffectiveBiqActiveSet(st));
+            if (mealSrcSet > 0) {
+                std::vector<BetterINQ_SetInfo> patchSets;
+                if (betterInq_.ListSets(patchSets)) {
+                    for (const auto& s : patchSets) {
+                        if (s.id == mealSrcSet) {
+                            if (s.food > 0 && s.food != st.food) {
+                                bool foodValid = true;
+                                std::vector<BetterINQ_FoodInfo> patchFoods;
+                                if (betterInq_.ListFoods(patchFoods) && !patchFoods.empty()) {
+                                    foodValid = false;
+                                    for (const auto& f : patchFoods) {
+                                        if (f.id == s.food && f.deleted == 0U) {
+                                            foodValid = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                                if (foodValid) {
+                                    patch.fieldMask |= BETTERINQ_PATCH_FOOD;
+                                    patch.food       = s.food;
+                                    preservedFood    = s.food;
+                                }
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+
+            std::uint64_t patchReqId = 0ULL;
+            std::int32_t  patchErr   = BETTERINQ_OK;
+            if (!betterInq_.PatchSessionConfig(patch, &patchReqId, &patchErr)) {
+                const bool retryable = (patchErr == BETTERINQ_ERR_BUSY ||
+                                        patchErr == BETTERINQ_ERR_NOT_LINKED ||
+                                        patchErr == BETTERINQ_ERR_RATE_LIMITED ||
+                                        patchErr == BETTERINQ_ERR_QUEUE_FULL);
+                if (retryable && restartRetryCount_ < 8U) {
+                    ++restartRetryCount_;
+                    restartNextRetryMs_ = nowMs + 350ULL;
+                    if (host_ && host_->Log) {
+                        host_->Log(selfId_,
+                                   "[tas] BetterINQ PatchSessionConfig(Q%u) returned %s -> retrying (%u/8) in 350ms",
+                                   restartQuestId_, BetterInqClient::ResultName(patchErr), restartRetryCount_);
+                    }
+                    return;
+                }
+                if (patchErr != BETTERINQ_ERR_BAD_VERSION) {
+                    if (host_ && host_->Log) {
+                        host_->Log(selfId_,
+                                   "[tas] BetterINQ PatchSessionConfig(Q%u) FAILED: %s (prevActiveSet=%d prevQ=%d)",
+                                   restartQuestId_, BetterInqClient::ResultName(patchErr), st.activeSet, st.questId);
+                    }
+                    if (host_ && host_->ChatPrintfAsync) {
+                        host_->ChatPrintfAsync("[tas] BetterINQ session config patch (Q%u) failed: %s",
+                                               restartQuestId_, BetterInqClient::ResultName(patchErr));
+                    }
+                    AbortRestartOnMainThread(mhMain, "ABORTED_BIQ_PATCH_FAIL", BetterInqClient::ResultName(patchErr));
+                    return;
+                }
+            } else {
+                biqActiveSetPatchedToNone_ = true;
+                biqSawPatchedNone_         = false;
+                if (host_ && host_->Log) {
+                    if (preservedFood > 0) {
+                        host_->Log(selfId_,
+                                   "[tas] BetterINQ PatchSessionConfig(activeSet=-1, quest=Q%u, food=%d, reset=0, acceptOnly=0) queued (reqId=%llu, prevActiveSet=%d, prevQ=%d)",
+                                   restartQuestId_, preservedFood, static_cast<unsigned long long>(patchReqId),
+                                   st.activeSet, st.questId);
+                    } else {
+                        host_->Log(selfId_,
+                                   "[tas] BetterINQ PatchSessionConfig(activeSet=-1, quest=Q%u, reset=0, acceptOnly=0) queued (reqId=%llu, prevActiveSet=%d, prevQ=%d)",
+                                   restartQuestId_, static_cast<unsigned long long>(patchReqId),
+                                   st.activeSet, st.questId);
+                    }
+                }
+            }
+        }
+
         std::uint64_t reqId  = 0ULL;
         std::int32_t  apiErr = BETTERINQ_OK;
         // Explicitly pass `kSetIdNone` (-1 with BETTERINQ_RESTART_OVERRIDE_SET) so Better-IN-Q sets
@@ -9235,7 +10518,8 @@ void TasEngine::StepRestartStateMachine(std::uintptr_t mhMain) noexcept {
                                             BetterInqClient::kSetIdNone, 0, 0, &reqId, &apiErr)) {
             const bool retryable = (apiErr == BETTERINQ_ERR_BUSY ||
                                     apiErr == BETTERINQ_ERR_NOT_LINKED ||
-                                    apiErr == BETTERINQ_ERR_RATE_LIMITED);
+                                    apiErr == BETTERINQ_ERR_RATE_LIMITED ||
+                                    apiErr == BETTERINQ_ERR_QUEUE_FULL);
             if (retryable && restartRetryCount_ < 8U) {
                 ++restartRetryCount_;
                 restartNextRetryMs_ = nowMs + 350ULL;
@@ -9625,7 +10909,10 @@ void TasEngine::StepRestartStateMachine(std::uintptr_t mhMain) noexcept {
             if ((nowMs - hubLoadoutSettleStartMs_) >= hubLoadoutSettleMs_) {
                 const bool wasRefillOnly   = restartHubPouchRefillOnly_;
                 if (!wasRefillOnly) {
-                    lastAppliedBiqSetId_   = restartResolvedBiqSetId_;
+                    lastAppliedBiqSetId_       = restartResolvedBiqSetId_;
+                    lastObservedBiqActiveSet_  = restartResolvedBiqSetId_;
+                    biqActiveSetPatchedToNone_ = false;
+                    biqSawPatchedNone_         = false;
                 }
                 restartHubPouchRefillOnly_ = false;
                 restartLoadoutPrepared_    = true;
@@ -10606,7 +11893,10 @@ void TasEngine::OnMainUpdateTiming(std::uintptr_t mhMain) noexcept {
     }
 
     // 8. Invoke vanilla `sMain::updateTiming`
+    const bool profOrig = profEnabled_.load(std::memory_order_relaxed);
+    if (profOrig) profMarks_.origBegin = ProfNow();
     orig(mhMain);
+    if (profOrig) profMarks_.origEnd = ProfNow();
 
     // 9. Post-orig: check whether this iteration is an active simulation tick (`+0x8F == 0`)
     std::uint8_t idleFlag = 0U;
@@ -10748,8 +12038,33 @@ void TasEngine::OnMainUpdateTiming(std::uintptr_t mhMain) noexcept {
         }
     }
 
-    // Evaluate GPU-safe Turbo Tier-2 (Backend cDraw Neutralizer) once per frame before `sRender::beginFrame`
+    // Evaluate GPU-safe Turbo Tier-2 (Backend cDraw Neutralizer) & Deterministic Scope-MT FF
+    // once per frame before `sRender::beginFrame`.
+    ffMtMainTid_.store(static_cast<std::uint32_t>(::GetCurrentThreadId()), std::memory_order_release);
+    if (!patchP1AttemptedOnMain_) {
+        patchP1AttemptedOnMain_ = true;
+        bool applied = false;
+        bool already = false;
+        if (exeBase_ != 0U && exeBase_ + addr::kRvaStampCurFrameDrawnPassMask + 16U <= exeEnd_) {
+            (void)ApplyPatchP1AtomicSEH(exeBase_ + addr::kRvaStampCurFrameDrawnPassMask, applied, already);
+        }
+        patchP1Applied_.store(applied, std::memory_order_release);
+        patchP1AlreadyPatched_.store(already, std::memory_order_release);
+        if (host_ && host_->Log) {
+            host_->Log(selfId_,
+                       "[tas] Patch P1 (@ +0x%X, main-thread lazy): applied=%d alreadyPatched=%d (RenderMove MT %s)",
+                       addr::kRvaStampCurFrameDrawnPassMask,
+                       applied ? 1 : 0, already ? 1 : 0,
+                       IsPatchP1Active() ? "READY" : "GATED OFF");
+        }
+    }
     UpdateRenderSkipForTick(activeSim, curMode, approachingStop);
+    UpdateFfMtForTick(mhMain, activeSim, curMode, approachingStop);
+    FfMtTripDiag pendingTripDiag{};
+    if (ffMtCtrl_.ConsumeTripDiagLogPending(pendingTripDiag) && host_ && host_->Log) {
+        const std::string resolved = FormatFfMtTripDiag(pendingTripDiag, /*resolveNonExeModules=*/true);
+        host_->Log(selfId_, "[tas] FF-MT tripwire stack (resolved): %s", resolved.c_str());
+    }
 }
 
 void TasEngine::UpdateLiveSimFpsOnMainThread(bool activeSim) noexcept {
@@ -10803,6 +12118,73 @@ void TasEngine::UpdateRenderSkipForTick(bool activeSim,
 
     renderSkipCtrl_.OnMainTick(in);
     renderSkipActive_.store(renderSkipCtrl_.IsActive(), std::memory_order_release);
+}
+
+void TasEngine::UpdateFfMtForTick(std::uintptr_t mhMain,
+                                  bool activeSim,
+                                  EngineMode curMode,
+                                  bool approachingStop) noexcept {
+    FfMtTickInput in{};
+    in.mode             = ffMtCtrl_.ConfigMode();
+    in.requestedThreads = ffMtCtrl_.RequestedThreads();
+    in.turboActive      = turboActive_.load(std::memory_order_acquire);
+    const RestartStage rstStage = GetRestartStage();
+    in.modeAllowsMt     = (curMode == EngineMode::Playing) ||
+                          (curMode == EngineMode::Verify10 && rstStage == RestartStage::None &&
+                           verify10Active_.load(std::memory_order_acquire));
+    in.isActiveSimTick  = activeSim;
+    in.isPaused         = paused_.load(std::memory_order_acquire);
+    in.pendingAutoPause = pendingAutoPause_;
+    in.approachingStop  = approachingStop;
+    in.tripwireTripped  = ffMtCtrl_.IsTripwireTripped();
+
+    bool nativeLoading = false;
+    (void)ReadNativeLoadingStateSEH(exeBase_, exeEnd_, nativeLoading);
+    in.isRestartOrLoad = (rstStage != RestartStage::None) ||
+                         restartInProgress_.load(std::memory_order_acquire) ||
+                         nativeLoading;
+
+    std::uint8_t  created     = 0U;
+    std::uint32_t curThr      = 1U;
+    std::uint32_t reqThr      = 1U;
+    std::uint32_t liveWorkers = 0U;
+    // Strictly cap `availableThreads` by `1 + liveSpawnedWorkers` read directly from
+    // `sMain + 0x9E8F8 + i*0x48` (`i=1..31`, Win32 CreateThread HANDLE + slot metadata).
+    // Never trust `+0xD0` (`reqThr`) over actual spawned worker threads — raising `+0xCC`
+    // above `1 + liveWorkers` would spin-deadlock `sMain::executeJob @ 0x14225EAD1`!
+    if (ReadMainThreadFieldsSEH(mhMain, created, curThr, reqThr) && created != 0U) {
+        in.threadsCreated = true;
+        if (CountLiveMainWorkersSEH(mhMain, liveWorkers) && liveWorkers >= 1U) {
+            in.liveWorkers = liveWorkers;
+            std::uint32_t poolCap = 1U + liveWorkers;
+            if (poolCap > kFfMtMaxThreads) poolCap = kFfMtMaxThreads;
+            std::uint32_t avail = poolCap;
+            if (hasSavedActiveThreadNum_ && savedThreadNum_ >= kFfMtMinThreads && savedThreadNum_ < avail) {
+                avail = savedThreadNum_;
+            }
+            in.availableThreads = avail;
+        }
+    }
+
+    const bool active = ffMtCtrl_.EvaluateTick(in);
+    if (profEnabled_.load(std::memory_order_relaxed)) {
+        if (active) {
+            const std::uint32_t eff = ffMtCtrl_.EffectiveThreads();
+            std::uint32_t prevMax = profFfMtWindowMaxEff_.load(std::memory_order_relaxed);
+            while (eff > prevMax &&
+                   !profFfMtWindowMaxEff_.compare_exchange_weak(prevMax, eff, std::memory_order_acq_rel, std::memory_order_relaxed)) {
+            }
+            if (in.turboActive) {
+                profFfMtWindowTurboBlocked_.store(static_cast<std::uint8_t>(FfMtBlockReason::None), std::memory_order_release);
+            }
+        } else if (in.turboActive) {
+            if ((!in.approachingStop && !in.pendingAutoPause) ||
+                profFfMtWindowMaxEff_.load(std::memory_order_acquire) < kFfMtMinThreads) {
+                profFfMtWindowTurboBlocked_.store(
+                    static_cast<std::uint8_t>(ffMtCtrl_.GateBlockedReason()), std::memory_order_release);
+            }
+        }
+    }
 }
 
 // ============================================================================
@@ -11133,7 +12515,7 @@ bool TasEngine::StartPlay(const char* tapeNameOrNull,
 
     if (viaRestart) {
         cmd.kind       = PendingCmdKind::Restart;
-        cmd.argU32     = (questId > 0U) ? questId : addr::kQuestIdFatalis;
+        cmd.argU32     = questId; // 0 = resolve from loaded tape's [meta] quest_id (fallback Fatalis)
         cmd.postAction = PostRestartAction::Play;
     } else {
         cmd.kind    = PendingCmdKind::StartPlay;
@@ -11350,7 +12732,7 @@ bool TasEngine::StartFastForwardRestart(const char* tapeNameOrNull,
     }
 
     cmd.kind       = PendingCmdKind::Restart;
-    cmd.argU32     = (questId > 0U) ? questId : addr::kQuestIdFatalis;
+    cmd.argU32     = questId; // 0 = resolve from loaded tape's [meta] quest_id (fallback Fatalis)
     cmd.argBool    = true; // Engage Turbo Tier-1 post-Frame-0 latch!
     cmd.argBool2   = hasTarget;
     cmd.argU32_2   = hasTarget ? targetFrame : 0U;
@@ -11394,6 +12776,33 @@ bool TasEngine::SetFfMode(TasFfMode mode, std::uint32_t previewMs, std::string* 
                    FfModeName(GetFfMode()), static_cast<unsigned>(GetFfPreviewMs()));
     }
     return true;
+}
+
+bool TasEngine::SetFfMtConfig(TasFfMtMode mode, bool updateThreads, std::uint32_t threads, std::string* outErr) {
+    if (mode != TasFfMtMode::Off && mode != TasFfMtMode::Tier1a && mode != TasFfMtMode::Tier1b) {
+        if (outErr) *outErr = "Invalid FF-MT mode (expected off, tier1a, or tier1b)";
+        return false;
+    }
+    ffMtCtrl_.SetConfigMode(mode);
+    if (updateThreads) {
+        ffMtCtrl_.SetRequestedThreads(ClampFfMtRequestedThreads(threads));
+    }
+    (void)SaveConfigIni();
+    shmDirty_.store(true, std::memory_order_release);
+    if (host_ && host_->Log) {
+        host_->Log(selfId_, "[tas] FF-MT config updated: mode=%s requested_threads=%u",
+                   FfMtModeName(GetFfMtMode()),
+                   static_cast<unsigned>(GetFfMtRequestedThreads()));
+    }
+    return true;
+}
+
+void TasEngine::ResetFfMtTripwire() noexcept {
+    ffMtCtrl_.ResetTripwire();
+    shmDirty_.store(true, std::memory_order_release);
+    if (host_ && host_->Log) {
+        host_->Log(selfId_, "[tas] FF-MT foreign-thread RNG tripwire reset & re-armed.");
+    }
 }
 
 
@@ -11508,7 +12917,7 @@ bool TasEngine::StartVerify10(const char* tapeNameOrNull,
     }
 
     cmd.kind     = PendingCmdKind::Verify10;
-    cmd.argU32   = (questId > 0U) ? questId : addr::kQuestIdFatalis;
+    cmd.argU32   = questId; // 0 = resolve from loaded tape's [meta] quest_id (fallback Fatalis)
     cmd.argU32_2 = trialCount;
     cmd.verifyFf = ffMode;
     EnqueuePendingCmd(cmd);
@@ -11660,6 +13069,13 @@ TasStatusSnapshot TasEngine::GetStatusSnapshot() {
     s.ffMode              = GetFfMode();
     s.ffPreviewMs         = GetFfPreviewMs();
     s.renderSkipActive    = IsRenderSkipActive();
+    s.ffMtMode            = GetFfMtMode();
+    s.ffMtRequestedThreads = GetFfMtRequestedThreads();
+    s.ffMtEffectiveThreads = GetFfMtEffectiveThreads();
+    s.ffMtActive          = IsFfMtActive();
+    s.ffMtTripwireTripped = IsFfMtTripwireTripped();
+    s.ffMtTripwireRva     = GetFfMtTripwireRva();
+    s.patchP1Active       = IsPatchP1Active();
     s.liveSimFps          = GetLiveSimFps();
     s.hasFfTarget         = hasFfTarget_.load(std::memory_order_acquire);
     s.ffTargetFrame       = ffTargetFrame_.load(std::memory_order_acquire);
@@ -11917,7 +13333,7 @@ bool TasEngine::RerunTo(std::uint32_t targetFrame,
     }
     PendingCmd cmd{};
     cmd.kind     = PendingCmdKind::RerunTo;
-    cmd.argU32   = (questId > 0U) ? questId : addr::kQuestIdFatalis;
+    cmd.argU32   = questId; // 0 = resolve from loaded tape's [meta] quest_id (fallback Fatalis)
     cmd.argU32_2 = targetFrame;
     cmd.argI32   = biqSetId;
     cmd.argBool  = useTurbo;
@@ -12337,6 +13753,7 @@ void TasEngine::PublishShmOnMainThread(const TasTelemetrySnapshot* optFreshSnap,
                 lastShmBiqPollMs_ == 0ULL || (nowMs - lastShmBiqPollMs_) >= 250ULL) {
                 BetterINQ_Status liveBiSt{};
                 if (betterInq_.GetStatus(liveBiSt)) {
+                    ObserveBiqStatus(liveBiSt);
                     cachedShmBiqStatus_ = liveBiSt;
                     lastShmBiqPollMs_   = nowMs;
                     // If the player returned to Gathering Hub outside TAS restart, clear cached in-quest applied set
@@ -12362,7 +13779,10 @@ void TasEngine::PublishShmOnMainThread(const TasTelemetrySnapshot* optFreshSnap,
         if (hasFirstDivergence_.load(std::memory_order_acquire))    flags |= kShmFlagHasDivergence;
         if (hasLastPublishedSnap_)                                  flags |= kShmFlagHasTelemetry;
         if (hasUnsavedRecording_.load(std::memory_order_acquire) ||
-            hasUnsavedEdits_.load(std::memory_order_acquire))       flags |= kShmFlagHasUnsavedRec;
+            (splicedRecording_ && hasUnsavedEdits_.load(std::memory_order_acquire))) {
+            flags |= kShmFlagHasUnsavedRec;
+        }
+        if (hasUnsavedEdits_.load(std::memory_order_acquire))       flags |= kShmFlagHasUnsavedEdits;
         if (autoSkipCg_.load(std::memory_order_acquire))            flags |= kShmFlagAutoSkipCg;
         if (pausedFromRecording_.load(std::memory_order_acquire))   flags |= kShmFlagPausedFromRec;
         if (pausedFromPlaying_.load(std::memory_order_acquire))     flags |= kShmFlagPausedFromPlay;
@@ -12401,7 +13821,7 @@ void TasEngine::PublishShmOnMainThread(const TasTelemetrySnapshot* optFreshSnap,
         shmScratch_.condStepKind          = static_cast<std::uint8_t>(condStepSpec_.kind);
         shmScratch_.masterSeed            = (host_ && host_->GetMasterSeed) ? host_->GetMasterSeed() : 0ULL;
         shmScratch_.biqStage              = betterInq_.IsConnected() ? cachedShmBiqStatus_.stage : 0U;
-        shmScratch_.biqActiveSetId        = betterInq_.IsConnected() ? cachedShmBiqStatus_.activeSet : -1;
+        shmScratch_.biqActiveSetId        = betterInq_.IsConnected() ? EffectiveBiqActiveSet(cachedShmBiqStatus_) : -1;
         shmScratch_.biqAppliedSetId       = lastAppliedBiqSetId_;
         shmScratch_.restartSubStage       = static_cast<std::uint8_t>(curRstStage);
 
@@ -12617,7 +14037,7 @@ void TasEngine::DispatchIpcRpcOnMainThread(TasIpcRpcInvocation& inv) noexcept {
             req.tapeName[sizeof(req.tapeName) - 1U] = '\0';
             const bool ok = StartPlay(req.tapeName[0] ? req.tapeName : nullptr,
                                       req.viaRestart != 0U,
-                                      req.questId ? req.questId : addr::kQuestIdFatalis,
+                                      req.questId,
                                       req.biqSetId);
             setResp(ok ? TasIpcStatus::Ok : TasIpcStatus::BusyOrInvalid, ok ? "play queued" : "play failed");
             break;
@@ -12680,7 +14100,7 @@ void TasEngine::DispatchIpcRpcOnMainThread(TasIpcRpcInvocation& inv) noexcept {
                 break;
             }
             const bool ok = RerunTo(req.targetFrame, req.useTurbo != 0U,
-                                    req.questId ? req.questId : addr::kQuestIdFatalis,
+                                    req.questId,
                                     req.biqSetId);
             setResp(ok ? TasIpcStatus::Ok : TasIpcStatus::BusyOrInvalid, ok ? "rerun queued" : "rerun failed");
             break;
@@ -12799,6 +14219,9 @@ void TasEngine::DispatchIpcRpcOnMainThread(TasIpcRpcInvocation& inv) noexcept {
             req.tapeName[sizeof(req.tapeName) - 1U] = '\0';
             const std::string clean = req.tapeName[0] ? SanitizeTapeName(req.tapeName) : std::string();
             const bool ok = SaveTapeOnMainThread(clean);
+            if (ok) {
+                PublishShmOnMainThread(nullptr, nullptr, /*forcePublish=*/true);
+            }
             setResp(ok ? TasIpcStatus::Ok : TasIpcStatus::InternalError, ok ? "saved" : "save failed");
             break;
         }
@@ -12816,6 +14239,11 @@ void TasEngine::DispatchIpcRpcOnMainThread(TasIpcRpcInvocation& inv) noexcept {
             }
             const std::string clean = SanitizeTapeName(req.tapeName);
             const bool ok = LoadTapeOnMainThread(clean, &err);
+            if (ok) {
+                // Synchronously publish updated `tapeName` / `tapeBiqSetId` / `totalFrames` to SHM
+                // BEFORE returning the RPC response so Studio's immediate PollShm never sees stale SHM.
+                PublishShmOnMainThread(nullptr, nullptr, /*forcePublish=*/true);
+            }
             setResp(ok ? TasIpcStatus::Ok : TasIpcStatus::InternalError, ok ? "loaded" : err.c_str());
             break;
         }
@@ -12993,6 +14421,9 @@ void TasEngine::DispatchIpcRpcOnMainThread(TasIpcRpcInvocation& inv) noexcept {
             req.foodName[sizeof(req.foodName) - 1U] = '\0';
             std::string err;
             const bool ok = SetTapeBiqMeta(req, &err);
+            if (ok) {
+                PublishShmOnMainThread(nullptr, nullptr, /*forcePublish=*/true);
+            }
             setResp(ok ? TasIpcStatus::Ok : TasIpcStatus::BusyOrInvalid,
                     ok ? "tape loadout binding updated" : err.c_str());
             break;
@@ -13016,6 +14447,854 @@ void TasEngine::DispatchIpcRpcOnMainThread(TasIpcRpcInvocation& inv) noexcept {
         inv.respData.clear();
         setResp(TasIpcStatus::InternalError, "Unhandled C++ exception in RPC dispatch");
     }
+}
+
+// ============================================================================
+//  Opt-in Phase Profiler (`$rng tas prof`) — engine side (see tas_profiler.h)
+//  100% read-only: no new hooks, no writes to game memory, no RNG draws.
+// ============================================================================
+namespace {
+
+bool ProfReadU64SEH(std::uintptr_t addr, std::uint64_t& out) noexcept {
+    out = 0ULL;
+    if (addr < 0x10000ULL || (addr & 0x7ULL) != 0ULL) return false;
+    __try {
+        out = *reinterpret_cast<const volatile std::uint64_t*>(addr);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        out = 0ULL;
+        return false;
+    }
+}
+
+bool ProfCodeMatchesSEH(std::uintptr_t addr, const std::uint8_t* bytes, std::size_t len) noexcept {
+    if (addr < 0x10000ULL || !bytes || len == 0U) return false;
+    __try {
+        return std::memcmp(reinterpret_cast<const void*>(addr), bytes, len) == 0;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+// Follows up to 3 `E9 rel32` thunks that stay inside [exeBase, exeEnd).
+std::uintptr_t ProfFollowJmpThunksSEH(std::uintptr_t fn, std::uintptr_t exeBase, std::uintptr_t exeEnd) noexcept {
+    __try {
+        for (int i = 0; i < 3; ++i) {
+            if (fn < exeBase || fn + 5U > exeEnd) return 0U;
+            const std::uint8_t op = *reinterpret_cast<const volatile std::uint8_t*>(fn);
+            if (op != 0xE9U) break;
+            const std::int32_t rel = *reinterpret_cast<const volatile std::int32_t*>(fn + 1U);
+            fn = static_cast<std::uintptr_t>(static_cast<std::intptr_t>(fn + 5U) + rel);
+        }
+        return (fn >= exeBase && fn < exeEnd) ? fn : 0U;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return 0U;
+    }
+}
+
+// Live vtable target of `[mhMain + slot]->vft[vftOff]`, thunks followed.
+std::uintptr_t ProfResolveVcallSEH(std::uintptr_t mhMain, std::uint32_t slot, std::uint32_t vftOff,
+                                   std::uintptr_t exeBase, std::uintptr_t exeEnd) noexcept {
+    if (!IsUserPtr(mhMain)) return 0U;
+    std::uintptr_t ent = 0U;
+    __try {
+        const std::uintptr_t obj = *reinterpret_cast<const volatile std::uintptr_t*>(mhMain + slot);
+        if (!IsUserPtr(obj)) return 0U;
+        const std::uintptr_t vft = *reinterpret_cast<const volatile std::uintptr_t*>(obj);
+        if (vft < exeBase || vft >= exeEnd) return 0U;
+        ent = *reinterpret_cast<const volatile std::uintptr_t*>(vft + vftOff);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return 0U;
+    }
+    return ProfFollowJmpThunksSEH(ent, exeBase, exeEnd);
+}
+
+bool ProfReadRenderInfoSEH(std::uintptr_t exeBase, std::uintptr_t exeEnd,
+                           bool& outBusy, float& outWaitMs) noexcept {
+    outBusy   = false;
+    outWaitMs = 0.0f;
+    if (!exeBase || exeBase + addr::kRvaSMhRenderPtr + sizeof(std::uintptr_t) > exeEnd) return false;
+    __try {
+        const std::uintptr_t r = *reinterpret_cast<const volatile std::uintptr_t*>(exeBase + addr::kRvaSMhRenderPtr);
+        if (!IsUserPtr(r)) return false;
+        outBusy   = (*reinterpret_cast<const volatile std::uint8_t*>(r + addr::kOffRenderBusy) != 0U);
+        outWaitMs = *reinterpret_cast<const volatile float*>(r + prof::kOffRenderGameWaitMs);
+        if (!std::isfinite(outWaitMs)) outWaitMs = 0.0f;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+// Reads the game's own per-move-line QPC-µs (0x14221B333) for lines that ran this frame.
+bool ProfReadMoveLinesSEH(std::uintptr_t exeBase, std::uintptr_t exeEnd, prof::FrameExtras& ex) noexcept {
+    ex.lineCount     = 0U;
+    ex.lineValidMask = 0ULL;
+    if (!exeBase || exeBase + addr::kRvaSMhUnitPtr + sizeof(std::uintptr_t) > exeEnd) return false;
+    __try {
+        const std::uintptr_t unit = *reinterpret_cast<const volatile std::uintptr_t*>(exeBase + addr::kRvaSMhUnitPtr);
+        if (!IsUserPtr(unit)) return false;
+        std::uint32_t n = *reinterpret_cast<const volatile std::uint32_t*>(unit + prof::kOffUnitMoveLineCount);
+        if (n > prof::kMoveLineMax) n = prof::kMoveLineMax;
+        for (std::uint32_t i = 0U; i < n; ++i) {
+            const std::uintptr_t line  = unit + prof::kOffUnitMoveLines + static_cast<std::uintptr_t>(i) * prof::kMoveLineStride;
+            const std::uint32_t  flags = *reinterpret_cast<const volatile std::uint32_t*>(line + prof::kOffMoveLineFlags);
+            const std::uintptr_t first = *reinterpret_cast<const volatile std::uintptr_t*>(line + prof::kOffMoveLineFirstUnit);
+            if (((flags >> 3U) & 1U) != 0U || first == 0U) continue; // 0x14221AD3D / 0x14221AD45 early-outs
+            ex.lineUs[i]    = *reinterpret_cast<const volatile std::uint32_t*>(line + prof::kOffMoveLineMoveUs);
+            ex.lineUnits[i] = *reinterpret_cast<const volatile std::uint16_t*>(line + prof::kOffMoveLineUnitCount);
+            ex.lineValidMask |= (1ULL << i);
+        }
+        ex.lineCount = n;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        ex.lineCount     = 0U;
+        ex.lineValidMask = 0ULL;
+        return false;
+    }
+}
+
+bool ProfReadMainThreadNumSEH(std::uintptr_t mhMain, std::uint32_t& out) noexcept {
+    out = 0U;
+    if (!IsUserPtr(mhMain)) return false;
+    __try {
+        out = *reinterpret_cast<const volatile std::uint32_t*>(mhMain + 0xCCU);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+struct ProfCalleeCtx {
+    std::uintptr_t exeBase;
+    std::uintptr_t exeEnd;
+};
+
+std::uint32_t ProfResolveCalleeAtRaSEH(void* ctx, std::uint32_t raRva) noexcept {
+    const auto* c = static_cast<const ProfCalleeCtx*>(ctx);
+    if (!c || raRva < 5U) return 0U;
+    const std::uintptr_t ra = c->exeBase + raRva;
+    if (ra < c->exeBase + 5U || ra > c->exeEnd) return 0U;
+    __try {
+        if (*reinterpret_cast<const volatile std::uint8_t*>(ra - 5U) != 0xE8U) return 0U;
+        const std::int32_t rel = *reinterpret_cast<const volatile std::int32_t*>(ra - 4U);
+        const std::uintptr_t tgt = static_cast<std::uintptr_t>(static_cast<std::intptr_t>(ra) + rel);
+        if (tgt < c->exeBase || tgt >= c->exeEnd) return 0U;
+        return static_cast<std::uint32_t>(tgt - c->exeBase);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return 0U;
+    }
+}
+
+std::uintptr_t ProfFollowSingleJumpSEH(std::uintptr_t fn) noexcept {
+    if (!IsUserPtr(fn)) return 0U;
+    __try {
+        if (*reinterpret_cast<const volatile std::uint8_t*>(fn) == 0xE9U) {
+            const std::int32_t rel = *reinterpret_cast<const volatile std::int32_t*>(fn + 1U);
+            return static_cast<std::uintptr_t>(static_cast<std::intptr_t>(fn + 5U) + rel);
+        }
+        return fn;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return 0U;
+    }
+}
+
+bool ProfResolveUnitDtiNameSEH(std::uintptr_t exeBase,
+                               std::uintptr_t exeEnd,
+                               std::uintptr_t unit,
+                               char outName[64],
+                               std::uintptr_t& outVft) noexcept {
+    outName[0] = '\0';
+    outVft     = 0U;
+    if (!IsUserPtr(unit)) return false;
+    __try {
+        const std::uintptr_t vft = *reinterpret_cast<const volatile std::uintptr_t*>(unit);
+        if (!IsUserPtr(vft)) return false;
+        outVft = vft;
+
+        std::uintptr_t fn = *reinterpret_cast<const volatile std::uintptr_t*>(vft + addr::kOffUnitVftGetDti);
+        fn = ProfFollowSingleJumpSEH(fn);
+        std::uintptr_t dti = 0U;
+        if (IsUserPtr(fn)) {
+            const std::uint8_t b0 = *reinterpret_cast<const volatile std::uint8_t*>(fn + 0U);
+            const std::uint8_t b1 = *reinterpret_cast<const volatile std::uint8_t*>(fn + 1U);
+            const std::uint8_t b2 = *reinterpret_cast<const volatile std::uint8_t*>(fn + 2U);
+            if (b0 == 0x48U && b1 == 0x8DU && b2 == 0x05U &&
+                *reinterpret_cast<const volatile std::uint8_t*>(fn + 7U) == 0xC3U) {
+                const std::int32_t disp = *reinterpret_cast<const volatile std::int32_t*>(fn + 3U);
+                dti = static_cast<std::uintptr_t>(static_cast<std::intptr_t>(fn + 7U) + disp);
+            } else if (b0 == 0x48U && b1 == 0xB8U &&
+                       *reinterpret_cast<const volatile std::uint8_t*>(fn + 10U) == 0xC3U) {
+                dti = *reinterpret_cast<const volatile std::uintptr_t*>(fn + 2U);
+            }
+        }
+        if (IsUserPtr(dti)) {
+            const std::uintptr_t namePtr = *reinterpret_cast<const volatile std::uintptr_t*>(dti + addr::kOffDtiName);
+            if (IsUserPtr(namePtr)) {
+                std::size_t k = 0U;
+                while (k + 1U < 64U) {
+                    const char ch = *reinterpret_cast<const volatile char*>(namePtr + k);
+                    if (ch == '\0') break;
+                    const auto uch = static_cast<unsigned char>(ch);
+                    if (uch < 0x20U || uch >= 0x7FU) {
+                        k = 0U;
+                        break;
+                    }
+                    outName[k++] = ch;
+                }
+                outName[k] = '\0';
+                if (k > 0U) return true;
+            }
+        }
+        if (exeBase != 0U && vft >= exeBase && vft < exeEnd) {
+            std::snprintf(outName, 64U, "vft+0x%08X", static_cast<unsigned>(vft - exeBase));
+        } else {
+            std::snprintf(outName, 64U, "vft@0x%llX", static_cast<unsigned long long>(vft));
+        }
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        outName[0] = '\0';
+        return false;
+    }
+}
+
+void ProfInspectLine15UnitCollSEH(std::uintptr_t exeBase,
+                                  std::uintptr_t unit,
+                                  std::uintptr_t vft,
+                                  prof::MoveLineCensusLine& cl) noexcept {
+    if (!IsUserPtr(unit) || !IsUserPtr(vft) || exeBase == 0U) return;
+    __try {
+        std::uintptr_t moveFn = *reinterpret_cast<const volatile std::uintptr_t*>(vft + addr::kOffUnitVftMove);
+        const std::uintptr_t animalMove = exeBase + addr::kRvaAnimalInstMove;
+        const std::uintptr_t modelMove  = exeBase + addr::kRvaMhModelMove;
+        if (moveFn != animalMove && moveFn != modelMove) {
+            moveFn = ProfFollowSingleJumpSEH(moveFn);
+        }
+        std::uintptr_t colPtr = 0U;
+        bool recognized = false;
+        if (moveFn == animalMove) {
+            recognized = true;
+            colPtr = *reinterpret_cast<const volatile std::uintptr_t*>(unit + addr::kOffAnimalInstColl);
+        } else if (moveFn == modelMove) {
+            recognized = true;
+            colPtr = *reinterpret_cast<const volatile std::uintptr_t*>(unit + addr::kOffModelPrimaryColl);
+        }
+        if (!recognized) return;
+        ++cl.collCheckedUnits;
+        if (!IsUserPtr(colPtr)) return;
+        const std::uint8_t activeFlag = *reinterpret_cast<const volatile std::uint8_t*>(colPtr + addr::kOffObjCollActiveFlag);
+        if ((activeFlag & 1U) != 0U) {
+            ++cl.activeCollFlagUnits;
+            const std::uint32_t nodeCnt = *reinterpret_cast<const volatile std::uint32_t*>(colPtr + addr::kOffObjCollNodeCount);
+            if (nodeCnt > 0U && nodeCnt < 4096U) {
+                ++cl.activeCollNodeUnits;
+                cl.activeCollNodesSum += nodeCnt;
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+}
+
+// Main-thread-ONLY SEH MoveLine DTI census: snapshots Line 15 (incl. active cpObjCollision),
+// Line 34, and scans lines 0..63 for uWaterWave (vft RVA 0x03523AD0).
+bool ProfCaptureMoveLineCensusSEH(std::uintptr_t exeBase,
+                                  std::uintptr_t exeEnd,
+                                  prof::MoveLineCensusSnapshot& outSnap) noexcept {
+    outSnap = prof::MoveLineCensusSnapshot{};
+    outSnap.line15.lineIdx = 15U;
+    outSnap.line34.lineIdx = 34U;
+    if (!exeBase || exeBase + addr::kRvaSMhUnitPtr + sizeof(std::uintptr_t) > exeEnd) return false;
+
+    const std::uintptr_t waterWaveVft = exeBase + addr::kRvaWaterWaveVft;
+    __try {
+        const std::uintptr_t sUnit = *reinterpret_cast<const volatile std::uintptr_t*>(exeBase + addr::kRvaSMhUnitPtr);
+        if (!IsUserPtr(sUnit)) return false;
+        std::uint32_t nLines = *reinterpret_cast<const volatile std::uint32_t*>(sUnit + addr::kOffUnitMoveLineCount);
+        if (nLines > prof::kMoveLineMax) nLines = prof::kMoveLineMax;
+        outSnap.lineCount = nLines;
+
+        for (std::uint32_t i = 0U; i < nLines; ++i) {
+            const std::uintptr_t lineOff = static_cast<std::uintptr_t>(i) * addr::kUnitMoveLineStride;
+            const std::uintptr_t head    = *reinterpret_cast<const volatile std::uintptr_t*>(sUnit + lineOff + addr::kOffUnitMoveLineHead);
+            const std::uint16_t  declCnt = *reinterpret_cast<const volatile std::uint16_t*>(sUnit + lineOff + addr::kOffUnitMoveLineUnitCount);
+            prof::MoveLineCensusLine* detailLine = (i == 15U) ? &outSnap.line15 : ((i == 34U) ? &outSnap.line34 : nullptr);
+            if (detailLine) {
+                detailLine->lineIdx       = i;
+                detailLine->declaredUnits = declCnt;
+                detailLine->hasData       = true;
+            }
+            if (head == 0U) continue;
+
+            std::uintptr_t cur = head;
+            std::uint32_t walked = 0U;
+            while (cur != 0U && walked < 4096U) {
+                if (!IsUserPtr(cur)) break;
+                const std::uintptr_t vft = *reinterpret_cast<const volatile std::uintptr_t*>(cur);
+                if (vft == waterWaveVft) {
+                    if (outSnap.waterWaveCounts[i] < 0xFFFFU) ++outSnap.waterWaveCounts[i];
+                    ++outSnap.waterWaveTotal;
+                    outSnap.waterWaveMask |= (1ULL << i);
+                }
+                if (detailLine) {
+                    char nameBuf[64]{};
+                    std::uintptr_t resolvedVft = vft;
+                    (void)ProfResolveUnitDtiNameSEH(exeBase, exeEnd, cur, nameBuf, resolvedVft);
+                    detailLine->AddClass(nameBuf);
+                    if (i == 15U) {
+                        ProfInspectLine15UnitCollSEH(exeBase, cur, resolvedVft, *detailLine);
+                    }
+                }
+                ++walked;
+                cur = *reinterpret_cast<const volatile std::uintptr_t*>(cur + addr::kOffUnitNext);
+            }
+            if (detailLine) {
+                detailLine->walkedUnits = walked;
+                if (cur != 0U) detailLine->truncated = true;
+            }
+        }
+        outSnap.captured = true;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        outSnap.captured = false;
+        return false;
+    }
+}
+
+} // namespace
+
+std::uint64_t TasEngine::ProfNow() noexcept {
+    LARGE_INTEGER q{};
+    ::QueryPerformanceCounter(&q);
+    return static_cast<std::uint64_t>(q.QuadPart);
+}
+
+bool TasEngine::ProfOnMainThread() const noexcept {
+    return static_cast<std::uint32_t>(::GetCurrentThreadId()) == profMainTid_.load(std::memory_order_relaxed);
+}
+
+void TasEngine::ProfValidateLevel2(std::uintptr_t mhMain) noexcept {
+    std::uint32_t okCount = 0U;
+    for (std::size_t i = 0U; i < prof::kLevel2SpecCount; ++i) {
+        const prof::Level2Spec& s = prof::kLevel2Specs[i];
+        const std::uintptr_t expect = exeBase_ + s.targetRva;
+        std::uintptr_t tgt = 0U;
+        if (s.mhMainSlot == 0U) {
+            tgt = expect;
+        } else {
+            tgt = ProfResolveVcallSEH(mhMain, s.mhMainSlot, s.vftOff, exeBase_, exeEnd_);
+        }
+        const bool ok = (tgt != 0U && tgt == expect && expect + s.protoLen <= exeEnd_ &&
+                         ProfCodeMatchesSEH(tgt, s.proto, s.protoLen));
+        profL2Ok_[i] = ok;
+        if (ok) ++okCount;
+    }
+    for (std::size_t i = 0U; i < prof::kStSiteCount; ++i) {
+        profSiteL2_[i] = static_cast<std::int16_t>(prof::FindLevel2SpecForSite(prof::kStSites[i].raRva));
+    }
+    // Level-3 (move-line index) needs: sUnit::move level-2 ok, sMhUnit vft+0x48 -> 0x14221ACE0,
+    // 0x14221ACE0 prologue (7 pushes + sub 0x70), `lea rbp,[rsp+30h]` and `mov [rbp],rax`.
+    static constexpr std::uint8_t kMoveLineProto[16] = {
+        0x40, 0x55, 0x56, 0x57, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57, 0x48, 0x83, 0xEC, 0x70
+    };
+    static constexpr std::uint8_t kLeaRbp[5]       = { 0x48, 0x8D, 0x6C, 0x24, 0x30 };
+    static constexpr std::uint8_t kIdxStore[4]     = { 0x48, 0x89, 0x45, 0x00 };
+    static constexpr std::uint8_t kPerLineCall[3]  = { 0xFF, 0x50, 0x48 };
+    const int unitSpec = prof::FindLevel2SpecForSite(0x01AF3B92U);
+    const std::uintptr_t lineFn = ProfResolveVcallSEH(mhMain, 0xAF8D0U, 0x48U, exeBase_, exeEnd_);
+    profLineL3Ok_ = (unitSpec >= 0 && profL2Ok_[unitSpec] &&
+                     lineFn == exeBase_ + prof::kRvaUnitMoveLine &&
+                     ProfCodeMatchesSEH(lineFn, kMoveLineProto, sizeof(kMoveLineProto)) &&
+                     ProfCodeMatchesSEH(exeBase_ + prof::kRvaUnitMoveLine + 0x10U, kLeaRbp, sizeof(kLeaRbp)) &&
+                     ProfCodeMatchesSEH(exeBase_ + prof::kRvaUnitMoveLineIdxStore, kIdxStore, sizeof(kIdxStore)) &&
+                     ProfCodeMatchesSEH(exeBase_ + prof::kRvaUnitMovePerLineCall, kPerLineCall, sizeof(kPerLineCall)));
+    profL2OkCount_ = okCount;
+    profL2Ready_.store(true, std::memory_order_release);
+    if (host_ && host_->Log) {
+        host_->Log(selfId_, "[tas] prof: level-2 callee frames validated %u/%zu, move-line slot %s",
+                   okCount, prof::kLevel2SpecCount, profLineL3Ok_ ? "ok" : "off");
+    }
+}
+
+void TasEngine::ProfOnFrameStart(std::uintptr_t mhMain, void* hook0RetSlot) noexcept {
+    const std::uint64_t now = ProfNow();
+    profMainTid_.store(static_cast<std::uint32_t>(::GetCurrentThreadId()), std::memory_order_relaxed);
+
+    // Read main thread's committed stack bounds [StackLimit, StackBase) from x64 NT_TIB
+    // (`gs:[0x08]` = StackBase exclusive, `gs:[0x10]` = StackLimit inclusive strictly above PAGE_GUARD).
+    // Publish bounds BEFORE `profMainSlot_` so the sampler thread never faults on a PAGE_GUARD page.
+    const std::uintptr_t stackBase  = static_cast<std::uintptr_t>(__readgsqword(0x08U));
+    const std::uintptr_t stackLimit = static_cast<std::uintptr_t>(__readgsqword(0x10U));
+
+    std::uintptr_t s1 = 0U;
+    const std::uint64_t expectRa = static_cast<std::uint64_t>(exeBase_ + prof::kRvaHook0ReturnAddress);
+    const std::uintptr_t baseSlot = reinterpret_cast<std::uintptr_t>(hook0RetSlot);
+    if (stackLimit < stackBase) {
+        for (std::uintptr_t off = 0U; off <= 0x200U; off += sizeof(std::uint64_t)) {
+            if (baseSlot > UINTPTR_MAX - off) break;
+            const std::uintptr_t cand = baseSlot + off;
+            if (!prof::IsAddrInStackBounds(cand, sizeof(std::uint64_t), stackLimit, stackBase)) break;
+            std::uint64_t ra = 0ULL;
+            if (ProfReadU64SEH(cand, ra) && ra == expectRa) {
+                s1 = cand;
+                break;
+            }
+        }
+    }
+    profMainStackBase_.store(stackBase, std::memory_order_release);
+    profMainStackLimit_.store(stackLimit, std::memory_order_release);
+    profMainSlot_.store(s1, std::memory_order_release);
+    if (!profL2Ready_.load(std::memory_order_acquire)) ProfValidateLevel2(mhMain);
+    if (profCensusNeeded_.exchange(false, std::memory_order_acq_rel)) {
+        prof::MoveLineCensusSnapshot snap{};
+        if (ProfCaptureMoveLineCensusSEH(exeBase_, exeEnd_, snap)) {
+            std::lock_guard<std::mutex> lk(profMx_);
+            profCensus_ = snap;
+        }
+    }
+
+    if (profMarks_.h0Enter != 0ULL) {
+        std::uint64_t ph[prof::kExactPhaseCount]{};
+        const std::uint32_t missing = prof::ComputeExactPhases(profMarks_, now, ph);
+        prof::FrameExtras& ex = profExtras_;
+        ex.dispatchRenderTicks = profRenderDispTicks_.exchange(0ULL, std::memory_order_acq_rel);
+        ex.dispatchRenderCalls = static_cast<std::uint32_t>(profRenderDispCalls_.exchange(0ULL, std::memory_order_acq_rel));
+        ex.activeSim = inActiveSimTick_.load(std::memory_order_acquire);
+        ex.turbo     = turboActive_.load(std::memory_order_acquire);
+        ex.renderInfoValid = ProfReadRenderInfoSEH(exeBase_, exeEnd_, ex.renderBusyAtStart, ex.gameRenderWaitMs);
+        if (ex.activeSim) (void)ProfReadMoveLinesSEH(exeBase_, exeEnd_, ex);
+        if (!profSkipNextFrame_.exchange(false, std::memory_order_acq_rel)) {
+            std::lock_guard<std::mutex> lk(profMx_);
+            profFrames_.AddFrame(ph, missing, ex, now);
+        }
+    } else {
+        profSkipNextFrame_.store(false, std::memory_order_release);
+        (void)profRenderDispTicks_.exchange(0ULL, std::memory_order_acq_rel);
+        (void)profRenderDispCalls_.exchange(0ULL, std::memory_order_acq_rel);
+    }
+    profMarks_         = prof::FrameMarks{};
+    profExtras_        = prof::FrameExtras{};
+    profContactsDepth_ = 0U;
+    profMarks_.h0Enter = now;
+}
+
+void TasEngine::ProfSampleOnce() noexcept {
+    const std::uint64_t now = ProfNow();
+    // Acquire `profMainSlot_` first so we observe stack bounds published before or at it.
+    const std::uintptr_t s1         = profMainSlot_.load(std::memory_order_acquire);
+    const std::uintptr_t stackLimit = profMainStackLimit_.load(std::memory_order_acquire);
+    const std::uintptr_t stackBase  = profMainStackBase_.load(std::memory_order_acquire);
+    const bool rtBusy = profRenderThreadActive_.load(std::memory_order_relaxed);
+
+    std::size_t   bin      = prof::SampleAggregator::kBinNoSlot;
+    int           l2       = -1;
+    bool          haveRa2  = false;
+    std::uint32_t ra2Rva   = 0U;
+    bool          haveLine = false;
+    std::int64_t  lineIdx  = -1;
+    bool          haveUnk  = false;
+    std::uint32_t unkRva   = 0U;
+
+    std::uint64_t ra = 0ULL;
+    if (s1 != 0U &&
+        prof::IsAddrInStackBounds(s1, sizeof(std::uint64_t), stackLimit, stackBase) &&
+        ProfReadU64SEH(s1, ra)) {
+        if (ra < exeBase_ || ra >= exeEnd_) {
+            bin = prof::SampleAggregator::kBinOutsideExe;
+        } else {
+            const std::uint32_t rva = static_cast<std::uint32_t>(ra - exeBase_);
+            const int site = prof::FindStSite(rva);
+            if (site < 0) {
+                bin     = prof::SampleAggregator::kBinUnknownRa;
+                haveUnk = true;
+                unkRva  = rva;
+            } else {
+                bin = static_cast<std::size_t>(site);
+                if (profL2Ready_.load(std::memory_order_acquire)) {
+                    l2 = profSiteL2_[site];
+                    if (l2 >= 0 && profL2Ok_[l2]) {
+                        std::uintptr_t s2 = 0U;
+                        std::uint64_t  v2 = 0ULL;
+                        if (prof::SafeSubInStackBounds(s1, prof::Level2SlotDelta(prof::kLevel2Specs[l2]),
+                                                       sizeof(std::uint64_t), stackLimit, stackBase, s2) &&
+                            ProfReadU64SEH(s2, v2)) {
+                            haveRa2 = true;
+                            ra2Rva  = (v2 >= exeBase_ && v2 < exeEnd_) ? static_cast<std::uint32_t>(v2 - exeBase_) : 0U;
+                            if (profLineL3Ok_ && ra2Rva == prof::kRvaUnitMovePerLineRa &&
+                                prof::kLevel2Specs[l2].siteRaRva == 0x01AF3B92U) {
+                                std::uintptr_t lineSlot = 0U;
+                                std::uint64_t  li       = 0ULL;
+                                if (prof::SafeSubInStackBounds(s2, prof::kMoveLineIdxBelowS2,
+                                                               sizeof(std::uint64_t), stackLimit, stackBase, lineSlot) &&
+                                    ProfReadU64SEH(lineSlot, li)) {
+                                    haveLine = true;
+                                    lineIdx  = static_cast<std::int64_t>(static_cast<std::int32_t>(li & 0xFFFFFFFFULL));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    std::lock_guard<std::mutex> lk(profMx_);
+    profSamples_.AddSample(bin, rtBusy);
+    if (haveRa2 && l2 >= 0) profSamples_.AddLevel2(static_cast<std::size_t>(l2), ra2Rva);
+    if (haveLine) profSamples_.AddLine(lineIdx);
+    if (haveUnk) profSamples_.AddUnknownRa(unkRva);
+    profSamplerLastQpc_.store(now, std::memory_order_relaxed);
+}
+
+unsigned long __stdcall TasEngine::ProfSamplerThreadProc(void* param) {
+    auto* self = static_cast<TasEngine*>(param);
+    if (!self) return 0UL;
+    // High-resolution waitable timer (Win10 1803+, kernel32); fallback to a classic timer.
+    constexpr DWORD kCreateWaitableTimerHighRes = 0x00000002UL;
+    HANDLE timer = ::CreateWaitableTimerExW(nullptr, nullptr, kCreateWaitableTimerHighRes, TIMER_ALL_ACCESS);
+    if (!timer) timer = ::CreateWaitableTimerW(nullptr, FALSE, nullptr);
+    HANDLE stopEv = static_cast<HANDLE>(self->profStopEvent_);
+    while (!self->profStopReq_.load(std::memory_order_acquire)) {
+        const std::uint32_t us = self->profPeriodUs_.load(std::memory_order_relaxed);
+        if (timer) {
+            LARGE_INTEGER due{};
+            due.QuadPart = -static_cast<LONGLONG>(us) * 10LL;
+            if (::SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE)) {
+                if (stopEv) {
+                    HANDLE waits[2] = { stopEv, timer };
+                    const DWORD r = ::WaitForMultipleObjects(2U, waits, FALSE, 100UL);
+                    if (r == WAIT_OBJECT_0) break;
+                } else {
+                    (void)::WaitForSingleObject(timer, 100UL);
+                }
+            } else if (stopEv) {
+                if (::WaitForSingleObject(stopEv, 1UL) == WAIT_OBJECT_0) break;
+            } else {
+                ::Sleep(1);
+            }
+        } else if (stopEv) {
+            if (::WaitForSingleObject(stopEv, 1UL) == WAIT_OBJECT_0) break;
+        } else {
+            ::Sleep(1);
+        }
+        if (self->profStopReq_.load(std::memory_order_acquire)) break;
+        self->ProfSampleOnce();
+    }
+    if (timer) ::CloseHandle(timer);
+    return 0UL;
+}
+
+// Caller MUST hold `profLifecycleMx_`.
+void TasEngine::ProfStopSamplerThreadLocked(std::uint32_t waitMs, bool pinOnTimeout) noexcept {
+    HANDLE h  = static_cast<HANDLE>(profThread_);
+    HANDLE ev = static_cast<HANDLE>(profStopEvent_);
+    profThread_ = nullptr;
+    profStopReq_.store(true, std::memory_order_release);
+    if (ev) ::SetEvent(ev);
+    bool joinedCleanly = true;
+    if (h) {
+        const DWORD w = ::WaitForSingleObject(h, waitMs);
+        joinedCleanly = (w == WAIT_OBJECT_0);
+        if (!joinedCleanly) {
+            if (pinOnTimeout) {
+                HMODULE pinnedMod = nullptr;
+                (void)::GetModuleHandleExW(
+                    GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+                    reinterpret_cast<LPCWSTR>(&TasEngine::ProfSamplerThreadProc),
+                    &pinnedMod);
+            }
+            if (host_ && host_->Log) {
+                host_->Log(selfId_,
+                           "[tas] prof: WARNING sampler thread did not exit within %u ms%s",
+                           waitMs, pinOnTimeout ? " (DLL pinned to prevent unmap crash!)" : "");
+            }
+        }
+        ::CloseHandle(h);
+    }
+    if (joinedCleanly && ev) {
+        profStopEvent_ = nullptr;
+        ::CloseHandle(ev);
+    }
+    // Clear slot before bounds while sampler is joined.
+    profMainSlot_.store(0U, std::memory_order_release);
+    profMainStackLimit_.store(0U, std::memory_order_release);
+    profMainStackBase_.store(0U, std::memory_order_release);
+    profRenderThreadActive_.store(false, std::memory_order_release);
+}
+
+bool TasEngine::ProfStart(std::uint32_t samplePeriodUs, std::string* outMsg) {
+    if (samplePeriodUs < 100U) samplePeriodUs = 100U;
+    if (samplePeriodUs > 20000U) samplePeriodUs = 20000U;
+
+    std::lock_guard<std::mutex> lifeLk(profLifecycleMx_);
+    if (!initialized_.load(std::memory_order_acquire) || shuttingDown_.load(std::memory_order_acquire)) {
+        if (outMsg) *outMsg = "TAS engine not initialized";
+        return false;
+    }
+    profPeriodUs_.store(samplePeriodUs, std::memory_order_release);
+    if (profEnabled_.load(std::memory_order_acquire) || profThread_ != nullptr) {
+        if (outMsg) *outMsg = "profiler already ON (sample period updated)";
+        return true;
+    }
+    LARGE_INTEGER f{};
+    ::QueryPerformanceFrequency(&f);
+    profQpcFreq_ = (f.QuadPart > 0) ? static_cast<std::uint64_t>(f.QuadPart) : 1ULL;
+    const std::uint64_t now = ProfNow();
+    {
+        std::lock_guard<std::mutex> lk(profMx_);
+        profFrames_.Reset(profQpcFreq_, now);
+        profSamples_.Reset();
+        profCensus_        = prof::MoveLineCensusSnapshot{};
+        profFfMtBase_      = ffMtCtrl_.Snapshot();
+        profFfMtBaseValid_ = true;
+    }
+    profFfMtWindowMaxEff_.store(ffMtCtrl_.EffectiveThreads(), std::memory_order_release);
+    profFfMtWindowTurboBlocked_.store(static_cast<std::uint8_t>(FfMtBlockReason::None), std::memory_order_release);
+    profCensusNeeded_.store(true, std::memory_order_release);
+    profSamplerStartQpc_.store(now, std::memory_order_release);
+    profSamplerLastQpc_.store(now, std::memory_order_release);
+    profRenderThreadActive_.store(false, std::memory_order_release);
+    profMainSlot_.store(0U, std::memory_order_release);
+    profMainStackLimit_.store(0U, std::memory_order_release);
+    profMainStackBase_.store(0U, std::memory_order_release);
+    profSkipNextFrame_.store(true, std::memory_order_release);
+    profStopReq_.store(false, std::memory_order_release);
+    if (!profStopEvent_) {
+        profStopEvent_ = ::CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    } else {
+        ::ResetEvent(static_cast<HANDLE>(profStopEvent_));
+    }
+    profEnabled_.store(true, std::memory_order_release);
+
+    HANDLE h = ::CreateThread(nullptr, 64U * 1024U, &TasEngine::ProfSamplerThreadProc, this,
+                              STACK_SIZE_PARAM_IS_A_RESERVATION, nullptr);
+    if (h) {
+        (void)::SetThreadPriority(h, THREAD_PRIORITY_HIGHEST);
+        profThread_ = h;
+    }
+    if (outMsg) {
+        char buf[256];
+        std::snprintf(buf, sizeof(buf),
+                      "profiler ON (sampler %s, period %u us). Exact phases + move lines + return-slot sampler; '$rng tas prof dump' to write prof_last.txt",
+                      h ? "running" : "FAILED to start", samplePeriodUs);
+        *outMsg = buf;
+    }
+    if (host_ && host_->Log) {
+        host_->Log(selfId_, "[tas] prof: ON (period=%u us, sampler=%s)", samplePeriodUs, h ? "ok" : "failed");
+    }
+    return true;
+}
+
+void TasEngine::ProfReset() noexcept {
+    const std::uint64_t now = ProfNow();
+    {
+        std::lock_guard<std::mutex> lk(profMx_);
+        profFrames_.Reset(profQpcFreq_, now);
+        profSamples_.Reset();
+        profCensus_        = prof::MoveLineCensusSnapshot{};
+        profFfMtBase_      = ffMtCtrl_.Snapshot();
+        profFfMtBaseValid_ = true;
+    }
+    profFfMtWindowMaxEff_.store(ffMtCtrl_.EffectiveThreads(), std::memory_order_release);
+    profFfMtWindowTurboBlocked_.store(static_cast<std::uint8_t>(FfMtBlockReason::None), std::memory_order_release);
+    profCensusNeeded_.store(true, std::memory_order_release);
+    profSamplerStartQpc_.store(now, std::memory_order_release);
+    profSamplerLastQpc_.store(now, std::memory_order_release);
+    profSkipNextFrame_.store(true, std::memory_order_release);
+}
+
+bool TasEngine::ProfStop(std::string* outPath, std::string* outBrief) {
+    bool wasOn = false;
+    {
+        std::lock_guard<std::mutex> lifeLk(profLifecycleMx_);
+        wasOn = profEnabled_.exchange(false, std::memory_order_acq_rel);
+        ProfStopSamplerThreadLocked(2000U, /*pinOnTimeout=*/false);
+    }
+    if (host_ && host_->Log) host_->Log(selfId_, "[tas] prof: OFF (wasOn=%d)", wasOn ? 1 : 0);
+    if (!wasOn) {
+        if (outBrief) *outBrief = "profiler was not running";
+        return false;
+    }
+    return ProfDump(outPath, outBrief);
+}
+
+bool TasEngine::ProfDump(std::string* outPath, std::string* outBrief) {
+    std::unique_ptr<prof::FrameAggregator>  fa;
+    std::unique_ptr<prof::SampleAggregator> sa;
+    try {
+        fa = std::make_unique<prof::FrameAggregator>();
+        sa = std::make_unique<prof::SampleAggregator>();
+    } catch (...) {
+        if (outBrief) *outBrief = "out of memory";
+        return false;
+    }
+    prof::MoveLineCensusSnapshot censusSnap{};
+    if (ProfOnMainThread()) {
+        // Live main-thread capture at dump time (zero cross-thread linked-list walk)
+        if (ProfCaptureMoveLineCensusSEH(exeBase_, exeEnd_, censusSnap)) {
+            std::lock_guard<std::mutex> lk(profMx_);
+            profCensus_ = censusSnap;
+        }
+    }
+    bool               ffMtBaseValid = false;
+    FfMtStatusSnapshot ffMtBase{};
+    {
+        std::lock_guard<std::mutex> lk(profMx_);
+        *fa = profFrames_;
+        *sa = profSamples_;
+        if (!censusSnap.captured) censusSnap = profCensus_;
+        ffMtBaseValid = profFfMtBaseValid_;
+        ffMtBase      = profFfMtBase_;
+    }
+    const std::uint64_t sStart = profSamplerStartQpc_.load(std::memory_order_acquire);
+    const std::uint64_t sLast  = profSamplerLastQpc_.load(std::memory_order_acquire);
+
+    std::uint32_t threadNum = 0U;
+    (void)ProfReadMainThreadNumSEH(cachedMhMain_.load(std::memory_order_acquire), threadNum);
+    const FfMtStatusSnapshot ms = ffMtCtrl_.Snapshot();
+    const std::uint32_t winMaxEff = ffMtBaseValid
+        ? std::max(profFfMtWindowMaxEff_.load(std::memory_order_acquire), ms.effectiveThreads)
+        : ms.maxEffThreads;
+    const FfMtBlockReason winTurboBlocked = ffMtBaseValid
+        ? static_cast<FfMtBlockReason>(profFfMtWindowTurboBlocked_.load(std::memory_order_acquire))
+        : ms.turboBlockedReason;
+    std::uint64_t scopeHits[kFfMtScopeCount]{};
+    for (std::size_t i = 0U; i < kFfMtScopeCount; ++i) {
+        scopeHits[i] = (ffMtBaseValid && ms.scopeEntries[i] >= ffMtBase.scopeEntries[i])
+            ? (ms.scopeEntries[i] - ffMtBase.scopeEntries[i])
+            : ms.scopeEntries[i];
+    }
+    char reqBuf[16]{};
+    if (ms.requestedThreads == kFfMtThreadsAuto) {
+        std::snprintf(reqBuf, sizeof(reqBuf), "auto");
+    } else {
+        std::snprintf(reqBuf, sizeof(reqBuf), "%u", static_cast<unsigned>(ms.requestedThreads));
+    }
+
+    char header[512];
+    std::snprintf(header, sizeof(header),
+                  "state: profiler=%s | mode=%u | turbo=%s | ff_mode=%s preview=%ums renderSkipActive=%s | ff_mt=%s(eff=%u,maxEff=%u,liveWorkers=%u,P1=%s,trip=%d) | sMain+0xCC mThreadNum=%u | determinism=%s",
+                  profEnabled_.load(std::memory_order_acquire) ? "ON" : "OFF",
+                  static_cast<unsigned>(mode_.load(std::memory_order_acquire)),
+                  turboActive_.load(std::memory_order_acquire) ? "ON" : "OFF",
+                  FfModeName(GetFfMode()), static_cast<unsigned>(GetFfPreviewMs()),
+                  IsRenderSkipActive() ? "ON" : "OFF",
+                  FfMtModeName(ms.configMode),
+                  static_cast<unsigned>(ms.effectiveThreads),
+                  static_cast<unsigned>(winMaxEff),
+                  static_cast<unsigned>(ms.liveWorkers),
+                  IsPatchP1Active() ? "OK" : "OFF",
+                  ms.tripwireTripped ? 1 : 0,
+                  threadNum,
+                  determinismActive_.load(std::memory_order_acquire) ? "ON" : "OFF");
+
+    char ffMtDiag[512];
+    std::snprintf(ffMtDiag, sizeof(ffMtDiag),
+                  "ff_mt_diag: mode=%s req=%s eff=%u maxEffThreads=%u liveWorkers=%u gateBlockedReason=%s (turboBlockedReason=%s) P1=%s trip=%d(rva=+0x%08X,hits=%llu,snowExempt=%llu,vfxExempt=%llu) | scopeHits[Render=%llu,UmbraSh=%llu,UmbraCam=%llu,Scene=%llu,SpeedTree=%llu,UnitV50=%llu]",
+                  FfMtModeName(ms.configMode),
+                  reqBuf,
+                  static_cast<unsigned>(ms.effectiveThreads),
+                  static_cast<unsigned>(winMaxEff),
+                  static_cast<unsigned>(ms.liveWorkers),
+                  FfMtBlockReasonName(ms.gateBlockedReason),
+                  FfMtBlockReasonName(winTurboBlocked),
+                  IsPatchP1Active() ? "OK" : "OFF",
+                  ms.tripwireTripped ? 1 : 0,
+                  ms.tripwireRva,
+                  static_cast<unsigned long long>(ms.tripwireHits),
+                  static_cast<unsigned long long>(ms.exemptSnowHits),
+                  static_cast<unsigned long long>(ms.exemptVfxHits),
+                  static_cast<unsigned long long>(scopeHits[kFfMtScopeRenderMove]),
+                  static_cast<unsigned long long>(scopeHits[kFfMtScopeUmbraShadow]),
+                  static_cast<unsigned long long>(scopeHits[kFfMtScopeUmbraCamera]),
+                  static_cast<unsigned long long>(scopeHits[kFfMtScopeSceneMove]),
+                  static_cast<unsigned long long>(scopeHits[kFfMtScopeSpeedTree]),
+                  static_cast<unsigned long long>(scopeHits[kFfMtScopeUnitMoveAfter]));
+
+    std::string ffMtDiagStr(ffMtDiag);
+    if (ms.tripDiag.valid) {
+        ffMtDiagStr += "\nff_mt_trip_diag: ";
+        ffMtDiagStr += FormatFfMtTripDiag(ms.tripDiag, /*resolveNonExeModules=*/true);
+    }
+
+    ProfCalleeCtx cctx{ exeBase_, exeEnd_ };
+    const bool l2Ready = profL2Ready_.load(std::memory_order_acquire);
+    prof::ReportOptions opt{};
+    opt.header           = header;
+    opt.ffMtDiag         = ffMtDiagStr.c_str();
+    opt.slotResolved     = (profMainSlot_.load(std::memory_order_acquire) != 0U) ||
+                           (sa->Total() > 0ULL && sa->Count(prof::SampleAggregator::kBinNoSlot) < sa->Total());
+    opt.level2OkCount    = l2Ready ? profL2OkCount_ : 0U;
+    opt.lineL3Ok         = l2Ready && profLineL3Ok_;
+    opt.samplerWallTicks = (sLast > sStart) ? (sLast - sStart) : 0ULL;
+    opt.samplerPeriodUs  = profPeriodUs_.load(std::memory_order_acquire);
+    opt.resolveCallee    = &ProfResolveCalleeAtRaSEH;
+    opt.resolveCtx       = &cctx;
+    opt.census           = censusSnap.captured ? &censusSnap : nullptr;
+
+    std::string report;
+    try {
+        report = prof::FormatReport(*fa, *sa, opt);
+    } catch (...) {
+        if (outBrief) *outBrief = "report formatting failed";
+        return false;
+    }
+
+    const std::string path = GetTasDirectory() + "\\prof_last.txt";
+    const bool wrote = WriteTextFileAtomic(path, report);
+    if (outPath) *outPath = path;
+    if (host_ && host_->Log) {
+        host_->Log(selfId_, "[tas] prof: dump -> %s (%s)", path.c_str(), wrote ? "written" : "WRITE FAILED");
+        std::size_t pos = 0U;
+        while (pos < report.size()) {
+            const std::size_t nl = report.find('\n', pos);
+            const std::string line = (nl == std::string::npos) ? report.substr(pos) : report.substr(pos, nl - pos);
+            host_->Log(selfId_, "[tas] prof| %s", line.c_str());
+            if (nl == std::string::npos) break;
+            pos = nl + 1U;
+        }
+    }
+
+    if (outBrief) {
+        // Brief: frame ms / FPS + top-3 sampled sites
+        const double frames   = static_cast<double>(fa->Frames());
+        const double avgFrame = (fa->Frames() > 0ULL) ? fa->TicksToMs(fa->FrameTicks()) / frames : 0.0;
+        const double wallMs   = fa->TicksToMs(fa->WallTicks());
+        char buf[512];
+        std::snprintf(buf, sizeof(buf), "frames=%llu avg=%.2fms loopFPS=%.1f simFPS=%.1f | sim=%.2fms render_tail=%.2fms",
+                      static_cast<unsigned long long>(fa->Frames()), avgFrame,
+                      (wallMs > 0.0) ? frames * 1000.0 / wallMs : 0.0,
+                      (wallMs > 0.0) ? static_cast<double>(fa->ActiveFrames()) * 1000.0 / wallMs : 0.0,
+                      (fa->Frames() > 0ULL) ? fa->TicksToMs(fa->PhaseTicks(prof::kPhSim)) / frames : 0.0,
+                      (fa->Frames() > 0ULL) ? fa->TicksToMs(fa->PhaseTicks(prof::kPhRenderTail)) / frames : 0.0);
+        std::string b = buf;
+        if (sa->Total() > 0ULL) {
+            std::size_t best[3] = { prof::SampleAggregator::kBinCount, prof::SampleAggregator::kBinCount, prof::SampleAggregator::kBinCount };
+            for (std::size_t bin = 0U; bin < prof::SampleAggregator::kBinCount; ++bin) {
+                for (int k = 0; k < 3; ++k) {
+                    if (best[k] == prof::SampleAggregator::kBinCount || sa->Count(bin) > sa->Count(best[k])) {
+                        for (int j = 2; j > k; --j) best[j] = best[j - 1];
+                        best[k] = bin;
+                        break;
+                    }
+                }
+            }
+            for (int k = 0; k < 3; ++k) {
+                if (best[k] >= prof::SampleAggregator::kBinCount || sa->Count(best[k]) == 0ULL) break;
+                std::snprintf(buf, sizeof(buf), " | %.1f%% %s",
+                              100.0 * static_cast<double>(sa->Count(best[k])) / static_cast<double>(sa->Total()),
+                              prof::SampleAggregator::BinLabel(best[k]));
+                b += buf;
+            }
+        }
+        *outBrief = b;
+    }
+    return wrote;
+}
+
+bool TasEngine::CaptureMoveLineCensusForTest(std::uintptr_t exeBase,
+                                             std::uintptr_t exeEnd,
+                                             prof::MoveLineCensusSnapshot& outSnap) noexcept {
+    return ProfCaptureMoveLineCensusSEH(exeBase, exeEnd, outSnap);
 }
 
 } // namespace tas

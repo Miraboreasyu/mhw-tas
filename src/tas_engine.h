@@ -20,8 +20,10 @@
 #include "tas_addresses.h"
 #include "tas_betterinq.h"
 #include "tas_condstep.h"
+#include "tas_ff_mt.h"
 #include "tas_hook.h"
 #include "tas_ipc.h"
+#include "tas_profiler.h"
 #include "tas_renderskip.h"
 #include "tas_sweetspot.h"
 #include "tas_tape.h"
@@ -94,6 +96,13 @@ struct TasStatusSnapshot {
     TasFfMode            ffMode               = TasFfMode::RenderSkip;
     std::uint16_t        ffPreviewMs          = kTasFfPreviewDefaultMs;
     bool                 renderSkipActive     = false;
+    TasFfMtMode          ffMtMode             = TasFfMtMode::Tier1a;
+    std::uint32_t        ffMtRequestedThreads = kFfMtThreadsAuto;
+    std::uint32_t        ffMtEffectiveThreads = 1U;
+    bool                 ffMtActive           = false;
+    bool                 ffMtTripwireTripped  = false;
+    std::uint32_t        ffMtTripwireRva      = 0U;
+    bool                 patchP1Active        = false;
     float                liveSimFps           = 0.0f;
     bool                 hasFfTarget          = false;
     std::uint32_t        ffTargetFrame        = 0U;
@@ -183,7 +192,7 @@ public:
                      std::int32_t biqSetId = kBiqSetAuto);
     bool StartPlay(const char* tapeNameOrNull,
                    bool viaRestart = false,
-                   std::uint32_t questId = addr::kQuestIdFatalis,
+                   std::uint32_t questId = 0U,
                    std::int32_t biqSetId = kBiqSetAuto);
     bool Stop();
     bool AbortRecord();
@@ -196,7 +205,7 @@ public:
     bool CancelStepUntil();
     bool RerunTo(std::uint32_t targetFrame,
                  bool useTurbo = true,
-                 std::uint32_t questId = addr::kQuestIdFatalis,
+                 std::uint32_t questId = 0U,
                  std::int32_t biqSetId = kBiqSetAuto);
     bool TakeOverRecord(bool startPaused = false, std::uint32_t slowFactor = 0U);
 
@@ -226,7 +235,7 @@ public:
                                  bool hasTarget,
                                  std::uint32_t targetFrame,
                                  const char* targetMarkerOrNull = nullptr,
-                                 std::uint32_t questId = addr::kQuestIdFatalis,
+                                 std::uint32_t questId = 0U,
                                  std::int32_t biqSetId = kBiqSetAuto);
     bool DisableFastForward();
     // Turbo Tier-2 (Render-Skip) mode & preview interval (16..1000ms, persisted in mhw_tas.ini)
@@ -234,6 +243,33 @@ public:
     std::uint16_t GetFfPreviewMs() const noexcept { return ffPreviewMs_.load(std::memory_order_acquire); }
     bool          IsRenderSkipActive() const noexcept { return renderSkipActive_.load(std::memory_order_acquire); }
     float         GetLiveSimFps() const noexcept { return liveSimFps_.load(std::memory_order_acquire); }
+
+    // Deterministic Scope-MT Fast-Forward (`$rng tas ffmt [off|tier1a|tier1b|on|all|status|reset] [threads]`)
+    TasFfMtMode        GetFfMtMode() const noexcept { return ffMtCtrl_.ConfigMode(); }
+    std::uint32_t      GetFfMtRequestedThreads() const noexcept { return ffMtCtrl_.RequestedThreads(); }
+    std::uint32_t      GetFfMtEffectiveThreads() const noexcept { return ffMtCtrl_.EffectiveThreads(); }
+    bool               IsFfMtActive() const noexcept { return ffMtCtrl_.IsActive(); }
+    bool               IsFfMtTripwireTripped() const noexcept { return ffMtCtrl_.IsTripwireTripped(); }
+    std::uint32_t      GetFfMtTripwireRva() const noexcept { return ffMtCtrl_.TripwireRva(); }
+    FfMtStatusSnapshot GetFfMtStatusSnapshot() const noexcept { return ffMtCtrl_.Snapshot(); }
+    bool               IsPatchP1Active() const noexcept {
+        return patchP1Applied_.load(std::memory_order_acquire) ||
+               patchP1AlreadyPatched_.load(std::memory_order_acquire);
+    }
+    bool               SetFfMtConfig(TasFfMtMode mode, bool updateThreads, std::uint32_t threads, std::string* outErr = nullptr);
+    void               ResetFfMtTripwire() noexcept;
+    std::string        FormatFfMtTripDiag(const FfMtTripDiag& diag, bool resolveNonExeModules) const;
+    std::uint32_t      GetFfMtActiveScopeMaskForTest() const noexcept { return ffMtScopeState_.ActiveMask(); }
+
+    // ---- Opt-in phase profiler (`$rng tas prof [on [period_us]|off|dump|reset|status]`) ----
+    // Off by default; when off every hook pays exactly one relaxed atomic load.
+    // Read-only: QPC stamps in existing hooks + hook-less return-slot sampler thread.
+    bool ProfStart(std::uint32_t samplePeriodUs, std::string* outMsg);
+    bool ProfStop(std::string* outPath, std::string* outBrief);   // stops sampler, then dumps
+    void ProfReset() noexcept;
+    bool ProfDump(std::string* outPath, std::string* outBrief);
+    bool IsProfEnabled() const noexcept { return profEnabled_.load(std::memory_order_acquire); }
+    std::uint32_t GetProfPeriodUs() const noexcept { return profPeriodUs_.load(std::memory_order_acquire); }
     bool          SetFfMode(TasFfMode mode, std::uint32_t previewMs = 0U, std::string* outErr = nullptr);
     // Exact-fixed-FPS 1/N slow-motion cadence (`1` = normal 1.0x, `2..60` = 1/N speed)
     bool SetSlowMo(std::uint32_t factor);
@@ -248,7 +284,7 @@ public:
 
     // Automated N-consecutive-restart determinism gate (`verify [N] [name] [--ff|--ff-all]`, default N=10)
     bool StartVerify10(const char* tapeNameOrNull,
-                       std::uint32_t questId = addr::kQuestIdFatalis,
+                       std::uint32_t questId = 0U,
                        std::uint32_t trialCount = 10U,
                        VerifyFfMode ffMode = VerifyFfMode::Off,
                        std::int32_t biqSetId = kBiqSetAuto);
@@ -335,6 +371,15 @@ public:
 
     static std::uint32_t ResetPlayerPersistentBlendWalkActionsForTest(std::uintptr_t exeBase,
                                                                       std::uintptr_t uPlayer) noexcept;
+    static bool          ApplyPatchP1ForTest(std::uintptr_t site,
+                                             bool& outAppliedByUs,
+                                             bool& outAlreadyPatched) noexcept;
+    static bool          RestorePatchP1ForTest(std::uintptr_t site) noexcept;
+    void                 SimulateGlobalRngObserverForTest(const MhwRngDrawContext* ctx) noexcept;
+    static std::uint32_t GetGuiObjEffectDrawDepthForTest() noexcept;
+    static bool          CaptureMoveLineCensusForTest(std::uintptr_t exeBase,
+                                                      std::uintptr_t exeEnd,
+                                                      prof::MoveLineCensusSnapshot& outSnap) noexcept;
 
     enum class WaitingControlQuestAction : std::uint8_t {
         Matched       = 0,
@@ -375,7 +420,7 @@ private:
     TasEngine(const TasEngine&) = delete;
     TasEngine& operator=(const TasEngine&) = delete;
 
-    // 9 Static Hook Trampolines + MIRA RNG Condition Hook
+    // 16 Static Hook Trampolines + MIRA RNG Condition Hook & Global Observer
     static void __fastcall Hook_MainUpdateTiming(std::uintptr_t mhMain);
     static void __fastcall Hook_UnitSortMoveLine(std::uintptr_t moveLine,
                                                  std::uintptr_t outJobArray,
@@ -387,9 +432,20 @@ private:
     static void __fastcall Hook_SMhMouseMove(std::uintptr_t sMhMouse);
     static void __fastcall Hook_ObjColConsumeContacts(std::uintptr_t cpObjCol);
     static void __fastcall Hook_DispatchRenderWorkers(std::uintptr_t sMhRender);
+    static void __fastcall Hook_SMhRenderMove(std::uintptr_t sMhRender);
+    static std::uint8_t __fastcall Hook_UmbraShadowCull(std::uintptr_t sUmbra,
+                                                        std::uintptr_t camData,
+                                                        std::uintptr_t shadowData);
+    static std::uint8_t __fastcall Hook_UmbraCameraCull(std::uintptr_t sUmbra,
+                                                        std::uintptr_t camData);
+    static void __fastcall Hook_SMhSceneMove(std::uintptr_t sMhScene);
+    static void __fastcall Hook_SMhSpeedTreeMove(std::uintptr_t sMhSpeedTree);
+    static void __fastcall Hook_SMhUnitMoveAfterLine(std::uintptr_t sUnit, std::uint32_t lineIdx);
+    static void __fastcall Hook_GuiObjEffectDraw(std::uintptr_t guiObjEffect, std::uintptr_t guiDrawCtx);
     static void __fastcall OnObjColTieBreakRngPre(const MhwRngDrawContext* ctx,
                                                   MhwRngHookDecision*      ioDecision,
                                                   void*                    userData);
+    static void __fastcall OnGlobalRngObserver(const MhwRngDrawContext* ctx, void* userData);
 
     // Internal main-thread hook bodies
     void OnMainUpdateTiming(std::uintptr_t mhMain) noexcept;
@@ -401,6 +457,11 @@ private:
     void UpdateRenderSkipForTick(bool activeSim,
                                  EngineMode curMode,
                                  bool approachingStop) noexcept;
+    void UpdateFfMtForTick(std::uintptr_t mhMain,
+                           bool activeSim,
+                           EngineMode curMode,
+                           bool approachingStop) noexcept;
+    bool ShouldParallelizeUnitMoveAfterLineOnMainThread(std::uintptr_t sUnit, std::uint32_t lineIdx) const noexcept;
     void UpdateLiveSimFpsOnMainThread(bool activeSim) noexcept;
     bool IsActiveTasSimTickForHooks() const noexcept;
 
@@ -748,6 +809,56 @@ private:
     std::uint64_t               verify10TrialSkipBase_ = 0ULL;
     RenderSkipController        renderSkipCtrl_{};
     PreserveComputeKeySet       preserveComputeKeys_{};
+    FfMtController              ffMtCtrl_{};
+    MhwRngHookHandle            ffMtRngObserverHandle_ = kMhwRngInvalidHandle;
+    std::atomic<std::uint32_t>  ffMtMainTid_{ 0U };
+    FfMtScopeState              ffMtScopeState_{};
+    std::atomic<bool>           patchP1Applied_{ false };
+    std::atomic<bool>           patchP1AlreadyPatched_{ false };
+    bool                        patchP1AttemptedOnMain_ = false;
+
+    // ---- Phase profiler state (see tas_profiler.h) ----
+    static unsigned long __stdcall ProfSamplerThreadProc(void* param);
+    static std::uint64_t        ProfNow() noexcept;
+    void                        ProfOnFrameStart(std::uintptr_t mhMain, void* hook0RetSlot) noexcept;
+    void                        ProfValidateLevel2(std::uintptr_t mhMain) noexcept;
+    void                        ProfSampleOnce() noexcept;
+    void                        ProfStopSamplerThreadLocked(std::uint32_t waitMs, bool pinOnTimeout) noexcept;
+    bool                        ProfOnMainThread() const noexcept;
+    std::atomic<bool>           profEnabled_{ false };
+    std::atomic<bool>           profStopReq_{ false };
+    std::atomic<bool>           profSkipNextFrame_{ true };
+    std::atomic<bool>           profL2Ready_{ false };
+    std::atomic<std::uint32_t>  profPeriodUs_{ 500U };
+    std::atomic<std::uint32_t>  profMainTid_{ 0U };
+    std::atomic<std::uintptr_t> profMainStackBase_{ 0U };
+    std::atomic<std::uintptr_t> profMainStackLimit_{ 0U };
+    std::atomic<std::uintptr_t> profMainSlot_{ 0U };
+    std::atomic<std::uint64_t>  profRenderDispTicks_{ 0ULL };
+    std::atomic<std::uint64_t>  profRenderDispCalls_{ 0ULL };
+    std::atomic<bool>           profRenderThreadActive_{ false };
+    std::atomic<std::uint64_t>  profSamplerStartQpc_{ 0ULL };
+    std::atomic<std::uint64_t>  profSamplerLastQpc_{ 0ULL };
+    void*                       profThread_            = nullptr; // guarded by profLifecycleMx_
+    void*                       profStopEvent_         = nullptr; // guarded by profLifecycleMx_
+    std::uint64_t               profQpcFreq_           = 1ULL;
+    std::mutex                  profLifecycleMx_;      // ProfStart / ProfStop / Shutdown ONLY (never taken by hooks/sampler)
+    std::mutex                  profMx_;               // guards profFrames_ / profSamples_ / profCensus_
+    prof::FrameAggregator       profFrames_{};
+    prof::SampleAggregator      profSamples_{};
+    std::atomic<bool>           profCensusNeeded_{ false };
+    prof::MoveLineCensusSnapshot profCensus_{};
+    bool                        profFfMtBaseValid_     = false; // guarded by profMx_
+    FfMtStatusSnapshot          profFfMtBase_{};                // guarded by profMx_
+    std::atomic<std::uint32_t>  profFfMtWindowMaxEff_{ 1U };
+    std::atomic<std::uint8_t>   profFfMtWindowTurboBlocked_{ static_cast<std::uint8_t>(FfMtBlockReason::None) };
+    prof::FrameMarks            profMarks_{};          // main thread only
+    prof::FrameExtras           profExtras_{};         // main thread only (render-thread parts via atomics)
+    std::uint32_t               profContactsDepth_     = 0U; // main thread only
+    bool                        profL2Ok_[prof::kLevel2SpecCount]{};
+    std::int16_t                profSiteL2_[prof::kStSiteCount]{};
+    bool                        profLineL3Ok_          = false;
+    std::uint32_t               profL2OkCount_         = 0U;
     std::uint64_t               simFpsWindowStartMs_   = 0ULL;
     std::uint32_t               simFpsWindowFrames_    = 0U;
     bool                        pendingAutoPause_      = false;
@@ -859,7 +970,12 @@ private:
     std::uint64_t               extBiqHubIdleMs_          = kDefaultExtBiqHubIdleMs;
     std::uint64_t               questMismatchSinceMs_     = 0ULL;
     std::uint64_t               questMismatchGraceMs_     = kDefaultQuestMismatchGraceMs;
-    std::int32_t                lastAppliedBiqSetId_      = -1;
+    std::int32_t                lastAppliedBiqSetId_       = -1;
+    std::int32_t                lastObservedBiqActiveSet_  = -1;
+    bool                        biqActiveSetPatchedToNone_ = false;
+    bool                        biqSawPatchedNone_         = false;
+    void                        ObserveBiqStatus(const BetterINQ_Status& st) noexcept;
+    std::int32_t                EffectiveBiqActiveSet(const BetterINQ_Status& st) const noexcept;
     BetterINQ_Status            cachedShmBiqStatus_{};
     std::uint64_t               lastShmBiqPollMs_         = 0ULL;
     std::uint64_t               lastShmBiqConnectTryMs_   = 0ULL;

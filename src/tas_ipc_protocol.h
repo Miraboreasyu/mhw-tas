@@ -56,7 +56,8 @@ enum TasShmFlags : std::uint32_t {
     kShmFlagExternalPauseWarn  = 1U << 15,
     kShmFlagRenderSkipActive   = 1U << 16,
     kShmFlagAutoRecEnabled     = 1U << 17,
-    kShmFlagAutoRecActive      = 1U << 18
+    kShmFlagAutoRecActive      = 1U << 18,
+    kShmFlagHasUnsavedEdits    = 1U << 19
 };
 
 // Pure POD mirror of `TasLatchState` with explicit layout (no `bool` ABI drift)
