@@ -248,6 +248,21 @@ public:
     std::uint64_t GetShadowCullSkippedCount() const noexcept { return renderSkipCtrl_.ShadowCullSkippedCount(); }
     std::uint64_t GetDrawModelSkippedCount() const noexcept { return renderSkipCtrl_.DrawModelSkippedCount(); }
     std::uint64_t GetNetworkMoveSkippedCount() const noexcept { return renderSkipCtrl_.NetworkMoveSkippedCount(); }
+    std::uint64_t GetMatCbSkippedCount() const noexcept { return renderSkipCtrl_.MatCbSkippedCount(); }
+    std::uint64_t GetEffDrawSkippedCount() const noexcept { return renderSkipCtrl_.EffDrawSkippedCount(); }
+    std::uint64_t GetInstDrawSkippedCount() const noexcept { return renderSkipCtrl_.InstDrawSkippedCount(); }
+    std::uint64_t GetWwiseSkippedCount() const noexcept { return renderSkipCtrl_.WwiseSkippedCount(); }
+    std::uint64_t GetWwiseQueue1DropCount() const noexcept { return wwiseQ1DropCount_.load(std::memory_order_acquire); }
+    std::uint32_t GetWwiseQueue1MaxUsed() const noexcept { return wwiseQ1MaxUsed_.load(std::memory_order_acquire); }
+    std::uint64_t GetWwiseWakeCount() const noexcept { return wwiseWakeCount_.load(std::memory_order_acquire); }
+    double        GetWwiseWaitMs() const noexcept;
+    bool          IsWwiseWakeVerified() const noexcept { return wwiseWakeVerified_; }
+    bool          HasHostThreadFastBypass() const noexcept {
+        return host_ != nullptr &&
+               host_->structSize >= (offsetof(MhwRngHostApi, PopThreadFastBypass) + sizeof(host_->PopThreadFastBypass)) &&
+               host_->PushThreadFastBypass != nullptr &&
+               host_->PopThreadFastBypass != nullptr;
+    }
     float         GetLiveSimFps() const noexcept { return liveSimFps_.load(std::memory_order_acquire); }
 
     // Deterministic Scope-MT Fast-Forward (`$rng tas ffmt [off|tier1a|tier1b|on|all|vfx|status|reset] [threads]`)
@@ -401,11 +416,24 @@ public:
                                                 void* jobs,
                                                 std::uint32_t count,
                                                 std::uintptr_t arg5);
-    using UnitGenericMoveFn = void(__fastcall*)(std::uintptr_t unit);
+    using UnitGenericMoveFn  = void(__fastcall*)(std::uintptr_t unit);
+    using UnitGenericSetupFn = void(__fastcall*)(std::uintptr_t unit);
+    using UnitOnKillFn       = void(__fastcall*)(std::uintptr_t sUnit, std::uintptr_t unit);
+    using MtArrayRemovePtrFn = void(__fastcall*)(std::uintptr_t mtArray, std::uintptr_t ptr);
+    using MtArrayGrowPtrFn   = void(__fastcall*)(std::uintptr_t mtArray, std::uint32_t newCap);
     void                 SetUnitMoveLineTargetsForTest(ExecuteJobFn execFn,
                                                        UnitGenericMoveFn genMoveFn) noexcept {
         testExecuteJobFn_      = execFn;
         testUnitGenericMoveFn_ = genMoveFn;
+    }
+    void                 SetUnitMoveLineQueueTargetsForTest(UnitGenericSetupFn setupFn,
+                                                            UnitOnKillFn onKillFn,
+                                                            MtArrayRemovePtrFn removeLateFn,
+                                                            MtArrayGrowPtrFn growArrayFn) noexcept {
+        testUnitGenericSetupFn_ = setupFn;
+        testUnitOnKillFn_       = onKillFn;
+        testMtArrayRemovePtrFn_ = removeLateFn;
+        testMtArrayGrowPtrFn_   = growArrayFn;
     }
     void                 BackdateLastNetMoveMsForTest(std::uint64_t deltaMs) noexcept {
         lastNetMoveMs_ = (lastNetMoveMs_ > deltaMs) ? (lastNetMoveMs_ - deltaMs) : 1ULL;
@@ -414,6 +442,10 @@ public:
     using SteamSessionApplyLobbyTypeFn = void(__fastcall*)(std::uintptr_t steamSession, std::uint32_t lobbyType);
     void                 SetSteamSessionApplyLobbyTypeForTest(SteamSessionApplyLobbyTypeFn fn) noexcept {
         testApplyLobbyTypeFn_ = fn;
+    }
+    using WwiseWakeFn = void(__fastcall*)(std::uintptr_t updateThread);
+    void                 SetWwiseWakeTargetForTest(WwiseWakeFn fn) noexcept {
+        testWwiseWakeFn_ = fn;
     }
     bool                 GetProfLevel2OkForTest(std::size_t idx) const noexcept {
         return (idx < prof::kLevel2SpecCount) ? profL2Ok_[idx] : false;
@@ -470,7 +502,7 @@ private:
     TasEngine(const TasEngine&) = delete;
     TasEngine& operator=(const TasEngine&) = delete;
 
-    // 21 Static Hook Trampolines + MIRA RNG Condition Hook & Global Observer
+    // 31 Static Hook Trampolines + MIRA RNG Condition Hook & Global Observer
     static void __fastcall Hook_MainUpdateTiming(std::uintptr_t mhMain);
     static void __fastcall Hook_UnitSortMoveLine(std::uintptr_t moveLine,
                                                  std::uintptr_t outJobArray,
@@ -503,6 +535,23 @@ private:
     static void __fastcall Hook_SMhInstancingV50(std::uintptr_t sMhInstancing);
     static void __fastcall Hook_NetworkMove(std::uintptr_t sNet);
     static void __fastcall Hook_UnitMoveLine(std::uintptr_t sUnit, std::uint32_t lineIdx);
+    static void __fastcall Hook_BaseModelMatCb(std::uintptr_t model,
+                                               std::uintptr_t cDraw,
+                                               std::uintptr_t drawCtx);
+    static void __fastcall Hook_SpeedTreeMatCb(std::uintptr_t tree,
+                                               std::uintptr_t cDraw,
+                                               std::uintptr_t drawCtx);
+    static void __fastcall Hook_EffEmitterDrawA(std::uintptr_t cDraw,
+                                                std::uintptr_t arg2,
+                                                std::uintptr_t emitter);
+    static void __fastcall Hook_EffEmitterDrawB(std::uintptr_t cDraw,
+                                                std::uintptr_t arg2,
+                                                std::uintptr_t emitter);
+    static void __fastcall Hook_InstancingLightCb(std::uintptr_t model,
+                                                  std::uintptr_t cDraw,
+                                                  std::uintptr_t drawCtx);
+    static void __fastcall Hook_SMhWwiseManagerMove(std::uintptr_t sMhWwiseMgr);
+    static std::uint8_t __fastcall Hook_WwiseQueue1Push(std::uintptr_t queue, std::uintptr_t req);
     static void __fastcall OnObjColTieBreakRngPre(const MhwRngDrawContext* ctx,
                                                   MhwRngHookDecision*      ioDecision,
                                                   void*                    userData);
@@ -527,6 +576,9 @@ private:
     bool ShouldParallelizeUnitMoveAfterLineOnMainThread(std::uintptr_t sUnit, std::uint32_t lineIdx) const noexcept;
     void UpdateLiveSimFpsOnMainThread(bool activeSim) noexcept;
     bool IsActiveTasSimTickForHooks() const noexcept;
+    bool ShouldApplyWwiseBackpressure() const noexcept;
+    void TryWakeWwiseUpdateThread() noexcept;
+    void LogWwiseHealthOnMainThread(const char* tag) noexcept;
 
     // Engine state helpers (main thread only)
     void ProcessPendingActionOnMainThread(std::uintptr_t mhMain) noexcept;
@@ -926,14 +978,32 @@ private:
     std::uint64_t               profShadowCullSkipBase_  = 0ULL;  // guarded by profMx_
     std::uint64_t               profDrawModelSkipBase_   = 0ULL;  // guarded by profMx_
     std::uint64_t               profNetworkMoveSkipBase_ = 0ULL;  // guarded by profMx_
+    std::uint64_t               profMatCbSkipBase_       = 0ULL;  // guarded by profMx_
+    std::uint64_t               profEffDrawSkipBase_     = 0ULL;  // guarded by profMx_
+    std::uint64_t               profInstDrawSkipBase_    = 0ULL;  // guarded by profMx_
+    std::uint64_t               profWwiseSkipBase_       = 0ULL;  // guarded by profMx_
+    std::uint64_t               profWwiseQ1DropBase_     = 0ULL;  // guarded by profMx_
+    std::uint64_t               profWwiseWaitTicksBase_  = 0ULL;  // guarded by profMx_
+    std::atomic<std::uint64_t>  wwiseQ1DropCount_{ 0ULL };
+    std::atomic<std::uint32_t>  wwiseQ1MaxUsed_{ 0U };
+    std::atomic<std::uint64_t>  wwiseWaitTicks_{ 0ULL };
+    std::atomic<std::uint64_t>  wwiseWakeCount_{ 0ULL };
+    WwiseWakeFn                 testWwiseWakeFn_         = nullptr;
+    bool                        wwiseWakeVerified_       = false;
     std::atomic<std::uint32_t>  profActiveMoveLine_{ 0xFFFFFFFFU };
     std::atomic<std::uint32_t>  profClassCaptureLine_{ 0xFFFFFFFFU };
     std::uint32_t               profClassCaptureRetries_ = 0U;    // main thread only
     std::string                 profLastClassReport_;             // guarded by profMx_
     std::vector<UnitJobItem>    l15PureJobs_;                     // main thread only (reusable Line 15 MT batch)
     std::vector<std::uintptr_t> l15SerialUnits_;                  // main thread only (reusable Line 15 serial tail)
+    std::vector<std::uintptr_t> l15QueueDeferred_;                // main thread only (reusable MoveLine queue-drain buffer)
     ExecuteJobFn                testExecuteJobFn_        = nullptr;
     UnitGenericMoveFn           testUnitGenericMoveFn_   = nullptr;
+    UnitGenericSetupFn          testUnitGenericSetupFn_  = nullptr;
+    UnitOnKillFn                testUnitOnKillFn_        = nullptr;
+    MtArrayRemovePtrFn          testMtArrayRemovePtrFn_  = nullptr;
+    MtArrayGrowPtrFn            testMtArrayGrowPtrFn_    = nullptr;
+    bool                        unitQueueHelpersVerified_= false;
     std::atomic<std::uint32_t>  profFfMtWindowMaxEff_{ 1U };
     std::atomic<std::uint8_t>   profFfMtWindowTurboBlocked_{ static_cast<std::uint8_t>(FfMtBlockReason::None) };
     prof::FrameMarks            profMarks_{};          // main thread only

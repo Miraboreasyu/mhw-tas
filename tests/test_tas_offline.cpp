@@ -68,7 +68,7 @@ std::string LocateText1523Bin() {
 
 // ---- Test 1: Exact 21-Hook Prologue Byte Verification against `text_1523.bin` ----
 bool Test_HookProloguesAgainstTextBin() {
-    static_assert(tas::addr::kHookCount == 21U, "Expected 21 verified hooks (incl. FF-MT #9..#15 & P2-A #16..#20)");
+    static_assert(tas::addr::kHookCount == 28U, "Expected 21 verified hooks (incl. FF-MT #9..#15 & P2-A #16..#20)");
     static_assert(sizeof(tas::TasFrame) == 280U, "TasFrame expected size 280 bytes");
     static_assert(tas::addr::kHookDispatchRenderWorkers == 8U &&
                   tas::addr::kRvaDispatchRenderWorkers == 0x0229CD20U,
@@ -185,10 +185,35 @@ bool Test_HookProloguesAgainstTextBin() {
         EXPECT(resolvedVftRva == tas::addr::kRvaMhCollisionVft,
                "sMhCollision::vft RVA mismatch: LEA resolves 0x%07X vs kRvaMhCollisionVft 0x%07X",
                resolvedVftRva, tas::addr::kRvaMhCollisionVft);
+
+        // Verify the 4 sUnit::moveLine queue-drain engine helper prologues + cWwiseUpdateThread::wake against text_1523.bin
+        struct QueueHelperCheck {
+            const char*         name;
+            std::uint32_t       rva;
+            const std::uint8_t* proto;
+            std::size_t         len;
+        };
+        const QueueHelperCheck kQueueHelpers[5] = {
+            { "cUnit::genericSetup",      tas::addr::kRvaUnitGenericSetup,      tas::addr::kUnitGenericSetupProto,      sizeof(tas::addr::kUnitGenericSetupProto) },
+            { "sUnit::onUnitKill",        tas::addr::kRvaUnitOnKill,            tas::addr::kUnitOnKillProto,            sizeof(tas::addr::kUnitOnKillProto) },
+            { "MtArray<void*>::remove",   tas::addr::kRvaMtArrayRemovePtr,      tas::addr::kMtArrayRemovePtrProto,      sizeof(tas::addr::kMtArrayRemovePtrProto) },
+            { "MtArray<void*>::reserve",  tas::addr::kRvaMtArrayGrowPtr,        tas::addr::kMtArrayGrowPtrProto,        sizeof(tas::addr::kMtArrayGrowPtrProto) },
+            { "cWwiseUpdateThread::wake", tas::addr::kRvaWwiseUpdateThreadWake, tas::addr::kWwiseUpdateThreadWakeProto, sizeof(tas::addr::kWwiseUpdateThreadWakeProto) }
+        };
+        for (const auto& qh : kQueueHelpers) {
+            const long qOff = static_cast<long>(qh.rva - kTextSectionRva);
+            EXPECT(qOff >= 0 && qOff + static_cast<long>(qh.len) <= fileSize,
+                   "Queue helper %s out of range in text_1523.bin", qh.name);
+            std::uint8_t qDisk[16]{};
+            std::fseek(f, qOff, SEEK_SET);
+            EXPECT(std::fread(qDisk, 1U, qh.len, f) == qh.len, "Short read for %s", qh.name);
+            EXPECT(std::memcmp(qDisk, qh.proto, qh.len) == 0,
+                   "Queue helper %s 12B prologue mismatch against text_1523.bin @ 0x%07X", qh.name, qh.rva);
+        }
     }
 
     std::fclose(f);
-    std::printf("[PASS] All %zu hook prologues + Patch P1 + cSteamSession + sMhCollision::vft RVAs match %s byte-for-byte!\n",
+    std::printf("[PASS] All %zu hook prologues + Patch P1 + cSteamSession + sMhCollision::vft + 4 MoveLine queue helpers + cWwiseUpdateThread::wake match %s byte-for-byte!\n",
                 tas::addr::kHookCount, textPath.c_str());
     return true;
 }
@@ -1228,7 +1253,9 @@ bool Test_TasEngineAutoSaveAndRngMode() {
         { 1U, { 0xC3 } }, { 7U, { 0xB0, 0x01, 0x41, 0x5D, 0x5E, 0x5B, 0xC3 } },
         { 3U, { 0xB0, 0x01, 0xC3 } }, { 5U, { 0x48, 0x83, 0xC4, 0x38, 0xC3 } },
         { 1U, { 0xC3 } }, { 6U, { 0x48, 0x83, 0xC4, 0x70, 0x5F, 0xC3 } }, { 5U, { 0x5F, 0x5E, 0x5B, 0x5D, 0xC3 } },
-        { 3U, { 0xB0, 0x01, 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 6U, { 0x41, 0x5C, 0x5F, 0x5E, 0x5D, 0xC3 } }
+        { 3U, { 0xB0, 0x01, 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 6U, { 0x41, 0x5C, 0x5F, 0x5E, 0x5D, 0xC3 } },
+        { 3U, { 0x5F, 0x5D, 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } },
+        { 8U, { 0x48, 0x83, 0xC4, 0x68, 0x41, 0x5D, 0x5E, 0xC3 } }, { 3U, { 0xB0, 0x01, 0xC3 } }
     };
 
     for (std::size_t i = 0U; i < tas::addr::kHookCount; ++i) {
@@ -1311,7 +1338,7 @@ bool Test_TasEngineAutoSaveAndRngMode() {
     EXPECT(eng.Init(&fakeHost, 1U), "TasEngine::Init failed on 8 synthetic hooks");
 
     const auto stInit = eng.GetStatusSnapshot();
-    EXPECT(stInit.installedHookMask == 0x1FFFFFU, "Expected 19 hooks mask 0x1FFFFF, got 0x%X", stInit.installedHookMask);
+    EXPECT(stInit.installedHookMask == 0x0FFFFFFFU, "Expected 19 hooks mask 0x1FFFFF, got 0x%X", stInit.installedHookMask);
     EXPECT(stInit.hasRngMode && stInit.rngMode == kMhwRngModeSelective, "Initial RNG mode should be SELECTIVE");
 
     using TickFn = void(__fastcall*)(std::uintptr_t);
@@ -1530,7 +1557,9 @@ bool Test_RecordRestartVerify10AndWatchdogRechain() {
         { 1U, { 0xC3 } }, { 7U, { 0xB0, 0x01, 0x41, 0x5D, 0x5E, 0x5B, 0xC3 } },
         { 3U, { 0xB0, 0x01, 0xC3 } }, { 5U, { 0x48, 0x83, 0xC4, 0x38, 0xC3 } },
         { 1U, { 0xC3 } }, { 6U, { 0x48, 0x83, 0xC4, 0x70, 0x5F, 0xC3 } }, { 5U, { 0x5F, 0x5E, 0x5B, 0x5D, 0xC3 } },
-        { 3U, { 0xB0, 0x01, 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 6U, { 0x41, 0x5C, 0x5F, 0x5E, 0x5D, 0xC3 } }
+        { 3U, { 0xB0, 0x01, 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 6U, { 0x41, 0x5C, 0x5F, 0x5E, 0x5D, 0xC3 } },
+        { 3U, { 0x5F, 0x5D, 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } },
+        { 8U, { 0x48, 0x83, 0xC4, 0x68, 0x41, 0x5D, 0x5E, 0xC3 } }, { 3U, { 0xB0, 0x01, 0xC3 } }
     };
 
     for (std::size_t i = 0U; i < tas::addr::kHookCount; ++i) {
@@ -1928,7 +1957,9 @@ bool Test_Phase0Fixes_CritShortcutVerifyAndDesync() {
         { 1U, { 0xC3 } }, { 7U, { 0xB0, 0x01, 0x41, 0x5D, 0x5E, 0x5B, 0xC3 } },
         { 3U, { 0xB0, 0x01, 0xC3 } }, { 5U, { 0x48, 0x83, 0xC4, 0x38, 0xC3 } },
         { 1U, { 0xC3 } }, { 6U, { 0x48, 0x83, 0xC4, 0x70, 0x5F, 0xC3 } }, { 5U, { 0x5F, 0x5E, 0x5B, 0x5D, 0xC3 } },
-        { 3U, { 0xB0, 0x01, 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 6U, { 0x41, 0x5C, 0x5F, 0x5E, 0x5D, 0xC3 } }
+        { 3U, { 0xB0, 0x01, 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 6U, { 0x41, 0x5C, 0x5F, 0x5E, 0x5D, 0xC3 } },
+        { 3U, { 0x5F, 0x5D, 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } },
+        { 8U, { 0x48, 0x83, 0xC4, 0x68, 0x41, 0x5D, 0x5E, 0xC3 } }, { 3U, { 0xB0, 0x01, 0xC3 } }
     };
     for (std::size_t i = 0U; i < tas::addr::kHookCount; ++i) {
         const tas::HookSpec& sp = tas::addr::kHookSpecs[i];
@@ -2320,7 +2351,9 @@ bool Test_TrueSingleThreadLockAndPadRumble() {
         { 1U, { 0xC3 } }, { 7U, { 0xB0, 0x01, 0x41, 0x5D, 0x5E, 0x5B, 0xC3 } },
         { 3U, { 0xB0, 0x01, 0xC3 } }, { 5U, { 0x48, 0x83, 0xC4, 0x38, 0xC3 } },
         { 1U, { 0xC3 } }, { 6U, { 0x48, 0x83, 0xC4, 0x70, 0x5F, 0xC3 } }, { 5U, { 0x5F, 0x5E, 0x5B, 0x5D, 0xC3 } },
-        { 3U, { 0xB0, 0x01, 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 6U, { 0x41, 0x5C, 0x5F, 0x5E, 0x5D, 0xC3 } }
+        { 3U, { 0xB0, 0x01, 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 6U, { 0x41, 0x5C, 0x5F, 0x5E, 0x5D, 0xC3 } },
+        { 3U, { 0x5F, 0x5D, 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } },
+        { 8U, { 0x48, 0x83, 0xC4, 0x68, 0x41, 0x5D, 0x5E, 0xC3 } }, { 3U, { 0xB0, 0x01, 0xC3 } }
     };
     for (std::size_t i = 0U; i < tas::addr::kHookCount; ++i) {
         const tas::HookSpec& sp = tas::addr::kHookSpecs[i];
@@ -2592,7 +2625,9 @@ bool Test_BetterInqSetIdOverrideAndAsyncRetries() {
         { 1U, { 0xC3 } }, { 7U, { 0xB0, 0x01, 0x41, 0x5D, 0x5E, 0x5B, 0xC3 } },
         { 3U, { 0xB0, 0x01, 0xC3 } }, { 5U, { 0x48, 0x83, 0xC4, 0x38, 0xC3 } },
         { 1U, { 0xC3 } }, { 6U, { 0x48, 0x83, 0xC4, 0x70, 0x5F, 0xC3 } }, { 5U, { 0x5F, 0x5E, 0x5B, 0x5D, 0xC3 } },
-        { 3U, { 0xB0, 0x01, 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 6U, { 0x41, 0x5C, 0x5F, 0x5E, 0x5D, 0xC3 } }
+        { 3U, { 0xB0, 0x01, 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 6U, { 0x41, 0x5C, 0x5F, 0x5E, 0x5D, 0xC3 } },
+        { 3U, { 0x5F, 0x5D, 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } },
+        { 8U, { 0x48, 0x83, 0xC4, 0x68, 0x41, 0x5D, 0x5E, 0xC3 } }, { 3U, { 0xB0, 0x01, 0xC3 } }
     };
     for (std::size_t i = 0U; i < tas::addr::kHookCount; ++i) {
         const tas::HookSpec& sp = tas::addr::kHookSpecs[i];
@@ -2879,7 +2914,9 @@ bool Test_EmoteCamDiagAndVerifyGameplaySummary() {
         { 1U, { 0xC3 } }, { 7U, { 0xB0, 0x01, 0x41, 0x5D, 0x5E, 0x5B, 0xC3 } },
         { 3U, { 0xB0, 0x01, 0xC3 } }, { 5U, { 0x48, 0x83, 0xC4, 0x38, 0xC3 } },
         { 1U, { 0xC3 } }, { 6U, { 0x48, 0x83, 0xC4, 0x70, 0x5F, 0xC3 } }, { 5U, { 0x5F, 0x5E, 0x5B, 0x5D, 0xC3 } },
-        { 3U, { 0xB0, 0x01, 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 6U, { 0x41, 0x5C, 0x5F, 0x5E, 0x5D, 0xC3 } }
+        { 3U, { 0xB0, 0x01, 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 6U, { 0x41, 0x5C, 0x5F, 0x5E, 0x5D, 0xC3 } },
+        { 3U, { 0x5F, 0x5D, 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } },
+        { 8U, { 0x48, 0x83, 0xC4, 0x68, 0x41, 0x5D, 0x5E, 0xC3 } }, { 3U, { 0xB0, 0x01, 0xC3 } }
     };
     for (std::size_t i = 0U; i < tas::addr::kHookCount; ++i) {
         const tas::HookSpec& sp = tas::addr::kHookSpecs[i];
@@ -3245,7 +3282,9 @@ bool Test_Frame0CameraSpringAndWallProbeReset() {
         { 1U, { 0xC3 } }, { 7U, { 0xB0, 0x01, 0x41, 0x5D, 0x5E, 0x5B, 0xC3 } },
         { 3U, { 0xB0, 0x01, 0xC3 } }, { 5U, { 0x48, 0x83, 0xC4, 0x38, 0xC3 } },
         { 1U, { 0xC3 } }, { 6U, { 0x48, 0x83, 0xC4, 0x70, 0x5F, 0xC3 } }, { 5U, { 0x5F, 0x5E, 0x5B, 0x5D, 0xC3 } },
-        { 3U, { 0xB0, 0x01, 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 6U, { 0x41, 0x5C, 0x5F, 0x5E, 0x5D, 0xC3 } }
+        { 3U, { 0xB0, 0x01, 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 6U, { 0x41, 0x5C, 0x5F, 0x5E, 0x5D, 0xC3 } },
+        { 3U, { 0x5F, 0x5D, 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } },
+        { 8U, { 0x48, 0x83, 0xC4, 0x68, 0x41, 0x5D, 0x5E, 0xC3 } }, { 3U, { 0xB0, 0x01, 0xC3 } }
     };
     for (std::size_t i = 0U; i < tas::addr::kHookCount; ++i) {
         const tas::HookSpec& sp = tas::addr::kHookSpecs[i];
@@ -3556,7 +3595,9 @@ bool Test_FastForwardRestartAndVerifyFfModes() {
         { 1U, { 0xC3 } }, { 7U, { 0xB0, 0x01, 0x41, 0x5D, 0x5E, 0x5B, 0xC3 } },
         { 3U, { 0xB0, 0x01, 0xC3 } }, { 5U, { 0x48, 0x83, 0xC4, 0x38, 0xC3 } },
         { 1U, { 0xC3 } }, { 6U, { 0x48, 0x83, 0xC4, 0x70, 0x5F, 0xC3 } }, { 5U, { 0x5F, 0x5E, 0x5B, 0x5D, 0xC3 } },
-        { 3U, { 0xB0, 0x01, 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 6U, { 0x41, 0x5C, 0x5F, 0x5E, 0x5D, 0xC3 } }
+        { 3U, { 0xB0, 0x01, 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 6U, { 0x41, 0x5C, 0x5F, 0x5E, 0x5D, 0xC3 } },
+        { 3U, { 0x5F, 0x5D, 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } },
+        { 8U, { 0x48, 0x83, 0xC4, 0x68, 0x41, 0x5D, 0x5E, 0xC3 } }, { 3U, { 0xB0, 0x01, 0xC3 } }
     };
     for (std::size_t i = 0U; i < tas::addr::kHookCount; ++i) {
         const tas::HookSpec& sp = tas::addr::kHookSpecs[i];
@@ -3951,7 +3992,9 @@ bool Test_AutoSkipCgAndUnattendedAutoVerify() {
         { 1U, { 0xC3 } }, { 7U, { 0xB0, 0x01, 0x41, 0x5D, 0x5E, 0x5B, 0xC3 } },
         { 3U, { 0xB0, 0x01, 0xC3 } }, { 5U, { 0x48, 0x83, 0xC4, 0x38, 0xC3 } },
         { 1U, { 0xC3 } }, { 6U, { 0x48, 0x83, 0xC4, 0x70, 0x5F, 0xC3 } }, { 5U, { 0x5F, 0x5E, 0x5B, 0x5D, 0xC3 } },
-        { 3U, { 0xB0, 0x01, 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 6U, { 0x41, 0x5C, 0x5F, 0x5E, 0x5D, 0xC3 } }
+        { 3U, { 0xB0, 0x01, 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 6U, { 0x41, 0x5C, 0x5F, 0x5E, 0x5D, 0xC3 } },
+        { 3U, { 0x5F, 0x5D, 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } },
+        { 8U, { 0x48, 0x83, 0xC4, 0x68, 0x41, 0x5D, 0x5E, 0xC3 } }, { 3U, { 0xB0, 0x01, 0xC3 } }
     };
     for (std::size_t i = 0U; i < tas::addr::kHookCount; ++i) {
         const tas::HookSpec& sp = tas::addr::kHookSpecs[i];
@@ -4490,7 +4533,9 @@ bool Test_InputIsolationAndPreFrame0Blocking() {
         { 1U, { 0xC3 } }, { 7U, { 0xB0, 0x01, 0x41, 0x5D, 0x5E, 0x5B, 0xC3 } },
         { 3U, { 0xB0, 0x01, 0xC3 } }, { 5U, { 0x48, 0x83, 0xC4, 0x38, 0xC3 } },
         { 1U, { 0xC3 } }, { 6U, { 0x48, 0x83, 0xC4, 0x70, 0x5F, 0xC3 } }, { 5U, { 0x5F, 0x5E, 0x5B, 0x5D, 0xC3 } },
-        { 3U, { 0xB0, 0x01, 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 6U, { 0x41, 0x5C, 0x5F, 0x5E, 0x5D, 0xC3 } }
+        { 3U, { 0xB0, 0x01, 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 6U, { 0x41, 0x5C, 0x5F, 0x5E, 0x5D, 0xC3 } },
+        { 3U, { 0x5F, 0x5D, 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } },
+        { 8U, { 0x48, 0x83, 0xC4, 0x68, 0x41, 0x5D, 0x5E, 0xC3 } }, { 3U, { 0xB0, 0x01, 0xC3 } }
     };
     for (std::size_t i = 0U; i < tas::addr::kHookCount; ++i) {
         const tas::HookSpec& sp = tas::addr::kHookSpecs[i];
@@ -5005,7 +5050,9 @@ bool Test_CodeReviewHardening() {
         { 1U, { 0xC3 } }, { 7U, { 0xB0, 0x01, 0x41, 0x5D, 0x5E, 0x5B, 0xC3 } },
         { 3U, { 0xB0, 0x01, 0xC3 } }, { 5U, { 0x48, 0x83, 0xC4, 0x38, 0xC3 } },
         { 1U, { 0xC3 } }, { 6U, { 0x48, 0x83, 0xC4, 0x70, 0x5F, 0xC3 } }, { 5U, { 0x5F, 0x5E, 0x5B, 0x5D, 0xC3 } },
-        { 3U, { 0xB0, 0x01, 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 6U, { 0x41, 0x5C, 0x5F, 0x5E, 0x5D, 0xC3 } }
+        { 3U, { 0xB0, 0x01, 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 6U, { 0x41, 0x5C, 0x5F, 0x5E, 0x5D, 0xC3 } },
+        { 3U, { 0x5F, 0x5D, 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } },
+        { 8U, { 0x48, 0x83, 0xC4, 0x68, 0x41, 0x5D, 0x5E, 0xC3 } }, { 3U, { 0xB0, 0x01, 0xC3 } }
     };
     for (std::size_t i = 0U; i < tas::addr::kHookCount; ++i) {
         const tas::HookSpec& sp = tas::addr::kHookSpecs[i];
@@ -5365,7 +5412,9 @@ bool Test_SyncNativeLoadingAndColdHubParity() {
         { 1U, { 0xC3 } }, { 7U, { 0xB0, 0x01, 0x41, 0x5D, 0x5E, 0x5B, 0xC3 } },
         { 3U, { 0xB0, 0x01, 0xC3 } }, { 5U, { 0x48, 0x83, 0xC4, 0x38, 0xC3 } },
         { 1U, { 0xC3 } }, { 6U, { 0x48, 0x83, 0xC4, 0x70, 0x5F, 0xC3 } }, { 5U, { 0x5F, 0x5E, 0x5B, 0x5D, 0xC3 } },
-        { 3U, { 0xB0, 0x01, 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 6U, { 0x41, 0x5C, 0x5F, 0x5E, 0x5D, 0xC3 } }
+        { 3U, { 0xB0, 0x01, 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 6U, { 0x41, 0x5C, 0x5F, 0x5E, 0x5D, 0xC3 } },
+        { 3U, { 0x5F, 0x5D, 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } },
+        { 8U, { 0x48, 0x83, 0xC4, 0x68, 0x41, 0x5D, 0x5E, 0xC3 } }, { 3U, { 0xB0, 0x01, 0xC3 } }
     };
     for (std::size_t i = 0U; i < tas::addr::kHookCount; ++i) {
         const tas::HookSpec& sp = tas::addr::kHookSpecs[i];
@@ -5699,7 +5748,9 @@ bool Test_OverlayConsoleOpenDuringVerifyAndPause() {
         { 1U, { 0xC3 } }, { 7U, { 0xB0, 0x01, 0x41, 0x5D, 0x5E, 0x5B, 0xC3 } },
         { 3U, { 0xB0, 0x01, 0xC3 } }, { 5U, { 0x48, 0x83, 0xC4, 0x38, 0xC3 } },
         { 1U, { 0xC3 } }, { 6U, { 0x48, 0x83, 0xC4, 0x70, 0x5F, 0xC3 } }, { 5U, { 0x5F, 0x5E, 0x5B, 0x5D, 0xC3 } },
-        { 3U, { 0xB0, 0x01, 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 6U, { 0x41, 0x5C, 0x5F, 0x5E, 0x5D, 0xC3 } }
+        { 3U, { 0xB0, 0x01, 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 6U, { 0x41, 0x5C, 0x5F, 0x5E, 0x5D, 0xC3 } },
+        { 3U, { 0x5F, 0x5D, 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } },
+        { 8U, { 0x48, 0x83, 0xC4, 0x68, 0x41, 0x5D, 0x5E, 0xC3 } }, { 3U, { 0xB0, 0x01, 0xC3 } }
     };
     for (std::size_t i = 0U; i < tas::addr::kHookCount; ++i) {
         const tas::HookSpec& sp = tas::addr::kHookSpecs[i];
@@ -6267,7 +6318,9 @@ bool Test_CameraPreOrigPreservationAndF0VelReset() {
         { 1U, { 0xC3 } }, { 7U, { 0xB0, 0x01, 0x41, 0x5D, 0x5E, 0x5B, 0xC3 } },
         { 3U, { 0xB0, 0x01, 0xC3 } }, { 5U, { 0x48, 0x83, 0xC4, 0x38, 0xC3 } },
         { 1U, { 0xC3 } }, { 6U, { 0x48, 0x83, 0xC4, 0x70, 0x5F, 0xC3 } }, { 5U, { 0x5F, 0x5E, 0x5B, 0x5D, 0xC3 } },
-        { 3U, { 0xB0, 0x01, 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 6U, { 0x41, 0x5C, 0x5F, 0x5E, 0x5D, 0xC3 } }
+        { 3U, { 0xB0, 0x01, 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 6U, { 0x41, 0x5C, 0x5F, 0x5E, 0x5D, 0xC3 } },
+        { 3U, { 0x5F, 0x5D, 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } },
+        { 8U, { 0x48, 0x83, 0xC4, 0x68, 0x41, 0x5D, 0x5E, 0xC3 } }, { 3U, { 0xB0, 0x01, 0xC3 } }
     };
     for (std::size_t i = 0U; i < tas::addr::kHookCount; ++i) {
         const tas::HookSpec& sp = tas::addr::kHookSpecs[i];
@@ -6544,7 +6597,9 @@ bool Test_VerifyTrial1RefFpCheckAndAutoVerifyGate() {
         { 1U, { 0xC3 } }, { 7U, { 0xB0, 0x01, 0x41, 0x5D, 0x5E, 0x5B, 0xC3 } },
         { 3U, { 0xB0, 0x01, 0xC3 } }, { 5U, { 0x48, 0x83, 0xC4, 0x38, 0xC3 } },
         { 1U, { 0xC3 } }, { 6U, { 0x48, 0x83, 0xC4, 0x70, 0x5F, 0xC3 } }, { 5U, { 0x5F, 0x5E, 0x5B, 0x5D, 0xC3 } },
-        { 3U, { 0xB0, 0x01, 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 6U, { 0x41, 0x5C, 0x5F, 0x5E, 0x5D, 0xC3 } }
+        { 3U, { 0xB0, 0x01, 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 6U, { 0x41, 0x5C, 0x5F, 0x5E, 0x5D, 0xC3 } },
+        { 3U, { 0x5F, 0x5D, 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } },
+        { 8U, { 0x48, 0x83, 0xC4, 0x68, 0x41, 0x5D, 0x5E, 0xC3 } }, { 3U, { 0xB0, 0x01, 0xC3 } }
     };
     for (std::size_t i = 0U; i < tas::addr::kHookCount; ++i) {
         const tas::HookSpec& sp = tas::addr::kHookSpecs[i];
@@ -6964,7 +7019,9 @@ bool Test_Frame0CameraLerpProxResetAndDiagFields() {
         { 1U, { 0xC3 } }, { 7U, { 0xB0, 0x01, 0x41, 0x5D, 0x5E, 0x5B, 0xC3 } },
         { 3U, { 0xB0, 0x01, 0xC3 } }, { 5U, { 0x48, 0x83, 0xC4, 0x38, 0xC3 } },
         { 1U, { 0xC3 } }, { 6U, { 0x48, 0x83, 0xC4, 0x70, 0x5F, 0xC3 } }, { 5U, { 0x5F, 0x5E, 0x5B, 0x5D, 0xC3 } },
-        { 3U, { 0xB0, 0x01, 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 6U, { 0x41, 0x5C, 0x5F, 0x5E, 0x5D, 0xC3 } }
+        { 3U, { 0xB0, 0x01, 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 6U, { 0x41, 0x5C, 0x5F, 0x5E, 0x5D, 0xC3 } },
+        { 3U, { 0x5F, 0x5D, 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } },
+        { 8U, { 0x48, 0x83, 0xC4, 0x68, 0x41, 0x5D, 0x5E, 0xC3 } }, { 3U, { 0xB0, 0x01, 0xC3 } }
     };
     for (std::size_t i = 0U; i < tas::addr::kHookCount; ++i) {
         const tas::HookSpec& sp = tas::addr::kHookSpecs[i];
@@ -7375,7 +7432,7 @@ void __fastcall FakeConsumeContactsBody25(std::uintptr_t /*cpObjCol*/) {
 }
 
 bool Test_F7548SweetspotFixes_TurboScopeRngCondAndContactCanon() {
-    static_assert(tas::addr::kHookCount == 21U &&
+    static_assert(tas::addr::kHookCount == 28U &&
                   tas::addr::kHookObjColConsumeContacts == 7U &&
                   tas::addr::kRvaObjColConsumeContacts == 0x012DEF10U &&
                   tas::addr::kRvaObjColTieBreakRng == 0x012DF4E9U &&
@@ -7415,7 +7472,9 @@ bool Test_F7548SweetspotFixes_TurboScopeRngCondAndContactCanon() {
         { 1U, { 0xC3 } }, { 7U, { 0xB0, 0x01, 0x41, 0x5D, 0x5E, 0x5B, 0xC3 } },
         { 3U, { 0xB0, 0x01, 0xC3 } }, { 5U, { 0x48, 0x83, 0xC4, 0x38, 0xC3 } },
         { 1U, { 0xC3 } }, { 6U, { 0x48, 0x83, 0xC4, 0x70, 0x5F, 0xC3 } }, { 5U, { 0x5F, 0x5E, 0x5B, 0x5D, 0xC3 } },
-        { 3U, { 0xB0, 0x01, 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 6U, { 0x41, 0x5C, 0x5F, 0x5E, 0x5D, 0xC3 } }
+        { 3U, { 0xB0, 0x01, 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 6U, { 0x41, 0x5C, 0x5F, 0x5E, 0x5D, 0xC3 } },
+        { 3U, { 0x5F, 0x5D, 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } },
+        { 8U, { 0x48, 0x83, 0xC4, 0x68, 0x41, 0x5D, 0x5E, 0xC3 } }, { 3U, { 0xB0, 0x01, 0xC3 } }
     };
     for (std::size_t i = 0U; i < tas::addr::kHookCount; ++i) {
         const tas::HookSpec& sp = tas::addr::kHookSpecs[i];
@@ -7777,7 +7836,9 @@ bool Test_Frame0PurgeLazyWeaponAndPlayerCollNodes() {
         { 1U, { 0xC3 } }, { 7U, { 0xB0, 0x01, 0x41, 0x5D, 0x5E, 0x5B, 0xC3 } },
         { 3U, { 0xB0, 0x01, 0xC3 } }, { 5U, { 0x48, 0x83, 0xC4, 0x38, 0xC3 } },
         { 1U, { 0xC3 } }, { 6U, { 0x48, 0x83, 0xC4, 0x70, 0x5F, 0xC3 } }, { 5U, { 0x5F, 0x5E, 0x5B, 0x5D, 0xC3 } },
-        { 3U, { 0xB0, 0x01, 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 6U, { 0x41, 0x5C, 0x5F, 0x5E, 0x5D, 0xC3 } }
+        { 3U, { 0xB0, 0x01, 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 6U, { 0x41, 0x5C, 0x5F, 0x5E, 0x5D, 0xC3 } },
+        { 3U, { 0x5F, 0x5D, 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } },
+        { 8U, { 0x48, 0x83, 0xC4, 0x68, 0x41, 0x5D, 0x5E, 0xC3 } }, { 3U, { 0xB0, 0x01, 0xC3 } }
     };
     for (std::size_t i = 0U; i < tas::addr::kHookCount; ++i) {
         const tas::HookSpec& sp = tas::addr::kHookSpecs[i];
@@ -8415,7 +8476,9 @@ bool Test_SweetspotConsumeContactsStackAndCollNodePlReader() {
         { 1U, { 0xC3 } }, { 7U, { 0xB0, 0x01, 0x41, 0x5D, 0x5E, 0x5B, 0xC3 } },
         { 3U, { 0xB0, 0x01, 0xC3 } }, { 5U, { 0x48, 0x83, 0xC4, 0x38, 0xC3 } },
         { 1U, { 0xC3 } }, { 6U, { 0x48, 0x83, 0xC4, 0x70, 0x5F, 0xC3 } }, { 5U, { 0x5F, 0x5E, 0x5B, 0x5D, 0xC3 } },
-        { 3U, { 0xB0, 0x01, 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 6U, { 0x41, 0x5C, 0x5F, 0x5E, 0x5D, 0xC3 } }
+        { 3U, { 0xB0, 0x01, 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 6U, { 0x41, 0x5C, 0x5F, 0x5E, 0x5D, 0xC3 } },
+        { 3U, { 0x5F, 0x5D, 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } },
+        { 8U, { 0x48, 0x83, 0xC4, 0x68, 0x41, 0x5D, 0x5E, 0xC3 } }, { 3U, { 0xB0, 0x01, 0xC3 } }
     };
     for (std::size_t i = 0U; i < tas::addr::kHookCount; ++i) {
         const tas::HookSpec& sp = tas::addr::kHookSpecs[i];
@@ -8822,7 +8885,9 @@ bool Test_ThkCritSweetspotCapturePlayRestoreLifecycle() {
         { 1U, { 0xC3 } }, { 7U, { 0xB0, 0x01, 0x41, 0x5D, 0x5E, 0x5B, 0xC3 } },
         { 3U, { 0xB0, 0x01, 0xC3 } }, { 5U, { 0x48, 0x83, 0xC4, 0x38, 0xC3 } },
         { 1U, { 0xC3 } }, { 6U, { 0x48, 0x83, 0xC4, 0x70, 0x5F, 0xC3 } }, { 5U, { 0x5F, 0x5E, 0x5B, 0x5D, 0xC3 } },
-        { 3U, { 0xB0, 0x01, 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 6U, { 0x41, 0x5C, 0x5F, 0x5E, 0x5D, 0xC3 } }
+        { 3U, { 0xB0, 0x01, 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 6U, { 0x41, 0x5C, 0x5F, 0x5E, 0x5D, 0xC3 } },
+        { 3U, { 0x5F, 0x5D, 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } },
+        { 8U, { 0x48, 0x83, 0xC4, 0x68, 0x41, 0x5D, 0x5E, 0xC3 } }, { 3U, { 0xB0, 0x01, 0xC3 } }
     };
     for (std::size_t i = 0U; i < tas::addr::kHookCount; ++i) {
         const tas::HookSpec& sp = tas::addr::kHookSpecs[i];
@@ -9408,7 +9473,9 @@ bool Test_StudioIpcClientFullRoundTrip() {
         { 1U, { 0xC3 } }, { 7U, { 0xB0, 0x01, 0x41, 0x5D, 0x5E, 0x5B, 0xC3 } },
         { 3U, { 0xB0, 0x01, 0xC3 } }, { 5U, { 0x48, 0x83, 0xC4, 0x38, 0xC3 } },
         { 1U, { 0xC3 } }, { 6U, { 0x48, 0x83, 0xC4, 0x70, 0x5F, 0xC3 } }, { 5U, { 0x5F, 0x5E, 0x5B, 0x5D, 0xC3 } },
-        { 3U, { 0xB0, 0x01, 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 6U, { 0x41, 0x5C, 0x5F, 0x5E, 0x5D, 0xC3 } }
+        { 3U, { 0xB0, 0x01, 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 6U, { 0x41, 0x5C, 0x5F, 0x5E, 0x5D, 0xC3 } },
+        { 3U, { 0x5F, 0x5D, 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } },
+        { 8U, { 0x48, 0x83, 0xC4, 0x68, 0x41, 0x5D, 0x5E, 0xC3 } }, { 3U, { 0xB0, 0x01, 0xC3 } }
     };
     for (std::size_t i = 0U; i < tas::addr::kHookCount; ++i) {
         const tas::HookSpec& sp = tas::addr::kHookSpecs[i];
@@ -9704,7 +9771,9 @@ bool Test_Phase1CodeReviewRegressions() {
         { 1U, { 0xC3 } }, { 7U, { 0xB0, 0x01, 0x41, 0x5D, 0x5E, 0x5B, 0xC3 } },
         { 3U, { 0xB0, 0x01, 0xC3 } }, { 5U, { 0x48, 0x83, 0xC4, 0x38, 0xC3 } },
         { 1U, { 0xC3 } }, { 6U, { 0x48, 0x83, 0xC4, 0x70, 0x5F, 0xC3 } }, { 5U, { 0x5F, 0x5E, 0x5B, 0x5D, 0xC3 } },
-        { 3U, { 0xB0, 0x01, 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 6U, { 0x41, 0x5C, 0x5F, 0x5E, 0x5D, 0xC3 } }
+        { 3U, { 0xB0, 0x01, 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 6U, { 0x41, 0x5C, 0x5F, 0x5E, 0x5D, 0xC3 } },
+        { 3U, { 0x5F, 0x5D, 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } },
+            { 8U, { 0x48, 0x83, 0xC4, 0x68, 0x41, 0x5D, 0x5E, 0xC3 } }, { 3U, { 0xB0, 0x01, 0xC3 } }
         };
         for (std::size_t i = 0U; i < tas::addr::kHookCount; ++i) {
             const tas::HookSpec& sp = tas::addr::kHookSpecs[i];
@@ -9813,7 +9882,9 @@ bool Test_Phase1CodeReviewRegressions() {
         { 1U, { 0xC3 } }, { 7U, { 0xB0, 0x01, 0x41, 0x5D, 0x5E, 0x5B, 0xC3 } },
         { 3U, { 0xB0, 0x01, 0xC3 } }, { 5U, { 0x48, 0x83, 0xC4, 0x38, 0xC3 } },
         { 1U, { 0xC3 } }, { 6U, { 0x48, 0x83, 0xC4, 0x70, 0x5F, 0xC3 } }, { 5U, { 0x5F, 0x5E, 0x5B, 0x5D, 0xC3 } },
-        { 3U, { 0xB0, 0x01, 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 6U, { 0x41, 0x5C, 0x5F, 0x5E, 0x5D, 0xC3 } }
+        { 3U, { 0xB0, 0x01, 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 6U, { 0x41, 0x5C, 0x5F, 0x5E, 0x5D, 0xC3 } },
+        { 3U, { 0x5F, 0x5D, 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } },
+            { 8U, { 0x48, 0x83, 0xC4, 0x68, 0x41, 0x5D, 0x5E, 0xC3 } }, { 3U, { 0xB0, 0x01, 0xC3 } }
         };
         for (std::size_t i = 0U; i < tas::addr::kHookCount; ++i) {
             const tas::HookSpec& sp = tas::addr::kHookSpecs[i];
@@ -10023,7 +10094,9 @@ bool Test_Option1_TakeOverSpliceHeadAimAndHeaderOnly() {
         { 1U, { 0xC3 } }, { 7U, { 0xB0, 0x01, 0x41, 0x5D, 0x5E, 0x5B, 0xC3 } },
         { 3U, { 0xB0, 0x01, 0xC3 } }, { 5U, { 0x48, 0x83, 0xC4, 0x38, 0xC3 } },
         { 1U, { 0xC3 } }, { 6U, { 0x48, 0x83, 0xC4, 0x70, 0x5F, 0xC3 } }, { 5U, { 0x5F, 0x5E, 0x5B, 0x5D, 0xC3 } },
-        { 3U, { 0xB0, 0x01, 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 6U, { 0x41, 0x5C, 0x5F, 0x5E, 0x5D, 0xC3 } }
+        { 3U, { 0xB0, 0x01, 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 6U, { 0x41, 0x5C, 0x5F, 0x5E, 0x5D, 0xC3 } },
+        { 3U, { 0x5F, 0x5D, 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } },
+            { 8U, { 0x48, 0x83, 0xC4, 0x68, 0x41, 0x5D, 0x5E, 0xC3 } }, { 3U, { 0xB0, 0x01, 0xC3 } }
         };
         for (std::size_t i = 0U; i < tas::addr::kHookCount; ++i) {
             const tas::HookSpec& sp = tas::addr::kHookSpecs[i];
@@ -10382,7 +10455,9 @@ bool Test_BetterInqLoadoutSwitchingAndCrossUserMtas() {
         { 1U, { 0xC3 } }, { 7U, { 0xB0, 0x01, 0x41, 0x5D, 0x5E, 0x5B, 0xC3 } },
         { 3U, { 0xB0, 0x01, 0xC3 } }, { 5U, { 0x48, 0x83, 0xC4, 0x38, 0xC3 } },
         { 1U, { 0xC3 } }, { 6U, { 0x48, 0x83, 0xC4, 0x70, 0x5F, 0xC3 } }, { 5U, { 0x5F, 0x5E, 0x5B, 0x5D, 0xC3 } },
-        { 3U, { 0xB0, 0x01, 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 6U, { 0x41, 0x5C, 0x5F, 0x5E, 0x5D, 0xC3 } }
+        { 3U, { 0xB0, 0x01, 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 6U, { 0x41, 0x5C, 0x5F, 0x5E, 0x5D, 0xC3 } },
+        { 3U, { 0x5F, 0x5D, 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } },
+        { 8U, { 0x48, 0x83, 0xC4, 0x68, 0x41, 0x5D, 0x5E, 0xC3 } }, { 3U, { 0xB0, 0x01, 0xC3 } }
     };
     for (std::size_t i = 0U; i < tas::addr::kHookCount; ++i) {
         const tas::HookSpec& sp = tas::addr::kHookSpecs[i];
@@ -10769,7 +10844,9 @@ bool Test_ExternalBetterInqRestartRestartsRecording() {
         { 1U, { 0xC3 } }, { 7U, { 0xB0, 0x01, 0x41, 0x5D, 0x5E, 0x5B, 0xC3 } },
         { 3U, { 0xB0, 0x01, 0xC3 } }, { 5U, { 0x48, 0x83, 0xC4, 0x38, 0xC3 } },
         { 1U, { 0xC3 } }, { 6U, { 0x48, 0x83, 0xC4, 0x70, 0x5F, 0xC3 } }, { 5U, { 0x5F, 0x5E, 0x5B, 0x5D, 0xC3 } },
-        { 3U, { 0xB0, 0x01, 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 6U, { 0x41, 0x5C, 0x5F, 0x5E, 0x5D, 0xC3 } }
+        { 3U, { 0xB0, 0x01, 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 6U, { 0x41, 0x5C, 0x5F, 0x5E, 0x5D, 0xC3 } },
+        { 3U, { 0x5F, 0x5D, 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } },
+        { 8U, { 0x48, 0x83, 0xC4, 0x68, 0x41, 0x5D, 0x5E, 0xC3 } }, { 3U, { 0xB0, 0x01, 0xC3 } }
     };
     for (std::size_t i = 0U; i < tas::addr::kHookCount; ++i) {
         const tas::HookSpec& sp = tas::addr::kHookSpecs[i];
@@ -11158,7 +11235,9 @@ bool Test_EarlyCtrlF0AnchorAndLegacyCompat() {
         { 1U, { 0xC3 } }, { 7U, { 0xB0, 0x01, 0x41, 0x5D, 0x5E, 0x5B, 0xC3 } },
         { 3U, { 0xB0, 0x01, 0xC3 } }, { 5U, { 0x48, 0x83, 0xC4, 0x38, 0xC3 } },
         { 1U, { 0xC3 } }, { 6U, { 0x48, 0x83, 0xC4, 0x70, 0x5F, 0xC3 } }, { 5U, { 0x5F, 0x5E, 0x5B, 0x5D, 0xC3 } },
-        { 3U, { 0xB0, 0x01, 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 6U, { 0x41, 0x5C, 0x5F, 0x5E, 0x5D, 0xC3 } }
+        { 3U, { 0xB0, 0x01, 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 6U, { 0x41, 0x5C, 0x5F, 0x5E, 0x5D, 0xC3 } },
+        { 3U, { 0x5F, 0x5D, 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } },
+        { 8U, { 0x48, 0x83, 0xC4, 0x68, 0x41, 0x5D, 0x5E, 0xC3 } }, { 3U, { 0xB0, 0x01, 0xC3 } }
     };
     for (std::size_t i = 0U; i < tas::addr::kHookCount; ++i) {
         const tas::HookSpec& sp = tas::addr::kHookSpecs[i];
@@ -11544,7 +11623,9 @@ bool Test_TapeRngAutoApplyBeforeRecordAndDirectRpc() {
         { 1U, { 0xC3 } }, { 7U, { 0xB0, 0x01, 0x41, 0x5D, 0x5E, 0x5B, 0xC3 } },
         { 3U, { 0xB0, 0x01, 0xC3 } }, { 5U, { 0x48, 0x83, 0xC4, 0x38, 0xC3 } },
         { 1U, { 0xC3 } }, { 6U, { 0x48, 0x83, 0xC4, 0x70, 0x5F, 0xC3 } }, { 5U, { 0x5F, 0x5E, 0x5B, 0x5D, 0xC3 } },
-        { 3U, { 0xB0, 0x01, 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 6U, { 0x41, 0x5C, 0x5F, 0x5E, 0x5D, 0xC3 } }
+        { 3U, { 0xB0, 0x01, 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 6U, { 0x41, 0x5C, 0x5F, 0x5E, 0x5D, 0xC3 } },
+        { 3U, { 0x5F, 0x5D, 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } },
+        { 8U, { 0x48, 0x83, 0xC4, 0x68, 0x41, 0x5D, 0x5E, 0xC3 } }, { 3U, { 0xB0, 0x01, 0xC3 } }
     };
     for (std::size_t i = 0U; i < tas::addr::kHookCount; ++i) {
         const tas::HookSpec& sp = tas::addr::kHookSpecs[i];
@@ -11803,7 +11884,9 @@ bool Test_Frame0SkeletonIirResetRestartGuardAndNonMhCamera() {
         { 1U, { 0xC3 } }, { 7U, { 0xB0, 0x01, 0x41, 0x5D, 0x5E, 0x5B, 0xC3 } },
         { 3U, { 0xB0, 0x01, 0xC3 } }, { 5U, { 0x48, 0x83, 0xC4, 0x38, 0xC3 } },
         { 1U, { 0xC3 } }, { 6U, { 0x48, 0x83, 0xC4, 0x70, 0x5F, 0xC3 } }, { 5U, { 0x5F, 0x5E, 0x5B, 0x5D, 0xC3 } },
-        { 3U, { 0xB0, 0x01, 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 6U, { 0x41, 0x5C, 0x5F, 0x5E, 0x5D, 0xC3 } }
+        { 3U, { 0xB0, 0x01, 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 6U, { 0x41, 0x5C, 0x5F, 0x5E, 0x5D, 0xC3 } },
+        { 3U, { 0x5F, 0x5D, 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } },
+        { 8U, { 0x48, 0x83, 0xC4, 0x68, 0x41, 0x5D, 0x5E, 0xC3 } }, { 3U, { 0xB0, 0x01, 0xC3 } }
     };
     for (std::size_t i = 0U; i < tas::addr::kHookCount; ++i) {
         const tas::HookSpec& sp = tas::addr::kHookSpecs[i];
@@ -12323,7 +12406,9 @@ bool Test_GranularCancelHitstopFatalisAndMultiFps90() {
         { 1U, { 0xC3 } }, { 7U, { 0xB0, 0x01, 0x41, 0x5D, 0x5E, 0x5B, 0xC3 } },
         { 3U, { 0xB0, 0x01, 0xC3 } }, { 5U, { 0x48, 0x83, 0xC4, 0x38, 0xC3 } },
         { 1U, { 0xC3 } }, { 6U, { 0x48, 0x83, 0xC4, 0x70, 0x5F, 0xC3 } }, { 5U, { 0x5F, 0x5E, 0x5B, 0x5D, 0xC3 } },
-        { 3U, { 0xB0, 0x01, 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 6U, { 0x41, 0x5C, 0x5F, 0x5E, 0x5D, 0xC3 } }
+        { 3U, { 0xB0, 0x01, 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 6U, { 0x41, 0x5C, 0x5F, 0x5E, 0x5D, 0xC3 } },
+        { 3U, { 0x5F, 0x5D, 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } },
+        { 8U, { 0x48, 0x83, 0xC4, 0x68, 0x41, 0x5D, 0x5E, 0xC3 } }, { 3U, { 0xB0, 0x01, 0xC3 } }
     };
     for (std::size_t i = 0U; i < tas::addr::kHookCount; ++i) {
         const tas::HookSpec& sp = tas::addr::kHookSpecs[i];
@@ -12941,7 +13026,9 @@ bool Test_AutoBackupAbortRecordAndRebaselineFp() {
         { 1U, { 0xC3 } }, { 7U, { 0xB0, 0x01, 0x41, 0x5D, 0x5E, 0x5B, 0xC3 } },
         { 3U, { 0xB0, 0x01, 0xC3 } }, { 5U, { 0x48, 0x83, 0xC4, 0x38, 0xC3 } },
         { 1U, { 0xC3 } }, { 6U, { 0x48, 0x83, 0xC4, 0x70, 0x5F, 0xC3 } }, { 5U, { 0x5F, 0x5E, 0x5B, 0x5D, 0xC3 } },
-        { 3U, { 0xB0, 0x01, 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 6U, { 0x41, 0x5C, 0x5F, 0x5E, 0x5D, 0xC3 } }
+        { 3U, { 0xB0, 0x01, 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 6U, { 0x41, 0x5C, 0x5F, 0x5E, 0x5D, 0xC3 } },
+        { 3U, { 0x5F, 0x5D, 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } },
+        { 8U, { 0x48, 0x83, 0xC4, 0x68, 0x41, 0x5D, 0x5E, 0xC3 } }, { 3U, { 0xB0, 0x01, 0xC3 } }
     };
     for (std::size_t i = 0U; i < tas::addr::kHookCount; ++i) {
         const tas::HookSpec& sp = tas::addr::kHookSpecs[i];
@@ -13670,7 +13757,9 @@ bool Test_TurboTier2RenderSkip_StateMachineHooksIpcAndIni() {
         { 1U, { 0xC3 } }, { 7U, { 0xB0, 0x01, 0x41, 0x5D, 0x5E, 0x5B, 0xC3 } },
         { 3U, { 0xB0, 0x01, 0xC3 } }, { 5U, { 0x48, 0x83, 0xC4, 0x38, 0xC3 } },
         { 1U, { 0xC3 } }, { 6U, { 0x48, 0x83, 0xC4, 0x70, 0x5F, 0xC3 } }, { 5U, { 0x5F, 0x5E, 0x5B, 0x5D, 0xC3 } },
-        { 3U, { 0xB0, 0x01, 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 6U, { 0x41, 0x5C, 0x5F, 0x5E, 0x5D, 0xC3 } }
+        { 3U, { 0xB0, 0x01, 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 6U, { 0x41, 0x5C, 0x5F, 0x5E, 0x5D, 0xC3 } },
+        { 3U, { 0x5F, 0x5D, 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } },
+            { 8U, { 0x48, 0x83, 0xC4, 0x68, 0x41, 0x5D, 0x5E, 0xC3 } }, { 3U, { 0xB0, 0x01, 0xC3 } }
         };
 
         auto emitAbsJmp = [](std::uintptr_t at, std::uintptr_t target) {
@@ -13891,7 +13980,7 @@ bool Test_TurboTier2RenderSkip_StateMachineHooksIpcAndIni() {
         } cleanup44{ eng, iniPath, tapePath, fpPath, fakeExe };
 
         EXPECT(eng.Init(&host, 1U), "Test 44(B1): Init failed on 16 hooks");
-        EXPECT(eng.GetStatusSnapshot().installedHookMask == 0x1FFFFFU,
+        EXPECT(eng.GetStatusSnapshot().installedHookMask == 0x0FFFFFFFU,
                "Test 44(B1): Expected installedHookMask 0x1FFFFF, got 0x%X", eng.GetStatusSnapshot().installedHookMask);
         EXPECT(eng.GetFfMode() == tas::TasFfMode::RenderSkip && eng.GetFfPreviewMs() == 100U && !eng.IsRenderSkipActive(),
                "Test 44(B1): Default ffMode should be RenderSkip/100ms/inactive");
@@ -14274,7 +14363,9 @@ bool Test_MasterSeedTapeRoundTripPlayF0ApplyAndRestore() {
         { 1U, { 0xC3 } }, { 7U, { 0xB0, 0x01, 0x41, 0x5D, 0x5E, 0x5B, 0xC3 } },
         { 3U, { 0xB0, 0x01, 0xC3 } }, { 5U, { 0x48, 0x83, 0xC4, 0x38, 0xC3 } },
         { 1U, { 0xC3 } }, { 6U, { 0x48, 0x83, 0xC4, 0x70, 0x5F, 0xC3 } }, { 5U, { 0x5F, 0x5E, 0x5B, 0x5D, 0xC3 } },
-        { 3U, { 0xB0, 0x01, 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 6U, { 0x41, 0x5C, 0x5F, 0x5E, 0x5D, 0xC3 } }
+        { 3U, { 0xB0, 0x01, 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 6U, { 0x41, 0x5C, 0x5F, 0x5E, 0x5D, 0xC3 } },
+        { 3U, { 0x5F, 0x5D, 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } },
+            { 8U, { 0x48, 0x83, 0xC4, 0x68, 0x41, 0x5D, 0x5E, 0xC3 } }, { 3U, { 0xB0, 0x01, 0xC3 } }
         };
         auto emitAbsJmp = [](std::uintptr_t at, std::uintptr_t target) {
             auto* p = reinterpret_cast<std::uint8_t*>(at);
@@ -14690,7 +14781,9 @@ bool Test_AutoReseedSuppressionAndPreRestartRecordRoll() {
         { 1U, { 0xC3 } }, { 7U, { 0xB0, 0x01, 0x41, 0x5D, 0x5E, 0x5B, 0xC3 } },
         { 3U, { 0xB0, 0x01, 0xC3 } }, { 5U, { 0x48, 0x83, 0xC4, 0x38, 0xC3 } },
         { 1U, { 0xC3 } }, { 6U, { 0x48, 0x83, 0xC4, 0x70, 0x5F, 0xC3 } }, { 5U, { 0x5F, 0x5E, 0x5B, 0x5D, 0xC3 } },
-        { 3U, { 0xB0, 0x01, 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 6U, { 0x41, 0x5C, 0x5F, 0x5E, 0x5D, 0xC3 } }
+        { 3U, { 0xB0, 0x01, 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 6U, { 0x41, 0x5C, 0x5F, 0x5E, 0x5D, 0xC3 } },
+        { 3U, { 0x5F, 0x5D, 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } },
+        { 8U, { 0x48, 0x83, 0xC4, 0x68, 0x41, 0x5D, 0x5E, 0xC3 } }, { 3U, { 0xB0, 0x01, 0xC3 } }
     };
     auto emitAbsJmp = [](std::uintptr_t at, std::uintptr_t target) {
         auto* p = reinterpret_cast<std::uint8_t*>(at);
@@ -15106,7 +15199,9 @@ bool Test_AutoRecUnifiedAutoSaveAndMultiplayerGuards() {
         { 1U, { 0xC3 } }, { 7U, { 0xB0, 0x01, 0x41, 0x5D, 0x5E, 0x5B, 0xC3 } },
         { 3U, { 0xB0, 0x01, 0xC3 } }, { 5U, { 0x48, 0x83, 0xC4, 0x38, 0xC3 } },
         { 1U, { 0xC3 } }, { 6U, { 0x48, 0x83, 0xC4, 0x70, 0x5F, 0xC3 } }, { 5U, { 0x5F, 0x5E, 0x5B, 0x5D, 0xC3 } },
-        { 3U, { 0xB0, 0x01, 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 6U, { 0x41, 0x5C, 0x5F, 0x5E, 0x5D, 0xC3 } }
+        { 3U, { 0xB0, 0x01, 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 6U, { 0x41, 0x5C, 0x5F, 0x5E, 0x5D, 0xC3 } },
+        { 3U, { 0x5F, 0x5D, 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } },
+        { 8U, { 0x48, 0x83, 0xC4, 0x68, 0x41, 0x5D, 0x5E, 0xC3 } }, { 3U, { 0xB0, 0x01, 0xC3 } }
     };
     for (std::size_t i = 0U; i < tas::addr::kHookCount; ++i) {
         const tas::HookSpec& sp = tas::addr::kHookSpecs[i];
@@ -15979,7 +16074,9 @@ bool Test_AutoRecResetOnlyGuardAndWaitingControlQuestMatch() {
         { 1U, { 0xC3 } }, { 7U, { 0xB0, 0x01, 0x41, 0x5D, 0x5E, 0x5B, 0xC3 } },
         { 3U, { 0xB0, 0x01, 0xC3 } }, { 5U, { 0x48, 0x83, 0xC4, 0x38, 0xC3 } },
         { 1U, { 0xC3 } }, { 6U, { 0x48, 0x83, 0xC4, 0x70, 0x5F, 0xC3 } }, { 5U, { 0x5F, 0x5E, 0x5B, 0x5D, 0xC3 } },
-        { 3U, { 0xB0, 0x01, 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 6U, { 0x41, 0x5C, 0x5F, 0x5E, 0x5D, 0xC3 } }
+        { 3U, { 0xB0, 0x01, 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 6U, { 0x41, 0x5C, 0x5F, 0x5E, 0x5D, 0xC3 } },
+        { 3U, { 0x5F, 0x5D, 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } },
+        { 8U, { 0x48, 0x83, 0xC4, 0x68, 0x41, 0x5D, 0x5E, 0xC3 } }, { 3U, { 0xB0, 0x01, 0xC3 } }
     };
     for (std::size_t i = 0U; i < tas::addr::kHookCount; ++i) {
         const tas::HookSpec& sp = tas::addr::kHookSpecs[i];
@@ -16540,7 +16637,9 @@ bool Test_AutoRecRewardScreenGuardAndPersistentBlendWalkReset() {
         { 1U, { 0xC3 } }, { 7U, { 0xB0, 0x01, 0x41, 0x5D, 0x5E, 0x5B, 0xC3 } },
         { 3U, { 0xB0, 0x01, 0xC3 } }, { 5U, { 0x48, 0x83, 0xC4, 0x38, 0xC3 } },
         { 1U, { 0xC3 } }, { 6U, { 0x48, 0x83, 0xC4, 0x70, 0x5F, 0xC3 } }, { 5U, { 0x5F, 0x5E, 0x5B, 0x5D, 0xC3 } },
-        { 3U, { 0xB0, 0x01, 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 6U, { 0x41, 0x5C, 0x5F, 0x5E, 0x5D, 0xC3 } }
+        { 3U, { 0xB0, 0x01, 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 6U, { 0x41, 0x5C, 0x5F, 0x5E, 0x5D, 0xC3 } },
+        { 3U, { 0x5F, 0x5D, 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } },
+        { 8U, { 0x48, 0x83, 0xC4, 0x68, 0x41, 0x5D, 0x5E, 0xC3 } }, { 3U, { 0xB0, 0x01, 0xC3 } }
     };
     auto emitAbsJmp = [](std::uintptr_t at, std::uintptr_t target) {
         auto* p = reinterpret_cast<std::uint8_t*>(at);
@@ -17067,7 +17166,9 @@ bool Test_EndedQuestRestartGuardAndHubItemPouchRefill() {
         { 1U, { 0xC3 } }, { 7U, { 0xB0, 0x01, 0x41, 0x5D, 0x5E, 0x5B, 0xC3 } },
         { 3U, { 0xB0, 0x01, 0xC3 } }, { 5U, { 0x48, 0x83, 0xC4, 0x38, 0xC3 } },
         { 1U, { 0xC3 } }, { 6U, { 0x48, 0x83, 0xC4, 0x70, 0x5F, 0xC3 } }, { 5U, { 0x5F, 0x5E, 0x5B, 0x5D, 0xC3 } },
-        { 3U, { 0xB0, 0x01, 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 6U, { 0x41, 0x5C, 0x5F, 0x5E, 0x5D, 0xC3 } }
+        { 3U, { 0xB0, 0x01, 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 6U, { 0x41, 0x5C, 0x5F, 0x5E, 0x5D, 0xC3 } },
+        { 3U, { 0x5F, 0x5D, 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } },
+        { 8U, { 0x48, 0x83, 0xC4, 0x68, 0x41, 0x5D, 0x5E, 0xC3 } }, { 3U, { 0xB0, 0x01, 0xC3 } }
     };
     auto emitAbsJmp = [](std::uintptr_t at, std::uintptr_t target) {
         auto* p = reinterpret_cast<std::uint8_t*>(at);
@@ -17824,7 +17925,9 @@ bool Test_PhaseProfilerAggregationAndBinaryTables() {
         { 1U, { 0xC3 } }, { 7U, { 0xB0, 0x01, 0x41, 0x5D, 0x5E, 0x5B, 0xC3 } },
         { 3U, { 0xB0, 0x01, 0xC3 } }, { 5U, { 0x48, 0x83, 0xC4, 0x38, 0xC3 } },
         { 1U, { 0xC3 } }, { 6U, { 0x48, 0x83, 0xC4, 0x70, 0x5F, 0xC3 } }, { 5U, { 0x5F, 0x5E, 0x5B, 0x5D, 0xC3 } },
-        { 3U, { 0xB0, 0x01, 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 6U, { 0x41, 0x5C, 0x5F, 0x5E, 0x5D, 0xC3 } }
+        { 3U, { 0xB0, 0x01, 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 6U, { 0x41, 0x5C, 0x5F, 0x5E, 0x5D, 0xC3 } },
+        { 3U, { 0x5F, 0x5D, 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } },
+            { 8U, { 0x48, 0x83, 0xC4, 0x68, 0x41, 0x5D, 0x5E, 0xC3 } }, { 3U, { 0xB0, 0x01, 0xC3 } }
         };
         for (std::size_t i = 0U; i < tas::addr::kHookCount; ++i) {
             const tas::HookSpec& sp = tas::addr::kHookSpecs[i];
@@ -18560,6 +18663,20 @@ bool Test_DeterministicScopeMtFfAndMoveLineCensus() {
             } else if (i == tas::addr::kHookUnitMoveLine) {
                 const std::uint8_t ep[6] = { 0x41, 0x5C, 0x5F, 0x5E, 0x5D, 0xC3 };
                 std::memcpy(tail, ep, sizeof(ep));
+            } else if (i == tas::addr::kHookBaseModelMatCb) {
+                const std::uint8_t ep[3] = { 0x5F, 0x5D, 0xC3 };
+                std::memcpy(tail, ep, sizeof(ep));
+            } else if (i == tas::addr::kHookSpeedTreeMatCb ||
+                       i == tas::addr::kHookEffEmitterDrawA ||
+                       i == tas::addr::kHookEffEmitterDrawB ||
+                       i == tas::addr::kHookInstancingLightCb) {
+                tail[0] = 0xC3U;
+            } else if (i == tas::addr::kHookSMhWwiseManagerMove) {
+                const std::uint8_t ep[8] = { 0x48, 0x83, 0xC4, 0x68, 0x41, 0x5D, 0x5E, 0xC3 };
+                std::memcpy(tail, ep, sizeof(ep));
+            } else if (i == tas::addr::kHookWwiseQueue1Push) {
+                const std::uint8_t ep[3] = { 0xB0, 0x01, 0xC3 };
+                std::memcpy(tail, ep, sizeof(ep));
             }
         }
 
@@ -18760,7 +18877,7 @@ bool Test_DeterministicScopeMtFfAndMoveLineCensus() {
         host.UnregisterGlobalObserver = &Mock_UnregisterGlobalObserver52;
 
         EXPECT(eng.Init(&host, 52U), "Test 52(3): TasEngine::Init failed");
-        EXPECT(eng.GetStatusSnapshot().installedHookMask == 0x1FFFFFU,
+        EXPECT(eng.GetStatusSnapshot().installedHookMask == 0x0FFFFFFFU,
                "Test 52(3): expected 21-hook mask 0x1FFFFF");
         // Fix #1: Patch P1 MUST NOT be applied in Init() (background InitWorker safety!)
         EXPECT(!eng.IsPatchP1Active(), "Test 52(3): Patch P1 must stay deferred until first main-thread tick");
@@ -19279,7 +19396,9 @@ bool Test_ReplayAuthoritativeTapeQuestId() {
         { 1U, { 0xC3 } }, { 7U, { 0xB0, 0x01, 0x41, 0x5D, 0x5E, 0x5B, 0xC3 } },
         { 3U, { 0xB0, 0x01, 0xC3 } }, { 5U, { 0x48, 0x83, 0xC4, 0x38, 0xC3 } },
         { 1U, { 0xC3 } }, { 6U, { 0x48, 0x83, 0xC4, 0x70, 0x5F, 0xC3 } }, { 5U, { 0x5F, 0x5E, 0x5B, 0x5D, 0xC3 } },
-        { 3U, { 0xB0, 0x01, 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 6U, { 0x41, 0x5C, 0x5F, 0x5E, 0x5D, 0xC3 } }
+        { 3U, { 0xB0, 0x01, 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 6U, { 0x41, 0x5C, 0x5F, 0x5E, 0x5D, 0xC3 } },
+        { 3U, { 0x5F, 0x5D, 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } },
+        { 8U, { 0x48, 0x83, 0xC4, 0x68, 0x41, 0x5D, 0x5E, 0xC3 } }, { 3U, { 0xB0, 0x01, 0xC3 } }
     };
     auto emitAbsJmp = [](std::uintptr_t at, std::uintptr_t target) {
         auto* p = reinterpret_cast<std::uint8_t*>(at);
@@ -19803,7 +19922,9 @@ bool Test_BiqSessionPatchAndUnsavedEditsSplit() {
         { 1U, { 0xC3 } }, { 7U, { 0xB0, 0x01, 0x41, 0x5D, 0x5E, 0x5B, 0xC3 } },
         { 3U, { 0xB0, 0x01, 0xC3 } }, { 5U, { 0x48, 0x83, 0xC4, 0x38, 0xC3 } },
         { 1U, { 0xC3 } }, { 6U, { 0x48, 0x83, 0xC4, 0x70, 0x5F, 0xC3 } }, { 5U, { 0x5F, 0x5E, 0x5B, 0x5D, 0xC3 } },
-        { 3U, { 0xB0, 0x01, 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 6U, { 0x41, 0x5C, 0x5F, 0x5E, 0x5D, 0xC3 } }
+        { 3U, { 0xB0, 0x01, 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 6U, { 0x41, 0x5C, 0x5F, 0x5E, 0x5D, 0xC3 } },
+        { 3U, { 0x5F, 0x5D, 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } },
+        { 8U, { 0x48, 0x83, 0xC4, 0x68, 0x41, 0x5D, 0x5E, 0xC3 } }, { 3U, { 0xB0, 0x01, 0xC3 } }
     };
     auto emitAbsJmp = [](std::uintptr_t at, std::uintptr_t target) {
         auto* p = reinterpret_cast<std::uint8_t*>(at);
@@ -20342,7 +20463,9 @@ bool Test_Phase2A_Arena32NonPreviewSkipsAndInstancingV50Mt() {
             { 3U, { 0xB0, 0x01, 0xC3 } }, { 5U, { 0x48, 0x83, 0xC4, 0x38, 0xC3 } },
             { 1U, { 0xC3 } }, { 6U, { 0x48, 0x83, 0xC4, 0x70, 0x5F, 0xC3 } },
             { 5U, { 0x5F, 0x5E, 0x5B, 0x5D, 0xC3 } },
-            { 3U, { 0xB0, 0x01, 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 6U, { 0x41, 0x5C, 0x5F, 0x5E, 0x5D, 0xC3 } }
+            { 3U, { 0xB0, 0x01, 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 6U, { 0x41, 0x5C, 0x5F, 0x5E, 0x5D, 0xC3 } },
+        { 3U, { 0x5F, 0x5D, 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } },
+            { 8U, { 0x48, 0x83, 0xC4, 0x68, 0x41, 0x5D, 0x5E, 0xC3 } }, { 3U, { 0xB0, 0x01, 0xC3 } }
         };
         for (std::size_t i = 0U; i < tas::addr::kHookCount; ++i) {
             const tas::HookSpec& sp = tas::addr::kHookSpecs[i];
@@ -20428,7 +20551,7 @@ bool Test_Phase2A_Arena32NonPreviewSkipsAndInstancingV50Mt() {
         host.UnregisterGlobalObserver = &Mock_UnregisterGlobalObserver52;
 
         EXPECT(eng.Init(&host, 55U), "Test 55(3): TasEngine::Init failed");
-        EXPECT(eng.GetStatusSnapshot().installedHookMask == 0x1FFFFFU,
+        EXPECT(eng.GetStatusSnapshot().installedHookMask == 0x0FFFFFFFU,
                "Test 55(3): expected 19-hook mask 0x1FFFFF, got 0x%X", eng.GetStatusSnapshot().installedHookMask);
 
         const auto callMain      = reinterpret_cast<void(__fastcall*)(std::uintptr_t)>(exeBase + tas::addr::kRvaMainUpdateTiming);
@@ -20565,7 +20688,7 @@ bool Test_Phase2A_Arena32NonPreviewSkipsAndInstancingV50Mt() {
             }
             EXPECT(profTxt.find(",InstV50=") != std::string::npos &&
                    profTxt.find(",MoveL15=") != std::string::npos &&
-                   profTxt.find("skipHits[shadowCull=2,drawModel=3,netMove=0]") != std::string::npos &&
+                   profTxt.find("skipHits[shadowCull=2,drawModel=3,netMove=0,matCb=0,effDraw=0,instDraw=0]") != std::string::npos &&
                    profTxt.find("scope=0x40(InstV50)") != std::string::npos,
                    "Test 55(3): prof_last.txt missing InstV50 / MoveL15 / skipHits / InstV50 trip diag!");
             ::DeleteFileA(dumpPath.c_str());
@@ -20667,7 +20790,7 @@ void __fastcall Mock_ExecuteJob_56(std::uintptr_t sMain,
 bool Test_Phase2A_Pass2_NetworkThrottle_Line15SplitMt_ExtendedProfiler() {
     // 1. Pure unit tests: Line 15 & Line 10 purity predicate, IsDefaultMhModelCbPure, [B2] v50, [E] Class profile, L2 sMhNetwork
     {
-        static_assert(tas::addr::kHookCount == 21U, "Expected 21 hooks after Stage P2-A Pass 2");
+        static_assert(tas::addr::kHookCount == 28U, "Expected 21 hooks after Stage P2-A Pass 2");
         static_assert(tas::kFfMtScopeCount == 11U, "Expected 11 FF-MT scopes including MoveL15/MoveL10/MoveL19/MoveL34");
         static_assert(tas::FfMtScopeBit(tas::kFfMtScopeMoveLine15) == 0x80U, "MoveL15 bit must be 0x80");
         static_assert(tas::FfMtScopeBit(tas::kFfMtScopeMoveLine10) == 0x100U, "MoveL10 bit must be 0x100");
@@ -20851,7 +20974,9 @@ bool Test_Phase2A_Pass2_NetworkThrottle_Line15SplitMt_ExtendedProfiler() {
             { 1U, { 0xC3 } }, { 6U, { 0x48, 0x83, 0xC4, 0x70, 0x5F, 0xC3 } },
             { 5U, { 0x5F, 0x5E, 0x5B, 0x5D, 0xC3 } },
             { 3U, { 0xB0, 0x01, 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } },
-            { 1U, { 0xC3 } }, { 6U, { 0x41, 0x5C, 0x5F, 0x5E, 0x5D, 0xC3 } }
+            { 1U, { 0xC3 } }, { 6U, { 0x41, 0x5C, 0x5F, 0x5E, 0x5D, 0xC3 } },
+        { 3U, { 0x5F, 0x5D, 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } },
+            { 8U, { 0x48, 0x83, 0xC4, 0x68, 0x41, 0x5D, 0x5E, 0xC3 } }, { 3U, { 0xB0, 0x01, 0xC3 } }
         };
         for (std::size_t i = 0U; i < tas::addr::kHookCount; ++i) {
             const tas::HookSpec& sp = tas::addr::kHookSpecs[i];
@@ -21073,6 +21198,7 @@ bool Test_Phase2A_Pass2_NetworkThrottle_Line15SplitMt_ExtendedProfiler() {
         };
         for (std::size_t idx = 0U; idx < l15Units.size(); ++idx) {
             std::uint8_t* u = l15Units[idx].data();
+            *reinterpret_cast<std::uint32_t*>(u + tas::addr::kOffUnitState) = tas::addr::kUnitStateActive;
             if (idx + 1U < l15Units.size()) {
                 *reinterpret_cast<std::uintptr_t*>(u + tas::addr::kOffUnitNext) = unit15Ptr(idx + 1U);
             }
@@ -21163,6 +21289,7 @@ bool Test_Phase2A_Pass2_NetworkThrottle_Line15SplitMt_ExtendedProfiler() {
         };
         for (std::size_t idx = 0U; idx < l10Units.size(); ++idx) {
             std::uint8_t* u = l10Units[idx].data();
+            *reinterpret_cast<std::uint32_t*>(u + tas::addr::kOffUnitState) = tas::addr::kUnitStateActive;
             if (idx + 1U < l10Units.size()) {
                 *reinterpret_cast<std::uintptr_t*>(u + tas::addr::kOffUnitNext) = unit10Ptr(idx + 1U);
             }
@@ -21275,7 +21402,7 @@ bool Test_Phase2A_Pass2_NetworkThrottle_Line15SplitMt_ExtendedProfiler() {
         const std::uint32_t obsRegBase56   = g_t52.obsRegCount;
         const std::uint32_t obsUnregBase56 = g_t52.obsUnregCount;
         EXPECT(eng.Init(&host, 56U), "Test 56(2): TasEngine::Init failed");
-        EXPECT(eng.GetStatusSnapshot().installedHookMask == 0x1FFFFFU,
+        EXPECT(eng.GetStatusSnapshot().installedHookMask == 0x0FFFFFFFU,
                "Test 56(2): expected 21-hook mask 0x1FFFFF, got 0x%X", eng.GetStatusSnapshot().installedHookMask);
         EXPECT(g_t52.obsRegCount == obsRegBase56 && !eng.IsFfMtObserverRegistered(),
                "Test 56(2): Init() must NOT register GlobalObserver");
@@ -21468,7 +21595,7 @@ bool Test_Phase2A_Pass2_NetworkThrottle_Line15SplitMt_ExtendedProfiler() {
             EXPECT(profTxt.find(",MoveL15=") != std::string::npos &&
                    profTxt.find(",MoveL10=") != std::string::npos &&
                    profTxt.find("l15Split[mt=19,ser=9] l10Split[mt=38,ser=10]") != std::string::npos &&
-                   profTxt.find("skipHits[shadowCull=0,drawModel=0,netMove=3]") != std::string::npos &&
+                   profTxt.find("skipHits[shadowCull=0,drawModel=0,netMove=3,matCb=0,effDraw=0,instDraw=0]") != std::string::npos &&
                    profTxt.find("[B2] MOVE-AFTER (v50) LINES") != std::string::npos &&
                    profTxt.find("uGimmickModel fields (n=18):") != std::string::npos &&
                    profTxt.find("pureMtEligible=19/28") != std::string::npos &&
@@ -21602,7 +21729,9 @@ bool Test_Pass2c_ParallelContactsNeutralizer_JoinBlock_And_HookedProfL2() {
         { 3U, { 0xB0, 0x01, 0xC3 } }, { 5U, { 0x48, 0x83, 0xC4, 0x38, 0xC3 } },
         { 1U, { 0xC3 } }, { 6U, { 0x48, 0x83, 0xC4, 0x70, 0x5F, 0xC3 } },
         { 5U, { 0x5F, 0x5E, 0x5B, 0x5D, 0xC3 } },
-        { 3U, { 0xB0, 0x01, 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 6U, { 0x41, 0x5C, 0x5F, 0x5E, 0x5D, 0xC3 } }
+        { 3U, { 0xB0, 0x01, 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 6U, { 0x41, 0x5C, 0x5F, 0x5E, 0x5D, 0xC3 } },
+        { 3U, { 0x5F, 0x5D, 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } },
+        { 8U, { 0x48, 0x83, 0xC4, 0x68, 0x41, 0x5D, 0x5E, 0xC3 } }, { 3U, { 0xB0, 0x01, 0xC3 } }
     };
     for (std::size_t i = 0U; i < tas::addr::kHookCount; ++i) {
         const tas::HookSpec& sp = tas::addr::kHookSpecs[i];
@@ -22170,7 +22299,9 @@ bool Test_StageP2B_OptInVfxMoveLines_L19_L34() {
             { 1U, { 0xC3 } }, { 6U, { 0x48, 0x83, 0xC4, 0x70, 0x5F, 0xC3 } },
             { 5U, { 0x5F, 0x5E, 0x5B, 0x5D, 0xC3 } },
             { 3U, { 0xB0, 0x01, 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } },
-            { 1U, { 0xC3 } }, { 6U, { 0x41, 0x5C, 0x5F, 0x5E, 0x5D, 0xC3 } }
+            { 1U, { 0xC3 } }, { 6U, { 0x41, 0x5C, 0x5F, 0x5E, 0x5D, 0xC3 } },
+        { 3U, { 0x5F, 0x5D, 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } },
+            { 8U, { 0x48, 0x83, 0xC4, 0x68, 0x41, 0x5D, 0x5E, 0xC3 } }, { 3U, { 0xB0, 0x01, 0xC3 } }
         };
         for (std::size_t i = 0U; i < tas::addr::kHookCount; ++i) {
             const tas::HookSpec& sp = tas::addr::kHookSpecs[i];
@@ -22232,6 +22363,7 @@ bool Test_StageP2B_OptInVfxMoveLines_L19_L34() {
         };
         for (std::size_t idx = 0U; idx < l19Units.size(); ++idx) {
             std::uint8_t* u = l19Units[idx].data();
+            *reinterpret_cast<std::uint32_t*>(u + tas::addr::kOffUnitState) = tas::addr::kUnitStateActive;
             if (idx + 1U < l19Units.size()) {
                 *reinterpret_cast<std::uintptr_t*>(u + tas::addr::kOffUnitNext) = unit19Ptr(idx + 1U);
             }
@@ -22277,6 +22409,7 @@ bool Test_StageP2B_OptInVfxMoveLines_L19_L34() {
         };
         for (std::size_t idx = 0U; idx < l34Units.size(); ++idx) {
             std::uint8_t* u = l34Units[idx].data();
+            *reinterpret_cast<std::uint32_t*>(u + tas::addr::kOffUnitState) = tas::addr::kUnitStateActive;
             if (idx + 1U < l34Units.size()) {
                 *reinterpret_cast<std::uintptr_t*>(u + tas::addr::kOffUnitNext) = unit34Ptr(idx + 1U);
             }
@@ -22513,6 +22646,1628 @@ bool Test_StageP2B_OptInVfxMoveLines_L19_L34() {
     return true;
 }
 
+// ============================================================================
+//  Test 59: Phase-3 Wave 1B — Hook #20 Main-Thread Queue-Drain Before Split-Pass
+//           (Queue 1 mAddQueue, Queue 2 mSetupSerialQueue, Queue 3 2-frame
+//            mKillQueue + CS unlink + dtor + head re-read + state!=8 serial tail)
+//           & Line 15 Pure Component Whitelist (cpWwiseTimeline +
+//            cpConstraintLightController)
+// ============================================================================
+struct Test59State {
+    std::uintptr_t               fakeMain          = 0U;
+    std::uintptr_t               fakeUnit          = 0U;
+    std::uint32_t                engineMode        = kMhwRngModeTakeover;
+    std::uint32_t                origMoveLineCalls = 0U;
+    std::uint32_t                execJobBatchCalls = 0U;
+    std::uint32_t                execJobQueueCalls = 0U;
+    std::uint32_t                obsBatchCC        = 0U;
+    std::uint32_t                obsBatchMask      = 0U;
+    std::uint32_t                obsBatchCount     = 0U;
+    std::uint32_t                obsQueueDrainCC   = 0U;
+    std::vector<std::uintptr_t>  mtMovedUnits;
+    std::vector<std::uintptr_t>  serialMovedUnits;
+    std::vector<std::uintptr_t>  q1SetupUnits;
+    std::vector<std::uintptr_t>  q2SetupUnits;
+    std::vector<std::uintptr_t>  onKillUnits;
+    std::vector<std::uintptr_t>  removeLateUnits;
+    std::vector<std::uintptr_t>  removeLateArrs;
+    std::vector<std::uintptr_t>  dtorUnits;
+    std::vector<std::uint32_t>   dtorFlags;
+    std::uint32_t                growCalls         = 0U;
+    std::uintptr_t               growBufStorage[64]{};
+    // Optional re-entrant append test during onKillFn:
+    std::uintptr_t               reentrantKillArr  = 0U;
+    std::uintptr_t               reentrantKillUnit = 0U;
+};
+Test59State g_t59{};
+
+std::uint32_t __cdecl Mock_GetEngineMode59() { return g_t59.engineMode; }
+void __cdecl Mock_SetEngineMode59(std::uint32_t mode) {
+    g_t59.engineMode = mode;
+}
+
+void __fastcall Observe_OrigMoveLine_59(std::uintptr_t, std::uint32_t) {
+    ++g_t59.origMoveLineCalls;
+}
+
+void __fastcall Mock_UnitGenericMove_59(std::uintptr_t unit) {
+    if (tas::TasEngine::Instance().GetFfMtActiveScopeMaskForTest() != 0U) {
+        g_t59.mtMovedUnits.push_back(unit);
+    } else {
+        g_t59.serialMovedUnits.push_back(unit);
+    }
+}
+
+void __fastcall Mock_UnitGenericSetup_59(std::uintptr_t unit) {
+    g_t59.q2SetupUnits.push_back(unit);
+}
+
+void __fastcall Mock_ExecuteJob_59(std::uintptr_t sMain,
+                                   std::uint32_t,
+                                   void* jobs,
+                                   std::uint32_t count,
+                                   std::uintptr_t) {
+    const std::uint32_t curCC = *reinterpret_cast<const std::uint32_t*>(sMain + tas::addr::kOffMainThreadNum);
+    if (jobs == nullptr && count == 0U) {
+        // Queue 1 ST drain path (matches sMain::executeJob @ 0x14225E860 -> 0x14225EA0A -> 0x14225EAE9)
+        ++g_t59.execJobQueueCalls;
+        g_t59.obsQueueDrainCC = curCC;
+        auto* pCnt = reinterpret_cast<std::uint32_t*>(sMain + tas::addr::kOffMainQueuedJobCount);
+        const std::uint32_t qCnt = *pCnt;
+        const auto* qItems = reinterpret_cast<const tas::UnitJobItem*>(sMain + tas::addr::kOffMainQueuedJobBase);
+        for (std::uint32_t i = 0U; i < qCnt; ++i) {
+            g_t59.q1SetupUnits.push_back(qItems[i].arg0);
+        }
+        *pCnt = 0U;
+        return;
+    }
+    ++g_t59.execJobBatchCalls;
+    g_t59.obsBatchCC    = curCC;
+    g_t59.obsBatchMask  = tas::TasEngine::Instance().GetFfMtActiveScopeMaskForTest();
+    g_t59.obsBatchCount = count;
+    const auto* arr = reinterpret_cast<const tas::UnitJobItem*>(jobs);
+    for (std::uint32_t i = 0U; i < count; ++i) {
+        using JobFn = void(__fastcall*)(std::uintptr_t);
+        reinterpret_cast<JobFn>(arr[i].fn)(arr[i].arg0);
+    }
+}
+
+void __fastcall Mock_UnitOnKill_59(std::uintptr_t, std::uintptr_t unit) {
+    g_t59.onKillUnits.push_back(unit);
+    // Exercise dynamic re-entrant append to mKillQueue (verifies loop re-reads count & data each iteration!)
+    if (g_t59.reentrantKillArr != 0U && g_t59.reentrantKillUnit != 0U) {
+        const std::uintptr_t arr = g_t59.reentrantKillArr;
+        const std::uintptr_t addU = g_t59.reentrantKillUnit;
+        g_t59.reentrantKillArr  = 0U;
+        g_t59.reentrantKillUnit = 0U;
+        auto* pCnt  = reinterpret_cast<std::uint32_t*>(arr + tas::addr::kOffMtArrayCount);
+        auto* pData = *reinterpret_cast<std::uintptr_t**>(arr + tas::addr::kOffMtArrayData);
+        pData[*pCnt] = addU;
+        ++(*pCnt);
+    }
+}
+
+void __fastcall Mock_MtArrayRemovePtr_59(std::uintptr_t mtArray, std::uintptr_t ptr) {
+    g_t59.removeLateArrs.push_back(mtArray);
+    g_t59.removeLateUnits.push_back(ptr);
+}
+
+void __fastcall Mock_MtArrayGrowPtr_59(std::uintptr_t mtArray, std::uint32_t newCap) {
+    ++g_t59.growCalls;
+    *reinterpret_cast<std::uint32_t*>(mtArray + tas::addr::kOffMtArrayCap)   = newCap;
+    *reinterpret_cast<std::uintptr_t*>(mtArray + tas::addr::kOffMtArrayData) =
+        reinterpret_cast<std::uintptr_t>(g_t59.growBufStorage);
+}
+
+void __fastcall Mock_UnitDeletingDtor_59(std::uintptr_t unit, std::uint32_t flags) {
+    g_t59.dtorUnits.push_back(unit);
+    g_t59.dtorFlags.push_back(flags);
+}
+
+struct FakeDti59 { std::uintptr_t pad0; const char* name; };
+FakeDti59 g_t59DtiWwise{ 0U, "cpWwiseTimeline" };
+FakeDti59 g_t59DtiLight{ 0U, "cpConstraintLightController" };
+FakeDti59 g_t59DtiGm{ 0U, "uGimmickModel" };
+FakeDti59 g_t59DtiSt{ 0U, "uGimmickSpeedTree" };
+std::uintptr_t __fastcall Mock_GetDtiWwise_59(std::uintptr_t) { return reinterpret_cast<std::uintptr_t>(&g_t59DtiWwise); }
+std::uintptr_t __fastcall Mock_GetDtiLight_59(std::uintptr_t) { return reinterpret_cast<std::uintptr_t>(&g_t59DtiLight); }
+std::uintptr_t __fastcall Mock_GetDtiGm_59(std::uintptr_t)    { return reinterpret_cast<std::uintptr_t>(&g_t59DtiGm); }
+std::uintptr_t __fastcall Mock_GetDtiSt_59(std::uintptr_t)    { return reinterpret_cast<std::uintptr_t>(&g_t59DtiSt); }
+
+bool Test_Phase3_Wave1B_QueueDrainAndLine15CompWhitelist() {
+    g_t59 = Test59State{};
+    tas::TasEngine& eng = tas::TasEngine::Instance();
+    eng.Shutdown();
+
+    const std::string rootDir = "build\\test_tas_engine_tmp";
+    const std::string tasDir  = rootDir + "\\tas";
+    const std::string iniPath = tasDir + "\\mhw_tas.ini";
+    ::CreateDirectoryA(rootDir.c_str(), nullptr);
+    ::CreateDirectoryA(tasDir.c_str(), nullptr);
+    ::DeleteFileA(iniPath.c_str());
+
+    constexpr std::size_t kFakeExeSize = 0x05200000U;
+    auto* fakeExe = static_cast<std::uint8_t*>(
+        ::VirtualAlloc(nullptr, kFakeExeSize, MEM_RESERVE, PAGE_NOACCESS));
+    EXPECT(fakeExe != nullptr, "Test 59: VirtualAlloc reserve failed");
+    if (!fakeExe) return false;
+    struct FreeExe59 { std::uint8_t* p; ~FreeExe59() { if (p) ::VirtualFree(p, 0U, MEM_RELEASE); } } fe59{ fakeExe };
+
+    const auto exeBase = reinterpret_cast<std::uintptr_t>(fakeExe);
+    const auto exeEnd  = exeBase + kFakeExeSize;
+    auto commitPage = [](std::uintptr_t va, DWORD prot) -> bool {
+        return ::VirtualAlloc(reinterpret_cast<void*>(va & ~0xFFFULL), 8192U, MEM_COMMIT, prot) != nullptr;
+    };
+
+    EXPECT(commitPage(exeBase + tas::addr::kRvaStampCurFrameDrawnPassMask, PAGE_EXECUTE_READWRITE), "Test 59: commit P1");
+    std::memcpy(reinterpret_cast<void*>(exeBase + tas::addr::kRvaStampCurFrameDrawnPassMask),
+                tas::addr::kPatchP1OrigBytes, 16U);
+    EXPECT(commitPage(exeBase + tas::addr::kRvaSMhMainPtr, PAGE_READWRITE), "Test 59: commit sMhMain ptr");
+    EXPECT(commitPage(exeBase + tas::addr::kRvaSMhUnitPtr, PAGE_READWRITE), "Test 59: commit sMhUnit ptr");
+    EXPECT(commitPage(exeBase + tas::addr::kRvaSMhRenderPtr, PAGE_READWRITE), "Test 59: commit sMhRender ptr");
+    EXPECT(commitPage(exeBase + tas::addr::kRvaSWwiseListenerPtr, PAGE_READWRITE), "Test 59: commit sWwiseListener ptr");
+    EXPECT(commitPage(exeBase + tas::addr::kRvaMainMtActiveFlag, PAGE_READWRITE), "Test 59: commit MainMtActiveFlag");
+    EXPECT(commitPage(exeBase + tas::addr::kRvaGimmickModelVft, PAGE_READWRITE), "Test 59: commit uGimmickModel vft");
+    EXPECT(commitPage(exeBase + tas::addr::kRvaGimmickSpeedTreeVft, PAGE_READWRITE), "Test 59: commit uGimmickSpeedTree vft");
+    EXPECT(commitPage(exeBase + tas::addr::kRvaCompWwiseTimelineVft, PAGE_READWRITE), "Test 59: commit cpWwiseTimeline vft");
+    EXPECT(commitPage(exeBase + tas::addr::kRvaCompConstraintLightCtrlVft, PAGE_READWRITE), "Test 59: commit cpConstraintLightCtrl vft");
+    EXPECT(commitPage(exeBase + tas::addr::kRvaMhEffectVft, PAGE_READWRITE), "Test 59: commit uMhEffect vft");
+
+    // Wire mock vtables: getDti (slot 4 @ +0x20) for census + deleting dtor (slot 0 @ +0x00) for uMhEffect Queue 3!
+    *reinterpret_cast<std::uintptr_t*>(exeBase + tas::addr::kRvaGimmickModelVft + tas::addr::kOffUnitVftGetDti) =
+        reinterpret_cast<std::uintptr_t>(&Mock_GetDtiGm_59);
+    *reinterpret_cast<std::uintptr_t*>(exeBase + tas::addr::kRvaGimmickSpeedTreeVft + tas::addr::kOffUnitVftGetDti) =
+        reinterpret_cast<std::uintptr_t>(&Mock_GetDtiSt_59);
+    *reinterpret_cast<std::uintptr_t*>(exeBase + tas::addr::kRvaCompWwiseTimelineVft + tas::addr::kOffUnitVftGetDti) =
+        reinterpret_cast<std::uintptr_t>(&Mock_GetDtiWwise_59);
+    *reinterpret_cast<std::uintptr_t*>(exeBase + tas::addr::kRvaCompConstraintLightCtrlVft + tas::addr::kOffUnitVftGetDti) =
+        reinterpret_cast<std::uintptr_t>(&Mock_GetDtiLight_59);
+    *reinterpret_cast<std::uintptr_t*>(exeBase + tas::addr::kRvaMhEffectVft + 0x00U) =
+        reinterpret_cast<std::uintptr_t>(&Mock_UnitDeletingDtor_59);
+
+    struct SynthStub59 { std::size_t epilogueLen; std::uint8_t epilogue[8]; };
+    const SynthStub59 kStubs59[tas::addr::kHookCount] = {
+        { 1U, { 0xC3 } }, { 6U, { 0x41, 0x5F, 0x41, 0x5E, 0x5D, 0xC3 } },
+        { 1U, { 0xC3 } }, { 1U, { 0xC3 } },
+        { 4U, { 0x41, 0x5F, 0x5D, 0xC3 } }, { 3U, { 0x5F, 0x5D, 0xC3 } },
+        { 8U, { 0x48, 0x83, 0xC4, 0x28, 0x41, 0x5F, 0x5B, 0xC3 } }, { 3U, { 0x5B, 0x5D, 0xC3 } },
+        { 1U, { 0xC3 } }, { 1U, { 0xC3 } },
+        { 7U, { 0xB0, 0x01, 0x41, 0x5D, 0x5E, 0x5B, 0xC3 } },
+        { 3U, { 0xB0, 0x01, 0xC3 } }, { 5U, { 0x48, 0x83, 0xC4, 0x38, 0xC3 } },
+        { 1U, { 0xC3 } }, { 6U, { 0x48, 0x83, 0xC4, 0x70, 0x5F, 0xC3 } },
+        { 5U, { 0x5F, 0x5E, 0x5B, 0x5D, 0xC3 } },
+        { 3U, { 0xB0, 0x01, 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } },
+        { 1U, { 0xC3 } }, { 6U, { 0x41, 0x5C, 0x5F, 0x5E, 0x5D, 0xC3 } },
+        { 3U, { 0x5F, 0x5D, 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } },
+        { 8U, { 0x48, 0x83, 0xC4, 0x68, 0x41, 0x5D, 0x5E, 0xC3 } }, { 3U, { 0xB0, 0x01, 0xC3 } }
+    };
+    for (std::size_t i = 0U; i < tas::addr::kHookCount; ++i) {
+        const tas::HookSpec& sp = tas::addr::kHookSpecs[i];
+        const std::uintptr_t site = exeBase + sp.rva;
+        EXPECT(commitPage(site, PAGE_EXECUTE_READWRITE), "Test 59: commit hook %zu", i);
+        std::memcpy(reinterpret_cast<void*>(site), sp.prologue, sp.patchLen);
+        auto* tail = reinterpret_cast<std::uint8_t*>(site + sp.patchLen);
+        if (i == tas::addr::kHookUnitMoveLine) {
+            const std::uint64_t cb = reinterpret_cast<std::uint64_t>(&Observe_OrigMoveLine_59);
+            std::uint8_t code[17] = {
+                0x41, 0x5C, 0x5F, 0x5E, 0x5D,
+                0x48, 0xB8, 0, 0, 0, 0, 0, 0, 0, 0,
+                0xFF, 0xE0
+            };
+            std::memcpy(code + 7U, &cb, 8U);
+            std::memcpy(tail, code, sizeof(code));
+        } else {
+            std::memcpy(tail, kStubs59[i].epilogue, kStubs59[i].epilogueLen);
+        }
+    }
+
+    std::vector<std::uint8_t> fakeMain(0xA0000U, 0U);
+    std::vector<std::uint8_t> fakeUnit(0x3E0000U, 0U); // Full size covering +0x3DD870/+0x3DDD70 cached job counts!
+    std::vector<std::uint8_t> fakeRender(0x20000U, 0U);
+    std::vector<std::uint8_t> fakeListener(0x400U, 0U);
+    alignas(16) std::uint64_t fakeEventBoxes[32]{};
+
+    // Initialize real CRITICAL_SECTION at fakeUnit + kOffUnitCs so Queue 3 lock path runs live!
+    auto* unitCs = reinterpret_cast<CRITICAL_SECTION*>(fakeUnit.data() + tas::addr::kOffUnitCs);
+    ::InitializeCriticalSection(unitCs);
+    struct CsGuard59 { CRITICAL_SECTION* cs; ~CsGuard59() { if (cs) ::DeleteCriticalSection(cs); } } csGuard{ unitCs };
+
+    g_t59.fakeMain = reinterpret_cast<std::uintptr_t>(fakeMain.data());
+    g_t59.fakeUnit = reinterpret_cast<std::uintptr_t>(fakeUnit.data());
+    *reinterpret_cast<std::uintptr_t*>(exeBase + tas::addr::kRvaSMhMainPtr)        = g_t59.fakeMain;
+    *reinterpret_cast<std::uintptr_t*>(exeBase + tas::addr::kRvaSMhUnitPtr)        = g_t59.fakeUnit;
+    *reinterpret_cast<std::uintptr_t*>(exeBase + tas::addr::kRvaSMhRenderPtr)      = reinterpret_cast<std::uintptr_t>(fakeRender.data());
+    *reinterpret_cast<std::uintptr_t*>(exeBase + tas::addr::kRvaSWwiseListenerPtr) = reinterpret_cast<std::uintptr_t>(fakeListener.data());
+    *reinterpret_cast<std::uint8_t*>(exeBase + tas::addr::kRvaMainMtActiveFlag)    = 0U;
+
+    // Listener camera position at (100, 200, 300)
+    *reinterpret_cast<float*>(fakeListener.data() + tas::addr::kOffWwiseListenerPos + 0U) = 100.0f;
+    *reinterpret_cast<float*>(fakeListener.data() + tas::addr::kOffWwiseListenerPos + 4U) = 200.0f;
+    *reinterpret_cast<float*>(fakeListener.data() + tas::addr::kOffWwiseListenerPos + 8U) = 300.0f;
+
+    for (std::uint32_t i = 1U; i <= 11U; ++i) {
+        const std::uintptr_t slotBase = static_cast<std::uintptr_t>(i) * tas::addr::kMainWorkerSlotStride;
+        *reinterpret_cast<std::uintptr_t*>(fakeMain.data() + slotBase + tas::addr::kOffMainWorkerSlotBase)    = 0x500U + i * 4U;
+        *reinterpret_cast<std::uint32_t*>(fakeMain.data() + slotBase + tas::addr::kOffMainWorkerThreadIdOff)  = 9000U + i;
+        *reinterpret_cast<std::uintptr_t*>(fakeMain.data() + slotBase + tas::addr::kOffMainWorkerEventBoxOff) = reinterpret_cast<std::uintptr_t>(&fakeEventBoxes[i]);
+        *reinterpret_cast<std::uint32_t*>(fakeMain.data() + slotBase + tas::addr::kOffMainWorkerIndexOff)     = i;
+        *reinterpret_cast<std::uint32_t*>(fakeMain.data() + slotBase + tas::addr::kOffMainWorkerActiveOff)    = 1U;
+        *reinterpret_cast<std::uint8_t*>(fakeMain.data() + slotBase + tas::addr::kOffMainWorkerShutdownOff)   = 0U;
+    }
+    *reinterpret_cast<std::uint8_t*>(fakeMain.data() + tas::addr::kOffMainThreadsCreated)    = 1U;
+    *reinterpret_cast<std::uint32_t*>(fakeMain.data() + tas::addr::kOffMainThreadNum)        = 12U;
+    *reinterpret_cast<std::uint32_t*>(fakeMain.data() + tas::addr::kOffMainRequestThreadNum) = 12U;
+    *reinterpret_cast<float*>(fakeMain.data() + tas::addr::kOffMainTargetFps)                = 60.0f;
+    *reinterpret_cast<float*>(fakeMain.data() + tas::addr::kOffMainFpsLimit)                 = 60.0f;
+    *reinterpret_cast<float*>(fakeMain.data() + tas::addr::kOffMainDeltaTime)                = 1.0f;
+    *reinterpret_cast<std::uint32_t*>(fakeUnit.data() + tas::addr::kOffUnitMoveLineCount)    = 40U;
+    *reinterpret_cast<std::uint64_t*>(fakeUnit.data() + tas::addr::kOffUnitActiveMask)       = 0x0FULL;
+
+    // ---- PART A: Line 15 cpWwiseTimeline + cpConstraintLightController Whitelist (24 units: 18 pure + 6 dirty) ----
+    const std::uintptr_t gmVft    = exeBase + tas::addr::kRvaGimmickModelVft;
+    const std::uintptr_t stVft    = exeBase + tas::addr::kRvaGimmickSpeedTreeVft;
+    const std::uintptr_t wwVft    = exeBase + tas::addr::kRvaCompWwiseTimelineVft;
+    const std::uintptr_t clVft    = exeBase + tas::addr::kRvaCompConstraintLightCtrlVft;
+    const std::uintptr_t effVft   = exeBase + tas::addr::kRvaMhEffectVft;
+
+    auto initDefaultGm59 = [&](std::uint8_t* u) {
+        const auto a = reinterpret_cast<std::uintptr_t>(u);
+        *reinterpret_cast<std::uintptr_t*>(u)                                       = gmVft;
+        *reinterpret_cast<std::uint32_t*>(u + tas::addr::kOffUnitState)             = tas::addr::kUnitStateActive;
+        *reinterpret_cast<std::uintptr_t*>(u + tas::addr::kOffMhModelPreCbTarget)   = a;
+        *reinterpret_cast<std::uintptr_t*>(u + tas::addr::kOffMhModelPreCbFn0)      = exeBase + tas::addr::kRvaMhModelDefaultPreCbFn;
+        *reinterpret_cast<std::uint64_t*>(u + tas::addr::kOffMhModelPreCbCount)     = 1ULL;
+        *reinterpret_cast<std::uintptr_t*>(u + tas::addr::kOffMhModelPostCbTarget)  = a;
+        *reinterpret_cast<std::uintptr_t*>(u + tas::addr::kOffMhModelPostCbFn0)     = exeBase + tas::addr::kRvaMhModelDefaultPostCbFn;
+        *reinterpret_cast<std::uint64_t*>(u + tas::addr::kOffMhModelPostCbCount)    = 1ULL;
+        *reinterpret_cast<std::uintptr_t*>(u + tas::addr::kOffMhModelTailCbTarget)  = a;
+        *reinterpret_cast<std::uintptr_t*>(u + tas::addr::kOffMhModelTailCbFn0)     = exeBase + tas::addr::kRvaMhModelDefaultTailCbFn;
+        *reinterpret_cast<std::uint64_t*>(u + tas::addr::kOffMhModelTailCbCount)    = 1ULL;
+    };
+
+    std::vector<std::vector<std::uint8_t>> l15Units(24U, std::vector<std::uint8_t>(0xA00U, 0U));
+    std::vector<std::vector<std::uint8_t>> l15Comps(24U, std::vector<std::uint8_t>(0x100U, 0U));
+    std::vector<std::uintptr_t> expPure15, expSer15;
+    auto u15 = [&](std::size_t i) -> std::uintptr_t { return reinterpret_cast<std::uintptr_t>(l15Units[i].data()); };
+    auto c15 = [&](std::size_t i) -> std::uintptr_t { return reinterpret_cast<std::uintptr_t>(l15Comps[i].data()); };
+
+    for (std::size_t i = 0U; i < l15Units.size(); ++i) {
+        std::uint8_t* u = l15Units[i].data();
+        std::uint8_t* c = l15Comps[i].data();
+        if (i + 1U < l15Units.size()) {
+            *reinterpret_cast<std::uintptr_t*>(u + tas::addr::kOffUnitNext) = u15(i + 1U);
+        }
+        initDefaultGm59(u);
+        *reinterpret_cast<std::uintptr_t*>(u + tas::addr::kOffUnitCompListHead) = c15(i);
+
+        if (i < 4U) {
+            // Pure #1: cpWwiseTimeline uninitialized (+0xA0 == 0)
+            *reinterpret_cast<std::uintptr_t*>(c) = wwVft;
+            c[tas::addr::kOffWwiseTimelineActiveFlag] = 1U;
+            c[tas::addr::kOffWwiseTimelineInitFlag]   = 0U;
+            *reinterpret_cast<std::uint32_t*>(c + tas::addr::kOffWwiseTimelineGroupCount) = 3U;
+            expPure15.push_back(u15(i));
+        } else if (i < 8U) {
+            // Pure #2: cpWwiseTimeline inactive (!(byte[+0x5C] & 1))
+            *reinterpret_cast<std::uintptr_t*>(c) = wwVft;
+            c[tas::addr::kOffWwiseTimelineActiveFlag] = 0U;
+            c[tas::addr::kOffWwiseTimelineInitFlag]   = 1U;
+            *reinterpret_cast<std::uint32_t*>(c + tas::addr::kOffWwiseTimelineGroupCount) = 2U;
+            expPure15.push_back(u15(i));
+        } else if (i < 11U) {
+            // Pure #3: cpWwiseTimeline zero timeline groups (+0x80 == 0)
+            *reinterpret_cast<std::uintptr_t*>(c) = wwVft;
+            c[tas::addr::kOffWwiseTimelineActiveFlag] = 1U;
+            c[tas::addr::kOffWwiseTimelineInitFlag]   = 1U;
+            *reinterpret_cast<std::uint32_t*>(c + tas::addr::kOffWwiseTimelineGroupCount) = 0U;
+            expPure15.push_back(u15(i));
+        } else if (i < 15U) {
+            // Pure #4: cpWwiseTimeline already distance-culled (+0x8C=1, owner=u, dist=1500 > cullDist=1000)
+            *reinterpret_cast<std::uintptr_t*>(c) = wwVft;
+            c[tas::addr::kOffWwiseTimelineActiveFlag] = 1U;
+            c[tas::addr::kOffWwiseTimelineInitFlag]   = 1U;
+            c[tas::addr::kOffWwiseTimelineCulledFlag] = 1U;
+            *reinterpret_cast<std::uintptr_t*>(c + tas::addr::kOffWwiseTimelineOwner)     = u15(i);
+            *reinterpret_cast<std::uint32_t*>(c + tas::addr::kOffWwiseTimelineGroupCount) = 4U;
+            *reinterpret_cast<float*>(c + tas::addr::kOffWwiseTimelineCullDist)           = 1000.0f;
+            *reinterpret_cast<float*>(u + tas::addr::kOffModelWorldPos + 0U)              = 1600.0f; // dx=1500 -> distSq=2.25e6 > 1e6
+            *reinterpret_cast<float*>(u + tas::addr::kOffModelWorldPos + 4U)              = 200.0f;
+            *reinterpret_cast<float*>(u + tas::addr::kOffModelWorldPos + 8U)              = 300.0f;
+            expPure15.push_back(u15(i));
+        } else if (i < 18U) {
+            // Pure #5: cpConstraintLightController with null mParamRes (+0x90 == 0), both GM & SpeedTree!
+            if (i == 17U) {
+                *reinterpret_cast<std::uintptr_t*>(u) = stVft;
+            }
+            *reinterpret_cast<std::uintptr_t*>(c) = clVft;
+            *reinterpret_cast<std::uintptr_t*>(c + tas::addr::kOffConstraintLightParamRes) = 0U;
+            expPure15.push_back(u15(i));
+        } else if (i == 18U) {
+            // Reject #1: cpWwiseTimeline active in-range (dist=500 <= cullDist=1000)
+            *reinterpret_cast<std::uintptr_t*>(c) = wwVft;
+            c[tas::addr::kOffWwiseTimelineActiveFlag] = 1U;
+            c[tas::addr::kOffWwiseTimelineInitFlag]   = 1U;
+            c[tas::addr::kOffWwiseTimelineCulledFlag] = 1U;
+            *reinterpret_cast<std::uintptr_t*>(c + tas::addr::kOffWwiseTimelineOwner)     = u15(i);
+            *reinterpret_cast<std::uint32_t*>(c + tas::addr::kOffWwiseTimelineGroupCount) = 2U;
+            *reinterpret_cast<float*>(c + tas::addr::kOffWwiseTimelineCullDist)           = 1000.0f;
+            *reinterpret_cast<float*>(u + tas::addr::kOffModelWorldPos + 0U)              = 600.0f; // dx=500 -> 2.5e5 <= 1e6
+            *reinterpret_cast<float*>(u + tas::addr::kOffModelWorldPos + 4U)              = 200.0f;
+            *reinterpret_cast<float*>(u + tas::addr::kOffModelWorldPos + 8U)              = 300.0f;
+            expSer15.push_back(u15(i));
+        } else if (i == 19U) {
+            // Reject #2: cpWwiseTimeline first-cull transition (+0x8C == 0 EVEN THOUGH far away -> must call 0x14130B740 serially!)
+            *reinterpret_cast<std::uintptr_t*>(c) = wwVft;
+            c[tas::addr::kOffWwiseTimelineActiveFlag] = 1U;
+            c[tas::addr::kOffWwiseTimelineInitFlag]   = 1U;
+            c[tas::addr::kOffWwiseTimelineCulledFlag] = 0U;
+            *reinterpret_cast<std::uintptr_t*>(c + tas::addr::kOffWwiseTimelineOwner)     = u15(i);
+            *reinterpret_cast<std::uint32_t*>(c + tas::addr::kOffWwiseTimelineGroupCount) = 2U;
+            *reinterpret_cast<float*>(c + tas::addr::kOffWwiseTimelineCullDist)           = 1000.0f;
+            *reinterpret_cast<float*>(u + tas::addr::kOffModelWorldPos + 0U)              = 9000.0f;
+            expSer15.push_back(u15(i));
+        } else if (i == 20U) {
+            // Reject #3: cpWwiseTimeline cullDist <= 0 (disables distance culling)
+            *reinterpret_cast<std::uintptr_t*>(c) = wwVft;
+            c[tas::addr::kOffWwiseTimelineActiveFlag] = 1U;
+            c[tas::addr::kOffWwiseTimelineInitFlag]   = 1U;
+            c[tas::addr::kOffWwiseTimelineCulledFlag] = 1U;
+            *reinterpret_cast<std::uintptr_t*>(c + tas::addr::kOffWwiseTimelineOwner)     = u15(i);
+            *reinterpret_cast<std::uint32_t*>(c + tas::addr::kOffWwiseTimelineGroupCount) = 2U;
+            *reinterpret_cast<float*>(c + tas::addr::kOffWwiseTimelineCullDist)           = 0.0f;
+            *reinterpret_cast<float*>(u + tas::addr::kOffModelWorldPos + 0U)              = 9000.0f;
+            expSer15.push_back(u15(i));
+        } else if (i == 21U) {
+            // Reject #4: cpWwiseTimeline owner != unit
+            *reinterpret_cast<std::uintptr_t*>(c) = wwVft;
+            c[tas::addr::kOffWwiseTimelineActiveFlag] = 1U;
+            c[tas::addr::kOffWwiseTimelineInitFlag]   = 1U;
+            c[tas::addr::kOffWwiseTimelineCulledFlag] = 1U;
+            *reinterpret_cast<std::uintptr_t*>(c + tas::addr::kOffWwiseTimelineOwner)     = u15(0U);
+            *reinterpret_cast<std::uint32_t*>(c + tas::addr::kOffWwiseTimelineGroupCount) = 2U;
+            *reinterpret_cast<float*>(c + tas::addr::kOffWwiseTimelineCullDist)           = 1000.0f;
+            expSer15.push_back(u15(i));
+        } else if (i == 22U) {
+            // Reject #5: cpWwiseTimeline owner customMode (+0x561) != 0
+            u[tas::addr::kOffMhModelCustomModeFlag] = 1U;
+            *reinterpret_cast<std::uintptr_t*>(c) = wwVft;
+            c[tas::addr::kOffWwiseTimelineActiveFlag] = 1U;
+            c[tas::addr::kOffWwiseTimelineInitFlag]   = 1U;
+            c[tas::addr::kOffWwiseTimelineCulledFlag] = 1U;
+            *reinterpret_cast<std::uintptr_t*>(c + tas::addr::kOffWwiseTimelineOwner)     = u15(i);
+            *reinterpret_cast<std::uint32_t*>(c + tas::addr::kOffWwiseTimelineGroupCount) = 2U;
+            *reinterpret_cast<float*>(c + tas::addr::kOffWwiseTimelineCullDist)           = 1000.0f;
+            *reinterpret_cast<float*>(u + tas::addr::kOffModelWorldPos + 0U)              = 9000.0f;
+            expSer15.push_back(u15(i));
+        } else {
+            // Reject #6: cpConstraintLightController non-null mParamRes (+0x90 != 0)
+            *reinterpret_cast<std::uintptr_t*>(c) = clVft;
+            *reinterpret_cast<std::uintptr_t*>(c + tas::addr::kOffConstraintLightParamRes) = 0x12345678ULL;
+            expSer15.push_back(u15(i));
+        }
+    }
+
+    const std::uintptr_t l15Off = 15U * tas::addr::kUnitMoveLineStride;
+    *reinterpret_cast<std::uintptr_t*>(fakeUnit.data() + l15Off + tas::addr::kOffUnitMoveLineHead)     = u15(0U);
+    *reinterpret_cast<std::uint32_t*>(fakeUnit.data() + l15Off + tas::addr::kOffUnitMoveLineFlags)     = 1U;
+    *reinterpret_cast<std::uint16_t*>(fakeUnit.data() + l15Off + tas::addr::kOffUnitMoveLineUnitCount) = 24U;
+    *reinterpret_cast<float*>(fakeUnit.data() + l15Off + tas::addr::kOffUnitMoveLineSpeedScale)        = 1.0f;
+
+    // Verify [D] census reflects exact 18/24 pure eligibility and tags rejected active ones with [dirty]!
+    {
+        tas::prof::MoveLineCensusSnapshot cs{};
+        EXPECT(tas::TasEngine::CaptureMoveLineCensusForTest(exeBase, exeEnd, cs), "Test 59(A): census failed");
+        const auto* c15Line = cs.FindLine(15U);
+        EXPECT(c15Line != nullptr && c15Line->walkedUnits == 24U && c15Line->line15PureEligible == 18U,
+               "Test 59(A): L15 census pureEligible mismatch (got %u, exp 18)",
+               c15Line ? c15Line->line15PureEligible : 0U);
+        bool sawWwiseDirty = false, sawLightDirty = false;
+        for (std::uint32_t r = 0U; r < c15Line->rejectedCompUsed; ++r) {
+            if (std::strcmp(c15Line->rejectedComps[r].name, "cpWwiseTimeline[dirty]") == 0) sawWwiseDirty = true;
+            if (std::strcmp(c15Line->rejectedComps[r].name, "cpConstraintLightController[dirty]") == 0) sawLightDirty = true;
+        }
+        EXPECT(sawWwiseDirty && sawLightDirty,
+               "Test 59(A): census rejectedComp must include cpWwiseTimeline[dirty] and cpConstraintLightController[dirty]");
+    }
+
+    // ---- Initialize TasEngine & arm Playing + Turbo FF + VFX Lines ON ----
+    MhwRngHostApi host{};
+    host.apiVersion               = kMhwRngApiVersion;
+    host.structSize               = sizeof(MhwRngHostApi);
+    host.exeBase                  = exeBase;
+    host.exeEnd                   = exeEnd;
+    host.GetSubPluginDir          = &Fake_GetSubPluginDir;
+    host.Log                      = &CaptureLog48;
+    host.ChatPrint                = &Fake_ChatPrint;
+    host.ChatPrintf               = &Fake_ChatPrintf;
+    host.ChatPrintAsync           = &Fake_ChatPrintAsync;
+    host.ChatPrintfAsync          = &CaptureChatPrintfAsync48;
+    host.SetEngineMode            = &Mock_SetEngineMode59;
+    host.GetEngineMode            = &Mock_GetEngineMode59;
+    host.RegisterGlobalObserver   = &Mock_RegisterGlobalObserver52;
+    host.UnregisterGlobalObserver = &Mock_UnregisterGlobalObserver52;
+
+    EXPECT(eng.Init(&host, 59U), "Test 59: TasEngine::Init failed");
+    eng.SetUnitMoveLineTargetsForTest(&Mock_ExecuteJob_59, &Mock_UnitGenericMove_59);
+    eng.SetUnitMoveLineQueueTargetsForTest(&Mock_UnitGenericSetup_59,
+                                           &Mock_UnitOnKill_59,
+                                           &Mock_MtArrayRemovePtr_59,
+                                           &Mock_MtArrayGrowPtr_59);
+
+    const auto callMain     = reinterpret_cast<void(__fastcall*)(std::uintptr_t)>(exeBase + tas::addr::kRvaMainUpdateTiming);
+    const auto callMoveLine = reinterpret_cast<void(__fastcall*)(std::uintptr_t, std::uint32_t)>(exeBase + tas::addr::kRvaUnitMoveLine);
+
+    callMain(g_t59.fakeMain);
+    EXPECT(eng.StartRecord("t59_tape", false), "Test 59: StartRecord failed");
+    for (int f = 0; f < 20; ++f) callMain(g_t59.fakeMain);
+    EXPECT(eng.Stop(), "Test 59: Stop failed");
+    callMain(g_t59.fakeMain);
+
+    EXPECT(eng.StartPlay("t59_tape", false), "Test 59: StartPlay failed");
+    callMain(g_t59.fakeMain);
+    EXPECT(eng.SetFfMode(tas::TasFfMode::RenderSkip, 500U), "Test 59: SetFfMode");
+    EXPECT(eng.SetFastForward(false, 0xFFFFFFFFU), "Test 59: SetFastForward");
+    EXPECT(eng.SetFfMtVfxLinesEnabled(true), "Test 59: SetFfMtVfxLinesEnabled(true)");
+    callMain(g_t59.fakeMain);
+    EXPECT(eng.IsFfMtActive(), "Test 59: FF-MT must be active");
+
+    // Live Line 15 call: verify exact 18 MT + 6 serial split!
+    callMoveLine(g_t59.fakeUnit, 15U);
+    EXPECT(g_t59.execJobBatchCalls == 1U && g_t59.obsBatchCC == 8U &&
+           g_t59.obsBatchMask == tas::FfMtScopeBit(tas::kFfMtScopeMoveLine15) &&
+           g_t59.mtMovedUnits == expPure15 && g_t59.serialMovedUnits == expSer15,
+           "Test 59(A): Live Line 15 cpWwiseTimeline + cpConstraintLightCtrl split mismatch (mt=%zu ser=%zu)",
+           g_t59.mtMovedUnits.size(), g_t59.serialMovedUnits.size());
+
+    // ---- PART B: MoveL19 Combat Queue-Drain (Queue 1/2/3 non-empty -> 100% MT firing!) ----
+    // Linked list on Line 19: 20 units:
+    //   [0] uKillHead (state=0x10, mask=4, flags18=2, lineIdx=19)
+    //   [1] uKillExtra (state=0x10, mask=4, lineIdx=19) — appended re-entrantly to mKillQueue by onKillFn!
+    //   [2..19] 18 pure uMhEffect (state=8, decalInited=1, lineIdx=19)
+    std::vector<std::vector<std::uint8_t>> l19Units(20U, std::vector<std::uint8_t>(0x680U, 0U));
+    auto u19 = [&](std::size_t i) -> std::uintptr_t { return reinterpret_cast<std::uintptr_t>(l19Units[i].data()); };
+    for (std::size_t i = 0U; i < l19Units.size(); ++i) {
+        std::uint8_t* u = l19Units[i].data();
+        *reinterpret_cast<std::uintptr_t*>(u)                               = effVft;
+        *reinterpret_cast<std::uint32_t*>(u + tas::addr::kOffUnitState)     = (i < 2U) ? tas::addr::kUnitStateKill1 : tas::addr::kUnitStateActive;
+        *reinterpret_cast<std::uint32_t*>(u + tas::addr::kOffUnitLineIdx)   = 19U;
+        *reinterpret_cast<std::uint64_t*>(u + tas::addr::kOffUnitGroupMask) = 4ULL;
+        u[tas::addr::kOffMhEffectDecalInited]                               = 1U;
+        if (i == 0U) u[tas::addr::kOffUnitFlags18]                          = 2U; // registered in mLateMoveArray!
+        if (i + 1U < l19Units.size()) {
+            *reinterpret_cast<std::uintptr_t*>(u + tas::addr::kOffUnitNext) = u19(i + 1U);
+        }
+        if (i > 0U) {
+            *reinterpret_cast<std::uintptr_t*>(u + tas::addr::kOffUnitPrev) = u19(i - 1U);
+        }
+    }
+
+    // Separate queue-only mock units for Queue 1 (add) & Queue 2 (serial setup) & deferred kill
+    std::vector<std::uint8_t> uQ1Active(0x100U, 0U), uQ1Deferred(0x100U, 0U);
+    std::vector<std::uint8_t> uQ2Active(0x100U, 0U), uQ2Deferred(0x100U, 0U);
+    std::vector<std::uint8_t> uQ3Deferred(0x100U, 0U);
+    auto setQUnit = [](std::vector<std::uint8_t>& b, std::uint32_t st, std::uint64_t mask) {
+        *reinterpret_cast<std::uint32_t*>(b.data() + tas::addr::kOffUnitState)     = st;
+        *reinterpret_cast<std::uint64_t*>(b.data() + tas::addr::kOffUnitGroupMask) = mask;
+    };
+    setQUnit(uQ1Active,   tas::addr::kUnitStateSetup, 1ULL);    // active (& ~0xF == 0)
+    setQUnit(uQ1Deferred, tas::addr::kUnitStateSetup, 0x10ULL); // deferred (& ~0xF != 0)
+    setQUnit(uQ2Active,   tas::addr::kUnitStateSetup, 2ULL);    // active
+    setQUnit(uQ2Deferred, tas::addr::kUnitStateSetup, 0x20ULL); // deferred
+    setQUnit(uQ3Deferred, tas::addr::kUnitStateKill1, 0x40ULL); // deferred
+
+    std::uintptr_t q1Buf[8]{ reinterpret_cast<std::uintptr_t>(uQ1Active.data()), reinterpret_cast<std::uintptr_t>(uQ1Deferred.data()) };
+    std::uintptr_t q2Buf[8]{ reinterpret_cast<std::uintptr_t>(uQ2Active.data()), reinterpret_cast<std::uintptr_t>(uQ2Deferred.data()) };
+    std::uintptr_t q3Buf[8]{ u19(0U), reinterpret_cast<std::uintptr_t>(uQ3Deferred.data()) };
+
+    const std::uintptr_t l19Off = 19U * tas::addr::kUnitMoveLineStride;
+    auto wireArr = [&](std::size_t arrOff, std::uint32_t cnt, std::uint32_t cap, std::uintptr_t* buf) {
+        std::uint8_t* a = fakeUnit.data() + l19Off + arrOff;
+        *reinterpret_cast<std::uint32_t*>(a + tas::addr::kOffMtArrayCount) = cnt;
+        *reinterpret_cast<std::uint32_t*>(a + tas::addr::kOffMtArrayCap)   = cap;
+        *reinterpret_cast<std::uintptr_t*>(a + tas::addr::kOffMtArrayData) = reinterpret_cast<std::uintptr_t>(buf);
+    };
+    *reinterpret_cast<std::uintptr_t*>(fakeUnit.data() + l19Off + tas::addr::kOffUnitMoveLineHead)     = u19(0U);
+    *reinterpret_cast<std::uintptr_t*>(fakeUnit.data() + l19Off + tas::addr::kOffUnitMoveLineTail)     = u19(19U);
+    *reinterpret_cast<std::uint32_t*>(fakeUnit.data() + l19Off + tas::addr::kOffUnitMoveLineFlags)     = 1U;
+    *reinterpret_cast<std::uint16_t*>(fakeUnit.data() + l19Off + tas::addr::kOffUnitMoveLineUnitCount) = 20U;
+    *reinterpret_cast<float*>(fakeUnit.data() + l19Off + tas::addr::kOffUnitMoveLineSpeedScale)        = 1.0f;
+    // Set Queue 2 cap=0 so re-appending uQ2Deferred exercises growFn(arr, 0x20)!
+    wireArr(tas::addr::kOffUnitMoveLineParSetupArr, 2U, 8U, q1Buf);
+    wireArr(tas::addr::kOffUnitMoveLineSerSetupArr, 2U, 0U, q2Buf);
+    wireArr(tas::addr::kOffUnitMoveLineKillArr,     2U, 8U, q3Buf);
+    // Arm re-entrant append of u19(1) into mKillQueue when onKillFn runs on u19(0)!
+    g_t59.reentrantKillArr  = g_t59.fakeUnit + l19Off + tas::addr::kOffUnitMoveLineKillArr;
+    g_t59.reentrantKillUnit = u19(1U);
+    // Pre-populate cached job counts at +0x3DD870 / +0x3DDD70 to verify -1 invalidation on Frame 2 unlink!
+    *reinterpret_cast<std::int32_t*>(fakeUnit.data() + tas::addr::kOffUnitCachedMoveCnt + 19U * 4U)      = 42;
+    *reinterpret_cast<std::int32_t*>(fakeUnit.data() + tas::addr::kOffUnitCachedMoveAfterCnt + 19U * 4U) = 77;
+
+    // --- Frame 1: ALL 3 queues non-empty -> drains Q1/Q2/Q3 on main thread @ 1T, STILL fires MoveL19 MT @ 8T! ---
+    g_t59.mtMovedUnits.clear();
+    g_t59.serialMovedUnits.clear();
+    callMoveLine(g_t59.fakeUnit, 19U);
+
+    EXPECT(g_t59.origMoveLineCalls == 0U && g_t59.execJobQueueCalls == 1U && g_t59.obsQueueDrainCC == 1U &&
+           *reinterpret_cast<const std::uint32_t*>(fakeMain.data() + tas::addr::kOffMainQueuedJobCount) == 0U,
+           "Test 59(B1): Q1 ST executeJob drain mismatch (orig=%u qCalls=%u cc=%u)",
+           g_t59.origMoveLineCalls, g_t59.execJobQueueCalls, g_t59.obsQueueDrainCC);
+    EXPECT(g_t59.q1SetupUnits.size() == 1U && g_t59.q1SetupUnits[0] == reinterpret_cast<std::uintptr_t>(uQ1Active.data()) &&
+           *reinterpret_cast<const std::uint32_t*>(uQ1Active.data() + tas::addr::kOffUnitState) == tas::addr::kUnitStateActive &&
+           *reinterpret_cast<const std::uint32_t*>(uQ1Deferred.data() + tas::addr::kOffUnitState) == tas::addr::kUnitStateSetup &&
+           *reinterpret_cast<const std::uint32_t*>(fakeUnit.data() + l19Off + tas::addr::kOffUnitMoveLineParSetupCnt) == 1U &&
+           q1Buf[0] == reinterpret_cast<std::uintptr_t>(uQ1Deferred.data()),
+           "Test 59(B1): Queue 1 active/deferred handling mismatch");
+    EXPECT(g_t59.q2SetupUnits.size() == 1U && g_t59.q2SetupUnits[0] == reinterpret_cast<std::uintptr_t>(uQ2Active.data()) &&
+           *reinterpret_cast<const std::uint32_t*>(uQ2Active.data() + tas::addr::kOffUnitState) == tas::addr::kUnitStateActive &&
+           g_t59.growCalls == 1U &&
+           *reinterpret_cast<const std::uint32_t*>(fakeUnit.data() + l19Off + tas::addr::kOffUnitMoveLineSerSetupCnt) == 1U &&
+           g_t59.growBufStorage[0] == reinterpret_cast<std::uintptr_t>(uQ2Deferred.data()),
+           "Test 59(B1): Queue 2 setup/deferred/growFn handling mismatch (grow=%u)", g_t59.growCalls);
+    // Queue 3 Frame 1: u19(0) 0x10->0x20 + re-entrantly appended u19(1) 0x10->0x20 + uQ3Deferred -> all 3 re-appended to mKillQueue!
+    EXPECT(g_t59.onKillUnits.size() == 2U && g_t59.onKillUnits[0] == u19(0U) && g_t59.onKillUnits[1] == u19(1U) &&
+           *reinterpret_cast<const std::uint32_t*>(l19Units[0].data() + tas::addr::kOffUnitState) == tas::addr::kUnitStateKill2 &&
+           *reinterpret_cast<const std::uint32_t*>(l19Units[1].data() + tas::addr::kOffUnitState) == tas::addr::kUnitStateKill2 &&
+           *reinterpret_cast<const std::uint32_t*>(fakeUnit.data() + l19Off + tas::addr::kOffUnitMoveLineKillCnt) == 3U &&
+           g_t59.dtorUnits.empty(),
+           "Test 59(B1): Queue 3 Frame 1 (0x10->0x20 + reentrant append) mismatch (onKill=%zu kCnt=%u)",
+           g_t59.onKillUnits.size(),
+           *reinterpret_cast<const std::uint32_t*>(fakeUnit.data() + l19Off + tas::addr::kOffUnitMoveLineKillCnt));
+    // MoveL19 MUST have fired MT @ 8T for the 18 active units, while state==0x20 u19(0) & u19(1) stayed in strict-order serial tail!
+    EXPECT(g_t59.execJobBatchCalls == 2U && g_t59.obsBatchCC == 8U &&
+           g_t59.obsBatchMask == tas::FfMtScopeBit(tas::kFfMtScopeMoveLine19) &&
+           g_t59.mtMovedUnits.size() == 18U && g_t59.mtMovedUnits[0] == u19(2U) &&
+           g_t59.serialMovedUnits.size() == 2U && g_t59.serialMovedUnits[0] == u19(0U) && g_t59.serialMovedUnits[1] == u19(1U),
+           "Test 59(B1): MoveL19 must fire MT @ 8T with mid-kill state=0x20 units routed to serial tail!");
+
+    // --- Frame 2: Queue 3 now unlinks & deletes u19(0) & u19(1) under sUnit+0x08 CS, advances head -> u19(2), STILL fires MT! ---
+    fakeUnit[tas::addr::kOffUnitUseLock] = 1U; // exercise real EnterCriticalSection/LeaveCriticalSection!
+    g_t59.mtMovedUnits.clear();
+    g_t59.serialMovedUnits.clear();
+    callMoveLine(g_t59.fakeUnit, 19U);
+
+    EXPECT(g_t59.origMoveLineCalls == 0U &&
+           *reinterpret_cast<const std::uint32_t*>(l19Units[0].data() + tas::addr::kOffUnitState) == tas::addr::kUnitStateDead &&
+           *reinterpret_cast<const std::uint32_t*>(l19Units[1].data() + tas::addr::kOffUnitState) == tas::addr::kUnitStateDead &&
+           *reinterpret_cast<const std::uint32_t*>(l19Units[0].data() + tas::addr::kOffUnitLineIdx) == tas::addr::kUnitLineIdxUnlinked &&
+           *reinterpret_cast<const std::uintptr_t*>(l19Units[0].data() + tas::addr::kOffUnitNext) == 0U &&
+           *reinterpret_cast<const std::uintptr_t*>(l19Units[0].data() + tas::addr::kOffUnitPrev) == 0U &&
+           *reinterpret_cast<const std::uintptr_t*>(fakeUnit.data() + l19Off + tas::addr::kOffUnitMoveLineHead) == u19(2U) &&
+           *reinterpret_cast<const std::uintptr_t*>(l19Units[2].data() + tas::addr::kOffUnitPrev) == 0U &&
+           *reinterpret_cast<const std::uint16_t*>(fakeUnit.data() + l19Off + tas::addr::kOffUnitMoveLineUnitCount) == 18U &&
+           *reinterpret_cast<const std::int32_t*>(fakeUnit.data() + tas::addr::kOffUnitCachedMoveCnt + 19U * 4U) == -1 &&
+           *reinterpret_cast<const std::int32_t*>(fakeUnit.data() + tas::addr::kOffUnitCachedMoveAfterCnt + 19U * 4U) == -1 &&
+           *reinterpret_cast<const std::uint32_t*>(fakeUnit.data() + l19Off + tas::addr::kOffUnitMoveLineKillCnt) == 1U,
+           "Test 59(B2): Queue 3 Frame 2 unlink/count/cache-invalidation/head-advance mismatch");
+    EXPECT(g_t59.removeLateUnits.size() == 1U && g_t59.removeLateUnits[0] == u19(0U) &&
+           g_t59.removeLateArrs[0] == g_t59.fakeUnit + l19Off + tas::addr::kOffUnitMoveLineLateArr &&
+           g_t59.dtorUnits.size() == 2U && g_t59.dtorUnits[0] == u19(0U) && g_t59.dtorUnits[1] == u19(1U) &&
+           g_t59.dtorFlags[0] == 1U && g_t59.dtorFlags[1] == 1U,
+           "Test 59(B2): Queue 3 Frame 2 mLateMoveArray remove / deleting dtor(u,1) mismatch");
+    EXPECT(g_t59.execJobBatchCalls == 3U && g_t59.obsBatchCC == 8U &&
+           g_t59.mtMovedUnits.size() == 18U && g_t59.mtMovedUnits[0] == u19(2U) && g_t59.serialMovedUnits.empty(),
+           "Test 59(B2): MoveL19 must fire MT @ 8T using post-drain head u19(2)!");
+    fakeUnit[tas::addr::kOffUnitUseLock] = 0U;
+
+    // --- Frame 3: Post-drain serial fallback (pureCount < minBatch) MUST NOT call orig (no double-drain!) ---
+    std::vector<std::vector<std::uint8_t>> smallL19(3U, std::vector<std::uint8_t>(0x680U, 0U));
+    auto su19 = [&](std::size_t i) -> std::uintptr_t { return reinterpret_cast<std::uintptr_t>(smallL19[i].data()); };
+    for (std::size_t i = 0U; i < 3U; ++i) {
+        std::uint8_t* u = smallL19[i].data();
+        *reinterpret_cast<std::uintptr_t*>(u)                               = effVft;
+        *reinterpret_cast<std::uint32_t*>(u + tas::addr::kOffUnitState)     = (i == 0U) ? tas::addr::kUnitStateKill1 : tas::addr::kUnitStateActive;
+        *reinterpret_cast<std::uint32_t*>(u + tas::addr::kOffUnitLineIdx)   = 19U;
+        *reinterpret_cast<std::uint64_t*>(u + tas::addr::kOffUnitGroupMask) = 4ULL;
+        u[tas::addr::kOffMhEffectDecalInited]                               = 1U;
+        if (i + 1U < 3U) *reinterpret_cast<std::uintptr_t*>(u + tas::addr::kOffUnitNext) = su19(i + 1U);
+        if (i > 0U)      *reinterpret_cast<std::uintptr_t*>(u + tas::addr::kOffUnitPrev) = su19(i - 1U);
+    }
+    std::uintptr_t smallKillBuf[4]{ su19(0U) };
+    *reinterpret_cast<std::uintptr_t*>(fakeUnit.data() + l19Off + tas::addr::kOffUnitMoveLineHead)     = su19(0U);
+    *reinterpret_cast<std::uintptr_t*>(fakeUnit.data() + l19Off + tas::addr::kOffUnitMoveLineTail)     = su19(2U);
+    *reinterpret_cast<std::uint16_t*>(fakeUnit.data() + l19Off + tas::addr::kOffUnitMoveLineUnitCount) = 3U;
+    wireArr(tas::addr::kOffUnitMoveLineParSetupArr, 0U, 8U, q1Buf);
+    wireArr(tas::addr::kOffUnitMoveLineSerSetupArr, 0U, 8U, q2Buf);
+    wireArr(tas::addr::kOffUnitMoveLineKillArr,     1U, 4U, smallKillBuf);
+
+    g_t59.mtMovedUnits.clear();
+    g_t59.serialMovedUnits.clear();
+    const std::size_t dtorsBeforeF3 = g_t59.dtorUnits.size();
+    callMoveLine(g_t59.fakeUnit, 19U);
+    EXPECT(g_t59.origMoveLineCalls == 0U && g_t59.execJobBatchCalls == 3U &&
+           *reinterpret_cast<const std::uint32_t*>(smallL19[0].data() + tas::addr::kOffUnitState) == tas::addr::kUnitStateKill2 &&
+           g_t59.dtorUnits.size() == dtorsBeforeF3 &&
+           g_t59.mtMovedUnits.empty() && g_t59.serialMovedUnits.size() == 3U &&
+           g_t59.serialMovedUnits[0] == su19(0U) && g_t59.serialMovedUnits[2] == su19(2U),
+           "Test 59(B3): post-drain minBatch fallback must run serial loop directly without double-draining via orig!");
+
+    // --- Frame 4: Post-drain head == nullptr early exit (sole remaining unit killed by Queue 3) ---
+    std::vector<std::uint8_t> soleUnit(0x680U, 0U);
+    const std::uintptr_t solePtr = reinterpret_cast<std::uintptr_t>(soleUnit.data());
+    *reinterpret_cast<std::uintptr_t*>(soleUnit.data())                               = effVft;
+    *reinterpret_cast<std::uint32_t*>(soleUnit.data() + tas::addr::kOffUnitState)     = tas::addr::kUnitStateKill2;
+    *reinterpret_cast<std::uint32_t*>(soleUnit.data() + tas::addr::kOffUnitLineIdx)   = 19U;
+    *reinterpret_cast<std::uint64_t*>(soleUnit.data() + tas::addr::kOffUnitGroupMask) = 4ULL;
+    std::uintptr_t soleKillBuf[4]{ solePtr };
+    *reinterpret_cast<std::uintptr_t*>(fakeUnit.data() + l19Off + tas::addr::kOffUnitMoveLineHead)     = solePtr;
+    *reinterpret_cast<std::uintptr_t*>(fakeUnit.data() + l19Off + tas::addr::kOffUnitMoveLineTail)     = solePtr;
+    *reinterpret_cast<std::uint16_t*>(fakeUnit.data() + l19Off + tas::addr::kOffUnitMoveLineUnitCount) = 1U;
+    wireArr(tas::addr::kOffUnitMoveLineKillArr, 1U, 4U, soleKillBuf);
+
+    g_t59.mtMovedUnits.clear();
+    g_t59.serialMovedUnits.clear();
+    const std::size_t dtorsBeforeF4 = g_t59.dtorUnits.size();
+    callMoveLine(g_t59.fakeUnit, 19U);
+    EXPECT(g_t59.origMoveLineCalls == 0U && g_t59.execJobBatchCalls == 3U &&
+           *reinterpret_cast<const std::uintptr_t*>(fakeUnit.data() + l19Off + tas::addr::kOffUnitMoveLineHead) == 0U &&
+           *reinterpret_cast<const std::uintptr_t*>(fakeUnit.data() + l19Off + tas::addr::kOffUnitMoveLineTail) == 0U &&
+           *reinterpret_cast<const std::uint16_t*>(fakeUnit.data() + l19Off + tas::addr::kOffUnitMoveLineUnitCount) == 0U &&
+           g_t59.dtorUnits.size() == dtorsBeforeF4 + 1U && g_t59.dtorUnits.back() == solePtr &&
+           g_t59.mtMovedUnits.empty() && g_t59.serialMovedUnits.empty(),
+           "Test 59(B4): post-drain head==0 must return cleanly after deleting sole unit!");
+
+    eng.SetUnitMoveLineTargetsForTest(nullptr, nullptr);
+    eng.SetUnitMoveLineQueueTargetsForTest(nullptr, nullptr, nullptr, nullptr);
+    eng.Shutdown();
+    ::DeleteFileA(iniPath.c_str());
+    ::DeleteFileA((tasDir + "\\t59_tape.mtas").c_str());
+    ::DeleteFileA((tasDir + "\\t59_tape.fp.bin").c_str());
+
+    std::printf("[PASS] Test 59: Phase-3 Wave 1B MoveLine Queue-Drain (Q1/Q2/Q3 + 2-frame kill + CS + dtor + head re-read) & Line 15 cpWwiseTimeline + cpConstraintLightCtrl whitelist verified!\n");
+    return true;
+}
+
+// ============================================================================
+//  Test 60: Phase-3 Wave 2 — MIRA SDK v3.7 TLS Fast-Path VFX Bypass (`B1-a`:
+//           SEH-balanced Push/Pop in VfxUnitMoveTrampoline & Hook #15 Render-only,
+//           unwind safety, non-Render exclusion, v3.6 fallback) & Non-Preview
+//           sCamera::draw Skip Hooks (#21..#25: B2-a/B2-b/B2-d)
+// ============================================================================
+struct Test60State {
+    std::uintptr_t fakeMain            = 0U;
+    std::uintptr_t fakeUnit            = 0U;
+    std::uintptr_t fakeExeBase         = 0U;
+    std::uint32_t  engineMode          = kMhwRngModeTakeover;
+    std::uint32_t  fastBypassPushCalls = 0U;
+    std::uint32_t  fastBypassPopCalls  = 0U;
+    std::int32_t   fastBypassDepth     = 0;
+    bool           throwInGuiEffect    = false;
+    std::uint32_t  throwAtVfxUnitIdx   = 0xFFFFFFFFU;
+    std::uint32_t  vfxMoveCalls        = 0U;
+    bool           vfxDepthAllOne      = true;
+    bool           vfxFastBypassAllOne = true;
+    std::uint32_t  guiEffectCalls      = 0U;
+    std::int32_t   guiObsFastBypass    = -1;
+    std::uint32_t  guiObsDepth         = 0U;
+    bool           callGuiFromRender   = false;
+    bool           callGuiFromScene    = false;
+    // Arg-forwarding capture for Hooks #21..#25
+    struct DrawCallRec {
+        std::uint32_t  calls = 0U;
+        std::uintptr_t a1    = 0U;
+        std::uintptr_t a2    = 0U;
+        std::uintptr_t a3    = 0U;
+    };
+    DrawCallRec    baseModelMatCb{};
+    DrawCallRec    speedTreeMatCb{};
+    DrawCallRec    effDrawA{};
+    DrawCallRec    effDrawB{};
+    DrawCallRec    instLightCb{};
+};
+Test60State g_t60{};
+
+std::uint32_t __cdecl Mock_GetEngineMode60() { return g_t60.engineMode; }
+void __cdecl Mock_SetEngineMode60(std::uint32_t mode) { g_t60.engineMode = mode; }
+
+void __cdecl Mock_PushThreadFastBypass60() {
+    ++g_t60.fastBypassPushCalls;
+    ++g_t60.fastBypassDepth;
+}
+
+void __cdecl Mock_PopThreadFastBypass60() {
+    ++g_t60.fastBypassPopCalls;
+    --g_t60.fastBypassDepth;
+}
+
+void __fastcall Observe_GuiObjEffectDraw60(std::uintptr_t, std::uintptr_t) {
+    ++g_t60.guiEffectCalls;
+    g_t60.guiObsFastBypass = g_t60.fastBypassDepth;
+    g_t60.guiObsDepth      = tas::TasEngine::GetGuiObjEffectDrawDepthForTest();
+    if (g_t60.throwInGuiEffect) {
+        throw 0x6001;
+    }
+}
+
+void __fastcall Observe_RenderMove60(std::uintptr_t) {
+    if (g_t60.callGuiFromRender) {
+        const auto fn = reinterpret_cast<void(__fastcall*)(std::uintptr_t, std::uintptr_t)>(
+            g_t60.fakeExeBase + tas::addr::kRvaGuiObjEffectDraw);
+        fn(0x11110000ULL, 0x22220000ULL);
+    }
+}
+
+void __fastcall Observe_SceneMove60(std::uintptr_t) {
+    if (g_t60.callGuiFromScene) {
+        const auto fn = reinterpret_cast<void(__fastcall*)(std::uintptr_t, std::uintptr_t)>(
+            g_t60.fakeExeBase + tas::addr::kRvaGuiObjEffectDraw);
+        fn(0x33330000ULL, 0x44440000ULL);
+    }
+}
+
+void __fastcall Mock_UnitGenericMove60(std::uintptr_t) {
+    const std::uint32_t idx = g_t60.vfxMoveCalls++;
+    if (tas::TasEngine::GetVfxUnitMoveDepthForTest() != 1U) g_t60.vfxDepthAllOne = false;
+    if (g_t60.fastBypassDepth != 1) g_t60.vfxFastBypassAllOne = false;
+    if (idx == g_t60.throwAtVfxUnitIdx) {
+        throw 0x6002;
+    }
+}
+
+void __fastcall Mock_ExecuteJob60(std::uintptr_t, std::uint32_t, void* jobs, std::uint32_t count, std::uintptr_t) {
+    const auto* arr = reinterpret_cast<const tas::UnitJobItem*>(jobs);
+    for (std::uint32_t i = 0U; i < count; ++i) {
+        using JobFn = void(__fastcall*)(std::uintptr_t);
+        reinterpret_cast<JobFn>(arr[i].fn)(arr[i].arg0);
+    }
+}
+
+void __fastcall Observe_BaseModelMatCb60(std::uintptr_t a1, std::uintptr_t a2, std::uintptr_t a3) {
+    ++g_t60.baseModelMatCb.calls; g_t60.baseModelMatCb.a1 = a1; g_t60.baseModelMatCb.a2 = a2; g_t60.baseModelMatCb.a3 = a3;
+}
+void __fastcall Observe_SpeedTreeMatCb60(std::uintptr_t a1, std::uintptr_t a2, std::uintptr_t a3) {
+    ++g_t60.speedTreeMatCb.calls; g_t60.speedTreeMatCb.a1 = a1; g_t60.speedTreeMatCb.a2 = a2; g_t60.speedTreeMatCb.a3 = a3;
+}
+void __fastcall Observe_EffDrawA60(std::uintptr_t a1, std::uintptr_t a2, std::uintptr_t a3) {
+    ++g_t60.effDrawA.calls; g_t60.effDrawA.a1 = a1; g_t60.effDrawA.a2 = a2; g_t60.effDrawA.a3 = a3;
+}
+void __fastcall Observe_EffDrawB60(std::uintptr_t a1, std::uintptr_t a2, std::uintptr_t a3) {
+    ++g_t60.effDrawB.calls; g_t60.effDrawB.a1 = a1; g_t60.effDrawB.a2 = a2; g_t60.effDrawB.a3 = a3;
+}
+void __fastcall Observe_InstLightCb60(std::uintptr_t a1, std::uintptr_t a2, std::uintptr_t a3) {
+    ++g_t60.instLightCb.calls; g_t60.instLightCb.a1 = a1; g_t60.instLightCb.a2 = a2; g_t60.instLightCb.a3 = a3;
+}
+
+bool Test_Phase3_Wave2_FastBypassAndNonPreviewRenderSkips() {
+    g_t60 = Test60State{};
+    tas::TasEngine& eng = tas::TasEngine::Instance();
+    eng.Shutdown();
+
+    const std::string rootDir = "build\\test_tas_engine_tmp";
+    const std::string tasDir  = rootDir + "\\tas";
+    const std::string iniPath = tasDir + "\\mhw_tas.ini";
+    ::CreateDirectoryA(rootDir.c_str(), nullptr);
+    ::CreateDirectoryA(tasDir.c_str(), nullptr);
+    ::DeleteFileA(iniPath.c_str());
+
+    constexpr std::size_t kFakeExeSize = 0x05200000U;
+    auto* fakeExe = static_cast<std::uint8_t*>(
+        ::VirtualAlloc(nullptr, kFakeExeSize, MEM_RESERVE, PAGE_NOACCESS));
+    EXPECT(fakeExe != nullptr, "Test 60: VirtualAlloc reserve failed");
+    if (!fakeExe) return false;
+    struct FreeExe60 { std::uint8_t* p; ~FreeExe60() { if (p) ::VirtualFree(p, 0U, MEM_RELEASE); } } fe60{ fakeExe };
+
+    const auto exeBase = reinterpret_cast<std::uintptr_t>(fakeExe);
+    const auto exeEnd  = exeBase + kFakeExeSize;
+    g_t60.fakeExeBase  = exeBase;
+    auto commitPage = [](std::uintptr_t va, DWORD prot) -> bool {
+        return ::VirtualAlloc(reinterpret_cast<void*>(va & ~0xFFFULL), 8192U, MEM_COMMIT, prot) != nullptr;
+    };
+
+    EXPECT(commitPage(exeBase + tas::addr::kRvaStampCurFrameDrawnPassMask, PAGE_EXECUTE_READWRITE), "Test 60: commit P1");
+    std::memcpy(reinterpret_cast<void*>(exeBase + tas::addr::kRvaStampCurFrameDrawnPassMask),
+                tas::addr::kPatchP1OrigBytes, 16U);
+    EXPECT(commitPage(exeBase + tas::addr::kRvaSMhMainPtr, PAGE_READWRITE), "Test 60: commit sMhMain ptr");
+    EXPECT(commitPage(exeBase + tas::addr::kRvaSMhUnitPtr, PAGE_READWRITE), "Test 60: commit sMhUnit ptr");
+    EXPECT(commitPage(exeBase + tas::addr::kRvaSMhRenderPtr, PAGE_READWRITE), "Test 60: commit sMhRender ptr");
+    EXPECT(commitPage(exeBase + tas::addr::kRvaMhEffectVft, PAGE_READWRITE), "Test 60: commit uMhEffect vft");
+
+    struct SynthStub60 { std::size_t epilogueLen; std::uint8_t epilogue[8]; };
+    const SynthStub60 kStubs60[tas::addr::kHookCount] = {
+        { 1U, { 0xC3 } }, { 6U, { 0x41, 0x5F, 0x41, 0x5E, 0x5D, 0xC3 } },
+        { 1U, { 0xC3 } }, { 1U, { 0xC3 } },
+        { 4U, { 0x41, 0x5F, 0x5D, 0xC3 } }, { 3U, { 0x5F, 0x5D, 0xC3 } },
+        { 8U, { 0x48, 0x83, 0xC4, 0x28, 0x41, 0x5F, 0x5B, 0xC3 } }, { 3U, { 0x5B, 0x5D, 0xC3 } },
+        { 1U, { 0xC3 } }, { 1U, { 0xC3 } },
+        { 7U, { 0xB0, 0x01, 0x41, 0x5D, 0x5E, 0x5B, 0xC3 } },
+        { 3U, { 0xB0, 0x01, 0xC3 } }, { 5U, { 0x48, 0x83, 0xC4, 0x38, 0xC3 } },
+        { 1U, { 0xC3 } }, { 6U, { 0x48, 0x83, 0xC4, 0x70, 0x5F, 0xC3 } },
+        { 5U, { 0x5F, 0x5E, 0x5B, 0x5D, 0xC3 } },
+        { 3U, { 0xB0, 0x01, 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } },
+        { 1U, { 0xC3 } }, { 6U, { 0x41, 0x5C, 0x5F, 0x5E, 0x5D, 0xC3 } },
+        { 3U, { 0x5F, 0x5D, 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } },
+        { 8U, { 0x48, 0x83, 0xC4, 0x68, 0x41, 0x5D, 0x5E, 0xC3 } }, { 3U, { 0xB0, 0x01, 0xC3 } }
+    };
+    auto emitTailJump = [](std::uint8_t* dst, std::uint64_t target) {
+        std::uint8_t code[12] = { 0x48, 0xB8, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xE0 };
+        std::memcpy(code + 2U, &target, 8U);
+        std::memcpy(dst, code, sizeof(code));
+    };
+    for (std::size_t i = 0U; i < tas::addr::kHookCount; ++i) {
+        const tas::HookSpec& sp = tas::addr::kHookSpecs[i];
+        const std::uintptr_t site = exeBase + sp.rva;
+        EXPECT(commitPage(site, PAGE_EXECUTE_READWRITE), "Test 60: commit hook %zu", i);
+        std::memcpy(reinterpret_cast<void*>(site), sp.prologue, sp.patchLen);
+        auto* tail = reinterpret_cast<std::uint8_t*>(site + sp.patchLen);
+        if (i == tas::addr::kHookSMhRenderMove) {
+            emitTailJump(tail, reinterpret_cast<std::uint64_t>(&Observe_RenderMove60));
+        } else if (i == tas::addr::kHookSMhSceneMove) {
+            // Prologue did `sub rsp, 0x38` -> undo before tail-jump so SEH unwind sees clean stack!
+            tail[0] = 0x48U; tail[1] = 0x83U; tail[2] = 0xC4U; tail[3] = 0x38U; // add rsp, 0x38
+            emitTailJump(tail + 4U, reinterpret_cast<std::uint64_t>(&Observe_SceneMove60));
+        } else if (i == tas::addr::kHookGuiObjEffectDraw) {
+            // Prologue pushed rbp, rbx, rsi, rdi -> undo before tail-jump!
+            tail[0] = 0x5FU; tail[1] = 0x5EU; tail[2] = 0x5BU; tail[3] = 0x5DU;
+            emitTailJump(tail + 4U, reinterpret_cast<std::uint64_t>(&Observe_GuiObjEffectDraw60));
+        } else if (i == tas::addr::kHookBaseModelMatCb) {
+            // Prologue did `mov rax, rsp; push rbp; push rdi` -> undo pushes before tail-jump!
+            tail[0] = 0x5FU; tail[1] = 0x5DU;
+            emitTailJump(tail + 2U, reinterpret_cast<std::uint64_t>(&Observe_BaseModelMatCb60));
+        } else if (i == tas::addr::kHookSpeedTreeMatCb) {
+            emitTailJump(tail, reinterpret_cast<std::uint64_t>(&Observe_SpeedTreeMatCb60));
+        } else if (i == tas::addr::kHookEffEmitterDrawA) {
+            emitTailJump(tail, reinterpret_cast<std::uint64_t>(&Observe_EffDrawA60));
+        } else if (i == tas::addr::kHookEffEmitterDrawB) {
+            emitTailJump(tail, reinterpret_cast<std::uint64_t>(&Observe_EffDrawB60));
+        } else if (i == tas::addr::kHookInstancingLightCb) {
+            emitTailJump(tail, reinterpret_cast<std::uint64_t>(&Observe_InstLightCb60));
+        } else {
+            std::memcpy(tail, kStubs60[i].epilogue, kStubs60[i].epilogueLen);
+        }
+    }
+
+    std::vector<std::uint8_t> fakeMain(0xA0000U, 0U);
+    std::vector<std::uint8_t> fakeUnit(0x5000U, 0U);
+    std::vector<std::uint8_t> fakeRender(0x20000U, 0U);
+    std::vector<std::uint8_t> fakeScene(0xF000U, 0U);
+    alignas(16) std::uint64_t fakeEventBoxes[32]{};
+
+    g_t60.fakeMain = reinterpret_cast<std::uintptr_t>(fakeMain.data());
+    g_t60.fakeUnit = reinterpret_cast<std::uintptr_t>(fakeUnit.data());
+    *reinterpret_cast<std::uintptr_t*>(exeBase + tas::addr::kRvaSMhMainPtr)   = g_t60.fakeMain;
+    *reinterpret_cast<std::uintptr_t*>(exeBase + tas::addr::kRvaSMhUnitPtr)   = g_t60.fakeUnit;
+    *reinterpret_cast<std::uintptr_t*>(exeBase + tas::addr::kRvaSMhRenderPtr) = reinterpret_cast<std::uintptr_t>(fakeRender.data());
+
+    for (std::uint32_t i = 1U; i <= 11U; ++i) {
+        const std::uintptr_t slotBase = static_cast<std::uintptr_t>(i) * tas::addr::kMainWorkerSlotStride;
+        *reinterpret_cast<std::uintptr_t*>(fakeMain.data() + slotBase + tas::addr::kOffMainWorkerSlotBase)    = 0x600U + i * 4U;
+        *reinterpret_cast<std::uint32_t*>(fakeMain.data() + slotBase + tas::addr::kOffMainWorkerThreadIdOff)  = 9500U + i;
+        *reinterpret_cast<std::uintptr_t*>(fakeMain.data() + slotBase + tas::addr::kOffMainWorkerEventBoxOff) = reinterpret_cast<std::uintptr_t>(&fakeEventBoxes[i]);
+        *reinterpret_cast<std::uint32_t*>(fakeMain.data() + slotBase + tas::addr::kOffMainWorkerIndexOff)     = i;
+        *reinterpret_cast<std::uint32_t*>(fakeMain.data() + slotBase + tas::addr::kOffMainWorkerActiveOff)    = 1U;
+        *reinterpret_cast<std::uint8_t*>(fakeMain.data() + slotBase + tas::addr::kOffMainWorkerShutdownOff)   = 0U;
+    }
+    *reinterpret_cast<std::uint8_t*>(fakeMain.data() + tas::addr::kOffMainThreadsCreated)    = 1U;
+    *reinterpret_cast<std::uint32_t*>(fakeMain.data() + tas::addr::kOffMainThreadNum)        = 12U;
+    *reinterpret_cast<std::uint32_t*>(fakeMain.data() + tas::addr::kOffMainRequestThreadNum) = 12U;
+    *reinterpret_cast<float*>(fakeMain.data() + tas::addr::kOffMainTargetFps)                = 60.0f;
+    *reinterpret_cast<float*>(fakeMain.data() + tas::addr::kOffMainFpsLimit)                 = 60.0f;
+    *reinterpret_cast<float*>(fakeMain.data() + tas::addr::kOffMainDeltaTime)                = 1.0f;
+
+    // 18 pure uMhEffect units on Line 19
+    std::vector<std::vector<std::uint8_t>> l19Units(18U, std::vector<std::uint8_t>(0x680U, 0U));
+    auto u19 = [&](std::size_t i) -> std::uintptr_t { return reinterpret_cast<std::uintptr_t>(l19Units[i].data()); };
+    for (std::size_t i = 0U; i < l19Units.size(); ++i) {
+        std::uint8_t* u = l19Units[i].data();
+        *reinterpret_cast<std::uintptr_t*>(u)                           = exeBase + tas::addr::kRvaMhEffectVft;
+        *reinterpret_cast<std::uint32_t*>(u + tas::addr::kOffUnitState) = tas::addr::kUnitStateActive;
+        u[tas::addr::kOffMhEffectDecalInited]                           = 1U;
+        if (i + 1U < l19Units.size()) {
+            *reinterpret_cast<std::uintptr_t*>(u + tas::addr::kOffUnitNext) = u19(i + 1U);
+        }
+    }
+    *reinterpret_cast<std::uint32_t*>(fakeUnit.data() + tas::addr::kOffUnitMoveLineCount) = 40U;
+    const std::uintptr_t l19Off = 19U * tas::addr::kUnitMoveLineStride;
+    *reinterpret_cast<std::uintptr_t*>(fakeUnit.data() + l19Off + tas::addr::kOffUnitMoveLineHead)     = u19(0U);
+    *reinterpret_cast<std::uint32_t*>(fakeUnit.data() + l19Off + tas::addr::kOffUnitMoveLineFlags)     = 1U;
+    *reinterpret_cast<std::uint16_t*>(fakeUnit.data() + l19Off + tas::addr::kOffUnitMoveLineUnitCount) = 18U;
+    *reinterpret_cast<float*>(fakeUnit.data() + l19Off + tas::addr::kOffUnitMoveLineSpeedScale)        = 1.0f;
+
+    MhwRngHostApi host{};
+    host.apiVersion               = kMhwRngApiVersion;
+    host.structSize               = sizeof(MhwRngHostApi); // Full v3.7 structSize!
+    host.exeBase                  = exeBase;
+    host.exeEnd                   = exeEnd;
+    host.GetSubPluginDir          = &Fake_GetSubPluginDir;
+    host.Log                      = &CaptureLog48;
+    host.ChatPrint                = &Fake_ChatPrint;
+    host.ChatPrintf               = &Fake_ChatPrintf;
+    host.ChatPrintAsync           = &Fake_ChatPrintAsync;
+    host.ChatPrintfAsync          = &CaptureChatPrintfAsync48;
+    host.SetEngineMode            = &Mock_SetEngineMode60;
+    host.GetEngineMode            = &Mock_GetEngineMode60;
+    host.RegisterGlobalObserver   = &Mock_RegisterGlobalObserver52;
+    host.UnregisterGlobalObserver = &Mock_UnregisterGlobalObserver52;
+    host.PushThreadFastBypass     = &Mock_PushThreadFastBypass60;
+    host.PopThreadFastBypass      = &Mock_PopThreadFastBypass60;
+
+    EXPECT(eng.Init(&host, 60U), "Test 60: Init (v3.7) failed");
+    EXPECT(eng.GetStatusSnapshot().installedHookMask == 0x0FFFFFFFU && eng.HasHostThreadFastBypass(),
+           "Test 60: expected 28-hook mask 0x0FFFFFFF and HasHostThreadFastBypass()==true");
+    eng.SetUnitMoveLineTargetsForTest(&Mock_ExecuteJob60, &Mock_UnitGenericMove60);
+
+    const auto callMain       = reinterpret_cast<void(__fastcall*)(std::uintptr_t)>(exeBase + tas::addr::kRvaMainUpdateTiming);
+    const auto callRenderMove = reinterpret_cast<void(__fastcall*)(std::uintptr_t)>(exeBase + tas::addr::kRvaSMhRenderMove);
+    const auto callSceneMove  = reinterpret_cast<void(__fastcall*)(std::uintptr_t)>(exeBase + tas::addr::kRvaSMhSceneMove);
+    const auto callGuiEff     = reinterpret_cast<void(__fastcall*)(std::uintptr_t, std::uintptr_t)>(exeBase + tas::addr::kRvaGuiObjEffectDraw);
+    const auto callMoveLine   = reinterpret_cast<void(__fastcall*)(std::uintptr_t, std::uint32_t)>(exeBase + tas::addr::kRvaUnitMoveLine);
+    const auto callBaseMatCb  = reinterpret_cast<void(__fastcall*)(std::uintptr_t, std::uintptr_t, std::uintptr_t)>(exeBase + tas::addr::kRvaBaseModelMatCb);
+    const auto callStMatCb    = reinterpret_cast<void(__fastcall*)(std::uintptr_t, std::uintptr_t, std::uintptr_t)>(exeBase + tas::addr::kRvaSpeedTreeMatCb);
+    const auto callEffA       = reinterpret_cast<void(__fastcall*)(std::uintptr_t, std::uintptr_t, std::uintptr_t)>(exeBase + tas::addr::kRvaEffEmitterDrawA);
+    const auto callEffB       = reinterpret_cast<void(__fastcall*)(std::uintptr_t, std::uintptr_t, std::uintptr_t)>(exeBase + tas::addr::kRvaEffEmitterDrawB);
+    const auto callInstLight  = reinterpret_cast<void(__fastcall*)(std::uintptr_t, std::uintptr_t, std::uintptr_t)>(exeBase + tas::addr::kRvaInstancingLightCb);
+
+    // Record 20 frames -> Play -> Turbo FF + ff_mode=skip(500ms) + vfxLines=on
+    callMain(g_t60.fakeMain);
+    EXPECT(eng.StartRecord("t60_tape", false), "Test 60: StartRecord failed");
+    for (int f = 0; f < 20; ++f) callMain(g_t60.fakeMain);
+    EXPECT(eng.Stop(), "Test 60: Stop failed");
+    callMain(g_t60.fakeMain);
+
+    EXPECT(eng.StartPlay("t60_tape", false), "Test 60: StartPlay failed");
+    callMain(g_t60.fakeMain);
+    EXPECT(eng.SetFfMode(tas::TasFfMode::RenderSkip, 500U), "Test 60: SetFfMode");
+    EXPECT(eng.SetFastForward(false, 0xFFFFFFFFU), "Test 60: SetFastForward");
+    EXPECT(eng.SetFfMtVfxLinesEnabled(true), "Test 60: SetFfMtVfxLinesEnabled(true)");
+    callMain(g_t60.fakeMain); // Frame 1: PREVIEW frame + FF-MT active!
+    EXPECT(!eng.IsRenderSkipQueuedThisTick() && eng.IsFfMtActive(), "Test 60: Frame 1 must be preview + FF-MT active");
+
+    // ---- PART B1: Preview frame -> ALL 5 new hooks (#21..#25) MUST passthrough with exact 3-arg forwarding! ----
+    callBaseMatCb(0xA101ULL, 0xA102ULL, 0xA103ULL);
+    callStMatCb(0xA201ULL, 0xA202ULL, 0xA203ULL);
+    callEffA(0xA301ULL, 0xA302ULL, 0xA303ULL);
+    callEffB(0xA401ULL, 0xA402ULL, 0xA403ULL);
+    callInstLight(0xA501ULL, 0xA502ULL, 0xA503ULL);
+    EXPECT(g_t60.baseModelMatCb.calls == 1U && g_t60.baseModelMatCb.a1 == 0xA101ULL && g_t60.baseModelMatCb.a2 == 0xA102ULL && g_t60.baseModelMatCb.a3 == 0xA103ULL &&
+           g_t60.speedTreeMatCb.calls == 1U && g_t60.speedTreeMatCb.a1 == 0xA201ULL && g_t60.speedTreeMatCb.a2 == 0xA202ULL && g_t60.speedTreeMatCb.a3 == 0xA203ULL &&
+           g_t60.effDrawA.calls == 1U       && g_t60.effDrawA.a1 == 0xA301ULL       && g_t60.effDrawA.a2 == 0xA302ULL       && g_t60.effDrawA.a3 == 0xA303ULL &&
+           g_t60.effDrawB.calls == 1U       && g_t60.effDrawB.a1 == 0xA401ULL       && g_t60.effDrawB.a2 == 0xA402ULL       && g_t60.effDrawB.a3 == 0xA403ULL &&
+           g_t60.instLightCb.calls == 1U    && g_t60.instLightCb.a1 == 0xA501ULL    && g_t60.instLightCb.a2 == 0xA502ULL    && g_t60.instLightCb.a3 == 0xA503ULL &&
+           eng.GetMatCbSkippedCount() == 0ULL && eng.GetEffDrawSkippedCount() == 0ULL && eng.GetInstDrawSkippedCount() == 0ULL,
+           "Test 60(B1): preview frame must passthrough all 5 hooks #21..#25 with exact args & 0 skips");
+
+    // ---- PART B2: Non-Preview frame -> ALL 5 hooks (#21..#25) MUST skip without calling orig & increment counters! ----
+    callMain(g_t60.fakeMain); // Frame 2 (<500ms): NON-PREVIEW frame!
+    EXPECT(eng.IsRenderSkipQueuedThisTick(), "Test 60(B2): Frame 2 must be non-preview");
+    callBaseMatCb(0xB101ULL, 0xB102ULL, 0xB103ULL);
+    callStMatCb(0xB201ULL, 0xB202ULL, 0xB203ULL);
+    callEffA(0xB301ULL, 0xB302ULL, 0xB303ULL);
+    callEffB(0xB401ULL, 0xB402ULL, 0xB403ULL);
+    callInstLight(0xB501ULL, 0xB502ULL, 0xB503ULL);
+    EXPECT(g_t60.baseModelMatCb.calls == 1U && g_t60.speedTreeMatCb.calls == 1U &&
+           g_t60.effDrawA.calls == 1U && g_t60.effDrawB.calls == 1U && g_t60.instLightCb.calls == 1U &&
+           eng.GetMatCbSkippedCount() == 2ULL && eng.GetEffDrawSkippedCount() == 2ULL && eng.GetInstDrawSkippedCount() == 1ULL,
+           "Test 60(B2): non-preview frame must skip all 5 hooks #21..#25 (matCb=%llu eff=%llu inst=%llu)",
+           static_cast<unsigned long long>(eng.GetMatCbSkippedCount()),
+           static_cast<unsigned long long>(eng.GetEffDrawSkippedCount()),
+           static_cast<unsigned long long>(eng.GetInstDrawSkippedCount()));
+
+    // ---- PART A1: Hook #15 `InvokeGuiObjEffectDrawSEH` Push/PopThreadFastBypass ----
+    // (1) Outside any FF-MT scope -> NO Push/Pop!
+    callGuiEff(0x1000ULL, 0x2000ULL);
+    EXPECT(g_t60.guiEffectCalls == 1U && g_t60.fastBypassPushCalls == 0U && g_t60.fastBypassPopCalls == 0U &&
+           g_t60.guiObsFastBypass == 0 && g_t60.guiObsDepth == 0U,
+           "Test 60(A1a): GuiObjEffectDraw outside FF-MT scope must NOT push fastBypass");
+
+    // (2) Inside non-Render FF-MT scope (`SceneMove`) -> MUST NOT push fastBypass!
+    g_t60.callGuiFromScene = true;
+    callSceneMove(reinterpret_cast<std::uintptr_t>(fakeScene.data()));
+    g_t60.callGuiFromScene = false;
+    EXPECT(g_t60.guiEffectCalls == 2U && g_t60.fastBypassPushCalls == 0U && g_t60.fastBypassPopCalls == 0U &&
+           g_t60.guiObsFastBypass == 0 && g_t60.guiObsDepth == 1U && tas::TasEngine::GetGuiObjEffectDrawDepthForTest() == 0U,
+           "Test 60(A1b): GuiObjEffectDraw inside non-Render SceneMove scope must NOT push fastBypass!");
+
+    // (3) Inside pure `RenderMove` FF-MT scope -> MUST push fastBypass (obs depth==1) & pop on normal exit!
+    g_t60.callGuiFromRender = true;
+    callRenderMove(reinterpret_cast<std::uintptr_t>(fakeRender.data()));
+    EXPECT(g_t60.guiEffectCalls == 3U && g_t60.fastBypassPushCalls == 1U && g_t60.fastBypassPopCalls == 1U &&
+           g_t60.fastBypassDepth == 0 && g_t60.guiObsFastBypass == 1 && g_t60.guiObsDepth == 1U &&
+           tas::TasEngine::GetGuiObjEffectDrawDepthForTest() == 0U,
+           "Test 60(A1c): GuiObjEffectDraw inside RenderMove must push/pop fastBypass cleanly!");
+
+    // (4) SEH/C++ exception unwind inside RenderMove -> GuiObjEffectDraw MUST still pop fastBypass!
+    g_t60.throwInGuiEffect = true;
+    bool caughtGui = false;
+    try { callRenderMove(reinterpret_cast<std::uintptr_t>(fakeRender.data())); } catch (int c) { caughtGui = (c == 0x6001); }
+    g_t60.throwInGuiEffect  = false;
+    g_t60.callGuiFromRender = false;
+    EXPECT(caughtGui && g_t60.fastBypassPushCalls == 2U && g_t60.fastBypassPopCalls == 2U &&
+           g_t60.fastBypassDepth == 0 && tas::TasEngine::GetGuiObjEffectDrawDepthForTest() == 0U &&
+           eng.GetFfMtActiveScopeMaskForTest() == 0U &&
+           *reinterpret_cast<const std::uint32_t*>(fakeMain.data() + tas::addr::kOffMainThreadNum) == 1U,
+           "Test 60(A1d): exception inside RenderMove->GuiObjEffectDraw must unwind & pop fastBypass!");
+
+    // ---- PART A2: `VfxUnitMoveTrampoline` (Line 19 VFX MT) Push/PopThreadFastBypass + SEH unwind ----
+    const std::uint32_t pushBeforeL19 = g_t60.fastBypassPushCalls;
+    g_t60.vfxMoveCalls        = 0U;
+    g_t60.vfxDepthAllOne      = true;
+    g_t60.vfxFastBypassAllOne = true;
+    callMoveLine(g_t60.fakeUnit, 19U);
+    EXPECT(g_t60.vfxMoveCalls == 18U && g_t60.vfxDepthAllOne && g_t60.vfxFastBypassAllOne &&
+           g_t60.fastBypassPushCalls == pushBeforeL19 + 18U &&
+           g_t60.fastBypassPopCalls == g_t60.fastBypassPushCalls &&
+           g_t60.fastBypassDepth == 0 && tas::TasEngine::GetVfxUnitMoveDepthForTest() == 0U,
+           "Test 60(A2a): MoveL19 VfxUnitMoveTrampoline must push/pop fastBypass for all 18 pure units!");
+
+    // Throw on 3rd pure unit -> SEH __finally must pop fastBypass + restore depth/CC/useLock!
+    g_t60.vfxMoveCalls      = 0U;
+    g_t60.throwAtVfxUnitIdx = 2U;
+    bool caughtVfx = false;
+    try { callMoveLine(g_t60.fakeUnit, 19U); } catch (int c) { caughtVfx = (c == 0x6002); }
+    g_t60.throwAtVfxUnitIdx = 0xFFFFFFFFU;
+    EXPECT(caughtVfx && g_t60.vfxMoveCalls == 3U &&
+           g_t60.fastBypassPushCalls == pushBeforeL19 + 21U &&
+           g_t60.fastBypassPopCalls == g_t60.fastBypassPushCalls &&
+           g_t60.fastBypassDepth == 0 && tas::TasEngine::GetVfxUnitMoveDepthForTest() == 0U &&
+           fakeUnit[tas::addr::kOffUnitUseLock] == 0U &&
+           *reinterpret_cast<const std::uint32_t*>(fakeMain.data() + tas::addr::kOffMainThreadNum) == 1U,
+           "Test 60(A2b): exception inside VfxUnitMoveTrampoline must unwind & pop fastBypass cleanly!");
+
+    // ---- PART C: Verify prof_last.txt emits fastBypass=on and extended skipHits[...] ----
+    {
+        std::string dumpPath, dumpBrief;
+        EXPECT(eng.ProfDump(&dumpPath, &dumpBrief), "Test 60(C): ProfDump (v3.7) failed");
+        std::FILE* pf = nullptr;
+        EXPECT(::fopen_s(&pf, dumpPath.c_str(), "rb") == 0 && pf != nullptr, "Test 60(C): open prof_last.txt");
+        std::string profTxt;
+        if (pf) {
+            char tmp[1024];
+            std::size_t nr = 0U;
+            while ((nr = std::fread(tmp, 1U, sizeof(tmp), pf)) > 0U) profTxt.append(tmp, nr);
+            std::fclose(pf);
+        }
+        EXPECT(profTxt.find("fastBypass=on") != std::string::npos &&
+               profTxt.find("skipHits[shadowCull=0,drawModel=0,netMove=0,matCb=2,effDraw=2,instDraw=1]") != std::string::npos,
+               "Test 60(C): prof_last.txt missing fastBypass=on or extended skipHits!\n%s", profTxt.c_str());
+        ::DeleteFileA(dumpPath.c_str());
+    }
+
+    // ---- PART A3: v3.6 Kernel Graceful Fallback (truncated structSize -> fastBypass=off, 0 Push/Pop calls) ----
+    eng.SetUnitMoveLineTargetsForTest(nullptr, nullptr);
+    eng.Shutdown();
+
+    MhwRngHostApi hostV36 = host;
+    hostV36.structSize = static_cast<std::uint32_t>(offsetof(MhwRngHostApi, PushThreadFastBypass));
+    EXPECT(eng.Init(&hostV36, 60U), "Test 60(A3): Init (v3.6) failed");
+    EXPECT(!eng.HasHostThreadFastBypass(), "Test 60(A3): v3.6 truncated structSize must report HasHostThreadFastBypass()==false");
+    eng.SetUnitMoveLineTargetsForTest(&Mock_ExecuteJob60, &Mock_UnitGenericMove60);
+
+    EXPECT(eng.StartPlay("t60_tape", false), "Test 60(A3): StartPlay failed");
+    callMain(g_t60.fakeMain);
+    EXPECT(eng.SetFfMode(tas::TasFfMode::RenderSkip, 500U), "Test 60(A3): SetFfMode");
+    EXPECT(eng.SetFastForward(false, 0xFFFFFFFFU), "Test 60(A3): SetFastForward");
+    callMain(g_t60.fakeMain);
+
+    const std::uint32_t pushBeforeV36 = g_t60.fastBypassPushCalls;
+    g_t60.callGuiFromRender = true;
+    callRenderMove(reinterpret_cast<std::uintptr_t>(fakeRender.data()));
+    g_t60.callGuiFromRender = false;
+    g_t60.vfxMoveCalls   = 0U;
+    g_t60.vfxDepthAllOne = true;
+    callMoveLine(g_t60.fakeUnit, 19U);
+    EXPECT(g_t60.fastBypassPushCalls == pushBeforeV36 && g_t60.fastBypassPopCalls == pushBeforeV36 &&
+           g_t60.vfxMoveCalls == 18U && g_t60.vfxDepthAllOne && g_t60.guiObsDepth == 1U,
+           "Test 60(A3): v3.6 kernel must never call Push/PopThreadFastBypass while keeping depth exemptions live!");
+    {
+        std::string dumpPath, dumpBrief;
+        EXPECT(eng.ProfDump(&dumpPath, &dumpBrief), "Test 60(A3): ProfDump (v3.6) failed");
+        std::FILE* pf = nullptr;
+        EXPECT(::fopen_s(&pf, dumpPath.c_str(), "rb") == 0 && pf != nullptr, "Test 60(A3): open prof_last.txt");
+        std::string profTxt;
+        if (pf) {
+            char tmp[1024];
+            std::size_t nr = 0U;
+            while ((nr = std::fread(tmp, 1U, sizeof(tmp), pf)) > 0U) profTxt.append(tmp, nr);
+            std::fclose(pf);
+        }
+        EXPECT(profTxt.find("fastBypass=off") != std::string::npos,
+               "Test 60(A3): prof_last.txt must emit fastBypass=off on v3.6 kernel!\n%s", profTxt.c_str());
+        ::DeleteFileA(dumpPath.c_str());
+    }
+
+    eng.SetUnitMoveLineTargetsForTest(nullptr, nullptr);
+    eng.Shutdown();
+    ::DeleteFileA(iniPath.c_str());
+    ::DeleteFileA((tasDir + "\\t60_tape.mtas").c_str());
+    ::DeleteFileA((tasDir + "\\t60_tape.fp.bin").c_str());
+
+    std::printf("[PASS] Test 60: Phase-3 Wave 2 MIRA v3.7 Push/PopThreadFastBypass (Render-only + VFX MT + SEH unwind + v3.6 fallback) & Hooks #21..#25 non-preview skips verified!\n");
+    return true;
+}
+
+// ============================================================================
+//  Test 61: Wwise Queue1 Backpressure (#26), Non-Preview Telemetry Throttle
+//           (#27..#30), Line 19 uMhEffect +0x5F8/+0x650 Rejection, Monotonic
+//           mWallMs StartQpcTick Preservation & Auto-Pause/Stop Health Logs
+// ============================================================================
+struct Test61State {
+    std::uintptr_t fakeExeBase         = 0U;
+    std::uintptr_t fakeMain            = 0U;
+    std::uintptr_t fakeUnit            = 0U;
+    std::uintptr_t fakeWwiseDriver     = 0U;
+    std::uintptr_t fakeQueue1          = 0U;
+    std::uint32_t  wwiseMoveCalls      = 0U;
+    std::uint32_t  q1PushCalls         = 0U;
+    std::uint32_t  q1LastOp            = 0U;
+    std::uint8_t   q1ReturnOk          = 1U;
+    std::uint32_t  wakeCalls           = 0U;
+    std::uintptr_t wakeLastArg         = 0U;
+    std::uint32_t  drainOnWakeNth      = 0U;
+    std::uint32_t  mtUnitsExecuted     = 0U;
+    std::uint32_t  serialUnitsExecuted = 0U;
+    std::uint32_t  lastExecJobCount    = 0U;
+    std::uint32_t  hostEngineMode      = kMhwRngModeTakeover;
+};
+Test61State g_t61{};
+
+void __fastcall Mock_SetEngineMode61(std::uint32_t mode) {
+    g_t61.hostEngineMode = mode;
+}
+std::uint32_t __fastcall Mock_GetEngineMode61() {
+    return g_t61.hostEngineMode;
+}
+void __fastcall Observe_WwiseMove61(std::uintptr_t /*mgr*/) {
+    ++g_t61.wwiseMoveCalls;
+}
+std::uint8_t __fastcall Observe_WwiseQueue1Push61(std::uintptr_t /*q*/, std::uintptr_t req) {
+    ++g_t61.q1PushCalls;
+    if (req != 0U) {
+        g_t61.q1LastOp = *reinterpret_cast<const std::uint32_t*>(req + tas::addr::kOffWwiseReqOpcode);
+    }
+    return g_t61.q1ReturnOk;
+}
+void __fastcall Mock_WwiseWake61(std::uintptr_t updateThread) {
+    ++g_t61.wakeCalls;
+    g_t61.wakeLastArg = updateThread;
+    if (g_t61.drainOnWakeNth > 0U && g_t61.wakeCalls >= g_t61.drainOnWakeNth && g_t61.fakeQueue1 != 0U) {
+        // Simulate WwiseWorkerThread advancing read_idx to drain Queue1 below 512!
+        const std::uint32_t w = *reinterpret_cast<const std::uint32_t*>(g_t61.fakeQueue1 + tas::addr::kOffWwiseQueue1WriteIdx);
+        *reinterpret_cast<std::uint32_t*>(g_t61.fakeQueue1 + tas::addr::kOffWwiseQueue1ReadIdx) = w;
+    }
+}
+void __fastcall Mock_ExecuteJob61(std::uintptr_t /*sMain*/,
+                                  std::uint32_t /*flags*/,
+                                  void* jobsRaw,
+                                  std::uint32_t count,
+                                  std::uintptr_t /*arg5*/) {
+    struct JobItem61 { std::uintptr_t arg0; std::uintptr_t fn; std::uint32_t pad[4]; };
+    auto* jobs = static_cast<const JobItem61*>(jobsRaw);
+    g_t61.lastExecJobCount = count;
+    for (std::uint32_t i = 0U; i < count; ++i) {
+        const auto fn = reinterpret_cast<void(__fastcall*)(std::uintptr_t)>(jobs[i].fn);
+        if (fn) fn(jobs[i].arg0);
+        ++g_t61.mtUnitsExecuted;
+    }
+}
+void __fastcall Mock_UnitGenericMove61(std::uintptr_t /*u*/) {
+    if (tas::TasEngine::GetVfxUnitMoveDepthForTest() == 0U) {
+        ++g_t61.serialUnitsExecuted;
+    }
+}
+
+bool Test_WwiseQueue1BackpressureAndSafetyFixes() {
+    g_t61 = Test61State{};
+    auto resetLogs61 = []() {
+        std::lock_guard<std::mutex> lk(g_t48Mx);
+        g_t48Logs.clear();
+        g_t48Chats.clear();
+    };
+    auto hasLog61 = [](const char* needle) -> bool {
+        std::lock_guard<std::mutex> lk(g_t48Mx);
+        for (const auto& s : g_t48Logs) {
+            if (s.find(needle) != std::string::npos) return true;
+        }
+        return false;
+    };
+    resetLogs61();
+
+    // ---- PART 1: Pure helper unit checks (zero game memory) ----
+    EXPECT(tas::IsWwiseStatelessTelemetryOpcode(4U) &&
+           tas::IsWwiseStatelessTelemetryOpcode(5U) &&
+           tas::IsWwiseStatelessTelemetryOpcode(6U) &&
+           tas::IsWwiseStatelessTelemetryOpcode(17U) &&
+           !tas::IsWwiseStatelessTelemetryOpcode(0U) &&
+           !tas::IsWwiseStatelessTelemetryOpcode(1U) &&
+           !tas::IsWwiseStatelessTelemetryOpcode(7U) &&
+           !tas::IsWwiseStatelessTelemetryOpcode(8U) &&
+           !tas::IsWwiseStatelessTelemetryOpcode(9U) &&
+           !tas::IsWwiseStatelessTelemetryOpcode(12U) &&
+           !tas::IsWwiseStatelessTelemetryOpcode(21U),
+           "Test 61(1a): IsWwiseStatelessTelemetryOpcode must allow ONLY {4,5,6,17}");
+
+    {
+        std::uint32_t used = 999U;
+        EXPECT(tas::ComputeWwiseQueueUsed(10U, 1000U, 1024U, used) && used == 34U,
+               "Test 61(1b): wrap-around Queue1 used must be 34, got %u", used);
+        EXPECT(tas::ComputeWwiseQueueUsed(512U, 0U, 1024U, used) && used == 512U,
+               "Test 61(1b): linear Queue1 used must be 512, got %u", used);
+        EXPECT(!tas::ComputeWwiseQueueUsed(0U, 0U, 0U, used) &&
+               !tas::ComputeWwiseQueueUsed(0U, 0U, 32U, used) &&
+               !tas::ComputeWwiseQueueUsed(0U, 0U, 1000U, used) &&
+               !tas::ComputeWwiseQueueUsed(1024U, 0U, 1024U, used) &&
+               !tas::ComputeWwiseQueueUsed(0U, 1024U, 1024U, used),
+               "Test 61(1b): invalid cap/indices must be rejected safely");
+    }
+
+    {
+        const std::int64_t freq = 10000000LL; // 10 MHz
+        const std::int64_t start0 = 5000000000LL;
+        const std::int64_t nowTick = start0 + 66LL * freq; // 66s real elapsed
+        std::int64_t newStart = start0;
+        // Virtual clock ahead at 386,000 ms (+320s ahead of real 66,000 ms)
+        EXPECT(tas::ComputeMonotonicStartQpcTick(nowTick, start0, freq, 386000ULL, newStart),
+               "Test 61(1c): expected monotonic startTick shift");
+        const std::uint64_t recomputedMs = static_cast<std::uint64_t>(nowTick - newStart) * 1000ULL / static_cast<std::uint64_t>(freq);
+        EXPECT(recomputedMs == 386000ULL, "Test 61(1c): recomputed realWallMs=%llu expected 386000",
+               static_cast<unsigned long long>(recomputedMs));
+        // No shift when virtual clock <= real clock or invalid inputs
+        EXPECT(!tas::ComputeMonotonicStartQpcTick(nowTick, start0, freq, 60000ULL, newStart) &&
+               !tas::ComputeMonotonicStartQpcTick(nowTick, 0LL, freq, 386000ULL, newStart) &&
+               !tas::ComputeMonotonicStartQpcTick(nowTick, start0, 0LL, 386000ULL, newStart) &&
+               !tas::ComputeMonotonicStartQpcTick(nowTick, start0, freq, 90000000ULL, newStart),
+               "Test 61(1c): ComputeMonotonicStartQpcTick guard cases failed");
+    }
+
+    {
+        tas::VfxUnitPurityInput v{};
+        v.kind = tas::VfxUnitKind::MhEffect;
+        v.decalInited = 1U;
+        EXPECT(tas::IsVfxUnitPureForMt(v), "Test 61(1d): clean uMhEffect should be pure");
+        v.wwiseContainer = 0x12340000ULL;
+        EXPECT(!tas::IsVfxUnitPureForMt(v), "Test 61(1d): uMhEffect with +0x5F8 cWwiseContainer* MUST be rejected");
+        v.wwiseContainer = 0U;
+        v.seTriggerCount = 1U;
+        EXPECT(!tas::IsVfxUnitPureForMt(v), "Test 61(1d): uMhEffect with +0x650 seTriggerCount>0 MUST be rejected");
+        v.kind = tas::VfxUnitKind::BindMhEffect;
+        v.seTriggerCount = 0U;
+        EXPECT(tas::IsVfxUnitPureForMt(v), "Test 61(1d): clean uBindMhEffect should be pure");
+        v.wwiseContainer = 0x56780000ULL;
+        EXPECT(!tas::IsVfxUnitPureForMt(v), "Test 61(1d): uBindMhEffect with +0x5F8 cWwiseContainer* MUST be rejected");
+    }
+
+    // ---- PART 2: Full 28-hook live-detour TasEngine verification ----
+    tas::TasEngine& eng = tas::TasEngine::Instance();
+    eng.Shutdown();
+
+    const std::string rootDir = "build\\test_tas_engine_tmp";
+    const std::string tasDir  = rootDir + "\\tas";
+    const std::string iniPath = tasDir + "\\mhw_tas.ini";
+    ::CreateDirectoryA(rootDir.c_str(), nullptr);
+    ::CreateDirectoryA(tasDir.c_str(), nullptr);
+    ::DeleteFileA(iniPath.c_str());
+
+    constexpr std::size_t kFakeExeSize = 0x05200000U;
+    auto* fakeExe = static_cast<std::uint8_t*>(
+        ::VirtualAlloc(nullptr, kFakeExeSize, MEM_RESERVE, PAGE_NOACCESS));
+    EXPECT(fakeExe != nullptr, "Test 61: VirtualAlloc reserve failed");
+    if (!fakeExe) return false;
+    struct FreeExe61 { std::uint8_t* p; ~FreeExe61() { if (p) ::VirtualFree(p, 0U, MEM_RELEASE); } } fe61{ fakeExe };
+
+    const auto exeBase = reinterpret_cast<std::uintptr_t>(fakeExe);
+    const auto exeEnd  = exeBase + kFakeExeSize;
+    g_t61.fakeExeBase  = exeBase;
+    auto commitPage = [](std::uintptr_t va, DWORD prot) -> bool {
+        return ::VirtualAlloc(reinterpret_cast<void*>(va & ~0xFFFULL), 8192U, MEM_COMMIT, prot) != nullptr;
+    };
+
+    EXPECT(commitPage(exeBase + tas::addr::kRvaStampCurFrameDrawnPassMask, PAGE_EXECUTE_READWRITE), "Test 61: commit P1");
+    std::memcpy(reinterpret_cast<void*>(exeBase + tas::addr::kRvaStampCurFrameDrawnPassMask),
+                tas::addr::kPatchP1OrigBytes, 16U);
+    EXPECT(commitPage(exeBase + tas::addr::kRvaWwiseUpdateThreadWake, PAGE_EXECUTE_READWRITE), "Test 61: commit wake");
+    std::memcpy(reinterpret_cast<void*>(exeBase + tas::addr::kRvaWwiseUpdateThreadWake),
+                tas::addr::kWwiseUpdateThreadWakeProto, sizeof(tas::addr::kWwiseUpdateThreadWakeProto));
+    EXPECT(commitPage(exeBase + tas::addr::kRvaSMhMainPtr, PAGE_READWRITE), "Test 61: commit sMhMain ptr");
+    EXPECT(commitPage(exeBase + tas::addr::kRvaSMhUnitPtr, PAGE_READWRITE), "Test 61: commit sMhUnit ptr");
+    EXPECT(commitPage(exeBase + tas::addr::kRvaSMhRenderPtr, PAGE_READWRITE), "Test 61: commit sMhRender ptr");
+    EXPECT(commitPage(exeBase + tas::addr::kRvaSWwiseDriverPtr, PAGE_READWRITE), "Test 61: commit sWwiseDriver ptr");
+    EXPECT(commitPage(exeBase + tas::addr::kRvaSWwiseManagerPtr, PAGE_READWRITE), "Test 61: commit sWwiseManager ptr");
+    EXPECT(commitPage(exeBase + tas::addr::kRvaWwiseQueue1, PAGE_READWRITE), "Test 61: commit Queue1");
+    EXPECT(commitPage(exeBase + tas::addr::kRvaMhEffectVft, PAGE_READWRITE), "Test 61: commit uMhEffect vft");
+    EXPECT(commitPage(exeBase + tas::addr::kRvaBindMhEffectVft, PAGE_READWRITE), "Test 61: commit uBindMhEffect vft");
+
+    struct SynthStub61 { std::size_t epilogueLen; std::uint8_t epilogue[8]; };
+    const SynthStub61 kStubs61[tas::addr::kHookCount] = {
+        { 1U, { 0xC3 } }, { 6U, { 0x41, 0x5F, 0x41, 0x5E, 0x5D, 0xC3 } },
+        { 1U, { 0xC3 } }, { 1U, { 0xC3 } },
+        { 4U, { 0x41, 0x5F, 0x5D, 0xC3 } }, { 3U, { 0x5F, 0x5D, 0xC3 } },
+        { 8U, { 0x48, 0x83, 0xC4, 0x28, 0x41, 0x5F, 0x5B, 0xC3 } }, { 3U, { 0x5B, 0x5D, 0xC3 } },
+        { 1U, { 0xC3 } }, { 1U, { 0xC3 } },
+        { 7U, { 0xB0, 0x01, 0x41, 0x5D, 0x5E, 0x5B, 0xC3 } },
+        { 3U, { 0xB0, 0x01, 0xC3 } }, { 5U, { 0x48, 0x83, 0xC4, 0x38, 0xC3 } },
+        { 1U, { 0xC3 } }, { 6U, { 0x48, 0x83, 0xC4, 0x70, 0x5F, 0xC3 } },
+        { 5U, { 0x5F, 0x5E, 0x5B, 0x5D, 0xC3 } },
+        { 3U, { 0xB0, 0x01, 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } },
+        { 1U, { 0xC3 } }, { 6U, { 0x41, 0x5C, 0x5F, 0x5E, 0x5D, 0xC3 } },
+        { 3U, { 0x5F, 0x5D, 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } },
+        { 8U, { 0x48, 0x83, 0xC4, 0x68, 0x41, 0x5D, 0x5E, 0xC3 } },
+        { 3U, { 0xB0, 0x01, 0xC3 } }
+    };
+    auto emitTailJump = [](std::uint8_t* dst, std::uint64_t target) {
+        std::uint8_t code[12] = { 0x48, 0xB8, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xE0 };
+        std::memcpy(code + 2U, &target, 8U);
+        std::memcpy(dst, code, sizeof(code));
+    };
+    for (std::size_t i = 0U; i < tas::addr::kHookCount; ++i) {
+        const tas::HookSpec& sp = tas::addr::kHookSpecs[i];
+        const std::uintptr_t site = exeBase + sp.rva;
+        EXPECT(commitPage(site, PAGE_EXECUTE_READWRITE), "Test 61: commit hook %zu", i);
+        std::memcpy(reinterpret_cast<void*>(site), sp.prologue, sp.patchLen);
+        auto* tail = reinterpret_cast<std::uint8_t*>(site + sp.patchLen);
+        if (i == tas::addr::kHookSMhWwiseManagerMove) {
+            // Undo `push rsi; push r13; sub rsp, 0x68` before tail-jump!
+            const std::uint8_t undo[7] = { 0x48, 0x83, 0xC4, 0x68, 0x41, 0x5D, 0x5E };
+            std::memcpy(tail, undo, sizeof(undo));
+            emitTailJump(tail + sizeof(undo), reinterpret_cast<std::uint64_t>(&Observe_WwiseMove61));
+        } else if (i == tas::addr::kHookWwiseQueue1Push) {
+            emitTailJump(tail, reinterpret_cast<std::uint64_t>(&Observe_WwiseQueue1Push61));
+        } else {
+            std::memcpy(tail, kStubs61[i].epilogue, kStubs61[i].epilogueLen);
+        }
+    }
+
+    std::vector<std::uint8_t> fakeMain(0xB0000U, 0U);
+    std::vector<std::uint8_t> fakeUnit(0x5000U, 0U);
+    std::vector<std::uint8_t> fakeRender(0x20000U, 0U);
+    std::vector<std::uint8_t> fakeWwiseDriver(0x400U, 0U);
+    std::vector<std::uint8_t> fakeWwiseMgr(0x400U, 0U);
+    alignas(16) std::uint64_t fakeEventBoxes[32]{};
+
+    g_t61.fakeMain        = reinterpret_cast<std::uintptr_t>(fakeMain.data());
+    g_t61.fakeUnit        = reinterpret_cast<std::uintptr_t>(fakeUnit.data());
+    g_t61.fakeWwiseDriver = reinterpret_cast<std::uintptr_t>(fakeWwiseDriver.data());
+    g_t61.fakeQueue1      = exeBase + tas::addr::kRvaWwiseQueue1;
+
+    *reinterpret_cast<std::uintptr_t*>(exeBase + tas::addr::kRvaSMhMainPtr)      = g_t61.fakeMain;
+    *reinterpret_cast<std::uintptr_t*>(exeBase + tas::addr::kRvaSMhUnitPtr)      = g_t61.fakeUnit;
+    *reinterpret_cast<std::uintptr_t*>(exeBase + tas::addr::kRvaSMhRenderPtr)    = reinterpret_cast<std::uintptr_t>(fakeRender.data());
+    *reinterpret_cast<std::uintptr_t*>(exeBase + tas::addr::kRvaSWwiseDriverPtr) = g_t61.fakeWwiseDriver;
+    *reinterpret_cast<std::uintptr_t*>(exeBase + tas::addr::kRvaSWwiseManagerPtr)= reinterpret_cast<std::uintptr_t>(fakeWwiseMgr.data());
+
+    // Populate sWwiseManager stats (+0xF8 GameObjectInfo=42, +0x70 CullingInfo=7, +0x2F0 mPendingStopList=0)
+    *reinterpret_cast<std::uint32_t*>(fakeWwiseMgr.data() + tas::addr::kOffWwiseMgrGameObjCount)   = 42U;
+    *reinterpret_cast<std::uint32_t*>(fakeWwiseMgr.data() + tas::addr::kOffWwiseMgrCullingCount)   = 7U;
+    *reinterpret_cast<std::uint32_t*>(fakeWwiseMgr.data() + tas::addr::kOffWwiseMgrPendingStopCnt) = 0U;
+
+    // Populate Queue1 header (cap = 1024)
+    *reinterpret_cast<std::uint32_t*>(g_t61.fakeQueue1 + tas::addr::kOffWwiseQueue1Cap)      = 1024U;
+    *reinterpret_cast<std::uint32_t*>(g_t61.fakeQueue1 + tas::addr::kOffWwiseQueue1WriteIdx) = 0U;
+    *reinterpret_cast<std::uint32_t*>(g_t61.fakeQueue1 + tas::addr::kOffWwiseQueue1ReadIdx)  = 0U;
+
+    for (std::uint32_t i = 1U; i <= 11U; ++i) {
+        const std::uintptr_t slotBase = static_cast<std::uintptr_t>(i) * tas::addr::kMainWorkerSlotStride;
+        *reinterpret_cast<std::uintptr_t*>(fakeMain.data() + slotBase + tas::addr::kOffMainWorkerSlotBase)    = 0x600U + i * 4U;
+        *reinterpret_cast<std::uint32_t*>(fakeMain.data() + slotBase + tas::addr::kOffMainWorkerThreadIdOff)  = 9600U + i;
+        *reinterpret_cast<std::uintptr_t*>(fakeMain.data() + slotBase + tas::addr::kOffMainWorkerEventBoxOff) = reinterpret_cast<std::uintptr_t>(&fakeEventBoxes[i]);
+        *reinterpret_cast<std::uint32_t*>(fakeMain.data() + slotBase + tas::addr::kOffMainWorkerIndexOff)     = i;
+        *reinterpret_cast<std::uint32_t*>(fakeMain.data() + slotBase + tas::addr::kOffMainWorkerActiveOff)    = 1U;
+        *reinterpret_cast<std::uint8_t*>(fakeMain.data() + slotBase + tas::addr::kOffMainWorkerShutdownOff)   = 0U;
+    }
+    *reinterpret_cast<std::uint8_t*>(fakeMain.data() + tas::addr::kOffMainThreadsCreated)    = 1U;
+    *reinterpret_cast<std::uint32_t*>(fakeMain.data() + tas::addr::kOffMainThreadNum)        = 12U;
+    *reinterpret_cast<std::uint32_t*>(fakeMain.data() + tas::addr::kOffMainRequestThreadNum) = 12U;
+    *reinterpret_cast<float*>(fakeMain.data() + tas::addr::kOffMainTargetFps)                = 60.0f;
+    *reinterpret_cast<float*>(fakeMain.data() + tas::addr::kOffMainFpsLimit)                 = 60.0f;
+    *reinterpret_cast<float*>(fakeMain.data() + tas::addr::kOffMainDeltaTime)                = 1.0f;
+
+    // Seed live QPC freq & startTick on fakeMain so PreserveMonotonicWallClockSEH is tested end-to-end!
+    LARGE_INTEGER qFreq{}, qNow{};
+    ::QueryPerformanceFrequency(&qFreq);
+    ::QueryPerformanceCounter(&qNow);
+    const std::int64_t initStartTick = qNow.QuadPart - 10LL * qFreq.QuadPart; // 10s elapsed initially
+    *reinterpret_cast<std::int64_t*>(fakeMain.data() + tas::addr::kOffMainQpcFreq)       = qFreq.QuadPart;
+    *reinterpret_cast<std::int64_t*>(fakeMain.data() + tas::addr::kOffMainStartQpcTick)  = initStartTick;
+    *reinterpret_cast<std::uint64_t*>(fakeMain.data() + tas::addr::kOffMainWallMs)       = 10000ULL;
+
+    // Line 19: 16 pure uMhEffect/uBindMhEffect + 1 uMhEffect (+0x5F8 != 0) + 1 uBindMhEffect (+0x650 == 1)
+    std::vector<std::vector<std::uint8_t>> l19Units(18U, std::vector<std::uint8_t>(0x6B0U, 0U));
+    auto u19 = [&](std::size_t i) -> std::uintptr_t { return reinterpret_cast<std::uintptr_t>(l19Units[i].data()); };
+    for (std::size_t i = 0U; i < l19Units.size(); ++i) {
+        std::uint8_t* u = l19Units[i].data();
+        const bool isBind = ((i & 1U) != 0U);
+        *reinterpret_cast<std::uintptr_t*>(u)                           = exeBase + (isBind ? tas::addr::kRvaBindMhEffectVft : tas::addr::kRvaMhEffectVft);
+        *reinterpret_cast<std::uint32_t*>(u + tas::addr::kOffUnitState) = tas::addr::kUnitStateActive;
+        u[tas::addr::kOffMhEffectDecalInited]                           = 1U;
+        if (i + 1U < l19Units.size()) {
+            *reinterpret_cast<std::uintptr_t*>(u + tas::addr::kOffUnitNext) = u19(i + 1U);
+        }
+    }
+    // Reject unit 16 (uMhEffect with cWwiseContainer* at +0x5F8) and unit 17 (uBindMhEffect with seTriggerCount at +0x650)
+    *reinterpret_cast<std::uintptr_t*>(l19Units[16].data() + tas::addr::kOffMhEffectWwiseContainer) = 0x10002000ULL;
+    *reinterpret_cast<std::uint32_t*>(l19Units[17].data() + tas::addr::kOffMhEffectSeTriggerCount)  = 1U;
+
+    *reinterpret_cast<std::uint32_t*>(fakeUnit.data() + tas::addr::kOffUnitMoveLineCount) = 40U;
+    const std::uintptr_t l19Off = 19U * tas::addr::kUnitMoveLineStride;
+    *reinterpret_cast<std::uintptr_t*>(fakeUnit.data() + l19Off + tas::addr::kOffUnitMoveLineHead)     = u19(0U);
+    *reinterpret_cast<std::uint32_t*>(fakeUnit.data() + l19Off + tas::addr::kOffUnitMoveLineFlags)     = 1U;
+    *reinterpret_cast<std::uint16_t*>(fakeUnit.data() + l19Off + tas::addr::kOffUnitMoveLineUnitCount) = 18U;
+    *reinterpret_cast<float*>(fakeUnit.data() + l19Off + tas::addr::kOffUnitMoveLineSpeedScale)        = 1.0f;
+
+    MhwRngHostApi host{};
+    host.apiVersion               = kMhwRngApiVersion;
+    host.structSize               = sizeof(MhwRngHostApi);
+    host.exeBase                  = exeBase;
+    host.exeEnd                   = exeEnd;
+    host.GetSubPluginDir          = &Fake_GetSubPluginDir;
+    host.Log                      = &CaptureLog48;
+    host.ChatPrint                = &Fake_ChatPrint;
+    host.ChatPrintf               = &Fake_ChatPrintf;
+    host.ChatPrintAsync           = &Fake_ChatPrintAsync;
+    host.ChatPrintfAsync          = &CaptureChatPrintfAsync48;
+    host.SetEngineMode            = &Mock_SetEngineMode61;
+    host.GetEngineMode            = &Mock_GetEngineMode61;
+    host.RegisterGlobalObserver   = &Mock_RegisterGlobalObserver52;
+    host.UnregisterGlobalObserver = &Mock_UnregisterGlobalObserver52;
+
+    EXPECT(eng.Init(&host, 61U), "Test 61: Init failed");
+    EXPECT(eng.GetStatusSnapshot().installedHookMask == 0x0FFFFFFFU && eng.IsWwiseWakeVerified(),
+           "Test 61: expected 28-hook mask 0x0FFFFFFF and IsWwiseWakeVerified()==true");
+    eng.SetUnitMoveLineTargetsForTest(&Mock_ExecuteJob61, &Mock_UnitGenericMove61);
+    eng.SetWwiseWakeTargetForTest(&Mock_WwiseWake61);
+
+    const auto callMain          = reinterpret_cast<void(__fastcall*)(std::uintptr_t)>(exeBase + tas::addr::kRvaMainUpdateTiming);
+    const auto callMoveLine      = reinterpret_cast<void(__fastcall*)(std::uintptr_t, std::uint32_t)>(exeBase + tas::addr::kRvaUnitMoveLine);
+    const auto callWwiseMove     = reinterpret_cast<void(__fastcall*)(std::uintptr_t)>(exeBase + tas::addr::kRvaSMhWwiseManagerMove);
+    const auto callQ1Push        = reinterpret_cast<std::uint8_t(__fastcall*)(std::uintptr_t, std::uintptr_t)>(exeBase + tas::addr::kRvaWwiseQueue1Push);
+
+    alignas(16) std::uint8_t reqBuf[0xD0]{};
+    auto makeReq = [&](std::uint32_t op) -> std::uintptr_t {
+        *reinterpret_cast<std::uint32_t*>(reqBuf + tas::addr::kOffWwiseReqOpcode) = op;
+        return reinterpret_cast<std::uintptr_t>(reqBuf);
+    };
+
+    // Idle mode: even with Queue1 used == 700, Hook #26 MUST NOT wake or wait, and #27 passes through!
+    *reinterpret_cast<std::uint32_t*>(g_t61.fakeQueue1 + tas::addr::kOffWwiseQueue1WriteIdx) = 700U;
+    *reinterpret_cast<std::uint32_t*>(g_t61.fakeQueue1 + tas::addr::kOffWwiseQueue1ReadIdx)  = 0U;
+    callWwiseMove(reinterpret_cast<std::uintptr_t>(fakeWwiseMgr.data()));
+    EXPECT(callQ1Push(g_t61.fakeQueue1, makeReq(4U)) == 1U, "Test 61(Idle): Queue1::push must pass through");
+    EXPECT(g_t61.wwiseMoveCalls == 1U && g_t61.q1PushCalls == 1U &&
+           g_t61.wakeCalls == 0U && eng.GetWwiseSkippedCount() == 0ULL && eng.GetWwiseQueue1MaxUsed() == 0U,
+           "Test 61(Idle): Idle mode must leave Wwise completely untouched");
+
+    // Record 20 frames -> Play -> Turbo FF + ff_mode=skip(500ms) + vfxLines=on
+    *reinterpret_cast<std::uint32_t*>(g_t61.fakeQueue1 + tas::addr::kOffWwiseQueue1WriteIdx) = 0U;
+    callMain(g_t61.fakeMain);
+    EXPECT(eng.StartRecord("t61_tape", false), "Test 61: StartRecord failed");
+    for (int f = 0; f < 20; ++f) callMain(g_t61.fakeMain);
+    EXPECT(eng.Stop(), "Test 61: Stop failed");
+    callMain(g_t61.fakeMain);
+
+    EXPECT(eng.StartPlay("t61_tape", false), "Test 61: StartPlay failed");
+    callMain(g_t61.fakeMain);
+    EXPECT(eng.SetFfMode(tas::TasFfMode::RenderSkip, 500U), "Test 61: SetFfMode");
+    EXPECT(eng.SetFastForward(false, 0xFFFFFFFFU), "Test 61: SetFastForward");
+    EXPECT(eng.SetFfMtVfxLinesEnabled(true), "Test 61: SetFfMtVfxLinesEnabled(true)");
+    callMain(g_t61.fakeMain); // Frame 1: PREVIEW frame
+    EXPECT(!eng.IsRenderSkipQueuedThisTick(), "Test 61(A1): Frame 1 must be preview");
+
+    // ---- PART A1: Preview frame -> #27 Queue1::push MUST pass through ALL opcodes ----
+    EXPECT(callQ1Push(g_t61.fakeQueue1, makeReq(4U)) == 1U &&
+           callQ1Push(g_t61.fakeQueue1, makeReq(5U)) == 1U &&
+           callQ1Push(g_t61.fakeQueue1, makeReq(6U)) == 1U &&
+           callQ1Push(g_t61.fakeQueue1, makeReq(17U)) == 1U,
+           "Test 61(A1): preview frame must forward all telemetry opcodes");
+    EXPECT(g_t61.q1PushCalls == 5U && eng.GetWwiseSkippedCount() == 0ULL,
+           "Test 61(A1): preview frame must NOT skip any Queue1::push opcodes");
+
+    // ---- PART A2: Non-preview Turbo frame -> #27 drops {4,5,6,17} & forwards {7,9}; non-Queue1 untouched ----
+    callMain(g_t61.fakeMain); // Frame 2 (<500ms): NON-PREVIEW frame
+    EXPECT(eng.IsRenderSkipQueuedThisTick(), "Test 61(A2): Frame 2 must be non-preview");
+
+    const std::uint32_t pushBefore = g_t61.q1PushCalls;
+    EXPECT(callQ1Push(g_t61.fakeQueue1, makeReq(4U)) == 1U &&
+           callQ1Push(g_t61.fakeQueue1, makeReq(5U)) == 1U &&
+           callQ1Push(g_t61.fakeQueue1, makeReq(6U)) == 1U &&
+           callQ1Push(g_t61.fakeQueue1, makeReq(17U)) == 1U,
+           "Test 61(A2): dropped stateless opcodes {4,5,6,17} must return 1");
+    EXPECT(g_t61.q1PushCalls == pushBefore && eng.GetWwiseSkippedCount() == 4ULL,
+           "Test 61(A2): {4,5,6,17} must NOT call orig_Queue1Push and must count wwiseSkip");
+
+    // Opcodes 7 (BGM SetState) and 9 (PostEvent) MUST ALWAYS pass through!
+    EXPECT(callQ1Push(g_t61.fakeQueue1, makeReq(7U)) == 1U && g_t61.q1LastOp == 7U &&
+           callQ1Push(g_t61.fakeQueue1, makeReq(9U)) == 1U && g_t61.q1LastOp == 9U,
+           "Test 61(A2): op7 (BGM SetState) & op9 (PostEvent) MUST pass through to orig_Queue1Push");
+    EXPECT(g_t61.q1PushCalls == pushBefore + 2U && eng.GetWwiseSkippedCount() == 4ULL,
+           "Test 61(A2): op7/op9 must invoke orig and not increment wwiseSkip");
+
+    // Non-Queue1 buffer MUST NOT be touched even for opcode 4!
+    alignas(16) std::uint8_t otherQueue[0x80]{};
+    EXPECT(callQ1Push(reinterpret_cast<std::uintptr_t>(otherQueue), makeReq(4U)) == 1U &&
+           g_t61.q1PushCalls == pushBefore + 3U && eng.GetWwiseSkippedCount() == 4ULL,
+           "Test 61(A2): non-Queue1 address must always pass through untouched");
+
+    // ---- PART B: Hook #26 backpressure (used>=256 -> wake; used>=512 -> wake+drain loop) ----
+    *reinterpret_cast<std::uint32_t*>(g_t61.fakeQueue1 + tas::addr::kOffWwiseQueue1WriteIdx) = 300U;
+    *reinterpret_cast<std::uint32_t*>(g_t61.fakeQueue1 + tas::addr::kOffWwiseQueue1ReadIdx)  = 0U;
+    g_t61.drainOnWakeNth = 0U;
+    callWwiseMove(reinterpret_cast<std::uintptr_t>(fakeWwiseMgr.data()));
+    EXPECT(g_t61.wakeCalls == 1U &&
+           g_t61.wakeLastArg == g_t61.fakeWwiseDriver + tas::addr::kOffWwiseDriverUpdateThread &&
+           eng.GetWwiseQueue1MaxUsed() == 300U && g_t61.wwiseMoveCalls == 2U,
+           "Test 61(B1): used=300 must wake(sWwiseDriver+0x38) once without blocking");
+
+    *reinterpret_cast<std::uint32_t*>(g_t61.fakeQueue1 + tas::addr::kOffWwiseQueue1WriteIdx) = 600U;
+    *reinterpret_cast<std::uint32_t*>(g_t61.fakeQueue1 + tas::addr::kOffWwiseQueue1ReadIdx)  = 0U;
+    g_t61.drainOnWakeNth = g_t61.wakeCalls + 2U; // drain on 2nd wake inside backpressure loop
+    callWwiseMove(reinterpret_cast<std::uintptr_t>(fakeWwiseMgr.data()));
+    EXPECT(g_t61.wakeCalls >= 3U && eng.GetWwiseQueue1MaxUsed() == 600U &&
+           *reinterpret_cast<const std::uint32_t*>(g_t61.fakeQueue1 + tas::addr::kOffWwiseQueue1ReadIdx) == 600U &&
+           g_t61.wwiseMoveCalls == 3U,
+           "Test 61(B2): used=600 must run backpressure wake+yield loop until drained <512");
+
+    // ---- PART C: Hook #30 overflow drop telemetry & non-blocking wake ----
+    g_t61.drainOnWakeNth = 0U;
+    g_t61.q1ReturnOk     = 0U;
+    const std::uint32_t wakesBeforeDrop = g_t61.wakeCalls;
+    EXPECT(callQ1Push(g_t61.fakeQueue1, makeReq(9U)) == 0U, "Test 61(C): overflow push must return 0");
+    g_t61.q1ReturnOk = 1U;
+    EXPECT(eng.GetWwiseQueue1DropCount() == 1ULL && g_t61.wakeCalls == wakesBeforeDrop + 1U,
+           "Test 61(C): failed push must increment q1Drops and issue non-blocking wake");
+
+    // ---- PART D: Line 19 ReadVfxUnitPuritySEH rejects +0x5F8 cWwiseContainer* & +0x650 seTriggerCount>0 ----
+    g_t61.mtUnitsExecuted     = 0U;
+    g_t61.serialUnitsExecuted = 0U;
+    g_t61.lastExecJobCount    = 0U;
+    callMoveLine(g_t61.fakeUnit, 19U);
+    EXPECT(g_t61.lastExecJobCount == 16U && g_t61.mtUnitsExecuted == 16U && g_t61.serialUnitsExecuted == 2U,
+           "Test 61(D): Line 19 must dispatch 16 pure units MT and route 2 Wwise-bearing units (+0x5F8/+0x650) serial (mt=%u ser=%u)",
+           g_t61.mtUnitsExecuted, g_t61.serialUnitsExecuted);
+
+    // ---- PART E: prof_last.txt diagnostics + Stop health log + monotonic mWallMs + clean reset ----
+    {
+        std::string dumpPath, dumpBrief;
+        EXPECT(eng.ProfDump(&dumpPath, &dumpBrief), "Test 61(E1): ProfDump failed");
+        std::FILE* pf = nullptr;
+        EXPECT(::fopen_s(&pf, dumpPath.c_str(), "rb") == 0 && pf != nullptr, "Test 61(E1): open prof_last.txt");
+        std::string profTxt;
+        if (pf) {
+            char tmp[1024];
+            std::size_t nr = 0U;
+            while ((nr = std::fread(tmp, 1U, sizeof(tmp), pf)) > 0U) profTxt.append(tmp, nr);
+            std::fclose(pf);
+        }
+        EXPECT(profTxt.find("wwise[wwiseSkip=4,q1Drops=1,q1Max=600,wwiseWaitMs=") != std::string::npos,
+               "Test 61(E1): prof_last.txt missing wwise[...] diagnostics!\n%s", profTxt.c_str());
+        ::DeleteFileA(dumpPath.c_str());
+    }
+
+    // Advance virtual mWallMs 180s ahead of real QPC before Stop() to verify monotonic mStartQpcTick preservation!
+    *reinterpret_cast<std::uint64_t*>(fakeMain.data() + tas::addr::kOffMainWallMs) = 190000ULL;
+    resetLogs61();
+    EXPECT(eng.Stop(), "Test 61(E2): Stop failed");
+    callMain(g_t61.fakeMain);
+
+    const std::int64_t postStartTick = *reinterpret_cast<const std::int64_t*>(fakeMain.data() + tas::addr::kOffMainStartQpcTick);
+    LARGE_INTEGER qAfter{};
+    ::QueryPerformanceCounter(&qAfter);
+    const std::uint64_t postRealWallMs =
+        static_cast<std::uint64_t>(qAfter.QuadPart - postStartTick) * 1000ULL / static_cast<std::uint64_t>(qFreq.QuadPart);
+    EXPECT(postStartTick < initStartTick && postRealWallMs >= 189990ULL && postRealWallMs <= 195000ULL,
+           "Test 61(E2): mStartQpcTick must shift monotonically on Stop (postRealWallMs=%llu)",
+           static_cast<unsigned long long>(postRealWallMs));
+
+    const bool sawStopWwiseHealth =
+        hasLog61("[tas] Wwise health (stop): q1Used=0 q1Max=600 q1Drops=1 wwiseSkip=4") &&
+        hasLog61("sWwiseMgr[ok=1,gameObj=42,culling=7,pendingStop=0]");
+    EXPECT(sawStopWwiseHealth, "Test 61(E2): Stop must log Wwise health with sWwiseMgr stats!");
+
+    // RestoreAllEngineOverrides must reset all Wwise telemetry cleanly!
+    EXPECT(eng.GetWwiseQueue1DropCount() == 0ULL &&
+           eng.GetWwiseQueue1MaxUsed() == 0U &&
+           eng.GetWwiseSkippedCount() == 0ULL &&
+           eng.GetWwiseWakeCount() == 0ULL &&
+           eng.GetWwiseWaitMs() == 0.0,
+           "Test 61(E3): RestoreAllEngineOverrides must reset all Wwise counters");
+
+    eng.SetUnitMoveLineTargetsForTest(nullptr, nullptr);
+    eng.SetWwiseWakeTargetForTest(nullptr);
+    eng.Shutdown();
+    ::DeleteFileA(iniPath.c_str());
+    ::DeleteFileA((tasDir + "\\t61_tape.mtas").c_str());
+    ::DeleteFileA((tasDir + "\\t61_tape.fp.bin").c_str());
+
+    std::printf("[PASS] Test 61: Wwise Queue1 backpressure (#26), non-preview Queue1::push {4,5,6,17} filter (#27), uMhEffect +0x5F8/+0x650 purity, monotonic mWallMs & Wwise health logs verified!\n");
+    return true;
+}
+
 } // namespace
 
 int main() {
@@ -22577,11 +24332,14 @@ int main() {
     ok &= Test_Phase2A_Pass2_NetworkThrottle_Line15SplitMt_ExtendedProfiler();
     ok &= Test_Pass2c_ParallelContactsNeutralizer_JoinBlock_And_HookedProfL2();
     ok &= Test_StageP2B_OptInVfxMoveLines_L19_L34();
+    ok &= Test_Phase3_Wave1B_QueueDrainAndLine15CompWhitelist();
+    ok &= Test_Phase3_Wave2_FastBypassAndNonPreviewRenderSkips();
+    ok &= Test_WwiseQueue1BackpressureAndSafetyFixes();
 
     if (!ok || g_failed > 0) {
         std::printf("=== FAILED (%d failures) ===\n", g_failed);
         return 1;
     }
-    std::printf("=== ALL 58 OFFLINE TEST SUITES PASSED ===\n");
+    std::printf("=== ALL 61 OFFLINE TEST SUITES PASSED ===\n");
     return 0;
 }

@@ -1,7 +1,7 @@
 #pragma once
 // ============================================================================
 //  MHW:I 15.23 (Steam Build 15539686, ImageBase 0x140000000) Verified RVAs,
-//  21-Hook Prologues, Patch P1 & Struct Offsets for `rng_tas.dll`
+//  28-Hook Prologues, Patch P1 & Struct Offsets for `rng_tas.dll`
 //  Every hook prologue & Patch P1 verified byte-for-byte against `text_1523.bin`.
 // ============================================================================
 #include "tas_hook.h"
@@ -12,7 +12,7 @@
 namespace tas::addr {
 
 // ============================================================================
-//  1. Verified 21-Hook Specifications (ALL 16B-aligned, ZERO RIP-rel bytes)
+//  1. Verified 28-Hook Specifications (ALL 16B-aligned, ZERO RIP-rel bytes)
 // ============================================================================
 enum HookIndex : std::size_t {
     kHookMainUpdateTiming      = 0,
@@ -36,7 +36,14 @@ enum HookIndex : std::size_t {
     kHookSMhInstancingV50      = 18,
     kHookNetworkMove           = 19,
     kHookUnitMoveLine          = 20,
-    kHookCount                 = 21
+    kHookBaseModelMatCb        = 21,
+    kHookSpeedTreeMatCb        = 22,
+    kHookEffEmitterDrawA       = 23,
+    kHookEffEmitterDrawB       = 24,
+    kHookInstancingLightCb     = 25,
+    kHookSMhWwiseManagerMove   = 26,
+    kHookWwiseQueue1Push       = 27,
+    kHookCount                 = 28
 };
 
 constexpr std::uint32_t kRvaMainUpdateTiming      = 0x0225F9F0U; // sMain::updateTiming(sMain*)
@@ -60,6 +67,13 @@ constexpr std::uint32_t kRvaBaseModelDrawModel    = 0x0222E630U; // void uBaseMo
 constexpr std::uint32_t kRvaSMhInstancingV50      = 0x022E2210U; // void sMhInstancing.v50(sMhInstancing*)
 constexpr std::uint32_t kRvaNetworkMove           = 0x022ADAE0U; // void sNetwork::move(sNetwork*)
 constexpr std::uint32_t kRvaUnitMoveLine          = 0x0221ACE0U; // void sUnit::moveLine(sUnit*, uint32_t lineIdx)
+constexpr std::uint32_t kRvaBaseModelMatCb        = 0x022302B0U; // void uBaseModel::setupMaterialConstants(uBaseModel*, cDraw*, void* drawCtx)
+constexpr std::uint32_t kRvaSpeedTreeMatCb        = 0x026DC690U; // void uSpeedTree::setupMaterialConstants(uSpeedTree*, cDraw*, void* drawCtx)
+constexpr std::uint32_t kRvaEffEmitterDrawA       = 0x0262DFE0U; // void cEffectEmitter::drawSubA(cDraw*, void*, cEffectEmitter*)
+constexpr std::uint32_t kRvaEffEmitterDrawB       = 0x0262E8B0U; // void cEffectEmitter::drawSubB(cDraw*, void*, cEffectEmitter*)
+constexpr std::uint32_t kRvaInstancingLightCb     = 0x02231130U; // void uBaseModel::uploadInstanceLightCb(uBaseModel*, cDraw*, void* drawCtx)
+constexpr std::uint32_t kRvaSMhWwiseManagerMove   = 0x01B20030U; // void sMhWwiseManager::move(sMhWwiseManager*)
+constexpr std::uint32_t kRvaWwiseQueue1Push       = 0x02650C50U; // uint8_t Queue1::push(Queue1*, cWwiseRequest*)
 
 inline constexpr tas::HookSpec kHookSpecs[kHookCount] = {
     // 0: sMain::updateTiming (patchLen=5: mov [rsp+0x10], rbx)
@@ -208,6 +222,55 @@ inline constexpr tas::HookSpec kHookSpecs[kHookCount] = {
         kRvaUnitMoveLine,
         6U,
         { 0x40, 0x55, 0x56, 0x57, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57, 0x48, 0x83, 0xEC, 0x70 }
+    },
+    // 21: uBaseModel::setupMaterialConstants (patchLen=5: mov rax,rsp; push rbp; push rdi)
+    {
+        "uBaseModel::setupMaterialConstants",
+        kRvaBaseModelMatCb,
+        5U,
+        { 0x48, 0x8B, 0xC4, 0x55, 0x57, 0x41, 0x54, 0x48, 0x8D, 0x68, 0x98, 0x48, 0x81, 0xEC, 0x50, 0x01 }
+    },
+    // 22: uSpeedTree::setupMaterialConstants (patchLen=5: mov [rsp+0x08], rbx)
+    {
+        "uSpeedTree::setupMaterialConstants",
+        kRvaSpeedTreeMatCb,
+        5U,
+        { 0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x6C, 0x24, 0x10, 0x48, 0x89, 0x74, 0x24, 0x18, 0x48 }
+    },
+    // 23: cEffectEmitter::drawSubA (patchLen=5: mov [rsp+0x08], rcx)
+    {
+        "cEffectEmitter::drawSubA",
+        kRvaEffEmitterDrawA,
+        5U,
+        { 0x48, 0x89, 0x4C, 0x24, 0x08, 0x55, 0x56, 0x41, 0x55, 0x48, 0x8D, 0xAC, 0x24, 0xE0, 0xFE, 0xFF }
+    },
+    // 24: cEffectEmitter::drawSubB (patchLen=5: mov [rsp+0x08], rcx)
+    {
+        "cEffectEmitter::drawSubB",
+        kRvaEffEmitterDrawB,
+        5U,
+        { 0x48, 0x89, 0x4C, 0x24, 0x08, 0x55, 0x41, 0x54, 0x41, 0x55, 0x48, 0x8D, 0xAC, 0x24, 0x70, 0xFE }
+    },
+    // 25: uBaseModel::uploadInstanceLightCb (patchLen=5: mov [rsp+0x18], rsi)
+    {
+        "uBaseModel::uploadInstanceLightCb",
+        kRvaInstancingLightCb,
+        5U,
+        { 0x48, 0x89, 0x74, 0x24, 0x18, 0x57, 0x48, 0x83, 0xEC, 0x20, 0xF6, 0x81, 0xC8, 0x02, 0x00, 0x00 }
+    },
+    // 26: sMhWwiseManager::move (patchLen=8: push rsi; push r13; sub rsp, 0x68)
+    {
+        "sMhWwiseManager::move",
+        kRvaSMhWwiseManagerMove,
+        8U,
+        { 0x40, 0x56, 0x41, 0x55, 0x48, 0x83, 0xEC, 0x68, 0x48, 0x89, 0x9C, 0x24, 0x80, 0x00, 0x00, 0x00 }
+    },
+    // 27: Queue1::push (patchLen=5: mov [rsp+0x10], rbx)
+    {
+        "Queue1::push",
+        kRvaWwiseQueue1Push,
+        5U,
+        { 0x48, 0x89, 0x5C, 0x24, 0x10, 0x57, 0x48, 0x83, 0xEC, 0x20, 0x8B, 0x41, 0x58, 0x48, 0x8B, 0xFA }
     }
 };
 
@@ -240,7 +303,29 @@ constexpr std::uint32_t kRvaGetMainPlayer              = 0x01B42010U; // uPlayer
 constexpr std::uint32_t kRvaAiEmGetParent              = 0x01BAD520U; // uEnemy* (uAiEm*)
 constexpr std::uint32_t kRvaPlayerGetMotionInput2      = 0x01F620B0U; // PlMotionInput* (uPlayer*)
 constexpr std::uint32_t kRvaUnitGenericMove            = 0x02228F50U; // void cUnit::genericMove(cUnit*)
+constexpr std::uint32_t kRvaUnitGenericSetup           = 0x022290B0U; // void cUnit::genericSetup(cUnit*) (MoveLine Queue 1/2)
+constexpr std::uint32_t kRvaUnitOnKill                 = 0x0221B8E0U; // void sUnit::onUnitKill(sUnit*, cUnit*) (MoveLine Queue 3 0x10->0x20)
+constexpr std::uint32_t kRvaMtArrayRemovePtr           = 0x005A32C0U; // void MtArray<void*>::remove(arr*, void*) (MoveLine Queue 3 lateArr)
+constexpr std::uint32_t kRvaMtArrayGrowPtr             = 0x00249B70U; // void MtArray<void*>::reserve(arr*, u32) (MoveLine deferred re-append)
 constexpr std::uint32_t kRvaMainExecuteJob             = 0x0225E840U; // void sMain::executeJob(sMain*, u32, JobItem*, u32, uintptr_t)
+constexpr std::uint32_t kRvaWwiseUpdateThreadWake      = 0x026525D0U; // void cWwiseUpdateThread::wake(cWwiseUpdateThread*)
+
+// Verified 12-byte prologues of the 4 `sUnit::moveLine` queue-drain helpers + `cWwiseUpdateThread::wake` (text_1523.bin)
+inline constexpr std::uint8_t kUnitGenericSetupProto[12] = {
+    0x40, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x8B, 0x05, 0x0B, 0xA8, 0xEF
+};
+inline constexpr std::uint8_t kUnitOnKillProto[12] = {
+    0x48, 0x85, 0xD2, 0x0F, 0x84, 0x2D, 0x01, 0x00, 0x00, 0x56, 0x41, 0x56
+};
+inline constexpr std::uint8_t kMtArrayRemovePtrProto[12] = {
+    0x48, 0x89, 0x5C, 0x24, 0x08, 0x57, 0x48, 0x83, 0xEC, 0x20, 0x44, 0x8B
+};
+inline constexpr std::uint8_t kMtArrayGrowPtrProto[12] = {
+    0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x6C, 0x24, 0x10, 0x48, 0x89
+};
+inline constexpr std::uint8_t kWwiseUpdateThreadWakeProto[12] = {
+    0x48, 0x89, 0x5C, 0x24, 0x10, 0x57, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x8B
+};
 
 // Verified `.rdata` float constants & shortcut action-ID tables
 constexpr std::uint32_t kRvaConstDegToRad              = 0x02F0FF30U; // float 0.017453292f (PI/180)
@@ -255,11 +340,16 @@ constexpr std::uint32_t kRvaKbmShortcut18RepTable      = 0x02F78C48U; // uint32_
 // ============================================================================
 //  3. Verified Global Singleton Pointer RVAs (`*(uintptr_t*)(exeBase + RVA)`)
 // ============================================================================
+constexpr std::uint32_t kRvaMainMtActiveFlag           = 0x051C4108U; // uint8_t g_sMainMtActive (checked @ 0x14221B068/158)
 constexpr std::uint32_t kRvaSMhMainPtr                 = 0x051C4148U; // sMhMain*
 constexpr std::uint32_t kRvaSMhRenderPtr               = 0x051C4480U; // sMhRender*
 constexpr std::uint32_t kRvaSMhPadPtr                  = 0x051C4558U; // sMhPad*
 constexpr std::uint32_t kRvaSMhGuiPtr                  = 0x051C4640U; // sMhGUI::Instance
 constexpr std::uint32_t kRvaSNetworkPtr                = 0x051C46B8U; // sNetwork* (verified @ 0x141B02733, 0x141B0296E)
+constexpr std::uint32_t kRvaSWwiseListenerPtr          = 0x051CA0A0U; // sWwiseDriver* (+0x38 cWwiseUpdateThread, +0x300..+0x308 listener pos)
+constexpr std::uint32_t kRvaSWwiseDriverPtr            = 0x051CA0A0U; // sWwiseDriver* (same singleton as kRvaSWwiseListenerPtr)
+constexpr std::uint32_t kRvaSWwiseManagerPtr           = 0x051C5938U; // sWwiseManager* (+0x70 CullingInfo, +0xF8 GameObjectInfo, +0x2F0 mPendingStopList)
+constexpr std::uint32_t kRvaWwiseQueue1                = 0x04BF0CB0U; // Static Queue1 ring buffer object (`lea rcx, [rip+...]` @ 0x14248DC8C)
 constexpr std::uint32_t kRvaSMhUnitPtr                 = 0x051238C8U; // sMhUnit*
 constexpr std::uint32_t kRvaSMousePtr                  = 0x051C5370U; // sMouse*
 constexpr std::uint32_t kRvaSMhKeyboardPtr             = 0x051C53B0U; // sMhKeyboard* (sKeyboard*)
@@ -289,6 +379,7 @@ constexpr std::uint32_t kDrawPassTableMinDwords        = 0x00C5U;     // highest
 // ============================================================================
 constexpr std::size_t kOffMainWallMs                   = 0x0038U; // uint64_t
 constexpr std::size_t kOffMainGameMs                   = 0x0040U; // uint64_t
+constexpr std::size_t kOffMainStartQpcTick             = 0x0048U; // int64_t mStartQpcTick (sole reader @ sMain::updateTiming 0x14225FC07)
 constexpr std::size_t kOffMainWallFrame                = 0x0050U; // uint32_t
 constexpr std::size_t kOffMainTargetFps                = 0x0058U; // float (60.0f)
 constexpr std::size_t kOffMainFpsLimit                 = 0x005CU; // float (Turbo = 1e6f, never 0.0f)
@@ -305,8 +396,11 @@ constexpr std::size_t kOffMainDeltaTime                = 0x0094U; // float (1.0f
 constexpr std::size_t kOffMainDeltaSec                 = 0x00A0U; // float (1/60.0f @ 60Hz)
 constexpr std::size_t kOffMainGlobalSpeed              = 0x00A4U; // float (1.0f)
 constexpr std::size_t kOffMainDeltaAccum               = 0x00A8U; // float (delta remainder -> locked 0.0f)
+constexpr std::size_t kOffMainQueuedJobCount           = 0x00B0U; // uint32_t internal job queue count (sUnit::moveLine Q1 @ 0x14221AE39)
 constexpr std::size_t kOffMainThreadNum                = 0x00CCU; // uint32_t (active thread count)
 constexpr std::size_t kOffMainRequestThreadNum         = 0x00D0U; // uint32_t (TAS = 1 -> single-threaded)
+constexpr std::size_t kOffMainQueuedJobBase            = 0x00F0U; // UnitJobItem[0x4F40] internal queue (0x14221AE43)
+constexpr std::uint32_t kMainQueuedJobCap              = 0x4F40U; // (0x9E8F0 - 0xF0) / 0x20 = 20288 slots
 // sMain worker slot table (`sMain + 0x9E8F0 + i*0x48`, i=0..31, zeroed in sMain::ctor @ 0x14225C561;
 // workers i=1..(mThreadNum-1) populated in sMain::executeJob @ 0x14225E8B4..0x14225E940 & worker proc @ 0x14225F2B0):
 //   +0x9E8F8 + i*0x48 : Win32 HANDLE hThread from CreateThread (0x1421F5BE0) — small handle (< 0x10000), NOT a user ptr!
@@ -324,6 +418,7 @@ constexpr std::size_t kOffMainWorkerShutdownOff        = 0x9E930U; // uint8_t  s
 constexpr std::size_t kMainWorkerSlotStride            = 0x0048U;
 constexpr std::uint32_t kMainWorkerSlotMax             = 31U;
 constexpr std::size_t kOffMhMainUnit                   = 0xAF8D0U; // sMhUnit*
+constexpr std::size_t kOffMainQpcFreq                  = 0xAF670U; // int64_t mQpcFreq (written @ 0x14225FB60, read @ 0x14225FBF2)
 constexpr std::size_t kOffMhMainCamera                 = 0xAF8D8U; // sMhCamera*
 constexpr std::size_t kOffMhMainCollision              = 0xAF8E8U; // sMhCollision*
 constexpr std::size_t kOffMhMainEventDemo              = 0xAF940U; // sEventDemo* (sizeof = 0x6B0, #137)
@@ -371,10 +466,12 @@ constexpr std::size_t kOffUmbraActiveThreads           = 0x30A418U; // uint32_t 
 constexpr std::size_t kOffUmbraMaxThreads              = 0x30A41CU; // uint32_t allocated pool max (4 in vanilla)
 
 // sMhUnit move-line & moveAfter offsets (verified @ 0x1422193B4, 0x14221ACE0, 0x14221B360, 0x14221B400, 0x14221C120)
+constexpr std::size_t kOffUnitCs                       = 0x0008U; // CRITICAL_SECTION (acquired @ 0x14221B079)
 constexpr std::size_t kOffUnitUseLock                  = 0x0030U; // uint8_t sMhUnit+0x30 CriticalSection lock enable (checked by sMhUnit::kill @ 0x1422193B4)
 constexpr std::size_t kOffUnitMoveLineBase             = 0x0038U; // sMhUnit + 0x38 + lineIdx*0xF8
 constexpr std::size_t kUnitMoveLineStride              = 0x00F8U;
 constexpr std::size_t kOffUnitMoveLineHead             = 0x0080U; // cUnit* head (0x38 + 0x48)
+constexpr std::size_t kOffUnitMoveLineTail             = 0x0088U; // cUnit* tail (0x38 + 0x50; @ 0x14221B0E5)
 constexpr std::size_t kOffUnitMoveLineFlags            = 0x0098U; // uint32_t flags (0x38 + 0x60)
 constexpr std::size_t kOffUnitMoveLineUnitCount        = 0x009AU; // uint16_t unit count (0x38 + 0x62)
 constexpr std::size_t kOffUnitMoveLineSpeedScale       = 0x009CU; // float speed scale (0x38 + 0x64; mulss @ 0x14221AD8A)
@@ -382,17 +479,38 @@ constexpr std::size_t kOffUnitMoveLineDeltaTime        = 0x00A0U; // float line 
 constexpr std::size_t kOffUnitMoveLineDeltaSec         = 0x00A4U; // float line dt/fps (0x38 + 0x6C; written @ 0x14221ADB2)
 constexpr std::size_t kOffUnitMoveLineMoveUs           = 0x00A8U; // uint32_t moveLine last QPC us (0x38 + 0x70)
 constexpr std::size_t kOffUnitMoveLineAfterUs          = 0x00ACU; // uint32_t moveAfter last QPC us (0x38 + 0x74; cmp @ 0x14221B47E)
+constexpr std::size_t kOffUnitMoveLineLateArr          = 0x00B0U; // MtArray<cUnit*> mLateMoveArray (@ 0x14221B100)
 constexpr std::size_t kOffUnitMoveLineLateCount        = 0x00B8U; // uint32_t mLateMoveArray.count (0x38 + 0x80; @ 0x14221C181)
+constexpr std::size_t kOffUnitMoveLineSerSetupArr      = 0x00D0U; // MtArray<cUnit*> mSetupSerialQueue (@ 0x14221AF5F)
 constexpr std::size_t kOffUnitMoveLineSerSetupCnt      = 0x00D8U; // uint32_t serial invokeSetup queue count (@ 0x14221AEEF)
+constexpr std::size_t kOffUnitMoveLineParSetupArr      = 0x00F0U; // MtArray<cUnit*> mAddQueue (@ 0x14221AEA1)
 constexpr std::size_t kOffUnitMoveLineParSetupCnt      = 0x00F8U; // uint32_t parallel invokeSetup queue count (@ 0x14221ADE1)
+constexpr std::size_t kOffUnitMoveLineKillArr          = 0x0110U; // MtArray<cUnit*> mKillQueue (@ 0x14221B02F)
 constexpr std::size_t kOffUnitMoveLineKillCnt          = 0x0118U; // uint32_t pending kill/unlink/dtor queue count (@ 0x14221AFA6)
+constexpr std::size_t kOffMtArrayCount                 = 0x0008U; // uint32_t MtArray<T>::mCount
+constexpr std::size_t kOffMtArrayCap                   = 0x000CU; // uint32_t MtArray<T>::mCapacity
+constexpr std::size_t kOffMtArrayData                  = 0x0018U; // T* MtArray<T>::mpData
 constexpr std::size_t kOffUnitMoveLineCount            = 0x3E38U; // uint32_t active line count (<= 64)
+constexpr std::size_t kOffUnitActiveMask               = 0x4A48U; // uint64_t mActiveMask (@ 0x14221AD83)
 constexpr std::size_t kOffUnitParallelThresholdUs      = 0x4A58U; // uint32_t moveAfter MT threshold us (cmp @ 0x14221B47E)
+constexpr std::size_t kOffUnitCachedMoveCnt            = 0x3DD870U; // int32_t[64] cached move job count (set -1 on unlink @ 0x14221B129)
+constexpr std::size_t kOffUnitCachedMoveAfterCnt       = 0x3DDD70U; // int32_t[64] cached moveAfter job count (set -1 on unlink @ 0x14221B137)
 
 // cUnit / MtDTI / MoveLine census, Line 15 split-pass purity & uWaterWave offsets
+constexpr std::size_t   kOffUnitState                  = 0x000CU; // uint32_t cUnit::mState (1=dead,2=setup,8=active,0x10=kill1,0x20=kill2)
+constexpr std::uint32_t kUnitStateDead                 = 0x0001U;
+constexpr std::uint32_t kUnitStateSetup                = 0x0002U;
+constexpr std::uint32_t kUnitStateActive               = 0x0008U;
+constexpr std::uint32_t kUnitStateKill1                = 0x0010U;
+constexpr std::uint32_t kUnitStateKill2                = 0x0020U;
+constexpr std::size_t   kOffUnitLineIdx                = 0x0010U; // uint32_t cUnit::mLineIdx (0x7F = unlinked)
+constexpr std::uint32_t kUnitLineIdxUnlinked           = 0x007FU;
+constexpr std::size_t   kOffUnitFlags18                = 0x0018U; // uint8_t bit 1 (0x02) = registered in mLateMoveArray
 constexpr std::size_t   kOffUnitPerfUsAccum            = 0x0028U; // uint32_t per-unit move us accum (cUnit::genericMove @ 0x142229020)
 constexpr std::size_t   kOffUnitPerfCallCount          = 0x002CU; // uint32_t per-unit move call count (0x142229023)
 constexpr std::size_t   kOffUnitNext                   = 0x0030U; // cUnit* intrusive linked-list next
+constexpr std::size_t   kOffUnitPrev                   = 0x0038U; // cUnit* intrusive linked-list prev (@ 0x14221B0A6)
+constexpr std::size_t   kOffUnitGroupMask              = 0x0040U; // uint64_t group bitmask tested against ~sUnit+0x4A48 (@ 0x14221AE1F)
 constexpr std::size_t   kOffUnitDrawnPassMask          = 0x0054U; // uint32_t stamped by 0x1422290F0 (Patch P1 target)
 constexpr std::size_t   kOffUnitCompListHead           = 0x0088U; // cUnit+0x70+0x18 component move-list head (checked @ 0x142227E36)
 constexpr std::size_t   kOffCompMoveNext               = 0x0010U; // cpComponent* next in +0x88 move list (checked @ 0x142227E48)
@@ -414,6 +532,8 @@ constexpr std::uint32_t kRvaCompObjCollisionVft        = 0x03249C40U; // cpObjCo
 constexpr std::uint32_t kRvaCompChainManagerVft        = 0x0323F9D0U; // cpChainManager::vft (allowed in +0x88 / +0x9D8 iff count==0)
 constexpr std::uint32_t kRvaCompBindInstCtrlVft        = 0x0323F928U; // cpBindInstanceController::vft (allowed on uBind* iff idle)
 constexpr std::uint32_t kRvaCompBindLightCtrlVft       = 0x03240488U; // cpBindConstraintLightController::vft (allowed on uBind* iff +0xD5==0)
+constexpr std::uint32_t kRvaCompWwiseTimelineVft       = 0x0324C2F8U; // cpWwiseTimeline::vft (allowed on uGimmick* iff pure early-out)
+constexpr std::uint32_t kRvaCompConstraintLightCtrlVft = 0x0323FFF0U; // cpConstraintLightController::vft (allowed on uGimmick* iff +0x90==0)
 constexpr std::uint32_t kRvaAnimalInstMove             = 0x01FBD970U; // uAnimalInstance::move (vft[9] guard for +0x880)
 constexpr std::uint32_t kRvaMhModelMove                = 0x01FBCCD0U; // uMhModel::move (vft[9] guard for +0x6A8)
 constexpr std::uint32_t kRvaMhModelDefaultPreCbFn      = 0x01FBC7D4U; // uMhModel::ctor default preCb fn[0] (jmp [vft+0x220] -> ret on uGimmickModel)
@@ -452,8 +572,29 @@ constexpr std::size_t   kOffBindCtrlTrack0             = 0x01D8U; // uint64_t cp
 constexpr std::size_t   kOffBindCtrlListCount          = 0x01F0U; // uint32_t cpBindInstanceController active list count
 constexpr std::size_t   kOffBindCtrlInitFlag           = 0x020DU; // uint8_t cpBindInstanceController active/init flag (@ 0x1411F6AEF)
 constexpr std::size_t   kOffBindLightActiveFlag        = 0x00D5U; // uint8_t cpBindConstraintLightController active flag (@ 0x1411FF516)
+constexpr std::size_t   kOffWwiseTimelineActiveFlag    = 0x005CU; // uint8_t cpWwiseTimeline bit 0 active (@ 0x14130AE6D)
+constexpr std::size_t   kOffWwiseTimelineOwner         = 0x0068U; // cUnit* cpWwiseTimeline owner (@ 0x14130AE77)
+constexpr std::size_t   kOffWwiseTimelineGroupCount    = 0x0080U; // uint32_t cpWwiseTimeline timeline group count (@ 0x14130AF41, 0x14130B74E)
+constexpr std::size_t   kOffWwiseTimelineCullDist      = 0x0084U; // float cpWwiseTimeline cull radius (@ 0x14130AEDF)
+constexpr std::size_t   kOffWwiseTimelineCulledFlag    = 0x008CU; // uint8_t cpWwiseTimeline already-culled flag (@ 0x14130AF15)
+constexpr std::size_t   kOffWwiseTimelineInitFlag      = 0x00A0U; // uint8_t cpWwiseTimeline initialized flag (@ 0x14130AE56)
+constexpr std::size_t   kOffWwiseListenerPos           = 0x0300U; // float[3] listener/cam pos on *(u64*)(exeBase+0x051CA0A0) (@ 0x14130AEB7..C7)
+constexpr std::size_t   kOffModelWorldPos              = 0x0240U; // float[3] world position on uMhModel/cModel (@ 0x14130AE9F..AF)
+constexpr std::size_t   kOffConstraintLightParamRes    = 0x0090U; // uintptr_t cpConstraintLightController mParamRes (@ 0x141200B69)
 constexpr std::size_t   kOffMhEffectDecalActive        = 0x05E0U; // uint8_t uMhEffect decal-update active (@ 0x141FAF716 -> 0x141FAFA00)
 constexpr std::size_t   kOffMhEffectDecalInited        = 0x05E2U; // uint8_t uMhEffect 1-shot decal scan done (@ 0x141FAF6EB -> 0x141FB0040)
+constexpr std::size_t   kOffMhEffectWwiseContainer     = 0x05F8U; // cWwiseContainer* (shared by uMhEffect & uBindMhEffect, sizeof=0x6B0; @ 0x141FAF42C/8EA)
+constexpr std::size_t   kOffMhEffectSeTriggerCount     = 0x0650U; // uint32_t MtArray<SeElement*> trigger count (@ 0x141FAF891)
+
+// Wwise Queue1 ring buffer (`exeBase + 0x04BF0CB0`), `sWwiseDriver`, `sWwiseManager` & `cWwiseRequest` (#285/#286)
+constexpr std::size_t   kOffWwiseQueue1WriteIdx        = 0x0028U; // uint32_t write_idx (@ 0x142650C84)
+constexpr std::size_t   kOffWwiseQueue1ReadIdx         = 0x002CU; // uint32_t read_idx (@ 0x142650C9E, 0x142651709)
+constexpr std::size_t   kOffWwiseQueue1Cap             = 0x0058U; // uint32_t cap (vanilla 0x400 = 1024; @ 0x142650C5A)
+constexpr std::size_t   kOffWwiseReqOpcode             = 0x000CU; // uint32_t cWwiseRequest opcode 1..21 (@ 0x142650E72)
+constexpr std::size_t   kOffWwiseDriverUpdateThread    = 0x0038U; // embedded cWwiseUpdateThread passed to wake @ 0x14248D7B6
+constexpr std::size_t   kOffWwiseMgrCullingCount       = 0x0070U; // uint32_t sWwiseManager CullingInfo count
+constexpr std::size_t   kOffWwiseMgrGameObjCount       = 0x00F8U; // uint32_t sWwiseManager GameObjectInfo count
+constexpr std::size_t   kOffWwiseMgrPendingStopCnt     = 0x02F0U; // uint32_t sWwiseManager mPendingStopList count
 
 // ============================================================================
 //  5. Input Offsets (`sMhPad`, `sMhKeyboard`, `sMouse`, `sMhMouse`, `cmdCtrl`)

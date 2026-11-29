@@ -30,7 +30,7 @@ const MhwRngPluginDescriptor g_descriptor = {
     "tas",
     "MHW:I 15.23 Deterministic TAS Core",
     "0.1.0",
-    "21-hook deterministic TAS core (Pad + full KBM/Mouse + F1-F4/1-8, GPU-safe Turbo Tier-2 Scene-Skip + Deterministic Scope-MT FF, Frame-0 sync, verify10, telemetry)"
+    "28-hook deterministic TAS core (Pad + full KBM/Mouse + F1-F4/1-8, GPU-safe Turbo Tier-2 Scene-Skip + Deterministic Scope-MT FF + Wwise Queue1 backpressure, Frame-0 sync, verify10, telemetry)"
 };
 
 bool StrIEq(const char* a, const char* b) noexcept {
@@ -824,10 +824,11 @@ void __fastcall Cmd_Tas(int argc, const char* const* argv, const char* /*rawArgS
             }
             ChatPrintfSafe(
                 host,
-                "[tas] FF-MT=%s | active=%s | vfxLines=%s | threads=req:%s/eff:%u/maxEffThreads:%u | liveWorkers=%u | gateBlockedReason=%s(turbo=%s) | PatchP1=%s",
+                "[tas] FF-MT=%s | active=%s | vfxLines=%s | fastBypass=%s | threads=req:%s/eff:%u/maxEffThreads:%u | liveWorkers=%u | gateBlockedReason=%s(turbo=%s) | PatchP1=%s",
                 tas::FfMtModeName(ms.configMode),
                 ms.activeThisTick ? "ON" : "OFF",
                 ms.vfxLinesEnabled ? "on" : "off",
+                eng.HasHostThreadFastBypass() ? "on" : "off",
                 reqBuf,
                 static_cast<unsigned>(ms.effectiveThreads),
                 static_cast<unsigned>(ms.maxEffThreads),
@@ -837,7 +838,7 @@ void __fastcall Cmd_Tas(int argc, const char* const* argv, const char* /*rawArgS
                 eng.IsPatchP1Active() ? "OK" : "OFF");
             ChatPrintfSafe(
                 host,
-                "[tas] FF-MT scopeHits[Render=%llu,UmbraSh=%llu,UmbraCam=%llu,Scene=%llu,SpeedTree=%llu,UnitV50=%llu,InstV50=%llu,MoveL15=%llu,MoveL10=%llu,MoveL19=%llu,MoveL34=%llu] | l15Split[mt=%llu,ser=%llu] l10Split[mt=%llu,ser=%llu] l19Split[mt=%llu,ser=%llu] l34Split[mt=%llu,ser=%llu] | skipHits[shadowCull=%llu,drawModel=%llu,netMove=%llu] | tripwire=%s(rva=+0x%08X,hits=%llu,snowExempt=%llu,vfxExempt=%llu)",
+                "[tas] FF-MT scopeHits[Render=%llu,UmbraSh=%llu,UmbraCam=%llu,Scene=%llu,SpeedTree=%llu,UnitV50=%llu,InstV50=%llu,MoveL15=%llu,MoveL10=%llu,MoveL19=%llu,MoveL34=%llu] | l15Split[mt=%llu,ser=%llu] l10Split[mt=%llu,ser=%llu] l19Split[mt=%llu,ser=%llu] l34Split[mt=%llu,ser=%llu] | skipHits[shadowCull=%llu,drawModel=%llu,netMove=%llu,matCb=%llu,effDraw=%llu,instDraw=%llu] | tripwire=%s(rva=+0x%08X,hits=%llu,snowExempt=%llu,vfxExempt=%llu)",
                 static_cast<unsigned long long>(ms.scopeEntries[tas::kFfMtScopeRenderMove]),
                 static_cast<unsigned long long>(ms.scopeEntries[tas::kFfMtScopeUmbraShadow]),
                 static_cast<unsigned long long>(ms.scopeEntries[tas::kFfMtScopeUmbraCamera]),
@@ -860,6 +861,9 @@ void __fastcall Cmd_Tas(int argc, const char* const* argv, const char* /*rawArgS
                 static_cast<unsigned long long>(eng.GetShadowCullSkippedCount()),
                 static_cast<unsigned long long>(eng.GetDrawModelSkippedCount()),
                 static_cast<unsigned long long>(eng.GetNetworkMoveSkippedCount()),
+                static_cast<unsigned long long>(eng.GetMatCbSkippedCount()),
+                static_cast<unsigned long long>(eng.GetEffDrawSkippedCount()),
+                static_cast<unsigned long long>(eng.GetInstDrawSkippedCount()),
                 ms.tripwireTripped ? "TRIPPED" : "ARMED",
                 ms.tripwireRva,
                 static_cast<unsigned long long>(ms.tripwireHits),
@@ -1698,8 +1702,8 @@ MHW_RNG_PLUGIN_EXPORT bool __cdecl MhwRngPlugin_Init(const MhwRngHostApi* host, 
         host, selfId,
         u8"MHW:I 15.23 确定性 TAS 内核",
         "MHW:I 15.23 Deterministic TAS Core",
-        u8"21-Hook 确定性 TAS 运行时（支持手柄 + 完整键鼠/F1-F4/1-8 快捷栏、GPU 安全 Turbo Tier-2 跳场景渲染 + 确定性多线程快进、自动 RNG Takeover、Frame-0 同步与 verify10）",
-        "21-hook deterministic TAS runtime (Pad + full KBM/Mouse/F1-F4/1-8, GPU-safe Turbo Tier-2 Scene-Skip + Deterministic Scope-MT FF, auto RNG takeover, Frame-0 sync & verify10)");
+        u8"28-Hook 确定性 TAS 运行时（支持手柄 + 完整键鼠/F1-F4/1-8 快捷栏、GPU 安全 Turbo Tier-2 跳场景渲染 + 确定性多线程快进 + Wwise Queue1 防溢出背压、自动 RNG Takeover、Frame-0 同步与 verify10）",
+        "28-hook deterministic TAS runtime (Pad + full KBM/Mouse/F1-F4/1-8, GPU-safe Turbo Tier-2 Scene-Skip + Deterministic Scope-MT FF + Wwise Queue1 backpressure, auto RNG takeover, Frame-0 sync & verify10)");
 
     if (!tas::TasEngine::Instance().Init(host, selfId)) {
         g_host   = nullptr;

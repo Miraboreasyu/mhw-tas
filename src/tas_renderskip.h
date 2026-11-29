@@ -324,6 +324,59 @@ struct RenderSkipTickInput {
     bool          renderingBusy     = false; // sMhRender + 0x00090 != 0
 };
 
+// Pure Wwise Queue1 backpressure & stateless-telemetry helpers (#285/#286):
+// Verified against `sWwiseDriver::enqueueRequest @ 0x14248D900`, `Queue1::push @ 0x142650C50`,
+// and `Queue1::handleItem @ 0x142650E50` (jump table @ RVA 0x026514D4):
+//   - op 4  (0x142650F44): SetListenerPosition (scalar floats -> sWwiseLib->vft+0x118)
+//   - op 5  (0x142650FEF): SetPosition         (scalar floats -> sWwiseLib->vft+0x128)
+//   - op 6  (0x142651042): SetRTPCValue        (scalar float  -> sWwiseLib->vft+0x138/+0x130)
+//   - op 17 (0x142651386): SetObstruction/Occ  (scalar floats -> sWwiseLib->vft+0x1A8)
+// All 4 are overwrite-every-frame stateless telemetry with ZERO heap allocations, ZERO refcounts,
+// and ZERO tracked request entries. Every other opcode (incl. op 7 BGM SetState & op 9 PostEvent)
+// MUST pass through unconditionally.
+inline bool IsWwiseStatelessTelemetryOpcode(std::uint32_t opcode) noexcept {
+    return opcode == 4U || opcode == 5U || opcode == 6U || opcode == 17U;
+}
+
+inline bool ComputeWwiseQueueUsed(std::uint32_t writeIdx,
+                                  std::uint32_t readIdx,
+                                  std::uint32_t cap,
+                                  std::uint32_t& outUsed) noexcept {
+    outUsed = 0U;
+    if (cap < 64U || (cap & (cap - 1U)) != 0U) return false;
+    if (writeIdx >= cap || readIdx >= cap) return false;
+    outUsed = (writeIdx - readIdx) & (cap - 1U);
+    return true;
+}
+
+// Monotonic `sMain+0x38` (`mWallMs`) QPC base bias adjustment on virtual-clock exit (#284/#285/#286):
+// `sMain::updateTiming @ 0x14225FC07` computes `mWallMs = ((QPC_now - mStartQpcTick) * 1000) / qpcFreq`,
+// and `0x14225FC07` is the sole reader of `sMain+0x48` (`mStartQpcTick`) in the binary.
+// When Turbo FF advances virtual `mWallMs` ahead of real QPC elapsed time, shifting `mStartQpcTick`
+// backwards once on restore keeps `mWallMs` strictly monotonic with zero per-frame Idle/MP overhead.
+inline bool ComputeMonotonicStartQpcTick(std::int64_t  nowTick,
+                                         std::int64_t  curStartTick,
+                                         std::int64_t  qpcFreq,
+                                         std::uint64_t curWallMs,
+                                         std::int64_t& outNewStartTick) noexcept {
+    outNewStartTick = curStartTick;
+    if (qpcFreq < 1000LL || qpcFreq > 10000000000LL || curStartTick <= 0LL || nowTick < curStartTick) return false;
+    if (curWallMs == 0ULL || curWallMs >= 0x00FFFFFFFFFFFFFFULL) return false;
+    const std::uint64_t uFreq = static_cast<std::uint64_t>(qpcFreq);
+    const std::uint64_t deltaTicks = static_cast<std::uint64_t>(nowTick - curStartTick);
+    const std::uint64_t realWallMs =
+        (deltaTicks / uFreq) * 1000ULL + ((deltaTicks % uFreq) * 1000ULL) / uFreq;
+    if (curWallMs <= realWallMs) return false;
+    const std::uint64_t aheadMs = curWallMs - realWallMs;
+    // Sanity cap: 24 hours max virtual-clock lead so corrupt/mock inputs never wrap int64_t.
+    if (aheadMs >= 86400000ULL) return false;
+    const std::uint64_t shiftTicks =
+        (aheadMs / 1000ULL) * uFreq + ((aheadMs % 1000ULL) * uFreq) / 1000ULL;
+    if (shiftTicks == 0ULL) return false;
+    outNewStartTick = curStartTick - static_cast<std::int64_t>(shiftTicks);
+    return true;
+}
+
 class RenderSkipController {
 public:
     void Reset() noexcept {
@@ -338,6 +391,10 @@ public:
         shadowCullSkipped_.store(0ULL, std::memory_order_release);
         drawModelSkipped_.store(0ULL, std::memory_order_release);
         networkMoveSkipped_.store(0ULL, std::memory_order_release);
+        matCbSkipped_.store(0ULL, std::memory_order_release);
+        effDrawSkipped_.store(0ULL, std::memory_order_release);
+        instDrawSkipped_.store(0ULL, std::memory_order_release);
+        wwiseSkipped_.store(0ULL, std::memory_order_release);
     }
 
     void ClearPendingSkips() noexcept {
@@ -351,6 +408,10 @@ public:
         shadowCullSkipped_.store(0ULL, std::memory_order_release);
         drawModelSkipped_.store(0ULL, std::memory_order_release);
         networkMoveSkipped_.store(0ULL, std::memory_order_release);
+        matCbSkipped_.store(0ULL, std::memory_order_release);
+        effDrawSkipped_.store(0ULL, std::memory_order_release);
+        instDrawSkipped_.store(0ULL, std::memory_order_release);
+        wwiseSkipped_.store(0ULL, std::memory_order_release);
         previewFrameCount_ = 0ULL;
     }
 
@@ -361,9 +422,17 @@ public:
     std::uint64_t ShadowCullSkippedCount() const noexcept { return shadowCullSkipped_.load(std::memory_order_acquire); }
     std::uint64_t DrawModelSkippedCount() const noexcept { return drawModelSkipped_.load(std::memory_order_acquire); }
     std::uint64_t NetworkMoveSkippedCount() const noexcept { return networkMoveSkipped_.load(std::memory_order_acquire); }
+    std::uint64_t MatCbSkippedCount() const noexcept { return matCbSkipped_.load(std::memory_order_acquire); }
+    std::uint64_t EffDrawSkippedCount() const noexcept { return effDrawSkipped_.load(std::memory_order_acquire); }
+    std::uint64_t InstDrawSkippedCount() const noexcept { return instDrawSkipped_.load(std::memory_order_acquire); }
+    std::uint64_t WwiseSkippedCount() const noexcept { return wwiseSkipped_.load(std::memory_order_acquire); }
     void NoteShadowCullSkipped() noexcept { shadowCullSkipped_.fetch_add(1ULL, std::memory_order_relaxed); }
     void NoteDrawModelSkipped() noexcept { drawModelSkipped_.fetch_add(1ULL, std::memory_order_relaxed); }
     void NoteNetworkMoveSkipped() noexcept { networkMoveSkipped_.fetch_add(1ULL, std::memory_order_relaxed); }
+    void NoteMatCbSkipped() noexcept { matCbSkipped_.fetch_add(1ULL, std::memory_order_relaxed); }
+    void NoteEffDrawSkipped() noexcept { effDrawSkipped_.fetch_add(1ULL, std::memory_order_relaxed); }
+    void NoteInstDrawSkipped() noexcept { instDrawSkipped_.fetch_add(1ULL, std::memory_order_relaxed); }
+    void NoteWwiseSkipped() noexcept { wwiseSkipped_.fetch_add(1ULL, std::memory_order_relaxed); }
     std::uint64_t LastPreviewMs() const noexcept { return lastPreviewMs_; }
     std::uint8_t  PeekParitySlotForTest(std::uint32_t parity) const noexcept {
         return skipForParity_[parity & 1U].load(std::memory_order_acquire);
@@ -449,6 +518,10 @@ private:
     std::atomic<std::uint64_t> shadowCullSkipped_{ 0ULL };
     std::atomic<std::uint64_t> drawModelSkipped_{ 0ULL };
     std::atomic<std::uint64_t> networkMoveSkipped_{ 0ULL };
+    std::atomic<std::uint64_t> matCbSkipped_{ 0ULL };
+    std::atomic<std::uint64_t> effDrawSkipped_{ 0ULL };
+    std::atomic<std::uint64_t> instDrawSkipped_{ 0ULL };
+    std::atomic<std::uint64_t> wwiseSkipped_{ 0ULL };
 };
 
 } // namespace tas

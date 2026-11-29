@@ -172,8 +172,24 @@ private:
     // Range cam/stick editor inputs
     float                      editLx_             = 0.0f;
     float                      editLy_             = 0.0f;
+    float                      editLAngleDeg_      = 0.0f;
+    float                      editLMag_           = 0.0f;
     float                      editRx_             = 0.0f;
     float                      editRy_             = 0.0f;
+    float                      editRAngleDeg_      = 0.0f;
+    float                      editRMag_           = 0.0f;
+    int                        stickRampWhich_     = 0;     // 0 = L-Stick, 1 = R-Stick
+    float                      stickRampAng0_      = 0.0f;
+    float                      stickRampMag0_      = 1.0f;
+    float                      stickRampAng1_      = 0.0f;
+    float                      stickRampMag1_      = 1.0f;
+    std::int32_t               stickPopupFrame_    = -1;
+    bool                       stickPopupIsRight_  = false;
+    float                      stickPopupX_        = 0.0f;
+    float                      stickPopupY_        = 0.0f;
+    float                      stickPopupAngleDeg_ = 0.0f;
+    float                      stickPopupMag_      = 0.0f;
+    bool                       openStickPopupReq_  = false;
     float                      editCamPitch0_      = 0.0f;
     float                      editCamYaw0_        = 0.0f;
     float                      editCamPitch1_      = 0.0f;
@@ -197,6 +213,10 @@ private:
 
     // Input Latch UI state
     tas::TasShmLatchPod        uiLatch_{};
+    float                      latchLAngleDeg_     = 0.0f;
+    float                      latchLMag_          = 0.0f;
+    float                      latchRAngleDeg_     = 0.0f;
+    float                      latchRMag_          = 0.0f;
 
     // RNG / Marker inputs
     void RefreshSelectedTapeRngHeader(bool force = false);

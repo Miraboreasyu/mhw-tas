@@ -467,12 +467,17 @@ std::uint8_t InvokeUmbraCameraScopeSEH(UmbraCameraCullFn orig,
 void InvokeGuiObjEffectDrawSEH(GuiObjEffectDrawFn orig,
                                std::uintptr_t guiObjEffect,
                                std::uintptr_t guiDrawCtx,
-                               std::uint32_t* depthSlot) {
+                               std::uint32_t* depthSlot,
+                               const MhwRngHostApi* fastBypassHost) {
     ++(*depthSlot);
+    const bool fastBypassPushed = MhwRng_HostPushThreadFastBypass(fastBypassHost);
     __try {
         orig(guiObjEffect, guiDrawCtx);
     } __finally {
-        --(*depthSlot);
+        if (fastBypassPushed) {
+            (void)MhwRng_HostPopThreadFastBypass(fastBypassHost);
+        }
+        if (*depthSlot > 0U) --(*depthSlot);
     }
 }
 
@@ -848,15 +853,99 @@ bool IsBindLightCtrlPureUnsafe(std::uintptr_t exeBase, std::uintptr_t comp) noex
     return *reinterpret_cast<const volatile std::uint8_t*>(comp + addr::kOffBindLightActiveFlag) == 0U;
 }
 
+bool ReadWwiseListenerPosSEH(std::uintptr_t exeBase,
+                             std::uintptr_t exeEnd,
+                             float outPos[3]) noexcept {
+    outPos[0] = 0.0f;
+    outPos[1] = 0.0f;
+    outPos[2] = 0.0f;
+    if (exeBase == 0U || exeBase + addr::kRvaSWwiseListenerPtr + sizeof(std::uintptr_t) > exeEnd) {
+        return false;
+    }
+    __try {
+        const std::uintptr_t listener = *reinterpret_cast<const volatile std::uintptr_t*>(
+            exeBase + addr::kRvaSWwiseListenerPtr);
+        if (!IsUserPtr(listener)) return false;
+        const float x = *reinterpret_cast<const volatile float*>(listener + addr::kOffWwiseListenerPos + 0U);
+        const float y = *reinterpret_cast<const volatile float*>(listener + addr::kOffWwiseListenerPos + 4U);
+        const float z = *reinterpret_cast<const volatile float*>(listener + addr::kOffWwiseListenerPos + 8U);
+        if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z)) return false;
+        outPos[0] = x;
+        outPos[1] = y;
+        outPos[2] = z;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        outPos[0] = 0.0f;
+        outPos[1] = 0.0f;
+        outPos[2] = 0.0f;
+        return false;
+    }
+}
+
+// Pure early-out check for `cpWwiseTimeline::vft+0x30 @ 0x14130AE50` (called inside ReadLine15UnitPuritySEH __try):
+//   1. byte[comp+0xA0] == 0 || !(byte[comp+0x5C] & 1) -> immediate ret @ 0x14130AE67/71 (writes only comp+0x8D)
+//   2. dword[comp+0x80] == 0 -> immediate ret in both main (0x14130AF48) & cull helper 0x14130B740 (0x14130B755)
+//   3. byte[comp+0x8C] != 0 (already culled), valid static owning unit (owner == unit, (state&0xE)!=0, custom==0),
+//      cullDist > 0, and distSq(owner+0x240..+0x248, listenerPos) > cullDist^2 -> skips 0x14130B740 & returns @ 0x14130AF32!
+bool IsWwiseTimelinePureUnsafe(std::uintptr_t exeBase,
+                               std::uintptr_t unit,
+                               std::uintptr_t comp,
+                               bool hasListenerPos,
+                               const float listenerPos[3]) noexcept {
+    if (!IsUserPtr(comp)) return false;
+    const std::uintptr_t vft = *reinterpret_cast<const volatile std::uintptr_t*>(comp);
+    if (vft != exeBase + addr::kRvaCompWwiseTimelineVft) return false;
+    const std::uint8_t initFlag   = *reinterpret_cast<const volatile std::uint8_t*>(comp + addr::kOffWwiseTimelineInitFlag);
+    const std::uint8_t activeFlag = *reinterpret_cast<const volatile std::uint8_t*>(comp + addr::kOffWwiseTimelineActiveFlag);
+    if (initFlag == 0U || (activeFlag & 1U) == 0U) return true;
+    const std::uint32_t groupCnt = *reinterpret_cast<const volatile std::uint32_t*>(comp + addr::kOffWwiseTimelineGroupCount);
+    if (groupCnt == 0U) return true;
+    const std::uint8_t culledFlag = *reinterpret_cast<const volatile std::uint8_t*>(comp + addr::kOffWwiseTimelineCulledFlag);
+    if (culledFlag == 0U || !hasListenerPos || !listenerPos) return false;
+    const std::uintptr_t owner = *reinterpret_cast<const volatile std::uintptr_t*>(comp + addr::kOffWwiseTimelineOwner);
+    if (!IsUserPtr(owner) || owner != unit) return false;
+    const std::uint8_t ownerState = *reinterpret_cast<const volatile std::uint8_t*>(owner + addr::kOffUnitState);
+    if ((ownerState & 0x0EU) == 0U) return false;
+    const std::uint8_t ownerCustom = *reinterpret_cast<const volatile std::uint8_t*>(owner + addr::kOffMhModelCustomModeFlag);
+    if (ownerCustom != 0U) return false;
+    const float cullDist = *reinterpret_cast<const volatile float*>(comp + addr::kOffWwiseTimelineCullDist);
+    if (!std::isfinite(cullDist) || !(cullDist > 0.0f)) return false;
+    const float ox = *reinterpret_cast<const volatile float*>(owner + addr::kOffModelWorldPos + 0U);
+    const float oy = *reinterpret_cast<const volatile float*>(owner + addr::kOffModelWorldPos + 4U);
+    const float oz = *reinterpret_cast<const volatile float*>(owner + addr::kOffModelWorldPos + 8U);
+    if (!std::isfinite(ox) || !std::isfinite(oy) || !std::isfinite(oz)) return false;
+    // Exact FP operation order matching 0x14130AEAF..0x14130AEF2: ((dy^2 + dx^2) + dz^2) > cullDist^2
+    const float dx = ox - listenerPos[0];
+    const float dy = oy - listenerPos[1];
+    const float dz = oz - listenerPos[2];
+    const float distSq = ((dy * dy) + (dx * dx)) + (dz * dz);
+    const float rSq    = cullDist * cullDist;
+    return std::isfinite(distSq) && std::isfinite(rSq) && (distSq > rSq);
+}
+
+// Pure early-out check for `cpConstraintLightController::vft+0x30 @ 0x1411FF270 -> 0x141200B60`:
+//   qword[comp+0x90] == 0 (mParamRes == null) -> immediate ret @ 0x141200B74.
+bool IsConstraintLightCtrlPureUnsafe(std::uintptr_t exeBase, std::uintptr_t comp) noexcept {
+    if (!IsUserPtr(comp)) return false;
+    const std::uintptr_t vft = *reinterpret_cast<const volatile std::uintptr_t*>(comp);
+    if (vft != exeBase + addr::kRvaCompConstraintLightCtrlVft) return false;
+    return *reinterpret_cast<const volatile std::uintptr_t*>(comp + addr::kOffConstraintLightParamRes) == 0U;
+}
+
 bool WalkCompMoveListPureUnsafe(std::uintptr_t exeBase,
+                                std::uintptr_t unit,
                                 std::uintptr_t head,
                                 bool allowObjColl,
                                 bool allowChainMgr,
                                 bool allowBindCtrl,
                                 bool allowBindLight,
+                                bool allowWwiseTimeline,
+                                bool allowConstraintLight,
+                                bool hasListenerPos,
+                                const float listenerPos[3],
                                 std::uintptr_t* outRejectedComp) noexcept {
     if (head == 0U) return true;
-    constexpr std::uint32_t kMaxNodes = 4U;
+    constexpr std::uint32_t kMaxNodes = 8U;
     std::uintptr_t visited[kMaxNodes]{};
     std::uintptr_t cur = head;
     for (std::uint32_t step = 0U; step < kMaxNodes; ++step) {
@@ -882,6 +971,10 @@ bool WalkCompMoveListPureUnsafe(std::uintptr_t exeBase,
             nodeOk = IsBindInstCtrlPureUnsafe(exeBase, cur);
         } else if (allowBindLight && cVft == exeBase + addr::kRvaCompBindLightCtrlVft) {
             nodeOk = IsBindLightCtrlPureUnsafe(exeBase, cur);
+        } else if (allowWwiseTimeline && cVft == exeBase + addr::kRvaCompWwiseTimelineVft) {
+            nodeOk = IsWwiseTimelinePureUnsafe(exeBase, unit, cur, hasListenerPos, listenerPos);
+        } else if (allowConstraintLight && cVft == exeBase + addr::kRvaCompConstraintLightCtrlVft) {
+            nodeOk = IsConstraintLightCtrlPureUnsafe(exeBase, cur);
         }
         if (!nodeOk) {
             if (outRejectedComp && *outRejectedComp == 0U) *outRejectedComp = cur;
@@ -900,6 +993,8 @@ bool WalkCompMoveListPureUnsafe(std::uintptr_t exeBase,
 bool ReadLine15UnitPuritySEH(std::uintptr_t exeBase,
                              std::uintptr_t unit,
                              Line15UnitPurityInput& outIn,
+                             bool hasListenerPos = false,
+                             const float listenerPos[3] = nullptr,
                              std::uintptr_t* outRejectedComp = nullptr) noexcept {
     outIn = Line15UnitPurityInput{};
     if (outRejectedComp) *outRejectedComp = 0U;
@@ -948,9 +1043,11 @@ bool ReadLine15UnitPuritySEH(std::uintptr_t exeBase,
                 *outRejectedComp = chainMgr;
             }
             outIn.compListPure = WalkCompMoveListPureUnsafe(
-                exeBase, outIn.compListHead,
+                exeBase, unit, outIn.compListHead,
                 /*allowObjColl=*/true, /*allowChainMgr=*/true,
                 /*allowBindCtrl=*/false, /*allowBindLight=*/false,
+                /*allowWwiseTimeline=*/true, /*allowConstraintLight=*/true,
+                hasListenerPos, listenerPos,
                 outRejectedComp);
             return true;
         }
@@ -962,9 +1059,11 @@ bool ReadLine15UnitPuritySEH(std::uintptr_t exeBase,
                 outIn.hasActiveColl = ((af & 1U) != 0U);
             }
             outIn.compListPure = WalkCompMoveListPureUnsafe(
-                exeBase, outIn.compListHead,
+                exeBase, unit, outIn.compListHead,
                 /*allowObjColl=*/true, /*allowChainMgr=*/false,
                 /*allowBindCtrl=*/false, /*allowBindLight=*/false,
+                /*allowWwiseTimeline=*/true, /*allowConstraintLight=*/true,
+                hasListenerPos, listenerPos,
                 outRejectedComp);
             return true;
         }
@@ -988,9 +1087,11 @@ bool ReadLine15UnitPuritySEH(std::uintptr_t exeBase,
                 *outRejectedComp = directCtrl;
             }
             outIn.compListPure = WalkCompMoveListPureUnsafe(
-                exeBase, outIn.compListHead,
+                exeBase, unit, outIn.compListHead,
                 /*allowObjColl=*/false, /*allowChainMgr=*/false,
                 /*allowBindCtrl=*/true, /*allowBindLight=*/true,
+                /*allowWwiseTimeline=*/false, /*allowConstraintLight=*/false,
+                false, nullptr,
                 outRejectedComp);
             return true;
         }
@@ -999,9 +1100,11 @@ bool ReadLine15UnitPuritySEH(std::uintptr_t exeBase,
                 ? Line15UnitKind::BindSpeedTreeNoInstance
                 : Line15UnitKind::BindBaseModelNoInstance;
             outIn.compListPure = WalkCompMoveListPureUnsafe(
-                exeBase, outIn.compListHead,
+                exeBase, unit, outIn.compListHead,
                 /*allowObjColl=*/false, /*allowChainMgr=*/false,
                 /*allowBindCtrl=*/true, /*allowBindLight=*/true,
+                /*allowWwiseTimeline=*/false, /*allowConstraintLight=*/false,
+                false, nullptr,
                 outRejectedComp);
             return true;
         }
@@ -1099,6 +1202,418 @@ bool ReadUnitNextSEH(std::uintptr_t unit, std::uintptr_t& outNext) noexcept {
     }
 }
 
+bool ReadUnitNextAndStateSEH(std::uintptr_t unit,
+                             std::uintptr_t& outNext,
+                             std::uint32_t& outState) noexcept {
+    outNext  = 0U;
+    outState = 0U;
+    if (!IsUserPtr(unit)) return false;
+    __try {
+        outNext  = *reinterpret_cast<const volatile std::uintptr_t*>(unit + addr::kOffUnitNext);
+        outState = *reinterpret_cast<const volatile std::uint32_t*>(unit + addr::kOffUnitState);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        outNext  = 0U;
+        outState = 0U;
+        return false;
+    }
+}
+
+bool ReadUnitMoveLineHeadSEH(std::uintptr_t sUnit,
+                             std::uint32_t lineIdx,
+                             std::uintptr_t& outHead) noexcept {
+    outHead = 0U;
+    if (!IsUserPtr(sUnit) || lineIdx >= kFfMtMoveLineMax) return false;
+    __try {
+        const std::uintptr_t base = sUnit + static_cast<std::uintptr_t>(lineIdx) * addr::kUnitMoveLineStride;
+        outHead = *reinterpret_cast<const volatile std::uintptr_t*>(base + addr::kOffUnitMoveLineHead);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        outHead = 0U;
+        return false;
+    }
+}
+
+bool VerifyUnitQueueHelpersSEH(std::uintptr_t exeBase, std::uintptr_t exeEnd) noexcept {
+    if (exeBase == 0U || exeEnd <= exeBase) return false;
+    auto checkOne = [&](std::uint32_t rva, const std::uint8_t* proto, std::size_t len) noexcept -> bool {
+        if (exeBase + rva + len > exeEnd) return false;
+        return std::memcmp(reinterpret_cast<const void*>(exeBase + rva), proto, len) == 0;
+    };
+    __try {
+        return checkOne(addr::kRvaUnitGenericSetup, addr::kUnitGenericSetupProto, sizeof(addr::kUnitGenericSetupProto)) &&
+               checkOne(addr::kRvaUnitOnKill,       addr::kUnitOnKillProto,       sizeof(addr::kUnitOnKillProto)) &&
+               checkOne(addr::kRvaMtArrayRemovePtr, addr::kMtArrayRemovePtrProto, sizeof(addr::kMtArrayRemovePtrProto)) &&
+               checkOne(addr::kRvaMtArrayGrowPtr,   addr::kMtArrayGrowPtrProto,   sizeof(addr::kMtArrayGrowPtrProto));
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+bool CanDrainMoveLineQueuesSEH(std::uintptr_t sUnit, std::uint32_t lineIdx) noexcept {
+    if (!IsUserPtr(sUnit) || lineIdx >= kFfMtMoveLineMax) return false;
+    __try {
+        const std::uintptr_t base = sUnit + static_cast<std::uintptr_t>(lineIdx) * addr::kUnitMoveLineStride;
+        const std::size_t arrOffs[3] = {
+            addr::kOffUnitMoveLineParSetupArr,
+            addr::kOffUnitMoveLineSerSetupArr,
+            addr::kOffUnitMoveLineKillArr
+        };
+        for (std::size_t off : arrOffs) {
+            const std::uintptr_t arr = base + off;
+            const std::uint32_t  cnt = *reinterpret_cast<const volatile std::uint32_t*>(arr + addr::kOffMtArrayCount);
+            if (cnt > 65536U) return false;
+            if (cnt > 0U) {
+                const std::uintptr_t data = *reinterpret_cast<const volatile std::uintptr_t*>(arr + addr::kOffMtArrayData);
+                if (!IsUserPtr(data)) return false;
+            }
+        }
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+bool ReadMainMtActiveFlagSEH(std::uintptr_t exeBase, std::uintptr_t exeEnd) noexcept {
+    if (exeBase == 0U || exeBase + addr::kRvaMainMtActiveFlag + 1U > exeEnd) return false;
+    __try {
+        return *reinterpret_cast<const volatile std::uint8_t*>(exeBase + addr::kRvaMainMtActiveFlag) != 0U;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+bool ReadUnitActiveMaskSEH(std::uintptr_t sUnit, std::uint64_t& outMask) noexcept {
+    outMask = 0ULL;
+    if (!IsUserPtr(sUnit)) return false;
+    __try {
+        outMask = *reinterpret_cast<const volatile std::uint64_t*>(sUnit + addr::kOffUnitActiveMask);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        outMask = 0ULL;
+        return false;
+    }
+}
+
+bool ReadMtArrayCountAndDataSEH(std::uintptr_t arr,
+                                std::uint32_t& outCount,
+                                std::uintptr_t& outData) noexcept {
+    outCount = 0U;
+    outData  = 0U;
+    if (!IsUserPtr(arr)) return false;
+    __try {
+        outCount = *reinterpret_cast<const volatile std::uint32_t*>(arr + addr::kOffMtArrayCount);
+        outData  = *reinterpret_cast<const volatile std::uintptr_t*>(arr + addr::kOffMtArrayData);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        outCount = 0U;
+        outData  = 0U;
+        return false;
+    }
+}
+
+bool ReadMtArrayElemSEH(std::uintptr_t data,
+                        std::uint32_t idx,
+                        std::uintptr_t& outElem) noexcept {
+    outElem = 0U;
+    if (!IsUserPtr(data)) return false;
+    __try {
+        outElem = *reinterpret_cast<const volatile std::uintptr_t*>(
+            data + static_cast<std::uintptr_t>(idx) * sizeof(std::uintptr_t));
+        return IsUserPtr(outElem);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        outElem = 0U;
+        return false;
+    }
+}
+
+bool ReadUnitStateAndMaskSEH(std::uintptr_t unit,
+                             std::uint32_t& outState,
+                             std::uint64_t& outGroupMask) noexcept {
+    outState     = 0U;
+    outGroupMask = 0ULL;
+    if (!IsUserPtr(unit)) return false;
+    __try {
+        outState     = *reinterpret_cast<const volatile std::uint32_t*>(unit + addr::kOffUnitState);
+        outGroupMask = *reinterpret_cast<const volatile std::uint64_t*>(unit + addr::kOffUnitGroupMask);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        outState     = 0U;
+        outGroupMask = 0ULL;
+        return false;
+    }
+}
+
+bool WriteUnitStateSEH(std::uintptr_t unit, std::uint32_t newState) noexcept {
+    if (!IsUserPtr(unit)) return false;
+    __try {
+        *reinterpret_cast<volatile std::uint32_t*>(unit + addr::kOffUnitState) = newState;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+bool PushMainQueuedJobSEH(std::uintptr_t mhMain,
+                          std::uintptr_t arg0,
+                          std::uintptr_t fnAddr,
+                          bool& outFull) noexcept {
+    outFull = false;
+    if (!IsUserPtr(mhMain)) return false;
+    __try {
+        auto* pCnt = reinterpret_cast<volatile std::uint32_t*>(mhMain + addr::kOffMainQueuedJobCount);
+        const std::uint32_t cnt = *pCnt;
+        if (cnt >= addr::kMainQueuedJobCap) {
+            outFull = true;
+            return false;
+        }
+        const std::uintptr_t slot = mhMain + addr::kOffMainQueuedJobBase +
+                                    static_cast<std::uintptr_t>(cnt) * sizeof(UnitJobItem);
+        *reinterpret_cast<volatile std::uintptr_t*>(slot + 0x00U) = arg0;
+        *reinterpret_cast<volatile std::uintptr_t*>(slot + 0x08U) = fnAddr;
+        *reinterpret_cast<volatile std::uint32_t*>(slot + 0x18U)  = 0U;
+        *pCnt = cnt + 1U;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+void ClearMtArrayCountSEH(std::uintptr_t arr) noexcept {
+    if (!IsUserPtr(arr)) return;
+    __try {
+        *reinterpret_cast<volatile std::uint32_t*>(arr + addr::kOffMtArrayCount) = 0U;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+}
+
+void AppendMtArrayDeferredSEH(std::uintptr_t arr,
+                              std::uintptr_t elem,
+                              TasEngine::MtArrayGrowPtrFn growFn) noexcept {
+    if (!IsUserPtr(arr)) return;
+    __try {
+        auto* pCnt = reinterpret_cast<volatile std::uint32_t*>(arr + addr::kOffMtArrayCount);
+        auto* pCap = reinterpret_cast<volatile std::uint32_t*>(arr + addr::kOffMtArrayCap);
+        std::uint32_t cnt = *pCnt;
+        std::uint32_t cap = *pCap;
+        if (cnt >= cap) {
+            if (!growFn) return;
+            growFn(arr, cap + 0x20U);
+            cnt = *pCnt;
+            cap = *pCap;
+            if (cnt >= cap) return;
+        }
+        const std::uintptr_t data = *reinterpret_cast<const volatile std::uintptr_t*>(arr + addr::kOffMtArrayData);
+        if (!IsUserPtr(data)) return;
+        *reinterpret_cast<volatile std::uintptr_t*>(
+            data + static_cast<std::uintptr_t>(cnt) * sizeof(std::uintptr_t)) = elem;
+        *pCnt = cnt + 1U;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+}
+
+// Isolated SEH invalidation of `sUnit+0x3DD870/+0x3DDD70` cached MoveLine job counts (0x14221B129..0x14221B137).
+// Kept standalone so small offline mock `fakeUnit` buffers that do not extend to +0x3DE000 never fault the unlink.
+void InvalidateMoveLineJobCacheSEH(std::uintptr_t sUnit, std::uint32_t uLine) noexcept {
+    if (!IsUserPtr(sUnit) || uLine >= kFfMtMoveLineMax) return;
+    __try {
+        *reinterpret_cast<volatile std::int32_t*>(
+            sUnit + addr::kOffUnitCachedMoveCnt + static_cast<std::uintptr_t>(uLine) * 4U) = -1;
+        *reinterpret_cast<volatile std::int32_t*>(
+            sUnit + addr::kOffUnitCachedMoveAfterCnt + static_cast<std::uintptr_t>(uLine) * 4U) = -1;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+}
+
+// Exact vanilla Queue 3 state 0x20 -> 1 unlink under `sUnit+0x08` CS (matches 0x14221B05B..0x14221B169).
+void UnlinkKilledUnitSEH(bool mainMtActive,
+                         std::uintptr_t sUnit,
+                         std::uintptr_t unit,
+                         TasEngine::MtArrayRemovePtrFn removeLateFn) {
+    if (!IsUserPtr(sUnit) || !IsUserPtr(unit)) return;
+    bool locked = false;
+    __try {
+        *reinterpret_cast<volatile std::uint32_t*>(unit + addr::kOffUnitState) = addr::kUnitStateDead;
+        const bool needLock =
+            (*reinterpret_cast<const volatile std::uint8_t*>(sUnit + addr::kOffUnitUseLock) != 0U) ||
+            mainMtActive;
+        if (needLock) {
+            ::EnterCriticalSection(reinterpret_cast<CRITICAL_SECTION*>(sUnit + addr::kOffUnitCs));
+            locked = true;
+        }
+        const std::uint32_t uLine = *reinterpret_cast<const volatile std::uint32_t*>(unit + addr::kOffUnitLineIdx);
+        if (uLine != addr::kUnitLineIdxUnlinked && uLine < kFfMtMoveLineMax) {
+            const std::uintptr_t uPrev = *reinterpret_cast<const volatile std::uintptr_t*>(unit + addr::kOffUnitPrev);
+            const std::uintptr_t uNext = *reinterpret_cast<const volatile std::uintptr_t*>(unit + addr::kOffUnitNext);
+            const std::uintptr_t uLineBase = sUnit + static_cast<std::uintptr_t>(uLine) * addr::kUnitMoveLineStride;
+            if (uPrev != 0U) {
+                *reinterpret_cast<volatile std::uintptr_t*>(uPrev + addr::kOffUnitNext) = uNext;
+            } else {
+                *reinterpret_cast<volatile std::uintptr_t*>(uLineBase + addr::kOffUnitMoveLineHead) = uNext;
+            }
+            if (uNext != 0U) {
+                *reinterpret_cast<volatile std::uintptr_t*>(uNext + addr::kOffUnitPrev) = uPrev;
+            } else {
+                *reinterpret_cast<volatile std::uintptr_t*>(uLineBase + addr::kOffUnitMoveLineTail) = uPrev;
+            }
+            const std::uint8_t flags18 = *reinterpret_cast<const volatile std::uint8_t*>(unit + addr::kOffUnitFlags18);
+            if ((flags18 & 2U) != 0U && removeLateFn != nullptr) {
+                removeLateFn(uLineBase + addr::kOffUnitMoveLineLateArr, unit);
+            }
+            auto* pCnt = reinterpret_cast<volatile std::uint16_t*>(uLineBase + addr::kOffUnitMoveLineUnitCount);
+            *pCnt = static_cast<std::uint16_t>(*pCnt - 1U);
+            InvalidateMoveLineJobCacheSEH(sUnit, uLine);
+            *reinterpret_cast<volatile std::uintptr_t*>(unit + addr::kOffUnitNext) = 0U;
+            *reinterpret_cast<volatile std::uintptr_t*>(unit + addr::kOffUnitPrev) = 0U;
+            *reinterpret_cast<volatile std::uint32_t*>(unit + addr::kOffUnitLineIdx) = addr::kUnitLineIdxUnlinked;
+        }
+    } __finally {
+        if (locked) {
+            ::LeaveCriticalSection(reinterpret_cast<CRITICAL_SECTION*>(sUnit + addr::kOffUnitCs));
+        }
+    }
+}
+
+using UnitDeletingDtorFn = void(__fastcall*)(std::uintptr_t unit, std::uint32_t flags);
+
+bool ReadUnitDeletingDtorSEH(std::uintptr_t unit, UnitDeletingDtorFn& outDtor) noexcept {
+    outDtor = nullptr;
+    if (!IsUserPtr(unit)) return false;
+    __try {
+        const std::uintptr_t vft = *reinterpret_cast<const volatile std::uintptr_t*>(unit);
+        if (!IsUserPtr(vft)) return false;
+        const std::uintptr_t dtorAddr = *reinterpret_cast<const volatile std::uintptr_t*>(vft);
+        if (!IsUserPtr(dtorAddr)) return false;
+        outDtor = reinterpret_cast<UnitDeletingDtorFn>(dtorAddr);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        outDtor = nullptr;
+        return false;
+    }
+}
+
+// Exact bit-for-bit main-thread replica of `sUnit::moveLine` Queue 1/2/3 drain (`0x14221ADE1..0x14221B1AC`).
+// Executed strictly on main thread at `sMain+0xCC == 1` BEFORE the split-pass walk so Lines 19/34/15/10
+// can dispatch pure MT batches on 100% of frames even during continuous combat VFX spawn/kill churn.
+void DrainMoveLineQueuesOnMainThread(std::uintptr_t exeBase,
+                                     std::uintptr_t exeEnd,
+                                     std::uintptr_t mhMain,
+                                     std::uintptr_t sUnit,
+                                     std::uint32_t lineIdx,
+                                     TasEngine::ExecuteJobFn execJobFn,
+                                     TasEngine::UnitGenericSetupFn setupFn,
+                                     TasEngine::UnitOnKillFn onKillFn,
+                                     TasEngine::MtArrayRemovePtrFn removeLateFn,
+                                     TasEngine::MtArrayGrowPtrFn growArrayFn,
+                                     std::vector<std::uintptr_t>& deferred) {
+    std::uint64_t activeMask = 0ULL;
+    if (!ReadUnitActiveMaskSEH(sUnit, activeMask)) return;
+    const std::uint64_t inactiveMask = ~activeMask;
+    const std::uintptr_t lineBase = sUnit + static_cast<std::uintptr_t>(lineIdx) * addr::kUnitMoveLineStride;
+
+    // ---- Queue 1 (`+0xF0` mAddQueue): state 2 -> 8, batch via sMain+0xF0 & ST executeJob(mhMain,0,0,0,0) ----
+    {
+        const std::uintptr_t arr = lineBase + addr::kOffUnitMoveLineParSetupArr;
+        std::uint32_t cnt = 0U;
+        std::uintptr_t data = 0U;
+        if (ReadMtArrayCountAndDataSEH(arr, cnt, data) && cnt > 0U) {
+            deferred.clear();
+            bool pushedAny = false;
+            const std::uintptr_t setupFnAddr = reinterpret_cast<std::uintptr_t>(setupFn);
+            for (std::uint32_t i = 0U; i < 65536U; ++i) {
+                if (!ReadMtArrayCountAndDataSEH(arr, cnt, data) || i >= cnt) break;
+                std::uintptr_t u = 0U;
+                if (!ReadMtArrayElemSEH(data, i, u)) continue;
+                std::uint32_t uState = 0U;
+                std::uint64_t uMask  = 0ULL;
+                if (!ReadUnitStateAndMaskSEH(u, uState, uMask)) continue;
+                if ((uMask & inactiveMask) != 0ULL) {
+                    deferred.push_back(u);
+                } else if (uState == addr::kUnitStateSetup) {
+                    (void)WriteUnitStateSEH(u, addr::kUnitStateActive);
+                    bool full = false;
+                    if (!PushMainQueuedJobSEH(mhMain, u, setupFnAddr, full) && full) {
+                        execJobFn(mhMain, 0U, nullptr, 0U, 0U);
+                        (void)PushMainQueuedJobSEH(mhMain, u, setupFnAddr, full);
+                    }
+                    pushedAny = true;
+                }
+            }
+            if (pushedAny) {
+                execJobFn(mhMain, 0U, nullptr, 0U, 0U);
+            }
+            ClearMtArrayCountSEH(arr);
+            for (std::uintptr_t du : deferred) {
+                AppendMtArrayDeferredSEH(arr, du, growArrayFn);
+            }
+        }
+    }
+
+    // ---- Queue 2 (`+0xD0` mSetupSerialQueue): state 2 -> 8, direct main-thread setupFn(u) ----
+    {
+        const std::uintptr_t arr = lineBase + addr::kOffUnitMoveLineSerSetupArr;
+        std::uint32_t cnt = 0U;
+        std::uintptr_t data = 0U;
+        if (ReadMtArrayCountAndDataSEH(arr, cnt, data) && cnt > 0U) {
+            deferred.clear();
+            for (std::uint32_t i = 0U; i < 65536U; ++i) {
+                if (!ReadMtArrayCountAndDataSEH(arr, cnt, data) || i >= cnt) break;
+                std::uintptr_t u = 0U;
+                if (!ReadMtArrayElemSEH(data, i, u)) continue;
+                std::uint32_t uState = 0U;
+                std::uint64_t uMask  = 0ULL;
+                if (!ReadUnitStateAndMaskSEH(u, uState, uMask)) continue;
+                if ((uMask & inactiveMask) != 0ULL) {
+                    deferred.push_back(u);
+                } else if (uState == addr::kUnitStateSetup) {
+                    (void)WriteUnitStateSEH(u, addr::kUnitStateActive);
+                    setupFn(u);
+                }
+            }
+            ClearMtArrayCountSEH(arr);
+            for (std::uintptr_t du : deferred) {
+                AppendMtArrayDeferredSEH(arr, du, growArrayFn);
+            }
+        }
+    }
+
+    // ---- Queue 3 (`+0x110` mKillQueue): 2-frame kill (0x10->0x20+onKill+defer; 0x20->1+unlink+dtor(u,1)) ----
+    {
+        const std::uintptr_t arr = lineBase + addr::kOffUnitMoveLineKillArr;
+        std::uint32_t cnt = 0U;
+        std::uintptr_t data = 0U;
+        if (ReadMtArrayCountAndDataSEH(arr, cnt, data) && cnt > 0U) {
+            deferred.clear();
+            const bool mainMtActive = ReadMainMtActiveFlagSEH(exeBase, exeEnd);
+            for (std::uint32_t i = 0U; i < 65536U; ++i) {
+                if (!ReadMtArrayCountAndDataSEH(arr, cnt, data) || i >= cnt) break;
+                std::uintptr_t u = 0U;
+                if (!ReadMtArrayElemSEH(data, i, u)) continue;
+                std::uint32_t uState = 0U;
+                std::uint64_t uMask  = 0ULL;
+                if (!ReadUnitStateAndMaskSEH(u, uState, uMask)) continue;
+                if ((uMask & inactiveMask) != 0ULL) {
+                    deferred.push_back(u);
+                } else if (uState == addr::kUnitStateKill1) {
+                    (void)WriteUnitStateSEH(u, addr::kUnitStateKill2);
+                    onKillFn(sUnit, u);
+                    deferred.push_back(u);
+                } else if (uState == addr::kUnitStateKill2) {
+                    UnlinkKilledUnitSEH(mainMtActive, sUnit, u, removeLateFn);
+                    UnitDeletingDtorFn dtorFn = nullptr;
+                    if (ReadUnitDeletingDtorSEH(u, dtorFn) && dtorFn != nullptr) {
+                        dtorFn(u, 1U);
+                    }
+                }
+            }
+            ClearMtArrayCountSEH(arr);
+            for (std::uintptr_t du : deferred) {
+                AppendMtArrayDeferredSEH(arr, du, growArrayFn);
+            }
+        }
+    }
+}
+
 bool ReadUnitVftSEH(std::uintptr_t unit, std::uintptr_t& outVft) noexcept {
     outVft = 0U;
     if (!IsUserPtr(unit)) return false;
@@ -1145,12 +1660,128 @@ bool ReadVfxUnitPuritySEH(std::uintptr_t exeBase,
             outIn.kind = VfxUnitKind::Other;
             return true;
         }
-        outIn.compListHead = *reinterpret_cast<const volatile std::uintptr_t*>(unit + addr::kOffUnitCompListHead);
-        outIn.decalActive  = *reinterpret_cast<const volatile std::uint8_t*>(unit + addr::kOffMhEffectDecalActive);
-        outIn.decalInited  = *reinterpret_cast<const volatile std::uint8_t*>(unit + addr::kOffMhEffectDecalInited);
+        outIn.compListHead   = *reinterpret_cast<const volatile std::uintptr_t*>(unit + addr::kOffUnitCompListHead);
+        outIn.decalActive    = *reinterpret_cast<const volatile std::uint8_t*>(unit + addr::kOffMhEffectDecalActive);
+        outIn.decalInited    = *reinterpret_cast<const volatile std::uint8_t*>(unit + addr::kOffMhEffectDecalInited);
+        outIn.wwiseContainer = *reinterpret_cast<const volatile std::uintptr_t*>(unit + addr::kOffMhEffectWwiseContainer);
+        outIn.seTriggerCount = *reinterpret_cast<const volatile std::uint32_t*>(unit + addr::kOffMhEffectSeTriggerCount);
         return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         outIn = VfxUnitPurityInput{};
+        return false;
+    }
+}
+
+// ---- Wwise Queue1 backpressure, telemetry & monotonic mWallMs SEH helpers (#285/#286) ----
+constexpr std::uint32_t kWwiseQ1WakeThreshold         = 256U;
+constexpr std::uint32_t kWwiseQ1BackpressureThreshold = 512U;
+constexpr std::uint64_t kWwiseQ1BackpressureMaxWaitMs = 200ULL;
+
+inline void UpdateAtomicMaxU32(std::atomic<std::uint32_t>& dst, std::uint32_t val) noexcept {
+    std::uint32_t cur = dst.load(std::memory_order_relaxed);
+    while (val > cur && !dst.compare_exchange_weak(cur, val, std::memory_order_acq_rel, std::memory_order_relaxed)) {
+    }
+}
+
+bool VerifyWwiseWakeHelperSEH(std::uintptr_t exeBase, std::uintptr_t exeEnd) noexcept {
+    if (exeBase == 0U || exeEnd <= exeBase) return false;
+    if (exeBase + addr::kRvaWwiseUpdateThreadWake + sizeof(addr::kWwiseUpdateThreadWakeProto) > exeEnd) {
+        return false;
+    }
+    __try {
+        return std::memcmp(reinterpret_cast<const void*>(exeBase + addr::kRvaWwiseUpdateThreadWake),
+                           addr::kWwiseUpdateThreadWakeProto,
+                           sizeof(addr::kWwiseUpdateThreadWakeProto)) == 0;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+bool ReadWwiseQueue1UsageSEH(std::uintptr_t queue, std::uint32_t& outUsed) noexcept {
+    outUsed = 0U;
+    if (!IsUserPtr(queue)) return false;
+    __try {
+        const std::uint32_t w   = *reinterpret_cast<const volatile std::uint32_t*>(queue + addr::kOffWwiseQueue1WriteIdx);
+        const std::uint32_t r   = *reinterpret_cast<const volatile std::uint32_t*>(queue + addr::kOffWwiseQueue1ReadIdx);
+        const std::uint32_t cap = *reinterpret_cast<const volatile std::uint32_t*>(queue + addr::kOffWwiseQueue1Cap);
+        return ComputeWwiseQueueUsed(w, r, cap, outUsed);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        outUsed = 0U;
+        return false;
+    }
+}
+
+bool ReadWwiseReqOpcodeSEH(std::uintptr_t req, std::uint32_t& outOpcode) noexcept {
+    outOpcode = 0U;
+    if (!IsUserPtr(req)) return false;
+    __try {
+        outOpcode = *reinterpret_cast<const volatile std::uint32_t*>(req + addr::kOffWwiseReqOpcode);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        outOpcode = 0U;
+        return false;
+    }
+}
+
+bool InvokeWwiseWakeSEH(std::uintptr_t exeBase,
+                        std::uintptr_t exeEnd,
+                        TasEngine::WwiseWakeFn wakeFn) noexcept {
+    if (!wakeFn || exeBase == 0U || exeBase + addr::kRvaSWwiseDriverPtr + sizeof(std::uintptr_t) > exeEnd) {
+        return false;
+    }
+    __try {
+        const std::uintptr_t drv = *reinterpret_cast<const volatile std::uintptr_t*>(
+            exeBase + addr::kRvaSWwiseDriverPtr);
+        if (!IsUserPtr(drv)) return false;
+        wakeFn(drv + addr::kOffWwiseDriverUpdateThread);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+bool ReadWwiseManagerStatsSEH(std::uintptr_t exeBase,
+                              std::uintptr_t exeEnd,
+                              std::uint32_t& outGameObj,
+                              std::uint32_t& outCulling,
+                              std::uint32_t& outPendingStop) noexcept {
+    outGameObj     = 0U;
+    outCulling     = 0U;
+    outPendingStop = 0U;
+    if (exeBase == 0U || exeBase + addr::kRvaSWwiseManagerPtr + sizeof(std::uintptr_t) > exeEnd) {
+        return false;
+    }
+    __try {
+        const std::uintptr_t mgr = *reinterpret_cast<const volatile std::uintptr_t*>(
+            exeBase + addr::kRvaSWwiseManagerPtr);
+        if (!IsUserPtr(mgr)) return false;
+        outGameObj     = *reinterpret_cast<const volatile std::uint32_t*>(mgr + addr::kOffWwiseMgrGameObjCount);
+        outCulling     = *reinterpret_cast<const volatile std::uint32_t*>(mgr + addr::kOffWwiseMgrCullingCount);
+        outPendingStop = *reinterpret_cast<const volatile std::uint32_t*>(mgr + addr::kOffWwiseMgrPendingStopCnt);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        outGameObj     = 0U;
+        outCulling     = 0U;
+        outPendingStop = 0U;
+        return false;
+    }
+}
+
+bool PreserveMonotonicWallClockSEH(std::uintptr_t mhMain) noexcept {
+    if (!IsUserPtr(mhMain)) return false;
+    LARGE_INTEGER nowLi{};
+    if (!::QueryPerformanceCounter(&nowLi)) return false;
+    __try {
+        const std::int64_t  qpcFreq    = *reinterpret_cast<const volatile std::int64_t*>(mhMain + addr::kOffMainQpcFreq);
+        const std::int64_t  startTick  = *reinterpret_cast<const volatile std::int64_t*>(mhMain + addr::kOffMainStartQpcTick);
+        const std::uint64_t curWallMs  = *reinterpret_cast<const volatile std::uint64_t*>(mhMain + addr::kOffMainWallMs);
+        std::int64_t newStartTick = startTick;
+        if (!ComputeMonotonicStartQpcTick(nowLi.QuadPart, startTick, qpcFreq, curWallMs, newStartTick)) {
+            return false;
+        }
+        *reinterpret_cast<volatile std::int64_t*>(mhMain + addr::kOffMainStartQpcTick) = newStartTick;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
         return false;
     }
 }
@@ -1487,17 +2118,23 @@ thread_local std::uintptr_t g_consumeContactsObjCol   = 0U;
 
 // Per-thread GUI VFX draw scope for Hook #15 (`cGUIObjEffect::vft+0x78 @ 0x140B964A0`) -> `OnGlobalRngObserver`
 thread_local std::uint32_t  g_guiObjEffectDrawDepth   = 0U;
-// Per-thread opt-in Line 19/34 VFX MoveLine scope (`VfxUnitMoveTrampoline`) -> `OnGlobalRngObserver`
+// Per-thread opt-in Line 19/34 VFX MoveLine scope (`VfxUnitMoveTrampoline`) -> `OnGlobalRngObserver` & MIRA v3.7 TLS FastBypass
 thread_local std::uint32_t  g_vfxUnitMoveDepth        = 0U;
 std::atomic<TasEngine::UnitGenericMoveFn> g_vfxActiveGenMoveFn{ nullptr };
+std::atomic<const MhwRngHostApi*>         g_vfxActiveHost{ nullptr };
 
 void __fastcall VfxUnitMoveTrampoline(std::uintptr_t unit) {
     const TasEngine::UnitGenericMoveFn fn = g_vfxActiveGenMoveFn.load(std::memory_order_acquire);
     if (!fn) return;
+    const MhwRngHostApi* host = g_vfxActiveHost.load(std::memory_order_acquire);
     ++g_vfxUnitMoveDepth;
+    const bool fastBypassPushed = MhwRng_HostPushThreadFastBypass(host);
     __try {
         fn(unit);
     } __finally {
+        if (fastBypassPushed) {
+            (void)MhwRng_HostPopThreadFastBypass(host);
+        }
         if (g_vfxUnitMoveDepth > 0U) --g_vfxUnitMoveDepth;
     }
 }
@@ -4736,10 +5373,12 @@ bool TasEngine::Init(const MhwRngHostApi* host, MhwRngPluginId selfId) noexcept 
     if (initialized_.load(std::memory_order_acquire)) return true;
     if (!host || !host->exeBase || host->exeEnd <= host->exeBase) return false;
 
-    host_      = host;
-    selfId_    = selfId;
-    exeBase_   = host->exeBase;
-    exeEnd_    = host->exeEnd;
+    host_                    = host;
+    selfId_                  = selfId;
+    exeBase_                 = host->exeBase;
+    exeEnd_                  = host->exeEnd;
+    unitQueueHelpersVerified_= VerifyUnitQueueHelpersSEH(exeBase_, exeEnd_);
+    wwiseWakeVerified_       = VerifyWwiseWakeHelperSEH(exeBase_, exeEnd_);
     shuttingDown_.store(false, std::memory_order_release);
 
     // Reset ALL per-session runtime state cleanly (hot-reload / in-process re-Init safe, P1-3)
@@ -5007,8 +5646,18 @@ bool TasEngine::Init(const MhwRngHostApi* host, MhwRngPluginId selfId) noexcept 
         profShadowCullSkipBase_  = 0ULL;
         profDrawModelSkipBase_   = 0ULL;
         profNetworkMoveSkipBase_ = 0ULL;
+        profMatCbSkipBase_       = 0ULL;
+        profEffDrawSkipBase_     = 0ULL;
+        profInstDrawSkipBase_    = 0ULL;
+        profWwiseSkipBase_       = 0ULL;
+        profWwiseQ1DropBase_     = 0ULL;
+        profWwiseWaitTicksBase_  = 0ULL;
         profLastClassReport_.clear();
     }
+    wwiseQ1DropCount_.store(0ULL, std::memory_order_release);
+    wwiseQ1MaxUsed_.store(0U, std::memory_order_release);
+    wwiseWaitTicks_.store(0ULL, std::memory_order_release);
+    wwiseWakeCount_.store(0ULL, std::memory_order_release);
     profActiveMoveLine_.store(0xFFFFFFFFU, std::memory_order_release);
     profClassCaptureLine_.store(0xFFFFFFFFU, std::memory_order_release);
     profClassCaptureRetries_ = 0U;
@@ -5036,7 +5685,7 @@ bool TasEngine::Init(const MhwRngHostApi* host, MhwRngPluginId selfId) noexcept 
     patchP1AlreadyPatched_.store(false, std::memory_order_release);
     patchP1AttemptedOnMain_ = false;
 
-    // Install all 21 verified hooks atomically; rollback cleanly on any failure
+    // Install all 31 verified hooks atomically; rollback cleanly on any failure
     const void* hookFns[addr::kHookCount] = {
         reinterpret_cast<const void*>(&TasEngine::Hook_MainUpdateTiming),
         reinterpret_cast<const void*>(&TasEngine::Hook_UnitSortMoveLine),
@@ -5058,7 +5707,14 @@ bool TasEngine::Init(const MhwRngHostApi* host, MhwRngPluginId selfId) noexcept 
         reinterpret_cast<const void*>(&TasEngine::Hook_BaseModelDrawModel),
         reinterpret_cast<const void*>(&TasEngine::Hook_SMhInstancingV50),
         reinterpret_cast<const void*>(&TasEngine::Hook_NetworkMove),
-        reinterpret_cast<const void*>(&TasEngine::Hook_UnitMoveLine)
+        reinterpret_cast<const void*>(&TasEngine::Hook_UnitMoveLine),
+        reinterpret_cast<const void*>(&TasEngine::Hook_BaseModelMatCb),
+        reinterpret_cast<const void*>(&TasEngine::Hook_SpeedTreeMatCb),
+        reinterpret_cast<const void*>(&TasEngine::Hook_EffEmitterDrawA),
+        reinterpret_cast<const void*>(&TasEngine::Hook_EffEmitterDrawB),
+        reinterpret_cast<const void*>(&TasEngine::Hook_InstancingLightCb),
+        reinterpret_cast<const void*>(&TasEngine::Hook_SMhWwiseManagerMove),
+        reinterpret_cast<const void*>(&TasEngine::Hook_WwiseQueue1Push)
     };
 
     // Pre-reserve ONE 128KB (32 x isolated 4KB W^X pages) arena inside the common +/-2GB
@@ -5237,6 +5893,9 @@ void TasEngine::Shutdown() noexcept {
     profActiveMoveLine_.store(0xFFFFFFFFU, std::memory_order_release);
     profClassCaptureLine_.store(0xFFFFFFFFU, std::memory_order_release);
     profClassCaptureRetries_ = 0U;
+    unitQueueHelpersVerified_ = false;
+    l15QueueDeferred_.clear();
+    g_vfxActiveHost.store(nullptr, std::memory_order_release);
     for (std::size_t i = 0U; i < prof::kLevel2SpecCount; ++i) {
         profL2Ok_[i]     = false;
         profL2Hooked_[i] = false;
@@ -6051,7 +6710,9 @@ void __fastcall TasEngine::Hook_GuiObjEffectDraw(std::uintptr_t guiObjEffect,
         return;
     }
 
-    InvokeGuiObjEffectDrawSEH(orig, guiObjEffect, guiDrawCtx, &g_guiObjEffectDrawDepth);
+    const bool useFastBypass = (self.ffMtScopeState_.ActiveMask() == FfMtScopeBit(kFfMtScopeRenderMove));
+    InvokeGuiObjEffectDrawSEH(orig, guiObjEffect, guiDrawCtx, &g_guiObjEffectDrawDepth,
+                              useFastBypass ? self.host_ : nullptr);
 }
 
 // ---- Hook #16: sUmbra::shadowCull2 (`0x1426E44C0`) — Non-Preview Skip + 4T Preview MT ----
@@ -6449,11 +7110,76 @@ void __fastcall TasEngine::Hook_UnitMoveLine(std::uintptr_t sUnit, std::uint32_t
     }
 
     // ---- Mode 2: Split-Pass Selective MT (L15/L10 core + opt-in L19/L34 VFX; pure batch 8T + strict-order serial tail) ----
-    if (!hdr.queuesEmpty || !genMoveFn || !execJobFn) {
-        // Any pending setup/kill lifecycle work -> delegate 100% to vanilla `sUnit::moveLine`.
+    if (!genMoveFn || !execJobFn) {
         orig(sUnit, lineIdx);
         return;
     }
+
+    bool drainedQueues = false;
+    bool deltasWritten = false;
+    std::uintptr_t walkHead = hdr.head;
+    if (!hdr.queuesEmpty) {
+        UnitGenericSetupFn setupFn      = nullptr;
+        UnitOnKillFn       onKillFn     = nullptr;
+        MtArrayRemovePtrFn removeLateFn = nullptr;
+        MtArrayGrowPtrFn   growArrayFn  = nullptr;
+        if (self.testUnitGenericMoveFn_ != nullptr) {
+            setupFn      = self.testUnitGenericSetupFn_;
+            onKillFn     = self.testUnitOnKillFn_;
+            removeLateFn = self.testMtArrayRemovePtrFn_;
+            growArrayFn  = self.testMtArrayGrowPtrFn_;
+        } else if (self.exeBase_ != 0U && self.unitQueueHelpersVerified_) {
+            setupFn      = reinterpret_cast<UnitGenericSetupFn>(self.exeBase_ + addr::kRvaUnitGenericSetup);
+            onKillFn     = reinterpret_cast<UnitOnKillFn>(self.exeBase_ + addr::kRvaUnitOnKill);
+            removeLateFn = reinterpret_cast<MtArrayRemovePtrFn>(self.exeBase_ + addr::kRvaMtArrayRemovePtr);
+            growArrayFn  = reinterpret_cast<MtArrayGrowPtrFn>(self.exeBase_ + addr::kRvaMtArrayGrowPtr);
+        }
+        if (!setupFn || !onKillFn || !removeLateFn || !growArrayFn ||
+            !CanDrainMoveLineQueuesSEH(sUnit, lineIdx) ||
+            !WriteUnitMoveLineDeltasSEH(sUnit, lineIdx, hdr.mainDt, hdr.targetFps, hdr.scale)) {
+            orig(sUnit, lineIdx);
+            return;
+        }
+        deltasWritten = true;
+        DrainMoveLineQueuesOnMainThread(self.exeBase_,
+                                        self.exeEnd_,
+                                        mhMain,
+                                        sUnit,
+                                        lineIdx,
+                                        execJobFn,
+                                        setupFn,
+                                        onKillFn,
+                                        removeLateFn,
+                                        growArrayFn,
+                                        self.l15QueueDeferred_);
+        drainedQueues = true;
+
+        // Re-read post-drain head (Queue 3 may have unlinked previous head or emptied the line).
+        if (!ReadUnitMoveLineHeadSEH(sUnit, lineIdx, walkHead) || walkHead == 0U) {
+            WriteUnitMoveLineElapsedUsSEH(sUnit, lineIdx, 0U);
+            return;
+        }
+    }
+
+    auto runSerialFallbackAfterDrain = [&]() {
+        // NEVER invoke orig(sUnit, lineIdx) after DrainMoveLineQueuesOnMainThread already ran
+        // (would double-drain Queue 3 0x10->0x20->dtor on the same frame!).
+        const std::uint64_t ts0 = ProfNow();
+        std::uintptr_t u = walkHead;
+        std::uint32_t steps = 0U;
+        while (u != 0U && steps < 65536U) {
+            std::uintptr_t nextU = 0U;
+            if (!ReadUnitNextSEH(u, nextU)) break;
+            genMoveFn(u);
+            ++steps;
+            u = nextU;
+        }
+        const std::uint64_t ts1 = ProfNow();
+        const std::uint64_t qpcFreq = GetQpcFreqCached();
+        const std::uint64_t us64 = (ts1 > ts0) ? (((ts1 - ts0) * 1000000ULL) / qpcFreq) : 0ULL;
+        WriteUnitMoveLineElapsedUsSEH(sUnit, lineIdx,
+                                      (us64 > 0xFFFFFFFFULL) ? 0xFFFFFFFFU : static_cast<std::uint32_t>(us64));
+    };
 
     const bool isVfxMode = wantVfxSplitMt;
     const FfMtScope splitScope = isVfxMode
@@ -6463,30 +7189,39 @@ void __fastcall TasEngine::Hook_UnitMoveLine(std::uintptr_t sUnit, std::uint32_t
         ? ((lineIdx == kFfMtLine19Index) ? kFfMtLine19MinPureBatch : kFfMtLine34MinPureBatch)
         : ((lineIdx == kFfMtLine10Index) ? kFfMtLine10MinPureBatch : kFfMtLine15MinPureBatch);
 
+    float listenerPos[3]{};
+    const bool hasListenerPos = (!isVfxMode && lineIdx == kFfMtLine15Index)
+        ? ReadWwiseListenerPosSEH(self.exeBase_, self.exeEnd_, listenerPos)
+        : false;
+
     self.l15PureJobs_.clear();
     self.l15SerialUnits_.clear();
     const std::uintptr_t jobFnAddr = isVfxMode
         ? reinterpret_cast<std::uintptr_t>(&VfxUnitMoveTrampoline)
         : reinterpret_cast<std::uintptr_t>(genMoveFn);
 
-    std::uintptr_t cur = hdr.head;
+    std::uintptr_t cur = walkHead;
     std::uint32_t walked = 0U;
     bool walkOk = true;
     while (cur != 0U && walked < 4096U) {
         std::uintptr_t nxt = 0U;
-        if (!ReadUnitNextSEH(cur, nxt)) {
+        std::uint32_t uState = 0U;
+        if (!ReadUnitNextAndStateSEH(cur, nxt, uState)) {
             walkOk = false;
             break;
         }
         bool pureOk = false;
-        if (isVfxMode) {
-            VfxUnitPurityInput vpur{};
-            pureOk = ReadVfxUnitPuritySEH(self.exeBase_, cur, vpur) &&
-                     IsVfxUnitPureForMt(vpur);
-        } else {
-            Line15UnitPurityInput pur{};
-            pureOk = ReadLine15UnitPuritySEH(self.exeBase_, cur, pur) &&
-                     IsLine15UnitPureForMt(pur);
+        // Route any non-active unit (e.g. state==0x20 mid-kill or state==2 deferred setup) to serial tail!
+        if (uState == addr::kUnitStateActive) {
+            if (isVfxMode) {
+                VfxUnitPurityInput vpur{};
+                pureOk = ReadVfxUnitPuritySEH(self.exeBase_, cur, vpur) &&
+                         IsVfxUnitPureForMt(vpur);
+            } else {
+                Line15UnitPurityInput pur{};
+                pureOk = ReadLine15UnitPuritySEH(self.exeBase_, cur, pur, hasListenerPos, listenerPos) &&
+                         IsLine15UnitPureForMt(pur);
+            }
         }
         if (pureOk) {
             self.l15PureJobs_.push_back(UnitJobItem{ cur, jobFnAddr, 0U, 0U, 0U });
@@ -6497,11 +7232,15 @@ void __fastcall TasEngine::Hook_UnitMoveLine(std::uintptr_t sUnit, std::uint32_t
         cur = nxt;
     }
     if (!walkOk || cur != 0U || self.l15PureJobs_.size() < minBatch) {
-        orig(sUnit, lineIdx);
+        if (drainedQueues) {
+            runSerialFallbackAfterDrain();
+        } else {
+            orig(sUnit, lineIdx);
+        }
         return;
     }
 
-    if (!WriteUnitMoveLineDeltasSEH(sUnit, lineIdx, hdr.mainDt, hdr.targetFps, hdr.scale)) {
+    if (!deltasWritten && !WriteUnitMoveLineDeltasSEH(sUnit, lineIdx, hdr.mainDt, hdr.targetFps, hdr.scale)) {
         orig(sUnit, lineIdx);
         return;
     }
@@ -6511,6 +7250,7 @@ void __fastcall TasEngine::Hook_UnitMoveLine(std::uintptr_t sUnit, std::uint32_t
     bool raised = false;
     if (isVfxMode) {
         g_vfxActiveGenMoveFn.store(genMoveFn, std::memory_order_release);
+        g_vfxActiveHost.store(self.host_, std::memory_order_release);
         InvokeVfxMoveLineExecuteJobScopeSEH(execJobFn,
                                             mhMain,
                                             sUnit,
@@ -6531,8 +7271,12 @@ void __fastcall TasEngine::Hook_UnitMoveLine(std::uintptr_t sUnit, std::uint32_t
                                          raised);
     }
     if (!raised) {
-        // Failed to raise sMain+0xCC before executing any pure unit -> fall back cleanly to vanilla serial!
-        orig(sUnit, lineIdx);
+        // Failed to raise sMain+0xCC before executing any pure unit -> fall back safely to serial!
+        if (drainedQueues) {
+            runSerialFallbackAfterDrain();
+        } else {
+            orig(sUnit, lineIdx);
+        }
         return;
     }
 
@@ -6557,6 +7301,256 @@ void __fastcall TasEngine::Hook_UnitMoveLine(std::uintptr_t sUnit, std::uint32_t
     const std::uint64_t elapsedUs64 = (t1 > t0) ? (((t1 - t0) * 1000000ULL) / qpcFreq) : 0ULL;
     WriteUnitMoveLineElapsedUsSEH(sUnit, lineIdx,
                                   (elapsedUs64 > 0xFFFFFFFFULL) ? 0xFFFFFFFFU : static_cast<std::uint32_t>(elapsedUs64));
+}
+
+using Draw3ArgSkipFn = void(__fastcall*)(std::uintptr_t, std::uintptr_t, std::uintptr_t);
+
+// ---- Hook #21: uBaseModel::setupMaterialConstants (`0x1422302B0`, vft+0x150) — Non-Preview `cDraw` CB Skip (B2-a) ----
+void __fastcall TasEngine::Hook_BaseModelMatCb(std::uintptr_t model,
+                                               std::uintptr_t cDraw,
+                                               std::uintptr_t drawCtx) {
+    TasEngine& self = Instance();
+    AtomicDetour& d = self.hooks_[addr::kHookBaseModelMatCb];
+    AtomicDetour::ScopedCall callGuard(d);
+    if (self.renderSkipCtrl_.ShouldSkipQueuedThisTick() &&
+        !d.IsShuttingDown() &&
+        !self.shuttingDown_.load(std::memory_order_acquire)) {
+        self.renderSkipCtrl_.NoteMatCbSkipped();
+        return;
+    }
+    const auto orig = d.Original<Draw3ArgSkipFn>();
+    if (orig) orig(model, cDraw, drawCtx);
+}
+
+// ---- Hook #22: uSpeedTree::setupMaterialConstants (`0x1426DC690`, vft+0x150) — Non-Preview `cDraw` CB Skip (B2-a) ----
+void __fastcall TasEngine::Hook_SpeedTreeMatCb(std::uintptr_t tree,
+                                               std::uintptr_t cDraw,
+                                               std::uintptr_t drawCtx) {
+    TasEngine& self = Instance();
+    AtomicDetour& d = self.hooks_[addr::kHookSpeedTreeMatCb];
+    AtomicDetour::ScopedCall callGuard(d);
+    if (self.renderSkipCtrl_.ShouldSkipQueuedThisTick() &&
+        !d.IsShuttingDown() &&
+        !self.shuttingDown_.load(std::memory_order_acquire)) {
+        self.renderSkipCtrl_.NoteMatCbSkipped();
+        return;
+    }
+    const auto orig = d.Original<Draw3ArgSkipFn>();
+    if (orig) orig(tree, cDraw, drawCtx);
+}
+
+// ---- Hook #23: cEffectEmitter::drawSubA (`0x14262DFE0`) — Post-Stamp Non-Preview Particle Draw Skip (B2-b) ----
+void __fastcall TasEngine::Hook_EffEmitterDrawA(std::uintptr_t cDraw,
+                                                std::uintptr_t arg2,
+                                                std::uintptr_t emitter) {
+    TasEngine& self = Instance();
+    AtomicDetour& d = self.hooks_[addr::kHookEffEmitterDrawA];
+    AtomicDetour::ScopedCall callGuard(d);
+    if (self.renderSkipCtrl_.ShouldSkipQueuedThisTick() &&
+        !d.IsShuttingDown() &&
+        !self.shuttingDown_.load(std::memory_order_acquire)) {
+        self.renderSkipCtrl_.NoteEffDrawSkipped();
+        return;
+    }
+    const auto orig = d.Original<Draw3ArgSkipFn>();
+    if (orig) orig(cDraw, arg2, emitter);
+}
+
+// ---- Hook #24: cEffectEmitter::drawSubB (`0x14262E8B0`) — Post-Stamp Non-Preview Particle Draw Skip (B2-b) ----
+void __fastcall TasEngine::Hook_EffEmitterDrawB(std::uintptr_t cDraw,
+                                                std::uintptr_t arg2,
+                                                std::uintptr_t emitter) {
+    TasEngine& self = Instance();
+    AtomicDetour& d = self.hooks_[addr::kHookEffEmitterDrawB];
+    AtomicDetour::ScopedCall callGuard(d);
+    if (self.renderSkipCtrl_.ShouldSkipQueuedThisTick() &&
+        !d.IsShuttingDown() &&
+        !self.shuttingDown_.load(std::memory_order_acquire)) {
+        self.renderSkipCtrl_.NoteEffDrawSkipped();
+        return;
+    }
+    const auto orig = d.Original<Draw3ArgSkipFn>();
+    if (orig) orig(cDraw, arg2, emitter);
+}
+
+// ---- Hook #25: uBaseModel::uploadInstanceLightCb (`0x142231130`) — Non-Preview `sInstancing` CB Upload Skip (B2-d) ----
+void __fastcall TasEngine::Hook_InstancingLightCb(std::uintptr_t model,
+                                                  std::uintptr_t cDraw,
+                                                  std::uintptr_t drawCtx) {
+    TasEngine& self = Instance();
+    AtomicDetour& d = self.hooks_[addr::kHookInstancingLightCb];
+    AtomicDetour::ScopedCall callGuard(d);
+    if (self.renderSkipCtrl_.ShouldSkipQueuedThisTick() &&
+        !d.IsShuttingDown() &&
+        !self.shuttingDown_.load(std::memory_order_acquire)) {
+        self.renderSkipCtrl_.NoteInstDrawSkipped();
+        return;
+    }
+    const auto orig = d.Original<Draw3ArgSkipFn>();
+    if (orig) orig(model, cDraw, drawCtx);
+}
+
+using Wwise1ArgFn    = void(__fastcall*)(std::uintptr_t);
+using WwiseQueue1Fn  = std::uint8_t(__fastcall*)(std::uintptr_t, std::uintptr_t);
+
+double TasEngine::GetWwiseWaitMs() const noexcept {
+    const std::uint64_t ticks = wwiseWaitTicks_.load(std::memory_order_acquire);
+    if (ticks == 0ULL) return 0.0;
+    const std::uint64_t freq = GetQpcFreqCached();
+    return (static_cast<double>(ticks) * 1000.0) / static_cast<double>(freq);
+}
+
+bool TasEngine::ShouldApplyWwiseBackpressure() const noexcept {
+    const EngineMode curMode = static_cast<EngineMode>(mode_.load(std::memory_order_acquire));
+    const bool playbackFamily =
+        (curMode == EngineMode::Playing) ||
+        (curMode == EngineMode::Verify10 && GetRestartStage() == RestartStage::None) ||
+        (curMode == EngineMode::Paused && !pausedFromRecording_.load(std::memory_order_acquire));
+    if (!playbackFamily) return false;
+    return !IsMultiplayerQuestLive();
+}
+
+void TasEngine::TryWakeWwiseUpdateThread() noexcept {
+    WwiseWakeFn wakeFn = testWwiseWakeFn_;
+    if (!wakeFn && exeBase_ != 0U && wwiseWakeVerified_) {
+        wakeFn = reinterpret_cast<WwiseWakeFn>(exeBase_ + addr::kRvaWwiseUpdateThreadWake);
+    }
+    if (!wakeFn) return;
+    if (InvokeWwiseWakeSEH(exeBase_, exeEnd_, wakeFn)) {
+        wwiseWakeCount_.fetch_add(1ULL, std::memory_order_relaxed);
+    }
+}
+
+void TasEngine::LogWwiseHealthOnMainThread(const char* tag) noexcept {
+    if (!host_ || !host_->Log) return;
+    std::uint32_t q1Used = 0U;
+    const bool gotQ1 = (exeBase_ != 0U) && ReadWwiseQueue1UsageSEH(exeBase_ + addr::kRvaWwiseQueue1, q1Used);
+    std::uint32_t gameObj = 0U;
+    std::uint32_t culling = 0U;
+    std::uint32_t pendingStop = 0U;
+    const bool gotMgr = ReadWwiseManagerStatsSEH(exeBase_, exeEnd_, gameObj, culling, pendingStop);
+    const std::uint32_t q1Max   = wwiseQ1MaxUsed_.load(std::memory_order_acquire);
+    const std::uint64_t q1Drops = wwiseQ1DropCount_.load(std::memory_order_acquire);
+    const std::uint64_t wSkip   = renderSkipCtrl_.WwiseSkippedCount();
+    const std::uint64_t wakes   = wwiseWakeCount_.load(std::memory_order_acquire);
+    const double        waitMs  = GetWwiseWaitMs();
+    if (!gotQ1 && !gotMgr && q1Max == 0U && q1Drops == 0ULL && wSkip == 0ULL) return;
+    host_->Log(selfId_,
+               "[tas] Wwise health (%s): q1Used=%u q1Max=%u q1Drops=%llu wwiseSkip=%llu wakes=%llu wwiseWaitMs=%.2f | sWwiseMgr[ok=%d,gameObj=%u,culling=%u,pendingStop=%u]",
+               tag ? tag : "status",
+               static_cast<unsigned>(q1Used),
+               static_cast<unsigned>(q1Max),
+               static_cast<unsigned long long>(q1Drops),
+               static_cast<unsigned long long>(wSkip),
+               static_cast<unsigned long long>(wakes),
+               waitMs,
+               gotMgr ? 1 : 0,
+               static_cast<unsigned>(gameObj),
+               static_cast<unsigned>(culling),
+               static_cast<unsigned>(pendingStop));
+}
+
+// ---- Hook #26: sMhWwiseManager::move (`0x141B20030`) — Deadlock-Free Queue1 Backpressure (0 Wwise CS held) ----
+void __fastcall TasEngine::Hook_SMhWwiseManagerMove(std::uintptr_t sMhWwiseMgr) {
+    TasEngine& self = Instance();
+    AtomicDetour& d = self.hooks_[addr::kHookSMhWwiseManagerMove];
+    AtomicDetour::ScopedCall callGuard(d);
+    const auto orig = d.Original<Wwise1ArgFn>();
+    if (!orig) return;
+
+    std::atomic<std::uintptr_t>* profSlot = nullptr;
+    if (self.profEnabled_.load(std::memory_order_relaxed) && self.ProfOnMainThread()) {
+        const int l2Idx = prof::FindLevel2SpecForSite(0x01AF3CE8U);
+        if (l2Idx >= 0) profSlot = &self.profHookedL2Slot_[l2Idx];
+    }
+
+    if (!d.IsShuttingDown() &&
+        !self.shuttingDown_.load(std::memory_order_acquire) &&
+        self.exeBase_ != 0U &&
+        self.ShouldApplyWwiseBackpressure()) {
+        const std::uintptr_t q1Addr = self.exeBase_ + addr::kRvaWwiseQueue1;
+        std::uint32_t used = 0U;
+        if (ReadWwiseQueue1UsageSEH(q1Addr, used)) {
+            UpdateAtomicMaxU32(self.wwiseQ1MaxUsed_, used);
+            if (used >= kWwiseQ1WakeThreshold) {
+                self.TryWakeWwiseUpdateThread();
+            }
+            if (used >= kWwiseQ1BackpressureThreshold) {
+                const std::uint64_t t0      = ProfNow();
+                const std::uint64_t startMs = ::GetTickCount64();
+                std::uint32_t       iters   = 0U;
+                while (!d.IsShuttingDown() &&
+                       !self.shuttingDown_.load(std::memory_order_acquire) &&
+                       (::GetTickCount64() - startMs) < kWwiseQ1BackpressureMaxWaitMs) {
+                    self.TryWakeWwiseUpdateThread();
+                    if (iters < 2U) {
+                        ::SwitchToThread();
+                    } else {
+                        ::Sleep(1U);
+                    }
+                    ++iters;
+                    std::uint32_t curUsed = 0U;
+                    if (!ReadWwiseQueue1UsageSEH(q1Addr, curUsed)) break;
+                    UpdateAtomicMaxU32(self.wwiseQ1MaxUsed_, curUsed);
+                    if (curUsed < kWwiseQ1BackpressureThreshold) break;
+                }
+                const std::uint64_t t1 = ProfNow();
+                if (t1 > t0) {
+                    self.wwiseWaitTicks_.fetch_add(t1 - t0, std::memory_order_relaxed);
+                }
+            }
+        }
+    }
+
+    if (profSlot) {
+        Invoke1ArgWithProfSlotSEH(orig, sMhWwiseMgr, profSlot);
+        return;
+    }
+    orig(sMhWwiseMgr);
+}
+
+// ---- Hook #27: Queue1::push (`0x142650C50`) — Stateless {4,5,6,17} Filter + Overflow/Wake Telemetry ----
+// NEVER spin-waits inside Queue1::push (callers may hold sWwiseManager+0x110/+0x88/+0x308).
+// Verified deadlock-free wake: `cWwiseUpdateThread+0x08` is a leaf CS never held by WwiseWorkerThread
+// during Queue1::drain (`0x142652312..0x14265238E`), and `0x142652120` only waits when workerRunning==0.
+// NOTE (#292/#293): `sWwiseManager::updatePositions` (`0x14230FEB0`), `updateRTPCs` (`0x14230FC10`),
+// and `updateListener` (`0x141B20A10`) MUST run every frame for dying-unit `[rdi+0x88]=0` detachment,
+// RTPC GC, and listener pos/matrix sync; filtering stateless scalar opcodes {4,5,6,17} here keeps
+// 100% of vanilla lifecycle cleanup intact while preventing Queue1 ring overflow.
+std::uint8_t __fastcall TasEngine::Hook_WwiseQueue1Push(std::uintptr_t queue, std::uintptr_t req) {
+    TasEngine& self = Instance();
+    AtomicDetour& d = self.hooks_[addr::kHookWwiseQueue1Push];
+    AtomicDetour::ScopedCall callGuard(d);
+    const auto orig = d.Original<WwiseQueue1Fn>();
+    if (!orig) return 0U;
+
+    const bool isQueue1 = (self.exeBase_ != 0U) && (queue == self.exeBase_ + addr::kRvaWwiseQueue1);
+    const bool active   = isQueue1 &&
+                          !d.IsShuttingDown() &&
+                          !self.shuttingDown_.load(std::memory_order_acquire);
+    if (active && self.renderSkipCtrl_.ShouldSkipQueuedThisTick()) {
+        std::uint32_t op = 0U;
+        if (ReadWwiseReqOpcodeSEH(req, op) && IsWwiseStatelessTelemetryOpcode(op)) {
+            self.renderSkipCtrl_.NoteWwiseSkipped();
+            return 1U;
+        }
+    }
+
+    const std::uint8_t ok = orig(queue, req);
+    if (active && self.ShouldApplyWwiseBackpressure()) {
+        std::uint32_t used = 0U;
+        const bool gotUsed = ReadWwiseQueue1UsageSEH(queue, used);
+        if (gotUsed) {
+            UpdateAtomicMaxU32(self.wwiseQ1MaxUsed_, used);
+        }
+        if (ok == 0U) {
+            self.wwiseQ1DropCount_.fetch_add(1ULL, std::memory_order_relaxed);
+        }
+        if (ok == 0U || (gotUsed && used >= kWwiseQ1WakeThreshold)) {
+            self.TryWakeWwiseUpdateThread();
+        }
+    }
+    return ok;
 }
 
 std::string TasEngine::FormatFfMtTripDiag(const FfMtTripDiag& diag, bool resolveNonExeModules) const {
@@ -7895,6 +8889,23 @@ void TasEngine::ApplyPauseRegisters(std::uintptr_t mhMain, bool freeze, std::int
 }
 
 void TasEngine::RestoreAllEngineOverrides(std::uintptr_t mhMain) noexcept {
+    // Keep `sMain+0x38` (`mWallMs`) strictly monotonic when leaving virtual clock after Turbo FF (#284/#285/#286),
+    // preventing false unsigned timeouts in `cWorldExtraSavedataPc @ 0x14032EA30` & 45s lobby stalls.
+    if (virtualClockAnchored_ && IsUserPtr(mhMain)) {
+        (void)PreserveMonotonicWallClockSEH(mhMain);
+    }
+    // Kick Wwise worker once non-blockingly if Queue1 still has backlog on stop/restore.
+    if (exeBase_ != 0U) {
+        std::uint32_t q1Used = 0U;
+        if (ReadWwiseQueue1UsageSEH(exeBase_ + addr::kRvaWwiseQueue1, q1Used) &&
+            q1Used >= kWwiseQ1WakeThreshold) {
+            TryWakeWwiseUpdateThread();
+        }
+    }
+    wwiseQ1DropCount_.store(0ULL, std::memory_order_release);
+    wwiseQ1MaxUsed_.store(0U, std::memory_order_release);
+    wwiseWaitTicks_.store(0ULL, std::memory_order_release);
+    wwiseWakeCount_.store(0ULL, std::memory_order_release);
     renderSkipCtrl_.Reset();
     renderSkipActive_.store(false, std::memory_order_release);
     lastNetMoveMs_ = 0ULL;
@@ -9090,6 +10101,12 @@ void TasEngine::ProcessPendingActionOnMainThread(std::uintptr_t mhMain) noexcept
             latchReleasePending_.store(false, std::memory_order_release);
             hasPrevPlaySnap_     = false;
             hasActiveInjectFrame_.store(false, std::memory_order_release);
+            if (determinismActive_.load(std::memory_order_acquire) ||
+                wwiseQ1MaxUsed_.load(std::memory_order_acquire) > 0U ||
+                wwiseQ1DropCount_.load(std::memory_order_acquire) > 0ULL ||
+                renderSkipCtrl_.WwiseSkippedCount() > 0ULL) {
+                LogWwiseHealthOnMainThread("stop");
+            }
             RestoreAllEngineOverrides(mhMain);
             mode_.store(static_cast<std::uint8_t>(EngineMode::Idle), std::memory_order_release);
             if (host_ && host_->ChatPrintAsync) {
@@ -13271,6 +14288,7 @@ void TasEngine::OnMainUpdateTiming(std::uintptr_t mhMain) noexcept {
         hasFfTarget_.store(false, std::memory_order_release);
         mode_.store(static_cast<std::uint8_t>(EngineMode::Paused), std::memory_order_release);
         shmDirty_.store(true, std::memory_order_release);
+        LogWwiseHealthOnMainThread("auto-pause");
         if (host_ && host_->ChatPrintfAsync) {
             if (!refFingerprints_.empty() && !hasFirstDivergence_.load(std::memory_order_acquire)) {
                 host_->ChatPrintfAsync(
@@ -16268,6 +17286,8 @@ bool ProfCaptureMoveLineCensusSEH(std::uintptr_t exeBase,
     if (!exeBase || exeBase + addr::kRvaSMhUnitPtr + sizeof(std::uintptr_t) > exeEnd) return false;
 
     const std::uintptr_t waterWaveVft = exeBase + addr::kRvaWaterWaveVft;
+    float listenerPos[3]{};
+    const bool hasListenerPos = ReadWwiseListenerPosSEH(exeBase, exeEnd, listenerPos);
     __try {
         const std::uintptr_t sUnit = *reinterpret_cast<const volatile std::uintptr_t*>(exeBase + addr::kRvaSMhUnitPtr);
         if (!IsUserPtr(sUnit)) return false;
@@ -16311,7 +17331,10 @@ bool ProfCaptureMoveLineCensusSEH(std::uintptr_t exeBase,
                         }
                         Line15UnitPurityInput pur{};
                         std::uintptr_t rejComp = 0U;
-                        if (ReadLine15UnitPuritySEH(exeBase, cur, pur, &rejComp)) {
+                        if (ReadLine15UnitPuritySEH(exeBase, cur, pur,
+                                                    (i == 15U) ? hasListenerPos : false,
+                                                    (i == 15U) ? listenerPos : nullptr,
+                                                    &rejComp)) {
                             if (i == 15U && pur.kind == Line15UnitKind::GimmickModel) {
                                 ++detailLine->gimmickModelTotal;
                                 if (pur.compListHead != 0U)    ++detailLine->gimmickModelCompNonNull;
@@ -16333,7 +17356,9 @@ bool ProfCaptureMoveLineCensusSEH(std::uintptr_t exeBase,
                                         (compVft == exeBase + addr::kRvaCompObjCollisionVft) ||
                                         (compVft == exeBase + addr::kRvaCompChainManagerVft) ||
                                         (compVft == exeBase + addr::kRvaCompBindInstCtrlVft) ||
-                                        (compVft == exeBase + addr::kRvaCompBindLightCtrlVft);
+                                        (compVft == exeBase + addr::kRvaCompBindLightCtrlVft) ||
+                                        (compVft == exeBase + addr::kRvaCompWwiseTimelineVft) ||
+                                        (compVft == exeBase + addr::kRvaCompConstraintLightCtrlVft);
                                     if (knownDirty) {
                                         const std::size_t n = std::strlen(compName);
                                         if (n + 7U < sizeof(compName)) {
@@ -16402,7 +17427,8 @@ void TasEngine::ProfValidateLevel2(std::uintptr_t mhMain) noexcept {
                 const bool hasSlotPublisher =
                     (hookedBy == static_cast<int>(addr::kHookSMhRenderMove)) ||
                     (hookedBy == static_cast<int>(addr::kHookSMhSpeedTreeMove)) ||
-                    (hookedBy == static_cast<int>(addr::kHookSMhInstancingV50));
+                    (hookedBy == static_cast<int>(addr::kHookSMhInstancingV50)) ||
+                    (hookedBy == static_cast<int>(addr::kHookSMhWwiseManagerMove));
                 const AtomicDetour& d = hooks_[hookedBy];
                 const std::size_t plen = d.PatchLen();
                 if (hasSlotPublisher && !d.WasChained() && d.MatchesInstalledPatchAtSite() && plen > 0U && plen <= 16U) {
@@ -16721,6 +17747,12 @@ bool TasEngine::ProfStart(std::uint32_t samplePeriodUs, std::string* outMsg) {
         profShadowCullSkipBase_  = renderSkipCtrl_.ShadowCullSkippedCount();
         profDrawModelSkipBase_   = renderSkipCtrl_.DrawModelSkippedCount();
         profNetworkMoveSkipBase_ = renderSkipCtrl_.NetworkMoveSkippedCount();
+        profMatCbSkipBase_       = renderSkipCtrl_.MatCbSkippedCount();
+        profEffDrawSkipBase_     = renderSkipCtrl_.EffDrawSkippedCount();
+        profInstDrawSkipBase_    = renderSkipCtrl_.InstDrawSkippedCount();
+        profWwiseSkipBase_       = renderSkipCtrl_.WwiseSkippedCount();
+        profWwiseQ1DropBase_     = wwiseQ1DropCount_.load(std::memory_order_acquire);
+        profWwiseWaitTicksBase_  = wwiseWaitTicks_.load(std::memory_order_acquire);
         profFfMtBaseValid_       = true;
     }
     profFfMtWindowMaxEff_.store(ffMtCtrl_.EffectiveThreads(), std::memory_order_release);
@@ -16774,6 +17806,12 @@ void TasEngine::ProfReset() noexcept {
         profShadowCullSkipBase_  = renderSkipCtrl_.ShadowCullSkippedCount();
         profDrawModelSkipBase_   = renderSkipCtrl_.DrawModelSkippedCount();
         profNetworkMoveSkipBase_ = renderSkipCtrl_.NetworkMoveSkippedCount();
+        profMatCbSkipBase_       = renderSkipCtrl_.MatCbSkippedCount();
+        profEffDrawSkipBase_     = renderSkipCtrl_.EffDrawSkippedCount();
+        profInstDrawSkipBase_    = renderSkipCtrl_.InstDrawSkippedCount();
+        profWwiseSkipBase_       = renderSkipCtrl_.WwiseSkippedCount();
+        profWwiseQ1DropBase_     = wwiseQ1DropCount_.load(std::memory_order_acquire);
+        profWwiseWaitTicksBase_  = wwiseWaitTicks_.load(std::memory_order_acquire);
         profFfMtBaseValid_       = true;
     }
     profFfMtWindowMaxEff_.store(ffMtCtrl_.EffectiveThreads(), std::memory_order_release);
@@ -16819,19 +17857,31 @@ bool TasEngine::ProfDump(std::string* outPath, std::string* outBrief) {
     }
     bool               ffMtBaseValid = false;
     FfMtStatusSnapshot ffMtBase{};
-    std::uint64_t      shSkipBase  = 0ULL;
-    std::uint64_t      dmSkipBase  = 0ULL;
-    std::uint64_t      netSkipBase = 0ULL;
+    std::uint64_t      shSkipBase   = 0ULL;
+    std::uint64_t      dmSkipBase   = 0ULL;
+    std::uint64_t      netSkipBase  = 0ULL;
+    std::uint64_t      matSkipBase    = 0ULL;
+    std::uint64_t      effSkipBase    = 0ULL;
+    std::uint64_t      instSkipBase   = 0ULL;
+    std::uint64_t      wwiseSkipBase  = 0ULL;
+    std::uint64_t      q1DropBase     = 0ULL;
+    std::uint64_t      wWaitTicksBase = 0ULL;
     {
         std::lock_guard<std::mutex> lk(profMx_);
         *fa = profFrames_;
         *sa = profSamples_;
         if (!censusSnap.captured) censusSnap = profCensus_;
-        ffMtBaseValid = profFfMtBaseValid_;
-        ffMtBase      = profFfMtBase_;
-        shSkipBase    = profShadowCullSkipBase_;
-        dmSkipBase    = profDrawModelSkipBase_;
-        netSkipBase   = profNetworkMoveSkipBase_;
+        ffMtBaseValid  = profFfMtBaseValid_;
+        ffMtBase       = profFfMtBase_;
+        shSkipBase     = profShadowCullSkipBase_;
+        dmSkipBase     = profDrawModelSkipBase_;
+        netSkipBase    = profNetworkMoveSkipBase_;
+        matSkipBase    = profMatCbSkipBase_;
+        effSkipBase    = profEffDrawSkipBase_;
+        instSkipBase   = profInstDrawSkipBase_;
+        wwiseSkipBase  = profWwiseSkipBase_;
+        q1DropBase     = profWwiseQ1DropBase_;
+        wWaitTicksBase = profWwiseWaitTicksBase_;
     }
     const std::uint64_t sStart = profSamplerStartQpc_.load(std::memory_order_acquire);
     const std::uint64_t sLast  = profSamplerLastQpc_.load(std::memory_order_acquire);
@@ -16867,12 +17917,28 @@ bool TasEngine::ProfDump(std::string* outPath, std::string* outBrief) {
         ? (ms.l34MtUnits - ffMtBase.l34MtUnits) : ms.l34MtUnits;
     const std::uint64_t winL34Ser = (ffMtBaseValid && ms.l34SerialUnits >= ffMtBase.l34SerialUnits)
         ? (ms.l34SerialUnits - ffMtBase.l34SerialUnits) : ms.l34SerialUnits;
-    const std::uint64_t curShSkip  = renderSkipCtrl_.ShadowCullSkippedCount();
-    const std::uint64_t curDmSkip  = renderSkipCtrl_.DrawModelSkippedCount();
-    const std::uint64_t curNetSkip = renderSkipCtrl_.NetworkMoveSkippedCount();
-    const std::uint64_t winShSkip  = (ffMtBaseValid && curShSkip >= shSkipBase) ? (curShSkip - shSkipBase) : curShSkip;
-    const std::uint64_t winDmSkip  = (ffMtBaseValid && curDmSkip >= dmSkipBase) ? (curDmSkip - dmSkipBase) : curDmSkip;
-    const std::uint64_t winNetSkip = (ffMtBaseValid && curNetSkip >= netSkipBase) ? (curNetSkip - netSkipBase) : curNetSkip;
+    const std::uint64_t curShSkip   = renderSkipCtrl_.ShadowCullSkippedCount();
+    const std::uint64_t curDmSkip   = renderSkipCtrl_.DrawModelSkippedCount();
+    const std::uint64_t curNetSkip  = renderSkipCtrl_.NetworkMoveSkippedCount();
+    const std::uint64_t curMatSkip    = renderSkipCtrl_.MatCbSkippedCount();
+    const std::uint64_t curEffSkip    = renderSkipCtrl_.EffDrawSkippedCount();
+    const std::uint64_t curInstSkip   = renderSkipCtrl_.InstDrawSkippedCount();
+    const std::uint64_t curWwiseSkip  = renderSkipCtrl_.WwiseSkippedCount();
+    const std::uint64_t curQ1Drops    = wwiseQ1DropCount_.load(std::memory_order_acquire);
+    const std::uint32_t curQ1Max      = wwiseQ1MaxUsed_.load(std::memory_order_acquire);
+    const std::uint64_t curWWaitTicks = wwiseWaitTicks_.load(std::memory_order_acquire);
+    const std::uint64_t winShSkip     = (ffMtBaseValid && curShSkip >= shSkipBase) ? (curShSkip - shSkipBase) : curShSkip;
+    const std::uint64_t winDmSkip     = (ffMtBaseValid && curDmSkip >= dmSkipBase) ? (curDmSkip - dmSkipBase) : curDmSkip;
+    const std::uint64_t winNetSkip    = (ffMtBaseValid && curNetSkip >= netSkipBase) ? (curNetSkip - netSkipBase) : curNetSkip;
+    const std::uint64_t winMatSkip    = (ffMtBaseValid && curMatSkip >= matSkipBase) ? (curMatSkip - matSkipBase) : curMatSkip;
+    const std::uint64_t winEffSkip    = (ffMtBaseValid && curEffSkip >= effSkipBase) ? (curEffSkip - effSkipBase) : curEffSkip;
+    const std::uint64_t winInstSkip   = (ffMtBaseValid && curInstSkip >= instSkipBase) ? (curInstSkip - instSkipBase) : curInstSkip;
+    const std::uint64_t winWwiseSkip  = (ffMtBaseValid && curWwiseSkip >= wwiseSkipBase) ? (curWwiseSkip - wwiseSkipBase) : curWwiseSkip;
+    const std::uint64_t winQ1Drops    = (ffMtBaseValid && curQ1Drops >= q1DropBase) ? (curQ1Drops - q1DropBase) : curQ1Drops;
+    const std::uint64_t winWWaitTicks = (ffMtBaseValid && curWWaitTicks >= wWaitTicksBase) ? (curWWaitTicks - wWaitTicksBase) : curWWaitTicks;
+    const double        winWWaitMs    = (winWWaitTicks > 0ULL)
+        ? ((static_cast<double>(winWWaitTicks) * 1000.0) / static_cast<double>(GetQpcFreqCached()))
+        : 0.0;
     char reqBuf[16]{};
     if (ms.requestedThreads == kFfMtThreadsAuto) {
         std::snprintf(reqBuf, sizeof(reqBuf), "auto");
@@ -16897,15 +17963,16 @@ bool TasEngine::ProfDump(std::string* outPath, std::string* outBrief) {
                   threadNum,
                   determinismActive_.load(std::memory_order_acquire) ? "ON" : "OFF");
 
-    char ffMtDiag[1280];
+    char ffMtDiag[1536];
     std::snprintf(ffMtDiag, sizeof(ffMtDiag),
-                  "ff_mt_diag: mode=%s req=%s eff=%u maxEffThreads=%u liveWorkers=%u vfxLines=%s gateBlockedReason=%s (turboBlockedReason=%s) P1=%s trip=%d(rva=+0x%08X,hits=%llu,snowExempt=%llu,vfxExempt=%llu) | scopeHits[Render=%llu,UmbraSh=%llu,UmbraCam=%llu,Scene=%llu,SpeedTree=%llu,UnitV50=%llu,InstV50=%llu,MoveL15=%llu,MoveL10=%llu,MoveL19=%llu,MoveL34=%llu] | l15Split[mt=%llu,ser=%llu] l10Split[mt=%llu,ser=%llu] l19Split[mt=%llu,ser=%llu] l34Split[mt=%llu,ser=%llu] | skipHits[shadowCull=%llu,drawModel=%llu,netMove=%llu]",
+                  "ff_mt_diag: mode=%s req=%s eff=%u maxEffThreads=%u liveWorkers=%u vfxLines=%s fastBypass=%s gateBlockedReason=%s (turboBlockedReason=%s) P1=%s trip=%d(rva=+0x%08X,hits=%llu,snowExempt=%llu,vfxExempt=%llu) | scopeHits[Render=%llu,UmbraSh=%llu,UmbraCam=%llu,Scene=%llu,SpeedTree=%llu,UnitV50=%llu,InstV50=%llu,MoveL15=%llu,MoveL10=%llu,MoveL19=%llu,MoveL34=%llu] | l15Split[mt=%llu,ser=%llu] l10Split[mt=%llu,ser=%llu] l19Split[mt=%llu,ser=%llu] l34Split[mt=%llu,ser=%llu] | skipHits[shadowCull=%llu,drawModel=%llu,netMove=%llu,matCb=%llu,effDraw=%llu,instDraw=%llu] | wwise[wwiseSkip=%llu,q1Drops=%llu,q1Max=%u,wwiseWaitMs=%.2f]",
                   FfMtModeName(ms.configMode),
                   reqBuf,
                   static_cast<unsigned>(ms.effectiveThreads),
                   static_cast<unsigned>(winMaxEff),
                   static_cast<unsigned>(ms.liveWorkers),
                   ms.vfxLinesEnabled ? "on" : "off",
+                  HasHostThreadFastBypass() ? "on" : "off",
                   FfMtBlockReasonName(ms.gateBlockedReason),
                   FfMtBlockReasonName(winTurboBlocked),
                   IsPatchP1Active() ? "OK" : "OFF",
@@ -16935,7 +18002,14 @@ bool TasEngine::ProfDump(std::string* outPath, std::string* outBrief) {
                   static_cast<unsigned long long>(winL34Ser),
                   static_cast<unsigned long long>(winShSkip),
                   static_cast<unsigned long long>(winDmSkip),
-                  static_cast<unsigned long long>(winNetSkip));
+                  static_cast<unsigned long long>(winNetSkip),
+                  static_cast<unsigned long long>(winMatSkip),
+                  static_cast<unsigned long long>(winEffSkip),
+                  static_cast<unsigned long long>(winInstSkip),
+                  static_cast<unsigned long long>(winWwiseSkip),
+                  static_cast<unsigned long long>(winQ1Drops),
+                  static_cast<unsigned>(curQ1Max),
+                  winWWaitMs);
 
     std::string ffMtDiagStr(ffMtDiag);
     if (ms.tripDiag.valid) {

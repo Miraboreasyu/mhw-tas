@@ -171,11 +171,13 @@ inline bool IsLine15UnitPureForMt(const Line15UnitPurityInput& in) noexcept {
 }
 
 // Stage P2-B opt-in VFX split-pass purity predicate (Line 19 & Line 34 ONLY; NEVER Line 10/15):
-//   - Whitelist ONLY uMhEffect (+0x03498318) and uBindMhEffect (+0x031EB888).
+//   - Whitelist ONLY uMhEffect (+0x03498318) and uBindMhEffect (+0x031EB888, inherits uMhEffect, sizeof=0x6B0).
 //   - uEpv (+0x03512F30) MUST stay strictly serial (timer expiry spawns child uEffect via sMhEffect->vft[+0x108]).
 //   - Requires unit+0x88 == 0 (no attached cpWwise* or custom components),
-//     byte[unit+0x5E0] == 0 (no decal update 0x141FAFA00), and
-//     byte[unit+0x5E2] != 0 (1-shot decal scan 0x141FB0040 already finished).
+//     byte[unit+0x5E0] == 0 (no decal update 0x141FAFA00),
+//     byte[unit+0x5E2] != 0 (1-shot decal scan 0x141FB0040 already finished),
+//     qword[unit+0x5F8] == 0 (no attached cWwiseContainer* touched by 0x141FAF880/0x141FAF400), and
+//     dword[unit+0x650] == 0 (no SE trigger array entries).
 enum class VfxUnitKind : std::uint8_t {
     Other        = 0,
     MhEffect     = 1,
@@ -183,17 +185,21 @@ enum class VfxUnitKind : std::uint8_t {
 };
 
 struct VfxUnitPurityInput {
-    VfxUnitKind    kind         = VfxUnitKind::Other;
-    std::uintptr_t compListHead = 0U; // *(uintptr_t*)(unit + 0x88)
-    std::uint8_t   decalActive  = 0U; // *(uint8_t*)(unit + 0x5E0)
-    std::uint8_t   decalInited  = 0U; // *(uint8_t*)(unit + 0x5E2)
+    VfxUnitKind    kind           = VfxUnitKind::Other;
+    std::uintptr_t compListHead   = 0U; // *(uintptr_t*)(unit + 0x88)
+    std::uint8_t   decalActive    = 0U; // *(uint8_t*)(unit + 0x5E0)
+    std::uint8_t   decalInited    = 0U; // *(uint8_t*)(unit + 0x5E2)
+    std::uintptr_t wwiseContainer = 0U; // *(uintptr_t*)(unit + 0x5F8) (cWwiseContainer*)
+    std::uint32_t  seTriggerCount = 0U; // *(uint32_t*)(unit + 0x650) (MtArray<SeElement*> count)
 };
 
 inline bool IsVfxUnitPureForMt(const VfxUnitPurityInput& in) noexcept {
     return (in.kind == VfxUnitKind::MhEffect || in.kind == VfxUnitKind::BindMhEffect) &&
            in.compListHead == 0U &&
            in.decalActive == 0U &&
-           in.decalInited != 0U;
+           in.decalInited != 0U &&
+           in.wwiseContainer == 0U &&
+           in.seTriggerCount == 0U;
 }
 // Strict proven-safe MoveLine allowlist bitmask for Hook #14 (`sMhUnit.v50` / `cUnit::moveAfter`).
 // Currently EMPTY (`0ULL` -> all 64 MoveLines stay strictly serial in Tier1a & Tier1b):

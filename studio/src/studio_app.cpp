@@ -23,6 +23,7 @@ namespace {
 
 constexpr std::size_t kMaxUndoEntries = 128U;
 constexpr float       kRadToDeg       = 57.2957795f;
+constexpr float       kDegToRad       = 0.017453292519943295f;
 
 struct PadColDef {
     const char*   label;
@@ -358,6 +359,294 @@ void UpdateStickDirBits(tas::TasPadChannel& ch, bool isRight, float x, float y) 
         if (y < -kDirThresh) ch.on |= 0x00400000U;
         if (x < -kDirThresh) ch.on |= 0x00800000U;
     }
+}
+
+void ClampStickUnitDisk(float& x, float& y) noexcept {
+    if (!std::isfinite(x)) x = 0.0f;
+    if (!std::isfinite(y)) y = 0.0f;
+    const float m = std::sqrt(x * x + y * y);
+    if (m < 1e-4f) {
+        x = 0.0f;
+        y = 0.0f;
+    } else if (m > 1.0f) {
+        x /= m;
+        y /= m;
+    }
+}
+
+// Polar convention: 0 deg = Forward/Up (+Y), +90 = Right (+X), +/-180 = Back (-Y), -90 = Left (-X).
+void StickCartesianToPolar(float x, float y, float& ioAngleDeg, float& outMag) noexcept {
+    ClampStickUnitDisk(x, y);
+    const float m = ComputeStickMag(x, y);
+    if (m <= 1e-4f) {
+        outMag = 0.0f;
+        return;
+    }
+    outMag = m;
+    float deg = std::atan2(x, y) * kRadToDeg;
+    deg = std::clamp(deg, -180.0f, 180.0f);
+    if (std::fabs(deg) < 1e-4f) deg = 0.0f;
+    ioAngleDeg = deg;
+}
+
+void StickPolarToCartesian(float angleDeg, float mag, float& outX, float& outY) noexcept {
+    const float m = std::clamp(std::isfinite(mag) ? mag : 0.0f, 0.0f, 1.0f);
+    if (m <= 1e-4f) {
+        outX = 0.0f;
+        outY = 0.0f;
+        return;
+    }
+    const float rad = (std::isfinite(angleDeg) ? angleDeg : 0.0f) * kDegToRad;
+    outX = std::sin(rad) * m;
+    outY = std::cos(rad) * m;
+    if (std::fabs(outX) < 1e-5f) outX = 0.0f;
+    if (std::fabs(outY) < 1e-5f) outY = 0.0f;
+    ClampStickUnitDisk(outX, outY);
+}
+
+void ApplyStickToFrame(tas::TasFrame& fr, bool isRight, float x, float y) noexcept {
+    ClampStickUnitDisk(x, y);
+    const float mag = ComputeStickMag(x, y);
+    if (!isRight) {
+        fr.pad[0].lx = x; fr.pad[0].ly = y; fr.pad[0].lMag = mag;
+        fr.pad[1].lx = x; fr.pad[1].ly = y; fr.pad[1].lMag = mag;
+        UpdateStickDirBits(fr.pad[0], false, x, y);
+        UpdateStickDirBits(fr.pad[1], false, x, y);
+        if ((fr.flags & tas::kTasFrameFlagHasCmdCtrl) != 0U) {
+            fr.cmdLx = x;
+            fr.cmdLy = y;
+        }
+    } else {
+        fr.pad[0].rx = x; fr.pad[0].ry = y; fr.pad[0].rMag = mag;
+        fr.pad[1].rx = x; fr.pad[1].ry = y; fr.pad[1].rMag = mag;
+        UpdateStickDirBits(fr.pad[0], true, x, y);
+        UpdateStickDirBits(fr.pad[1], true, x, y);
+        if ((fr.flags & tas::kTasFrameFlagHasCmdCtrl) != 0U) {
+            fr.cmdRx = x;
+            fr.cmdRy = y;
+        }
+    }
+    fr.flags |= static_cast<std::uint8_t>(tas::kTasFrameFlagHasPad0 | tas::kTasFrameFlagHasPad1);
+}
+
+bool DrawStickPadWidget(const char* id,
+                        float& x,
+                        float& y,
+                        float& ioAngleDeg,
+                        float& ioMag,
+                        float padSizePx,
+                        float uiScale,
+                        ImU32 accentCol) {
+    bool changed = false;
+
+    // Keep Polar synced if (x, y) was mutated externally, while preserving typed Angle when Mag == 0.
+    ClampStickUnitDisk(x, y);
+    {
+        float expX = 0.0f, expY = 0.0f;
+        StickPolarToCartesian(ioAngleDeg, ioMag, expX, expY);
+        if (std::fabs(x - expX) > 1e-3f || std::fabs(y - expY) > 1e-3f) {
+            StickCartesianToPolar(x, y, ioAngleDeg, ioMag);
+        }
+    }
+
+    ImGui::PushID(id);
+    ImGui::BeginGroup();
+
+    const ImVec2 p0 = ImGui::GetCursorScreenPos();
+    const ImVec2 sz(padSizePx, padSizePx);
+    ImGui::InvisibleButton("##pad", sz);
+    const bool hovered = ImGui::IsItemHovered();
+    const bool active  = ImGui::IsItemActive();
+
+    const float  margin = 7.0f * uiScale;
+    const float  radius = std::max(16.0f, padSizePx * 0.5f - margin);
+    const ImVec2 center(p0.x + padSizePx * 0.5f, p0.y + padSizePx * 0.5f);
+
+    if (active && ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
+        const ImVec2 mp = ImGui::GetIO().MousePos;
+        float dx =  (mp.x - center.x) / radius;
+        float dy = -(mp.y - center.y) / radius;
+        float m  = std::sqrt(dx * dx + dy * dy);
+        if (ImGui::GetIO().KeyShift) {
+            const float rawDeg = (m > 1e-3f) ? (std::atan2(dx, dy) * kRadToDeg) : ioAngleDeg;
+            float snapped = std::round(rawDeg / 15.0f) * 15.0f;
+            if (snapped >  180.0f) snapped -= 360.0f;
+            if (snapped < -180.0f) snapped += 360.0f;
+            if (std::fabs(snapped) < 1e-4f) snapped = 0.0f;
+            ioAngleDeg = snapped;
+            ioMag      = 1.0f;
+            StickPolarToCartesian(ioAngleDeg, ioMag, x, y);
+        } else {
+            if (m > 1.0f) {
+                dx /= m;
+                dy /= m;
+                m = 1.0f;
+            }
+            if (m < 0.02f) {
+                x     = 0.0f;
+                y     = 0.0f;
+                ioMag = 0.0f;
+            } else {
+                x = dx;
+                y = dy;
+                StickCartesianToPolar(x, y, ioAngleDeg, ioMag);
+            }
+        }
+        changed = true;
+    } else if (hovered && ImGui::IsMouseClicked(ImGuiMouseButton_Right)) {
+        x          = 0.0f;
+        y          = 0.0f;
+        ioAngleDeg = 0.0f;
+        ioMag      = 0.0f;
+        changed    = true;
+    }
+
+    if (hovered && !active) {
+        ImGui::SetTooltip(
+            "Angle: %+.1f deg | Mag: %.2f | X: %+.2f, Y: %+.2f\n"
+            "Drag: aim | Shift+Drag: snap 15 deg (mag=1) | Right-Click: neutral\n"
+            "0 deg = Forward/Up (+Y), +90 = Right (+X), +/-180 = Back (-Y), -90 = Left (-X)",
+            static_cast<double>(ioAngleDeg), static_cast<double>(ioMag),
+            static_cast<double>(x), static_cast<double>(y));
+    }
+
+    // Draw circular pad layers
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    dl->AddCircleFilled(center, radius, IM_COL32(20, 24, 32, 238), 48);
+    dl->AddCircle(center, radius * 0.5f, IM_COL32(62, 74, 94, 90), 36, 1.0f);
+    // Deadzone / direction-bit threshold ring (kDirThresh = 0.35f)
+    dl->AddCircle(center, radius * 0.35f, IM_COL32(180, 140, 62, 130), 32, 1.0f);
+
+    // Crosshair (+)
+    dl->AddLine(ImVec2(center.x - radius, center.y), ImVec2(center.x + radius, center.y),
+                IM_COL32(72, 86, 108, 130), 1.0f);
+    dl->AddLine(ImVec2(center.x, center.y - radius), ImVec2(center.x, center.y + radius),
+                IM_COL32(72, 86, 108, 130), 1.0f);
+
+    // 8-way compass ticks (cardinals longer)
+    for (int k = 0; k < 8; ++k) {
+        const float rad = (static_cast<float>(k) * 45.0f) * kDegToRad;
+        const float ux  =  std::sin(rad);
+        const float uy  = -std::cos(rad);
+        const bool  isCard  = ((k & 1) == 0);
+        const float tickLen = (isCard ? 6.0f : 4.0f) * uiScale;
+        dl->AddLine(
+            ImVec2(center.x + ux * (radius - tickLen), center.y + uy * (radius - tickLen)),
+            ImVec2(center.x + ux * radius,             center.y + uy * radius),
+            isCard ? IM_COL32(150, 175, 210, 210) : IM_COL32(100, 118, 145, 160),
+            isCard ? 1.5f : 1.0f);
+    }
+
+    // Shift-snap 15-degree perimeter ticks while Shift+Dragging
+    if (active && ImGui::GetIO().KeyShift) {
+        for (int k = 0; k < 24; ++k) {
+            const float rad = (static_cast<float>(k) * 15.0f) * kDegToRad;
+            const float ux  =  std::sin(rad);
+            const float uy  = -std::cos(rad);
+            const float tLen = 3.5f * uiScale;
+            dl->AddLine(
+                ImVec2(center.x + ux * (radius - tLen), center.y + uy * (radius - tLen)),
+                ImVec2(center.x + ux * radius,          center.y + uy * radius),
+                IM_COL32(255, 220, 120, 150), 1.0f);
+        }
+    }
+
+    // Subtle F / R / B / L cardinal orientation markers inside the outer rim
+    {
+        ImFont* font = ImGui::GetFont();
+        const float lblSz = std::max(9.0f, ImGui::GetFontSize() * 0.66f);
+        const float inset = std::max(8.0f, radius - 12.0f * uiScale);
+        struct CardLbl { float ux; float uy; const char* txt; };
+        constexpr CardLbl kCards[4] = {
+            {  0.0f, -1.0f, "F" },
+            {  1.0f,  0.0f, "R" },
+            {  0.0f,  1.0f, "B" },
+            { -1.0f,  0.0f, "L" },
+        };
+        for (const auto& c : kCards) {
+            const ImVec2 ts = font->CalcTextSizeA(lblSz, 64.0f, 0.0f, c.txt);
+            dl->AddText(font, lblSz,
+                        ImVec2(center.x + c.ux * inset - ts.x * 0.5f,
+                               center.y + c.uy * inset - ts.y * 0.5f),
+                        IM_COL32(145, 165, 195, 175), c.txt);
+        }
+    }
+
+    // Outer unit-circle border
+    dl->AddCircle(center, radius,
+                  (active || hovered) ? IM_COL32(140, 185, 235, 245) : IM_COL32(95, 120, 155, 215),
+                  48, 1.5f);
+
+    // Direction vector + handle dot
+    const ImVec2 handlePos(center.x + x * radius, center.y - y * radius);
+    if (ioMag > 1e-4f) {
+        dl->AddLine(center, handlePos, accentCol, 2.2f * uiScale);
+        dl->AddCircleFilled(center, 2.2f * uiScale, IM_COL32(190, 205, 225, 200), 12);
+        dl->AddCircleFilled(handlePos, 5.8f * uiScale, IM_COL32(10, 12, 18, 220), 20);
+        dl->AddCircleFilled(handlePos, 4.5f * uiScale, accentCol, 20);
+        dl->AddCircle(handlePos, 4.8f * uiScale,
+                      IM_COL32(255, 255, 255, active ? 255 : 195), 20, 1.2f);
+    } else {
+        if (std::fabs(ioAngleDeg) > 1e-4f) {
+            const float rad = ioAngleDeg * kDegToRad;
+            dl->AddLine(center,
+                        ImVec2(center.x + std::sin(rad) * radius * 0.35f,
+                               center.y - std::cos(rad) * radius * 0.35f),
+                        IM_COL32(140, 175, 215, 85), 1.2f);
+        }
+        dl->AddCircleFilled(center, 3.8f * uiScale,
+                            (active || hovered) ? accentCol : IM_COL32(130, 145, 165, 210), 16);
+    }
+
+    // Bidirectional Polar (Angle deg, Mag) <-> Cartesian (X, Y) controls alongside the pad
+    ImGui::SameLine();
+    ImGui::BeginGroup();
+    const float numW = 74.0f * uiScale;
+    ImGui::SetNextItemWidth(numW);
+    if (ImGui::DragFloat("Ang##sp", &ioAngleDeg, 1.0f, -180.0f, 180.0f, "%+.1f")) {
+        ioAngleDeg = std::clamp(ioAngleDeg, -180.0f, 180.0f);
+        if (std::fabs(ioAngleDeg) < 1e-4f) ioAngleDeg = 0.0f;
+        StickPolarToCartesian(ioAngleDeg, ioMag, x, y);
+        changed = true;
+    }
+    ImGui::SetNextItemWidth(numW);
+    if (ImGui::DragFloat("Mag##sp", &ioMag, 0.01f, 0.0f, 1.0f, "%.2f")) {
+        ioMag = std::clamp(ioMag, 0.0f, 1.0f);
+        StickPolarToCartesian(ioAngleDeg, ioMag, x, y);
+        changed = true;
+    }
+    ImGui::SetNextItemWidth(numW);
+    if (ImGui::DragFloat("X##sp", &x, 0.01f, -1.0f, 1.0f, "%+.2f")) {
+        ClampStickUnitDisk(x, y);
+        StickCartesianToPolar(x, y, ioAngleDeg, ioMag);
+        changed = true;
+    }
+    ImGui::SetNextItemWidth(numW);
+    if (ImGui::DragFloat("Y##sp", &y, 0.01f, -1.0f, 1.0f, "%+.2f")) {
+        ClampStickUnitDisk(x, y);
+        StickCartesianToPolar(x, y, ioAngleDeg, ioMag);
+        changed = true;
+    }
+    if (ImGui::SmallButton("0##spz")) {
+        x          = 0.0f;
+        y          = 0.0f;
+        ioAngleDeg = 0.0f;
+        ioMag      = 0.0f;
+        changed    = true;
+    }
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Reset stick to neutral (0, 0)");
+    ImGui::SameLine();
+    if (ImGui::SmallButton("Max##spm")) {
+        ioMag = 1.0f;
+        StickPolarToCartesian(ioAngleDeg, ioMag, x, y);
+        changed = true;
+    }
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Set magnitude to 1.00 at current angle");
+    ImGui::EndGroup();
+
+    ImGui::EndGroup();
+    ImGui::PopID();
+    return changed;
 }
 
 std::string SanitizeMarkerNameStudio(const char* raw) {
@@ -3361,7 +3650,8 @@ void TasStudioApp::RenderPianoRollPanel() {
         return;
     }
 
-    const std::int32_t total = static_cast<std::int32_t>(frames_.size());
+    const float        uiScale = std::max(0.75f, ImGui::GetFontSize() / 16.0f);
+    const std::int32_t total   = static_cast<std::int32_t>(frames_.size());
     if (total > 0) {
         selStart_ = std::clamp(selStart_, 0, total - 1);
         selEnd_   = std::clamp(selEnd_, selStart_, total - 1);
@@ -3442,46 +3732,111 @@ void TasStudioApp::RenderPianoRollPanel() {
             }
         }
 
-        // Stick fill
-        ImGui::SetNextItemWidth(72.0f); ImGui::DragFloat("Lx", &editLx_, 0.02f, -1.0f, 1.0f, "%.2f");
-        ImGui::SameLine();
-        ImGui::SetNextItemWidth(72.0f); ImGui::DragFloat("Ly", &editLy_, 0.02f, -1.0f, 1.0f, "%.2f");
-        ImGui::SameLine();
-        if (ImGui::SmallButton("Apply L-Stick")) {
-            std::vector<tas::TasFrame> patch(frames_.begin() + selStart_, frames_.begin() + selEnd_ + 1);
-            const float mag = ComputeStickMag(editLx_, editLy_);
-            for (auto& fr : patch) {
-                fr.pad[0].lx = editLx_; fr.pad[0].ly = editLy_; fr.pad[0].lMag = mag;
-                fr.pad[1].lx = editLx_; fr.pad[1].ly = editLy_; fr.pad[1].lMag = mag;
-                UpdateStickDirBits(fr.pad[0], false, editLx_, editLy_);
-                UpdateStickDirBits(fr.pad[1], false, editLx_, editLy_);
-                if ((fr.flags & tas::kTasFrameFlagHasCmdCtrl) != 0U) {
-                    fr.cmdLx = editLx_; fr.cmdLy = editLy_;
+        // Stick fill (2D Circular Pad + Bidirectional Polar/Cartesian + Shortest-Arc Angle Ramp)
+        ImGui::Spacing();
+        const float batchAvailX   = ImGui::GetContentRegionAvail().x;
+        const bool  batchTwoCols  = (batchAvailX >= 450.0f * uiScale);
+        const float batchPadSize  = 104.0f * uiScale;
+
+        auto drawBatchStickBlock = [&](bool isRight, float& sx, float& sy, float& ang, float& mag) {
+            const ImVec4 hdrCol = isRight
+                ? ImVec4(1.0f, 0.78f, 0.42f, 1.0f)
+                : ImVec4(0.45f, 0.85f, 1.0f, 1.0f);
+            const ImU32 padAccent = isRight
+                ? IM_COL32(255, 185, 75, 255)
+                : IM_COL32(75, 210, 255, 255);
+            ImGui::TextColored(hdrCol, "%s Fill [%d..%d]", isRight ? "R-Stick" : "L-Stick", selStart_, selEnd_);
+            DrawStickPadWidget(isRight ? "##BatchRPad" : "##BatchLPad", sx, sy, ang, mag, batchPadSize, uiScale, padAccent);
+            if (ImGui::SmallButton(isRight ? "Apply R-Stick##br" : "Apply L-Stick##bl")) {
+                std::vector<tas::TasFrame> patch(frames_.begin() + selStart_, frames_.begin() + selEnd_ + 1);
+                for (auto& fr : patch) {
+                    ApplyStickToFrame(fr, isRight, sx, sy);
                 }
-                fr.flags |= static_cast<std::uint8_t>(tas::kTasFrameFlagHasPad0 | tas::kTasFrameFlagHasPad1);
+                ApplyFrameEdit(static_cast<std::uint32_t>(selStart_), patch, true, true);
             }
-            ApplyFrameEdit(static_cast<std::uint32_t>(selStart_), patch, true, true);
+            ImGui::SameLine();
+            if (ImGui::SmallButton(isRight ? "Pick F(Start)##brp" : "Pick F(Start)##blp")) {
+                if (selStart_ >= 0 && selStart_ < total) {
+                    const auto& src = frames_[static_cast<std::size_t>(selStart_)].pad[0];
+                    sx  = isRight ? src.rx : src.lx;
+                    sy  = isRight ? src.ry : src.ly;
+                    ang = 0.0f;
+                    mag = 0.0f;
+                    StickCartesianToPolar(sx, sy, ang, mag);
+                }
+            }
+        };
+
+        if (batchTwoCols && ImGui::BeginTable("##BatchStickGrid", 2, ImGuiTableFlags_SizingStretchSame)) {
+            ImGui::TableNextRow();
+            ImGui::TableSetColumnIndex(0);
+            drawBatchStickBlock(false, editLx_, editLy_, editLAngleDeg_, editLMag_);
+            ImGui::TableSetColumnIndex(1);
+            drawBatchStickBlock(true,  editRx_, editRy_, editRAngleDeg_, editRMag_);
+            ImGui::EndTable();
+        } else {
+            drawBatchStickBlock(false, editLx_, editLy_, editLAngleDeg_, editLMag_);
+            ImGui::Spacing();
+            drawBatchStickBlock(true,  editRx_, editRy_, editRAngleDeg_, editRMag_);
+        }
+
+        // Stick Angle Ramp (shortest-arc angle interpolation + linear magnitude across [selStart..selEnd])
+        ImGui::Spacing();
+        ImGui::TextDisabled("Stick Ramp:");
+        ImGui::SameLine();
+        ImGui::RadioButton("L##srw", &stickRampWhich_, 0);
+        ImGui::SameLine();
+        ImGui::RadioButton("R##srw", &stickRampWhich_, 1);
+        ImGui::SameLine();
+        ImGui::SetNextItemWidth(74.0f * uiScale);
+        ImGui::DragFloat("Ang0##sr", &stickRampAng0_, 1.0f, -180.0f, 180.0f, "%+.1f");
+        stickRampAng0_ = std::clamp(stickRampAng0_, -180.0f, 180.0f);
+        ImGui::SameLine();
+        ImGui::SetNextItemWidth(56.0f * uiScale);
+        ImGui::DragFloat("Mag0##sr", &stickRampMag0_, 0.01f, 0.0f, 1.0f, "%.2f");
+        stickRampMag0_ = std::clamp(stickRampMag0_, 0.0f, 1.0f);
+        ImGui::SameLine();
+        ImGui::SetNextItemWidth(74.0f * uiScale);
+        ImGui::DragFloat("Ang1##sr", &stickRampAng1_, 1.0f, -180.0f, 180.0f, "%+.1f");
+        stickRampAng1_ = std::clamp(stickRampAng1_, -180.0f, 180.0f);
+        ImGui::SameLine();
+        ImGui::SetNextItemWidth(56.0f * uiScale);
+        ImGui::DragFloat("Mag1##sr", &stickRampMag1_, 0.01f, 0.0f, 1.0f, "%.2f");
+        stickRampMag1_ = std::clamp(stickRampMag1_, 0.0f, 1.0f);
+        ImGui::SameLine();
+        if (ImGui::SmallButton("Ramp Stick")) {
+            std::vector<tas::TasFrame> patch(frames_.begin() + selStart_, frames_.begin() + selEnd_ + 1);
+            const std::size_t n       = patch.size();
+            const bool        isRight = (stickRampWhich_ != 0);
+            for (std::size_t i = 0U; i < n; ++i) {
+                const float t   = (n > 1U) ? (static_cast<float>(i) / static_cast<float>(n - 1U)) : 1.0f;
+                const float ang = tas::LerpAngleDegShortest(stickRampAng0_, stickRampAng1_, t);
+                const float mag = stickRampMag0_ + (stickRampMag1_ - stickRampMag0_) * t;
+                float sx = 0.0f, sy = 0.0f;
+                StickPolarToCartesian(ang, mag, sx, sy);
+                ApplyStickToFrame(patch[i], isRight, sx, sy);
+            }
+            ApplyFrameEdit(static_cast<std::uint32_t>(selStart_), patch, true, /*recomputeEdges=*/true);
+        }
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("Shortest-arc interpolate Angle0->Angle1 & Mag0->Mag1 across [%d..%d]", selStart_, selEnd_);
         }
         ImGui::SameLine();
-        ImGui::SetNextItemWidth(72.0f); ImGui::DragFloat("Rx", &editRx_, 0.02f, -1.0f, 1.0f, "%.2f");
-        ImGui::SameLine();
-        ImGui::SetNextItemWidth(72.0f); ImGui::DragFloat("Ry", &editRy_, 0.02f, -1.0f, 1.0f, "%.2f");
-        ImGui::SameLine();
-        if (ImGui::SmallButton("Apply R-Stick")) {
-            std::vector<tas::TasFrame> patch(frames_.begin() + selStart_, frames_.begin() + selEnd_ + 1);
-            const float mag = ComputeStickMag(editRx_, editRy_);
-            for (auto& fr : patch) {
-                fr.pad[0].rx = editRx_; fr.pad[0].ry = editRy_; fr.pad[0].rMag = mag;
-                fr.pad[1].rx = editRx_; fr.pad[1].ry = editRy_; fr.pad[1].rMag = mag;
-                UpdateStickDirBits(fr.pad[0], true, editRx_, editRy_);
-                UpdateStickDirBits(fr.pad[1], true, editRx_, editRy_);
-                if ((fr.flags & tas::kTasFrameFlagHasCmdCtrl) != 0U) {
-                    fr.cmdRx = editRx_; fr.cmdRy = editRy_;
-                }
-                fr.flags |= static_cast<std::uint8_t>(tas::kTasFrameFlagHasPad0 | tas::kTasFrameFlagHasPad1);
+        if (ImGui::SmallButton("Pick Sel##sr")) {
+            if (selStart_ >= 0 && selEnd_ < total) {
+                const bool  isRight = (stickRampWhich_ != 0);
+                const auto& p0 = frames_[static_cast<std::size_t>(selStart_)].pad[0];
+                const auto& p1 = frames_[static_cast<std::size_t>(selEnd_)].pad[0];
+                stickRampAng0_ = 0.0f; stickRampMag0_ = 0.0f;
+                stickRampAng1_ = 0.0f; stickRampMag1_ = 0.0f;
+                StickCartesianToPolar(isRight ? p0.rx : p0.lx, isRight ? p0.ry : p0.ly, stickRampAng0_, stickRampMag0_);
+                StickCartesianToPolar(isRight ? p1.rx : p1.lx, isRight ? p1.ry : p1.ly, stickRampAng1_, stickRampMag1_);
             }
-            ApplyFrameEdit(static_cast<std::uint32_t>(selStart_), patch, true, true);
         }
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("Seed Start/End from F%d and F%d", selStart_, selEnd_);
+        }
+        ImGui::Spacing();
 
         // Camera Ramp (degrees; shortest-arc yaw wrap across +/-180 deg; CAM(N-1) -> Act(N) 1-frame lead)
         ImGui::SetNextItemWidth(78.0f); ImGui::DragFloat("Pitch0", &editCamPitch0_, 0.25f, -80.0f, 80.0f, "%.2f");
@@ -3603,6 +3958,8 @@ void TasStudioApp::RenderPianoRollPanel() {
         ImGuiTableFlags_ScrollY | ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerV |
         ImGuiTableFlags_BordersOuter | ImGuiTableFlags_SizingFixedFit | ImGuiTableFlags_Resizable;
 
+    const bool stickPopupOpen = ImGui::IsPopupOpen("##PianoStickEditorPopup");
+
     constexpr int kColTotal = 1 + kPianoPadColCount + 5;
     if (ImGui::BeginTable("##PianoRollTable16", kColTotal, tblFlags, ImVec2(0.0f, 0.0f))) {
         ImGui::TableSetupScrollFreeze(1, 1);
@@ -3713,21 +4070,52 @@ void TasStudioApp::RenderPianoRollPanel() {
                     ImGui::PopID();
                 }
 
-                // Col 11: L-Stick
-                ImGui::TableSetColumnIndex(1 + kPianoPadColCount);
-                if (std::fabs(fr.pad[0].lx) > 1e-4f || std::fabs(fr.pad[0].ly) > 1e-4f) {
-                    ImGui::Text("%+.2f,%+.2f", static_cast<double>(fr.pad[0].lx), static_cast<double>(fr.pad[0].ly));
-                } else {
-                    ImGui::TextDisabled("-");
-                }
-
-                // Col 12: R-Stick
-                ImGui::TableSetColumnIndex(2 + kPianoPadColCount);
-                if (std::fabs(fr.pad[0].rx) > 1e-4f || std::fabs(fr.pad[0].ry) > 1e-4f) {
-                    ImGui::Text("%+.2f,%+.2f", static_cast<double>(fr.pad[0].rx), static_cast<double>(fr.pad[0].ry));
-                } else {
-                    ImGui::TextDisabled("-");
-                }
+                // Col 11 & 12: Clickable L-Stick & R-Stick cells (open inline 2D Stick Editor popup)
+                auto drawPianoStickCell = [&](int colIdx, bool isRight, float sx, float sy) {
+                    ImGui::TableSetColumnIndex(colIdx);
+                    const float mag     = ComputeStickMag(sx, sy);
+                    const bool  nonZero = (mag > 1e-4f);
+                    const bool  isTarget = (stickPopupOpen && stickPopupFrame_ == row && stickPopupIsRight_ == isRight);
+                    char cellLbl[40]{};
+                    if (nonZero) {
+                        std::snprintf(cellLbl, sizeof(cellLbl), "%+.2f,%+.2f##%s",
+                                      static_cast<double>(sx), static_cast<double>(sy),
+                                      isRight ? "rs" : "ls");
+                    } else {
+                        std::snprintf(cellLbl, sizeof(cellLbl), "-##%s", isRight ? "rs" : "ls");
+                    }
+                    const ImVec4 txtCol = nonZero
+                        ? (isRight ? ImVec4(1.0f, 0.82f, 0.48f, 1.0f) : ImVec4(0.55f, 0.88f, 1.0f, 1.0f))
+                        : ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled);
+                    ImGui::PushStyleColor(ImGuiCol_Text, txtCol);
+                    const bool clicked = ImGui::Selectable(cellLbl, isTarget, ImGuiSelectableFlags_None, ImVec2(0.0f, 0.0f));
+                    ImGui::PopStyleColor();
+                    if (ImGui::IsItemHovered()) {
+                        float angDeg = 0.0f, magVal = 0.0f;
+                        StickCartesianToPolar(sx, sy, angDeg, magVal);
+                        if (nonZero) {
+                            ImGui::SetTooltip("%s F%u: Angle %+.1f deg | Mag %.2f (X=%+.2f, Y=%+.2f)\nClick to edit orientation",
+                                              isRight ? "R-Stick" : "L-Stick", idx,
+                                              static_cast<double>(angDeg), static_cast<double>(magVal),
+                                              static_cast<double>(sx), static_cast<double>(sy));
+                        } else {
+                            ImGui::SetTooltip("%s F%u: Neutral (0, 0)\nClick to edit orientation",
+                                              isRight ? "R-Stick" : "L-Stick", idx);
+                        }
+                    }
+                    if (clicked) {
+                        stickPopupFrame_    = row;
+                        stickPopupIsRight_  = isRight;
+                        stickPopupX_        = sx;
+                        stickPopupY_        = sy;
+                        stickPopupAngleDeg_ = 0.0f;
+                        stickPopupMag_      = 0.0f;
+                        StickCartesianToPolar(stickPopupX_, stickPopupY_, stickPopupAngleDeg_, stickPopupMag_);
+                        openStickPopupReq_  = true;
+                    }
+                };
+                drawPianoStickCell(1 + kPianoPadColCount, false, fr.pad[0].lx, fr.pad[0].ly);
+                drawPianoStickCell(2 + kPianoPadColCount, true,  fr.pad[0].rx, fr.pad[0].ry);
 
                 // Col 13: CAM (degrees)
                 ImGui::TableSetColumnIndex(3 + kPianoPadColCount);
@@ -3772,6 +4160,66 @@ void TasStudioApp::RenderPianoRollPanel() {
             }
         }
         ImGui::EndTable();
+    }
+
+    // Inline Piano-Roll Stick Orientation Editor Popup (outside table/clipper scope)
+    if (openStickPopupReq_) {
+        ImGui::OpenPopup("##PianoStickEditorPopup");
+        openStickPopupReq_ = false;
+    }
+    if (ImGui::BeginPopup("##PianoStickEditorPopup")) {
+        if (stickPopupFrame_ < 0 || stickPopupFrame_ >= total) {
+            ImGui::CloseCurrentPopup();
+        } else {
+            const ImVec4 hdrCol = stickPopupIsRight_
+                ? ImVec4(1.0f, 0.78f, 0.42f, 1.0f)
+                : ImVec4(0.45f, 0.85f, 1.0f, 1.0f);
+            const ImU32 accentCol = stickPopupIsRight_
+                ? IM_COL32(255, 185, 75, 255)
+                : IM_COL32(75, 210, 255, 255);
+            ImGui::TextColored(hdrCol, "%s Orientation — F%d",
+                               stickPopupIsRight_ ? "R-Stick" : "L-Stick", stickPopupFrame_);
+            ImGui::Separator();
+
+            DrawStickPadWidget("##PopupStickPad",
+                               stickPopupX_, stickPopupY_,
+                               stickPopupAngleDeg_, stickPopupMag_,
+                               108.0f * uiScale, uiScale, accentCol);
+
+            ImGui::Separator();
+            char applySingleLbl[32]{};
+            std::snprintf(applySingleLbl, sizeof(applySingleLbl), "Apply F%d##sp1", stickPopupFrame_);
+            if (ImGui::Button(applySingleLbl)) {
+                tas::TasFrame edited = frames_[static_cast<std::size_t>(stickPopupFrame_)];
+                ApplyStickToFrame(edited, stickPopupIsRight_, stickPopupX_, stickPopupY_);
+                std::vector<tas::TasFrame> single{ edited };
+                ApplyFrameEdit(static_cast<std::uint32_t>(stickPopupFrame_), single, true, true);
+                ImGui::CloseCurrentPopup();
+            }
+            ImGui::SameLine();
+            char applyRangeLbl[48]{};
+            std::snprintf(applyRangeLbl, sizeof(applyRangeLbl), "Apply Range [%d..%d]##spr", selStart_, selEnd_);
+            if (ImGui::Button(applyRangeLbl)) {
+                std::vector<tas::TasFrame> patch(frames_.begin() + selStart_, frames_.begin() + selEnd_ + 1);
+                for (auto& fr : patch) {
+                    ApplyStickToFrame(fr, stickPopupIsRight_, stickPopupX_, stickPopupY_);
+                }
+                ApplyFrameEdit(static_cast<std::uint32_t>(selStart_), patch, true, true);
+                ImGui::CloseCurrentPopup();
+            }
+            ImGui::SameLine();
+            if (ImGui::Button("Neutral##spn")) {
+                stickPopupX_        = 0.0f;
+                stickPopupY_        = 0.0f;
+                stickPopupAngleDeg_ = 0.0f;
+                stickPopupMag_      = 0.0f;
+            }
+            ImGui::SameLine();
+            if (ImGui::Button("Close##spc")) {
+                ImGui::CloseCurrentPopup();
+            }
+        }
+        ImGui::EndPopup();
     }
 
     ImGui::End();
@@ -4065,16 +4513,31 @@ void TasStudioApp::RenderStepAndLatchPanel() {
             if (on) ImGui::PopStyleColor();
         }
 
-        // Analog Stick & Camera Overrides (DPI-scaled, clean 2-row stick pair layout)
+        // Analog Stick & Camera Overrides (2D Circular Stick Pad + Polar/Cartesian synced with uiLatch_)
         bool useStick = (uiLatch_.hasStick != 0U);
         if (ImGui::Checkbox("Override Sticks", &useStick)) uiLatch_.hasStick = useStick ? 1U : 0U;
         if (useStick) {
-            ImGui::SetNextItemWidth(76.0f * uiScale); ImGui::DragFloat("Lx##l", &uiLatch_.lx, 0.02f, -1.0f, 1.0f);
-            ImGui::SameLine();
-            ImGui::SetNextItemWidth(76.0f * uiScale); ImGui::DragFloat("Ly##l", &uiLatch_.ly, 0.02f, -1.0f, 1.0f);
-            ImGui::SetNextItemWidth(76.0f * uiScale); ImGui::DragFloat("Rx##l", &uiLatch_.rx, 0.02f, -1.0f, 1.0f);
-            ImGui::SameLine();
-            ImGui::SetNextItemWidth(76.0f * uiScale); ImGui::DragFloat("Ry##l", &uiLatch_.ry, 0.02f, -1.0f, 1.0f);
+            const float latchPadSz   = 96.0f * uiScale;
+            const bool  latchTwoCols = (ImGui::GetContentRegionAvail().x >= 430.0f * uiScale);
+            auto drawLatchStick = [&](bool isRight, float& sx, float& sy, float& ang, float& mag) {
+                ImGui::TextColored(isRight ? ImVec4(1.0f, 0.78f, 0.42f, 1.0f) : ImVec4(0.45f, 0.85f, 1.0f, 1.0f),
+                                   "%s", isRight ? "R-Stick (Latch)" : "L-Stick (Latch)");
+                DrawStickPadWidget(isRight ? "##LatchRPad" : "##LatchLPad",
+                                   sx, sy, ang, mag, latchPadSz, uiScale,
+                                   isRight ? IM_COL32(255, 185, 75, 255) : IM_COL32(75, 210, 255, 255));
+            };
+            if (latchTwoCols && ImGui::BeginTable("##LatchStickGrid", 2, ImGuiTableFlags_SizingStretchSame)) {
+                ImGui::TableNextRow();
+                ImGui::TableSetColumnIndex(0);
+                drawLatchStick(false, uiLatch_.lx, uiLatch_.ly, latchLAngleDeg_, latchLMag_);
+                ImGui::TableSetColumnIndex(1);
+                drawLatchStick(true,  uiLatch_.rx, uiLatch_.ry, latchRAngleDeg_, latchRMag_);
+                ImGui::EndTable();
+            } else {
+                drawLatchStick(false, uiLatch_.lx, uiLatch_.ly, latchLAngleDeg_, latchLMag_);
+                ImGui::Spacing();
+                drawLatchStick(true,  uiLatch_.rx, uiLatch_.ry, latchRAngleDeg_, latchRMag_);
+            }
         }
 
         bool useCam = (uiLatch_.hasCam != 0U);
@@ -4122,7 +4585,11 @@ void TasStudioApp::RenderStepAndLatchPanel() {
         }
         ImGui::SameLine();
         if (ImGui::Button("Clear Latch")) {
-            uiLatch_ = tas::TasShmLatchPod{};
+            uiLatch_        = tas::TasShmLatchPod{};
+            latchLAngleDeg_ = 0.0f;
+            latchLMag_      = 0.0f;
+            latchRAngleDeg_ = 0.0f;
+            latchRMag_      = 0.0f;
             std::string msg;
             const bool ok = ipc_.ClearLatch(&msg);
             SetStatusBanner(ok ? "Latch cleared" : ipc_.LastError(), !ok);
