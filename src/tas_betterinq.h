@@ -5,6 +5,7 @@
 //  session acquire/release cleanly for hot-reload, and wraps Restart/Status.
 // ============================================================================
 #include "betterinq_api.h"
+#include "tas_config_macros.h"
 
 #include <cstdint>
 #include <mutex>
@@ -93,9 +94,11 @@ public:
                                                       std::int32_t reset,
                                                       std::int32_t acceptOnly) noexcept;
 
+#if TAS_UNIT_TESTS_ENABLED
     // Offline unit-test seam: binds an in-memory mock `BetterINQ_ApiV1` vtable directly
-    // (never invoked in live game builds; `Shutdown()` cleanly detaches and releases it).
+    // (never compiled into live game builds; `Shutdown()` cleanly detaches and releases it).
     void AttachCustomApiForTest(const BetterINQ_ApiV1& api, BetterINQ_Session session = 1ULL) noexcept;
+#endif
 
     static const char* ResultName(std::int32_t result) noexcept;
     static const char* CommandStateName(std::uint32_t state) noexcept;

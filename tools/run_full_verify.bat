@@ -3,13 +3,14 @@ setlocal EnableExtensions DisableDelayedExpansion
 
 rem ============================================================================
 rem  MHW:I 15.23 One-Click Unattended Full Verify (Step 1 .fp.bin + Step 2 1x vs TURBO)
+rem  Note: autoverify.ini automation requires `build.bat --dev` (TAS_DEV_TOOLS=1).
 rem  Usage:
 rem    run_full_verify.bat <tape> [trials=2] [off|compare|all] [quest_id=0|noexit] [noexit]
 rem  Examples:
-rem    run_full_verify.bat p2_nova
-rem    run_full_verify.bat p2_nova 2 compare
-rem    run_full_verify.bat p2_nova 2 compare noexit
-rem    run_full_verify.bat p2_nova 2 compare 66845 noexit
+rem    run_full_verify.bat my_tape
+rem    run_full_verify.bat my_tape 2 compare
+rem    run_full_verify.bat my_tape 2 compare noexit
+rem    run_full_verify.bat my_tape 2 compare 66845 noexit
 rem ============================================================================
 
 if /I not "%~1"=="--check-ref" goto :check_help
@@ -70,16 +71,16 @@ exit /b !RC!
 
 :usage_ok
 echo Usage: run_full_verify.bat ^<tape^> [trials=2] [off^|compare^|all] [quest_id=0^|noexit] [noexit]
-echo Runs both Step 1 ^(RECORD vs PLAY .fp.bin^) and Step 2 ^(1x vs TURBO verify^) in one unattended pass.
+echo Runs both Step 1 ^(RECORD vs PLAY .fp.bin^) and Step 2 ^(1x vs TURBO verify^) in one unattended pass ^(requires --dev build^).
 echo Examples:
-echo   run_full_verify.bat p2_nova
-echo   run_full_verify.bat p2_nova 2 compare noexit
+echo   run_full_verify.bat my_tape
+echo   run_full_verify.bat my_tape 2 compare noexit
 exit /b 0
 
 :usage
 echo Usage: run_full_verify.bat ^<tape^> [trials=2] [off^|compare^|all] [quest_id=0^|noexit] [noexit]
-echo Runs both Step 1 ^(RECORD vs PLAY .fp.bin^) and Step 2 ^(1x vs TURBO verify^) in one unattended pass.
+echo Runs both Step 1 ^(RECORD vs PLAY .fp.bin^) and Step 2 ^(1x vs TURBO verify^) in one unattended pass ^(requires --dev build^).
 echo Examples:
-echo   run_full_verify.bat p2_nova
-echo   run_full_verify.bat p2_nova 2 compare noexit
+echo   run_full_verify.bat my_tape
+echo   run_full_verify.bat my_tape 2 compare noexit
 exit /b 2

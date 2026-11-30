@@ -1,0 +1,261 @@
+#include "tas_engine_internal.h"
+
+namespace tas {
+using namespace engine_detail;
+
+#if TAS_UNIT_TESTS_ENABLED
+void TasEngine::AttachCustomBetterInqForTest(const BetterINQ_ApiV1& api, BetterINQ_Session session) noexcept {
+    betterInq_.AttachCustomApiForTest(api, session);
+    lastAppliedBiqSetId_.store(-1, std::memory_order_release);
+    lastObservedBiqActiveSet_  = -1;
+    biqActiveSetPatchedToNone_ = false;
+    biqSawPatchedNone_         = false;
+    cachedShmBiqStatus_        = BetterINQ_Status{};
+    lastShmBiqPollMs_          = 0ULL;
+    lastShmBiqConnectTryMs_    = 0ULL;
+}
+
+#if TAS_DEV_TOOLS
+void TasEngine::SetCustomProcessExitForTest(ProcessExitCallback cb, void* userCtx) noexcept {
+    customExitCb_  = cb;
+    customExitCtx_ = userCtx;
+}
+#endif
+
+#endif
+
+bool TasEngine::SetAutoSkipCg(bool enable) {
+    autoSkipCg_.store(enable, std::memory_order_release);
+    if (host_ && host_->Log) {
+        host_->Log(selfId_, "[tas] Config auto_skip_cg set to %s", enable ? "ON" : "OFF");
+    }
+    return SaveConfigIni();
+}
+
+bool TasEngine::SetJoinBlockEnabled(bool enable) {
+    joinBlockEnabled_.store(enable, std::memory_order_release);
+    if (host_ && host_->Log) {
+        host_->Log(selfId_, "[tas] Config join_block set to %s", enable ? "ON" : "OFF");
+    }
+    return SaveConfigIni();
+}
+
+bool TasEngine::SetAutoRec(bool enable, std::string* outMsg) {
+    if (!IsInitialized()) {
+        if (outMsg) *outMsg = "TAS engine not initialized";
+        return false;
+    }
+    autoRecEnabled_.store(enable, std::memory_order_release);
+    (void)SaveConfigIni();
+    shmDirty_.store(true, std::memory_order_release);
+
+    PendingCmd cmd{};
+    cmd.kind    = PendingCmdKind::SetAutoRec;
+    cmd.argBool = enable;
+    EnqueuePendingCmd(cmd);
+
+    bool inQuestNow = false;
+    std::uint32_t qidNow = 0U;
+    std::uintptr_t plNow = 0U;
+    PollRestartWorldState(inQuestNow, qidNow, plNow);
+    const EngineMode curM = static_cast<EngineMode>(mode_.load(std::memory_order_acquire));
+
+    if (outMsg) {
+        if (enable) {
+            if (inQuestNow && curM == EngineMode::Idle) {
+                *outMsg = "Auto-Record armed — will start on next quest / reset";
+            } else {
+                *outMsg = "Auto-Record ON (solo quests auto-saved to tas\\auto\\)";
+            }
+        } else {
+            *outMsg = "Auto-Record OFF";
+        }
+    }
+    if (host_ && host_->Log) {
+        host_->Log(selfId_, "[tas] AutoRec toggled -> %s (inQuest=%d mode=%s)",
+                   enable ? "ON" : "OFF", inQuestNow ? 1 : 0, ModeName(curM));
+    }
+    return true;
+}
+
+bool TasEngine::SetAutoRecMaxResets(std::uint32_t maxResets) {
+    if (maxResets < kMinAutoRecMaxResets) maxResets = kMinAutoRecMaxResets;
+    if (maxResets > kMaxAutoRecMaxResets) maxResets = kMaxAutoRecMaxResets;
+    autoRecMaxResets_.store(maxResets, std::memory_order_release);
+    if (host_ && host_->Log) {
+        host_->Log(selfId_, "[tas] Config auto_rec_max_resets set to %u", maxResets);
+    }
+    return SaveConfigIni();
+}
+
+bool TasEngine::IsMultiplayerQuestLive() const noexcept {
+    bool inQuest = false;
+    std::uint32_t qid = 0U;
+    std::uintptr_t pl = 0U;
+    PollRestartWorldState(inQuest, qid, pl);
+    return CheckMultiplayerQuestNow(inQuest);
+}
+
+void TasEngine::LoadConfigIni() noexcept {
+    std::lock_guard<std::mutex> iniLk(configIniMx_);
+    autoSkipCg_.store(true, std::memory_order_release); // Default ON per #138
+    joinBlockEnabled_.store(true, std::memory_order_release); // Default ON per #245
+    autoRecEnabled_.store(false, std::memory_order_release);
+    autoRecActiveAtomic_.store(false, std::memory_order_release);
+    autoRecMaxResets_.store(kDefaultAutoRecMaxResets, std::memory_order_release);
+    autoRecActive_                   = false;
+    autoRecSuppressedUntilNextQuest_ = false;
+    autoRecMultiWarned_              = false;
+    autoRecWatcherInit_              = false;
+    autoRecPrevInQuest_              = false;
+    autoRecPrevBiqRestartStage_      = -1;
+    autoRecPrevWorldEnterSeq_        = 0U;
+    autoRecQuestId_                  = 0U;
+    recSawInQuest_                   = false;
+    recSawClear_                     = false;
+    recSawFail_                      = false;
+    {
+        std::lock_guard<std::mutex> lk(stateMx_);
+        lastAutoSavedTape_.clear();
+    }
+    configuredTargetFps_.store(kFixedFps, std::memory_order_release);
+    targetFps_.store(kFixedFps, std::memory_order_release);
+    ffMode_.store(static_cast<std::uint8_t>(TasFfMode::RenderSkip), std::memory_order_release);
+    ffPreviewMs_.store(kTasFfPreviewDefaultMs, std::memory_order_release);
+    ffMtCtrl_.SetConfigMode(TasFfMtMode::Tier1a);
+    ffMtCtrl_.SetRequestedThreads(kFfMtThreadsAuto);
+    ffMtCtrl_.SetVfxLinesEnabled(true); // Default ON: deterministic Line 19/34 VFX split-pass MT (toggle via ff_mt_vfx_lines=0)
+    try {
+        const std::string cfgPath = tasDir_ + "\\mhw_tas.ini";
+        std::string content;
+        if (!ReadTextFileSimple(cfgPath, content)) return;
+        if (content.size() >= 3U &&
+            static_cast<unsigned char>(content[0]) == 0xEFU &&
+            static_cast<unsigned char>(content[1]) == 0xBBU &&
+            static_cast<unsigned char>(content[2]) == 0xBFU) {
+            content.erase(0U, 3U);
+        }
+
+        std::size_t pos = 0U;
+        while (pos < content.size()) {
+            const std::size_t nl = content.find('\n', pos);
+            std::string line = (nl == std::string::npos) ? content.substr(pos) : content.substr(pos, nl - pos);
+            pos = (nl == std::string::npos) ? content.size() : (nl + 1U);
+
+            const std::size_t hashPos = line.find_first_of("#;");
+            if (hashPos != std::string::npos) line.resize(hashPos);
+            line = TrimAscii(line);
+            if (line.empty() || line[0] == '[') continue;
+            const std::size_t eq = line.find('=');
+            if (eq == std::string::npos) continue;
+            const std::string key = TrimAscii(line.substr(0U, eq));
+            const std::string val = TrimAscii(line.substr(eq + 1U));
+            if (StrIEqAscii(key, "auto_skip_cg")) {
+                autoSkipCg_.store(ParseIniBoolVal(val, true), std::memory_order_release);
+            } else if (StrIEqAscii(key, "join_block")) {
+                joinBlockEnabled_.store(ParseIniBoolVal(val, true), std::memory_order_release);
+            } else if (StrIEqAscii(key, "auto_rec")) {
+                autoRecEnabled_.store(ParseIniBoolVal(val, false), std::memory_order_release);
+            } else if (StrIEqAscii(key, "auto_rec_max_resets")) {
+                std::uint32_t parsed = 0U;
+                if (ParseIniDecU32(val, parsed)) {
+                    if (parsed < kMinAutoRecMaxResets) parsed = kMinAutoRecMaxResets;
+                    if (parsed > kMaxAutoRecMaxResets) parsed = kMaxAutoRecMaxResets;
+                    autoRecMaxResets_.store(parsed, std::memory_order_release);
+                }
+            } else if (StrIEqAscii(key, "target_fps")) {
+                char* endp = nullptr;
+                const float parsed = std::strtof(val.c_str(), &endp);
+                while (endp && (*endp == ' ' || *endp == '\t')) ++endp;
+                if (endp && endp != val.c_str() && *endp == '\0' && std::isfinite(parsed) &&
+                    parsed >= kMinTargetFps && parsed <= kMaxTargetFps) {
+                    configuredTargetFps_.store(parsed, std::memory_order_release);
+                    targetFps_.store(parsed, std::memory_order_release);
+                }
+            } else if (StrIEqAscii(key, "ff_mode")) {
+                if (StrIEqAscii(val, "render") || StrIEqAscii(val, "tier1") || val == "0") {
+                    ffMode_.store(static_cast<std::uint8_t>(TasFfMode::Render), std::memory_order_release);
+                } else if (StrIEqAscii(val, "skip") || StrIEqAscii(val, "renderskip") ||
+                           StrIEqAscii(val, "render_skip") || StrIEqAscii(val, "tier2") || val == "1") {
+                    ffMode_.store(static_cast<std::uint8_t>(TasFfMode::RenderSkip), std::memory_order_release);
+                }
+            } else if (StrIEqAscii(key, "ff_preview_ms")) {
+                std::uint32_t parsed = 0U;
+                if (ParseIniDecU32(val, parsed) && parsed > 0U) {
+                    ffPreviewMs_.store(ClampFfPreviewMs(parsed), std::memory_order_release);
+                }
+            } else if (StrIEqAscii(key, "ff_mt_mode")) {
+                TasFfMtMode parsedMt = TasFfMtMode::Tier1a;
+                if (ParseFfMtMode(val.c_str(), parsedMt)) {
+                    ffMtCtrl_.SetConfigMode(parsedMt);
+                }
+            } else if (StrIEqAscii(key, "ff_mt_threads")) {
+                if (StrIEqAscii(val, "auto")) {
+                    ffMtCtrl_.SetRequestedThreads(kFfMtThreadsAuto);
+                } else {
+                    std::uint32_t parsed = 0U;
+                    if (ParseIniDecU32(val, parsed)) {
+                        ffMtCtrl_.SetRequestedThreads(ClampFfMtRequestedThreads(parsed));
+                    }
+                }
+            } else if (StrIEqAscii(key, "ff_mt_vfx_lines")) {
+                ffMtCtrl_.SetVfxLinesEnabled(ParseIniBoolVal(val, true));
+            }
+        }
+        if (host_ && host_->Log) {
+            host_->Log(selfId_,
+                       "[tas] Loaded %s (auto_skip_cg=%d, join_block=%d, auto_rec=%d, auto_rec_max_resets=%u, target_fps=%.1f, ff_mode=%s, ff_preview_ms=%u, ff_mt_mode=%s, ff_mt_threads=%u, ff_mt_vfx_lines=%d)",
+                       cfgPath.c_str(),
+                       autoSkipCg_.load(std::memory_order_acquire) ? 1 : 0,
+                       joinBlockEnabled_.load(std::memory_order_acquire) ? 1 : 0,
+                       autoRecEnabled_.load(std::memory_order_acquire) ? 1 : 0,
+                       autoRecMaxResets_.load(std::memory_order_acquire),
+                       static_cast<double>(GetTargetFps()),
+                       FfModeName(GetFfMode()),
+                       static_cast<unsigned>(GetFfPreviewMs()),
+                       FfMtModeName(GetFfMtMode()),
+                       static_cast<unsigned>(GetFfMtRequestedThreads()),
+                       GetFfMtVfxLinesEnabled() ? 1 : 0);
+        }
+    } catch (...) {
+    }
+}
+
+bool TasEngine::SaveConfigIni() const noexcept {
+    std::lock_guard<std::mutex> iniLk(configIniMx_);
+    try {
+        if (tasDir_.empty()) return false;
+        MakeDirectoryRecursiveA(tasDir_);
+        const std::string cfgPath = tasDir_ + "\\mhw_tas.ini";
+        char buf[512]{};
+        std::snprintf(buf, sizeof(buf),
+                      "# MHW:I 15.23 rng_tas persistent config\n"
+                      "[tas]\n"
+                      "auto_skip_cg = %d\n"
+                      "join_block = %d\n"
+                      "auto_rec = %d\n"
+                      "auto_rec_max_resets = %u\n"
+                      "target_fps = %.2f\n"
+                      "ff_mode = %s\n"
+                      "ff_preview_ms = %u\n"
+                      "ff_mt_mode = %s\n"
+                      "ff_mt_threads = %u\n"
+                      "ff_mt_vfx_lines = %d\n",
+                      autoSkipCg_.load(std::memory_order_acquire) ? 1 : 0,
+                      joinBlockEnabled_.load(std::memory_order_acquire) ? 1 : 0,
+                      autoRecEnabled_.load(std::memory_order_acquire) ? 1 : 0,
+                      autoRecMaxResets_.load(std::memory_order_acquire),
+                      static_cast<double>(SanitizeTargetFps(configuredTargetFps_.load(std::memory_order_acquire))),
+                      FfModeName(GetFfMode()),
+                      static_cast<unsigned>(GetFfPreviewMs()),
+                      FfMtModeName(GetFfMtMode()),
+                      static_cast<unsigned>(GetFfMtRequestedThreads()),
+                      GetFfMtVfxLinesEnabled() ? 1 : 0);
+        return WriteTextFileAtomic(cfgPath, buf);
+    } catch (...) {
+        return false;
+    }
+}
+
+
+} // namespace tas

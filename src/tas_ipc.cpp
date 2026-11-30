@@ -41,7 +41,7 @@ bool TasIpcServer::Start(std::uint32_t pid,
                          void* userCtx,
                          const char* suffixOrNull) noexcept {
     if (running_.load(std::memory_order_acquire)) return true;
-    if (!dispatchFn) return false;
+    if (poisoned_ || !dispatchFn) return false;
 
     try {
         dispatchFn_ = dispatchFn;
@@ -83,11 +83,13 @@ bool TasIpcServer::Start(std::uint32_t pid,
 
     std::memset(view, 0, kTasShmSize);
     auto* layout = static_cast<TasShmLayout*>(view);
+    layout->seq      = 1ULL;
+    std::atomic_thread_fence(std::memory_order_release);
     layout->magic    = kTasShmMagic;
     layout->version  = kTasShmVersion;
     layout->bodySize = static_cast<std::uint32_t>(sizeof(TasShmBody));
-    layout->seq      = 0ULL;
-    localShmSeq_     = 0ULL;
+    ::InterlockedExchange64(reinterpret_cast<volatile LONG64*>(&layout->seq), 2LL);
+    localShmSeq_     = 2ULL;
 
     shmHandle_ = hMap;
     shmView_   = layout;
@@ -101,7 +103,6 @@ bool TasIpcServer::Start(std::uint32_t pid,
     stopEvent_ = hStop;
 
     // 3. Start background overlapped Named Pipe listener thread
-    running_.store(true, std::memory_order_release);
     HANDLE hThr = ::CreateThread(nullptr, 0U, &TasIpcServer::PipeThreadEntry, this, 0U, nullptr);
     if (!hThr) {
         running_.store(false, std::memory_order_release);
@@ -109,6 +110,7 @@ bool TasIpcServer::Start(std::uint32_t pid,
         return false;
     }
     pipeThread_ = hThr;
+    running_.store(true, std::memory_order_release);
     return true;
 }
 
@@ -134,7 +136,7 @@ void TasIpcServer::SignalStop() noexcept {
     }
 }
 
-void TasIpcServer::JoinAndCleanup() noexcept {
+void TasIpcServer::JoinAndCleanup(bool skipViewUnmap) noexcept {
     SignalStop();
 
     bool pipeExitedCleanly = true;
@@ -144,6 +146,8 @@ void TasIpcServer::JoinAndCleanup() noexcept {
             if (stopEvent_) ::SetEvent(static_cast<HANDLE>(stopEvent_));
             if (::WaitForSingleObject(hThr, 1000U) == WAIT_TIMEOUT) {
                 pipeExitedCleanly = false;
+                poisoned_ = true;
+                skipViewUnmap = true;
                 // Prevent FreeLibrary unmap crash if the background thread could not join in time
                 PinCurrentModuleForSafety();
             }
@@ -160,15 +164,20 @@ void TasIpcServer::JoinAndCleanup() noexcept {
         ::InterlockedExchange64(seqAtom, static_cast<LONG64>(localShmSeq_ + 1ULL));
         shmView_->magic = 0U;
         ::InterlockedExchange64(seqAtom, static_cast<LONG64>(localShmSeq_ + 2ULL));
-        ::UnmapViewOfFile(shmView_);
-        shmView_ = nullptr;
+        localShmSeq_ += 2ULL;
+        if (!skipViewUnmap) {
+            ::UnmapViewOfFile(shmView_);
+            shmView_ = nullptr;
+        }
     }
-    CloseHandleSafe(shmHandle_);
+    if (!skipViewUnmap) {
+        CloseHandleSafe(shmHandle_);
+    }
     if (pipeExitedCleanly) {
         CloseHandleSafe(stopEvent_);
+        dispatchFn_ = nullptr;
+        userCtx_    = nullptr;
     }
-    dispatchFn_ = nullptr;
-    userCtx_    = nullptr;
 }
 
 void TasIpcServer::Stop() noexcept {
@@ -221,7 +230,11 @@ bool TasIpcServer::ReadShmSeqlock(const TasShmLayout* shm,
 }
 
 std::uint32_t TasIpcServer::PumpMainThreadRpc() noexcept {
-    if (!dispatchFn_ || stopRequested_.load(std::memory_order_acquire)) return 0U;
+    if (!running_.load(std::memory_order_acquire) ||
+        !dispatchFn_ ||
+        stopRequested_.load(std::memory_order_acquire)) {
+        return 0U;
+    }
 
     std::uint32_t processed = 0U;
     for (;;) {
@@ -509,23 +522,35 @@ void TasIpcServer::PipeThreadLoop() noexcept {
     HANDLE hConnEv = ::CreateEventW(nullptr, TRUE, FALSE, nullptr);
     if (!hConnEv) return;
 
-    while (!stopRequested_.load(std::memory_order_acquire)) {
-        HANDLE hPipe = ::CreateNamedPipeA(
+    HANDLE hPipe = INVALID_HANDLE_VALUE;
+    for (int attempt = 0; attempt < 5 && !stopRequested_.load(std::memory_order_acquire); ++attempt) {
+        hPipe = ::CreateNamedPipeA(
             pipeName_.c_str(),
-            PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
-            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+            PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE,
+            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
             1U,
             65536U,
             65536U,
             0U,
             nullptr);
-        if (hPipe == INVALID_HANDLE_VALUE) {
-            if (::WaitForSingleObject(static_cast<HANDLE>(stopEvent_), 100U) == WAIT_OBJECT_0) {
-                break;
-            }
-            continue;
+        if (hPipe != INVALID_HANDLE_VALUE) break;
+        ::Sleep(50U);
+    }
+    if (hPipe == INVALID_HANDLE_VALUE) {
+        ::CloseHandle(hConnEv);
+        running_.store(false, std::memory_order_release);
+        if (shmView_) {
+            auto* layout = static_cast<TasShmLayout*>(shmView_);
+            const std::uint64_t nextOdd = localShmSeq_ + 1ULL;
+            ::InterlockedExchange64(reinterpret_cast<volatile LONG64*>(&layout->seq), static_cast<LONG64>(nextOdd));
+            layout->magic = 0U;
+            ::InterlockedExchange64(reinterpret_cast<volatile LONG64*>(&layout->seq), static_cast<LONG64>(nextOdd + 1ULL));
+            localShmSeq_ = nextOdd + 1ULL;
         }
+        return;
+    }
 
+    while (!stopRequested_.load(std::memory_order_acquire)) {
         ::ResetEvent(hConnEv);
         OVERLAPPED ov{};
         ov.hEvent = hConnEv;
@@ -547,6 +572,10 @@ void TasIpcServer::PipeThreadLoop() noexcept {
                     DWORD dummy = 0U;
                     ::GetOverlappedResult(hPipe, &ov, &dummy, TRUE);
                 }
+            } else {
+                if (::WaitForSingleObject(static_cast<HANDLE>(stopEvent_), 50U) == WAIT_OBJECT_0) {
+                    break;
+                }
             }
         }
 
@@ -554,9 +583,9 @@ void TasIpcServer::PipeThreadLoop() noexcept {
             (void)ServeSingleClient(hPipe);
             ::DisconnectNamedPipe(hPipe);
         }
-        ::CloseHandle(hPipe);
     }
 
+    ::CloseHandle(hPipe);
     ::CloseHandle(hConnEv);
 }
 

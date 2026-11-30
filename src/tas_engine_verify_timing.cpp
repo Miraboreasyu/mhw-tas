@@ -1,0 +1,769 @@
+#include "tas_engine_internal.h"
+
+namespace tas {
+using namespace engine_detail;
+
+void TasEngine::AdvanceVerify10Trial(std::uintptr_t mhMain) noexcept {
+    // Disable Turbo & restore Render-Skip IMMEDIATELY on trial completion BEFORE reporting / next restart (#129)
+    const std::uint64_t endMs          = ::GetTickCount64();
+    const bool          trialUsedTurbo = verify10TrialUsedTurbo_;
+    const TasFfMode     trialFfMode    = verify10TrialFfMode_;
+    const std::uint64_t trialSkipped   = (renderSkipCtrl_.SkippedFrameCount() >= verify10TrialSkipBase_)
+                                           ? (renderSkipCtrl_.SkippedFrameCount() - verify10TrialSkipBase_)
+                                           : 0ULL;
+    ApplyTurboState(mhMain, false);
+    renderSkipCtrl_.OnMainTick(RenderSkipTickInput{});
+    renderSkipActive_.store(false, std::memory_order_release);
+
+    const std::uint64_t rawElapsedMs = (verify10TrialStartMs_ > 0ULL && endMs >= verify10TrialStartMs_)
+                                         ? (endMs - verify10TrialStartMs_)
+                                         : 0ULL;
+    const std::uint64_t elapsedMs    = (rawElapsedMs > 0ULL) ? rawElapsedMs : 1ULL;
+    const std::size_t   curFrames    = verify10CurStream_.size();
+    const double        realFps      = (static_cast<double>(curFrames) * 1000.0) / static_cast<double>(elapsedMs);
+    const double        speedup      = realFps / static_cast<double>(GetTargetFps());
+    const char*         modeTag      = trialUsedTurbo
+                                         ? ((trialFfMode == TasFfMode::RenderSkip) ? "TURBO_SKIP" : "TURBO_RENDER")
+                                         : "1x";
+    const char*         chatModeTag  = trialUsedTurbo
+                                         ? ((trialFfMode == TasFfMode::RenderSkip) ? "Turbo-Skip" : "Turbo-Render")
+                                         : "1x";
+    if (host_ && host_->Log && trialUsedTurbo) {
+        host_->Log(selfId_, "[tas] verify trial %u turbo stats: mode=%s skipped=%llu/%zuF simFps=%.1f speedup=%.2fx",
+                   verify10Trial_.load(std::memory_order_acquire) + 1U,
+                   modeTag, static_cast<unsigned long long>(trialSkipped), curFrames, realFps, speedup);
+    }
+
+    const std::uint32_t curTrial    = verify10Trial_.load(std::memory_order_acquire);
+    const std::uint32_t totalTrials = verify10TotalTrials_.load(std::memory_order_acquire);
+    const std::uint32_t trialNo     = curTrial + 1U;
+    if (!verify10HasRef_) {
+        if (verify10RefFpCheckActive_) {
+            if (!verify10RefFpDiffFound_) {
+                if (verify10RefFpMatchedFrames_ == verify10RefFpTotalFrames_ && verify10RefFpTotalFrames_ > 0U) {
+                    verify10RefFpStatus_ = RefFpStatus::Exact;
+                    try {
+                        char okBuf[128]{};
+                        std::snprintf(okBuf, sizeof(okBuf), "EXACT 0-diff across %u/%uF vs .fp.bin",
+                                      verify10RefFpMatchedFrames_, verify10RefFpTotalFrames_);
+                        verify10RefFpDetail_ = okBuf;
+                    } catch (...) {
+                    }
+                } else {
+                    verify10RefFpStatus_ = RefFpStatus::Diff;
+                    try {
+                        char misBuf[128]{};
+                        std::snprintf(misBuf, sizeof(misBuf), "frame_count_mismatch(matched=%u/%u, stream=%zu)",
+                                      verify10RefFpMatchedFrames_, verify10RefFpTotalFrames_,
+                                      verify10CurStream_.size());
+                        verify10RefFpDetail_ = misBuf;
+                    } catch (...) {
+                    }
+                }
+            }
+            verify10RefFpCheckActive_ = false;
+        }
+        verify10RefAnchorA_     = verify10CurAnchorA_;
+        verify10RefArena_       = verify10CurArena_;
+        verify10RefAnchorASnap_ = verify10CurAnchorASnap_;
+        verify10RefArenaSnap_   = verify10CurArenaSnap_;
+        verify10RefArenaFrame_  = verify10CurArenaFrame_;
+        verify10HasRefArena_    = verify10CurHasArena_;
+        verify10RefF0PreAnimDiag_ = verify10CurF0PreAnimDiag_;
+        try {
+            verify10RefStream_    = verify10CurStream_;
+            verify10RefSnaps_     = verify10CurSnaps_;
+            verify10RefAnimDiags_ = verify10CurAnimDiags_;
+        } catch (...) {
+        }
+        verify10HasRef_ = true;
+        verify10Passed_.store(1U, std::memory_order_release);
+
+        char arenaBuf[48]{};
+        if (verify10HasRefArena_) {
+            std::snprintf(arenaBuf, sizeof(arenaBuf), "YES@F%u(0x%08X)",
+                          verify10RefArenaFrame_, verify10RefArena_.stateHash32);
+        } else {
+            std::snprintf(arenaBuf, sizeof(arenaBuf), "N/A");
+        }
+        char repLine[384]{};
+        std::snprintf(repLine, sizeof(repLine),
+                      "[trial %u/%u] BASELINE %zuF mode=%s wall_ms=%llu fps=%.1f speedup=%.2fx AnchorA=0x%08X Arena=%s",
+                      trialNo, totalTrials, verify10RefStream_.size(),
+                      modeTag, static_cast<unsigned long long>(elapsedMs), realFps, speedup,
+                      verify10RefAnchorA_.stateHash32, arenaBuf);
+        try { verify10ReportLines_.push_back(repLine); } catch (...) {}
+
+        if (host_ && host_->Log) {
+            host_->Log(selfId_,
+                       "[tas] verify [1/%u] BASELINE captured (%zuF, %s %.1f fps / %.2fx, wall=%llums, AnchorA=0x%08X, Arena=%s)",
+                       totalTrials, verify10RefStream_.size(),
+                       chatModeTag, realFps, speedup, static_cast<unsigned long long>(elapsedMs),
+                       verify10RefAnchorA_.stateHash32, arenaBuf);
+        }
+        if (host_ && host_->ChatPrintfAsync) {
+            host_->ChatPrintfAsync("[tas] verify [1/%u] BASELINE captured (%zuF, %s %.1f fps / %.2fx, AnchorA=0x%08X, Arena=%s)",
+                                   totalTrials, verify10RefStream_.size(),
+                                   chatModeTag, realFps, speedup,
+                                   verify10RefAnchorA_.stateHash32, arenaBuf);
+        }
+    } else {
+        TasFingerprintDiff anchorDiff{};
+        const bool anchorOk = CompareFingerprints(verify10RefAnchorA_, verify10CurAnchorA_, anchorDiff);
+
+        TasFingerprintDiff arenaDiff{};
+        bool arenaOk = true;
+        if (verify10HasRefArena_ && verify10CurHasArena_) {
+            arenaOk = CompareFingerprints(verify10RefArena_, verify10CurArena_, arenaDiff);
+        } else if (verify10HasRefArena_ != verify10CurHasArena_) {
+            arenaOk = false;
+            std::snprintf(arenaDiff.message, sizeof(arenaDiff.message),
+                          "Arena landing presence mismatch (ref=%d cur=%d)",
+                          verify10HasRefArena_ ? 1 : 0, verify10CurHasArena_ ? 1 : 0);
+        }
+
+        const TasBatchDiffReport streamRep = DiffFingerprintSeries(
+            verify10RefStream_.data(), verify10RefStream_.size(),
+            verify10CurStream_.data(), verify10CurStream_.size());
+
+        // Scan entire stream for first gameplay diff (`cause != HASH_ONLY_SUBTLE` or pos delta > 0.01f)
+        // and final-frame comparison (`F[N-1]` ref vs cur) (#117).
+        const std::size_t nComp = (verify10RefStream_.size() < verify10CurStream_.size())
+                                    ? verify10RefStream_.size()
+                                    : verify10CurStream_.size();
+        const bool lenMismatch = (verify10RefStream_.size() != verify10CurStream_.size());
+        std::uint32_t totalDiffFrames    = 0U;
+        std::uint32_t gameplayDiffFrames = 0U;
+        bool hasGameplayDiff             = false;
+        std::uint32_t firstGameplayIdx   = 0U;
+        TasFingerprintDiff firstGameplayDiff{};
+        for (std::size_t i = 0U; i < nComp; ++i) {
+            TasFingerprintDiff fd{};
+            if (!CompareFingerprints(verify10RefStream_[i], verify10CurStream_[i], fd)) {
+                ++totalDiffFrames;
+                const float plDx = std::fabs(verify10RefStream_[i].plPos[0] - verify10CurStream_[i].plPos[0]);
+                const float plDy = std::fabs(verify10RefStream_[i].plPos[1] - verify10CurStream_[i].plPos[1]);
+                const float plDz = std::fabs(verify10RefStream_[i].plPos[2] - verify10CurStream_[i].plPos[2]);
+                const float emDx = std::fabs(verify10RefStream_[i].emPos[0] - verify10CurStream_[i].emPos[0]);
+                const float emDy = std::fabs(verify10RefStream_[i].emPos[1] - verify10CurStream_[i].emPos[1]);
+                const float emDz = std::fabs(verify10RefStream_[i].emPos[2] - verify10CurStream_[i].emPos[2]);
+                const bool posDeltaGt = (plDx > 0.01f || plDy > 0.01f || plDz > 0.01f ||
+                                         emDx > 0.01f || emDy > 0.01f || emDz > 0.01f);
+                if (fd.cause != TasDesyncCause::HashOnlySubtle || posDeltaGt) {
+                    ++gameplayDiffFrames;
+                    if (!hasGameplayDiff) {
+                        hasGameplayDiff   = true;
+                        firstGameplayIdx  = static_cast<std::uint32_t>(i);
+                        firstGameplayDiff = fd;
+                    }
+                }
+            }
+        }
+
+        const bool hasFinalFrame = (nComp > 0U);
+        const std::uint32_t finalIdx = hasFinalFrame ? static_cast<std::uint32_t>(nComp - 1U) : 0U;
+        TasFingerprintDiff finalDiff{};
+        const bool finalExact = hasFinalFrame &&
+            CompareFingerprints(verify10RefStream_[finalIdx], verify10CurStream_[finalIdx], finalDiff);
+        const char* finalTag = !hasFinalFrame ? "N/A"
+                             : finalExact ? "EXACT"
+                             : (finalDiff.cause == TasDesyncCause::HashOnlySubtle ? "HASH_ONLY_SUBTLE" : "DIFF");
+
+        const bool trialOk = anchorOk && arenaOk && streamRep.allMatch;
+        if (trialOk) {
+            verify10Passed_.fetch_add(1U, std::memory_order_acq_rel);
+            char repLine[512]{};
+            std::snprintf(repLine, sizeof(repLine),
+                          "[trial %u/%u] PASS 0-diff across %uF mode=%s wall_ms=%llu fps=%.1f speedup=%.2fx AnchorA=0x%08X Arena=%s | gameplay_diff=NONE (final F%u %s)",
+                          trialNo, totalTrials, streamRep.comparedFrames,
+                          modeTag, static_cast<unsigned long long>(elapsedMs), realFps, speedup,
+                          verify10CurAnchorA_.stateHash32,
+                          verify10CurHasArena_ ? "YES" : "N/A",
+                          finalIdx, finalTag);
+            try { verify10ReportLines_.push_back(repLine); } catch (...) {}
+
+            if (host_ && host_->Log) {
+                host_->Log(selfId_,
+                           "[tas] verify [%u/%u] PASS (0-diff across %uF, %s %.1f fps / %.2fx, wall=%llums, AnchorA=0x%08X)",
+                           trialNo, totalTrials, streamRep.comparedFrames,
+                           chatModeTag, realFps, speedup, static_cast<unsigned long long>(elapsedMs),
+                           verify10CurAnchorA_.stateHash32);
+            }
+            if (host_ && host_->ChatPrintfAsync) {
+                host_->ChatPrintfAsync("[tas] verify [%u/%u] PASS (0-diff across %uF, %s %.1f fps / %.2fx, AnchorA=0x%08X)",
+                                       trialNo, totalTrials, streamRep.comparedFrames,
+                                       chatModeTag, realFps, speedup,
+                                       verify10CurAnchorA_.stateHash32);
+            }
+        } else {
+            const char* reason = !anchorOk ? anchorDiff.message
+                               : !arenaOk  ? arenaDiff.message
+                                           : streamRep.firstDiff.message;
+            const std::uint32_t divIdx = !anchorOk ? 0U
+                                       : (!arenaOk && verify10CurHasArena_) ? verify10CurArenaFrame_
+                                       : streamRep.firstDivergeIdx;
+
+            char fieldDiffBuf[512]{};
+            bool hasSnapPair = false;
+            if (!anchorOk) {
+                (void)FormatSnapshotFieldDiff(verify10RefAnchorASnap_, verify10CurAnchorASnap_,
+                                              fieldDiffBuf, sizeof(fieldDiffBuf));
+                hasSnapPair = true;
+            } else if (!arenaOk && verify10HasRefArena_ && verify10CurHasArena_) {
+                (void)FormatSnapshotFieldDiff(verify10RefArenaSnap_, verify10CurArenaSnap_,
+                                              fieldDiffBuf, sizeof(fieldDiffBuf));
+                hasSnapPair = true;
+            } else if (divIdx < verify10RefSnaps_.size() && divIdx < verify10CurSnaps_.size()) {
+                (void)FormatSnapshotFieldDiff(verify10RefSnaps_[divIdx], verify10CurSnaps_[divIdx],
+                                              fieldDiffBuf, sizeof(fieldDiffBuf));
+                hasSnapPair = true;
+            }
+
+            if (host_ && host_->ChatPrintfAsync) {
+                if (hasSnapPair && fieldDiffBuf[0] != '\0') {
+                    host_->ChatPrintfAsync("[tas] verify [%u/%u] DIFF (%s %.1f fps / %.2fx, anchor=%d arena=%d): %s | fields: %s",
+                                           trialNo, totalTrials, chatModeTag, realFps, speedup,
+                                           anchorOk ? 1 : 0, arenaOk ? 1 : 0,
+                                           reason, fieldDiffBuf);
+                } else {
+                    host_->ChatPrintfAsync("[tas] verify [%u/%u] DIFF (%s %.1f fps / %.2fx, anchor=%d arena=%d): %s",
+                                           trialNo, totalTrials, chatModeTag, realFps, speedup,
+                                           anchorOk ? 1 : 0, arenaOk ? 1 : 0, reason);
+                }
+            }
+            if (host_ && host_->Log) {
+                host_->Log(selfId_, "[tas] verify [%u/%u] DIFF (%s %.1f fps / %.2fx, wall=%llums, anchor=%d arena=%d): %s | fields: %s",
+                           trialNo, totalTrials, chatModeTag, realFps, speedup,
+                           static_cast<unsigned long long>(elapsedMs),
+                           anchorOk ? 1 : 0, arenaOk ? 1 : 0,
+                           reason, hasSnapPair ? fieldDiffBuf : "<no snapshot>");
+            }
+
+            // Append detailed baseline vs trial F-1/F snapshots, Emote/Cam hex diagnostics,
+            // gameplay_diff & final-frame summary for verify10_report.txt (#57 #3, #117, #129)
+            try {
+            std::string entry;
+            char hdr[896]{};
+            std::snprintf(hdr, sizeof(hdr),
+                          "[trial %u/%u] DIFF anchor=%d arena=%d idx=%u cause=%s mode=%s wall_ms=%llu fps=%.1f speedup=%.2fx | %s\n  fields: %s",
+                          trialNo, totalTrials, anchorOk ? 1 : 0, arenaOk ? 1 : 0,
+                          divIdx,
+                          DesyncCauseName(!anchorOk ? anchorDiff.cause : (!arenaOk ? arenaDiff.cause : streamRep.firstDiff.cause)),
+                          modeTag, static_cast<unsigned long long>(elapsedMs), realFps, speedup,
+                          reason,
+                          hasSnapPair ? fieldDiffBuf : "<no snapshot>");
+            entry = hdr;
+
+            char sLine[512]{};
+            if (divIdx > 0U && (divIdx - 1U) < verify10RefSnaps_.size() && (divIdx - 1U) < verify10CurSnaps_.size()) {
+                FormatSnapshotSummaryLine(verify10RefSnaps_[divIdx - 1U], sLine, sizeof(sLine));
+                entry += "\n  ref[F-1]: ";
+                entry += sLine;
+                FormatSnapshotSummaryLine(verify10CurSnaps_[divIdx - 1U], sLine, sizeof(sLine));
+                entry += "\n  cur[F-1]: ";
+                entry += sLine;
+            }
+            if (divIdx < verify10RefSnaps_.size() && divIdx < verify10CurSnaps_.size()) {
+                FormatSnapshotSummaryLine(verify10RefSnaps_[divIdx], sLine, sizeof(sLine));
+                entry += "\n  ref[F  ]: ";
+                entry += sLine;
+                FormatSnapshotSummaryLine(verify10CurSnaps_[divIdx], sLine, sizeof(sLine));
+                entry += "\n  cur[F  ]: ";
+                entry += sLine;
+            }
+
+            // 1-shot read-only Emote / Turn / Camera IIR / Clock hex diagnostics at F-1 & F (#116/#117)
+            char dLine[2048]{};
+            if (divIdx > 0U && (divIdx - 1U) < verify10RefSnaps_.size() && (divIdx - 1U) < verify10CurSnaps_.size()) {
+                (void)FormatEmoteCamDiagDiff(verify10RefSnaps_[divIdx - 1U].diag,
+                                             verify10CurSnaps_[divIdx - 1U].diag,
+                                             dLine, sizeof(dLine));
+                entry += "\n  diag[F-1]: ";
+                entry += dLine;
+            }
+            if (!anchorOk) {
+                (void)FormatEmoteCamDiagDiff(verify10RefAnchorASnap_.diag,
+                                             verify10CurAnchorASnap_.diag,
+                                             dLine, sizeof(dLine));
+                entry += "\n  diag[F  ]: ";
+                entry += dLine;
+            } else if (divIdx < verify10RefSnaps_.size() && divIdx < verify10CurSnaps_.size()) {
+                (void)FormatEmoteCamDiagDiff(verify10RefSnaps_[divIdx].diag,
+                                             verify10CurSnaps_[divIdx].diag,
+                                             dLine, sizeof(dLine));
+                entry += "\n  diag[F  ]: ";
+                entry += dLine;
+            }
+
+            // Read-only Animation / SyncBlend Layer-0 diff at F0_pre, F-1 & F
+            char aLine[3072]{};
+            if (verify10RefF0PreAnimDiag_.hasDiag != 0U || verify10CurF0PreAnimDiag_.hasDiag != 0U) {
+                (void)FormatAnimDiagDiff(verify10RefF0PreAnimDiag_, verify10CurF0PreAnimDiag_, aLine, sizeof(aLine));
+                entry += "\n  anim[F0_pre]: ";
+                entry += aLine;
+            }
+            if (divIdx > 0U && (divIdx - 1U) < verify10RefAnimDiags_.size() && (divIdx - 1U) < verify10CurAnimDiags_.size()) {
+                (void)FormatAnimDiagDiff(verify10RefAnimDiags_[divIdx - 1U],
+                                         verify10CurAnimDiags_[divIdx - 1U],
+                                         aLine, sizeof(aLine));
+                entry += "\n  anim[F-1]: ";
+                entry += aLine;
+            }
+            if (divIdx < verify10RefAnimDiags_.size() && divIdx < verify10CurAnimDiags_.size()) {
+                (void)FormatAnimDiagDiff(verify10RefAnimDiags_[divIdx],
+                                         verify10CurAnimDiags_[divIdx],
+                                         aLine, sizeof(aLine));
+                entry += "\n  anim[F  ]: ";
+                entry += aLine;
+            }
+
+            // Post-diff gameplay summary + final-frame comparison (#117)
+            char gpBuf[768]{};
+            if (!hasGameplayDiff && !lenMismatch) {
+                std::snprintf(gpBuf, sizeof(gpBuf),
+                              "\n  gameplay_diff: NONE (diffFrames=%u/%zu all HASH_ONLY_SUBTLE; final F%u %s)",
+                              totalDiffFrames, nComp, finalIdx, finalTag);
+            } else if (!hasGameplayDiff && lenMismatch) {
+                std::snprintf(gpBuf, sizeof(gpBuf),
+                              "\n  gameplay_diff: LENGTH_MISMATCH (ref=%zuF cur=%zuF; diffFrames=%u/%zu; final F%u %s)",
+                              verify10RefStream_.size(), verify10CurStream_.size(),
+                              totalDiffFrames, nComp, finalIdx, finalTag);
+            } else {
+                std::snprintf(gpBuf, sizeof(gpBuf),
+                              "\n  gameplay_diff: @F%u (%s: %s | diffFrames=%u/%zu gameplayFrames=%u; final F%u %s)",
+                              firstGameplayIdx, DesyncCauseName(firstGameplayDiff.cause),
+                              firstGameplayDiff.message, totalDiffFrames, nComp,
+                              gameplayDiffFrames, finalIdx, finalTag);
+            }
+            entry += gpBuf;
+
+            if (hasGameplayDiff && firstGameplayIdx != divIdx &&
+                firstGameplayIdx < verify10RefSnaps_.size() && firstGameplayIdx < verify10CurSnaps_.size()) {
+                char gpFieldBuf[512]{};
+                (void)FormatSnapshotFieldDiff(verify10RefSnaps_[firstGameplayIdx],
+                                              verify10CurSnaps_[firstGameplayIdx],
+                                              gpFieldBuf, sizeof(gpFieldBuf));
+                entry += "\n  gameplay_fields: ";
+                entry += gpFieldBuf;
+            }
+
+            if (hasFinalFrame) {
+                if (finalExact) {
+                    std::snprintf(gpBuf, sizeof(gpBuf),
+                                  "\n  final[F%u]: EXACT (stateHash32=0x%08X)",
+                                  finalIdx, verify10CurStream_[finalIdx].stateHash32);
+                    entry += gpBuf;
+                } else {
+                    char finFieldBuf[512]{};
+                    bool hasFinSnap = (finalIdx < verify10RefSnaps_.size() && finalIdx < verify10CurSnaps_.size());
+                    if (hasFinSnap) {
+                        (void)FormatSnapshotFieldDiff(verify10RefSnaps_[finalIdx],
+                                                      verify10CurSnaps_[finalIdx],
+                                                      finFieldBuf, sizeof(finFieldBuf));
+                    }
+                    std::snprintf(gpBuf, sizeof(gpBuf),
+                                  "\n  final[F%u]: %s (%s | fields: %s)",
+                                  finalIdx, finalTag, finalDiff.message,
+                                  hasFinSnap ? finFieldBuf : "<no snapshot>");
+                    entry += gpBuf;
+                }
+            }
+
+            verify10ReportLines_.push_back(std::move(entry));
+            } catch (...) {
+            }
+        }
+    }
+
+    {
+        std::string swspMode;
+        SweetspotStats swspSt{};
+        GetSweetspotSnapshot(swspMode, swspSt);
+        if (swspMode != "vanilla" && host_ && host_->Log) {
+            host_->Log(selfId_,
+                       "[tas] Sweetspot summary (trial %u/%u): mode='%s' mixed=%llu sweet=%llu normal=%llu cursor=%llu",
+                       trialNo, totalTrials, swspMode.c_str(),
+                       static_cast<unsigned long long>(swspSt.mixedTieBreaks),
+                       static_cast<unsigned long long>(swspSt.sweetWins),
+                       static_cast<unsigned long long>(swspSt.normalWins),
+                       static_cast<unsigned long long>(swspSt.seqCursor));
+        }
+    }
+
+    const std::uint32_t nextTrial = verify10Trial_.fetch_add(1U, std::memory_order_acq_rel) + 1U;
+    const bool finished = (nextTrial >= totalTrials);
+    WriteVerify10ReportFile(/*announceToChat=*/finished, finished ? "COMPLETE" : "IN_PROGRESS");
+    if (finished) {
+        const std::uint32_t passedCnt = verify10Passed_.load(std::memory_order_acquire);
+        const bool trialsAllPassed    = (passedCnt == totalTrials);
+        const bool refFpOk            = (!verify10RequireRefFp_) || (verify10RefFpStatus_ == RefFpStatus::Exact);
+        const bool allPassed          = trialsAllPassed && refFpOk;
+        const char* refStatusStr      = RefFpStatusName(verify10RefFpStatus_);
+        const std::uint32_t refM      = verify10RefFpMatchedFrames_;
+        const std::uint32_t refT      = verify10RefFpTotalFrames_;
+        const bool reqRef             = verify10RequireRefFp_;
+        verify10Active_.store(false, std::memory_order_release);
+        hasActiveInjectFrame_.store(false, std::memory_order_release);
+        if (trialsAllPassed && !verify10RefStream_.empty() && verify10RefStream_.size() == frames_.size()) {
+            try {
+                recFingerprints_ = verify10RefStream_;
+                recFpCount_.store(static_cast<std::uint32_t>(recFingerprints_.size()), std::memory_order_release);
+                if (verify10RefSnaps_.size() == frames_.size()) recSnaps_ = verify10RefSnaps_;
+            } catch (...) {
+            }
+        }
+        RestoreAllEngineOverrides(mhMain);
+        mode_.store(static_cast<std::uint8_t>(EngineMode::Idle), std::memory_order_release);
+        if (host_ && host_->Log) {
+            host_->Log(selfId_,
+                       "[tas] verify COMPLETE: %u/%u exact matches (%s) | RefFp=%s (%u/%u)%s",
+                       passedCnt, totalTrials,
+                       allPassed ? "PASS" : "DIVERGED",
+                       refStatusStr, refM, refT,
+                       reqRef ? " [required]" : "");
+        }
+        if (host_ && host_->ChatPrintfAsync) {
+            host_->ChatPrintfAsync("[tas] verify COMPLETE: %u/%u exact matches (%s) | RefFp=%s (%u/%u).",
+                                   passedCnt, totalTrials,
+                                   allPassed ? "PASS" : "DIVERGED",
+                                   refStatusStr, refM, refT);
+        }
+#if TAS_DEV_TOOLS
+        TriggerAutoVerifyExitIfArmed(mhMain, allPassed, "COMPLETE");
+#else
+        (void)allPassed;
+#endif
+        return;
+    }
+
+    // Kick off next restart cleanly (reuse requested loadout; in-quest unchanged -> fast setId=-1)
+    hasActiveInjectFrame_.store(false, std::memory_order_release);
+    ApplyTurboState(mhMain, false);
+    ApplyPauseRegisters(mhMain, false, 0);
+    BeginRestartSequence(restartQuestId_, PostRestartAction::Verify10, restartRequestedBiqSetId_);
+}
+
+void TasEngine::OnMainUpdateTiming(std::uintptr_t mhMain) noexcept {
+    mainTimingTicks_.fetch_add(1ULL, std::memory_order_acq_rel);
+    cachedMhMain_.store(mhMain, std::memory_order_release);
+    const auto orig = hooks_[addr::kHookMainUpdateTiming].Original<MainUpdateTimingFn>();
+    if (!orig) return;
+
+    // 0. Check external Better-IN-Q restart/reset BEFORE finalizing the previous recording tick so
+    //    the frame during which the reset hotkey initiated quest teardown is never committed/fingerprinted.
+    CheckExternalBetterInqRestartDuringRecord(mhMain);
+
+    // 1. Finalize the simulation frame that just finished (commit recorded frame / check fingerprint)
+    FinalizePreviousActiveSimTick();
+
+    // 1b. Drain external Studio Named Pipe RPCs strictly on the main sim thread
+    if (ipcServer_.PumpMainThreadRpc() > 0U) {
+        shmDirty_.store(true, std::memory_order_release);
+    }
+
+    // 2. Drain any pending main-thread CLI commands
+    ProcessPendingActionOnMainThread(mhMain);
+
+    isMultiplayerQuestLive_.store(IsMultiplayerQuestLive(), std::memory_order_release);
+
+    // 2a0. Recording lifecycle: mid-recording multiplayer stop (#69), quest Clear/Fail latch & Quest-Leave auto-save (#65/#67)
+    StepRecordingLifecycleOnMainThread(mhMain);
+
+    // 2a1. Auto-Record watchdog: detect solo quest depart / BetterINQ reset while IDLE (#65/#69)
+    StepAutoRecWatchdogOnMainThread(mhMain);
+
+#if TAS_DEV_TOOLS
+    // 2a. Unattended Hub/Quest auto-verify trigger (QoL 2, #138)
+    if (autoVerifyArmed_.load(std::memory_order_acquire)) {
+        StepAutoVerifyTriggerOnMainThread(mhMain);
+    }
+#endif
+
+    // 2b. Advance completed verify10 trial PRE-orig so no trailing neutral tick runs (#22 #4)
+    if (static_cast<EngineMode>(mode_.load(std::memory_order_acquire)) == EngineMode::Verify10 &&
+        verify10Active_.load(std::memory_order_acquire) &&
+        GetRestartStage() == RestartStage::None &&
+        curFrame_.load(std::memory_order_acquire) >= verify10TargetFrames_) {
+        AdvanceVerify10Trial(mhMain);
+    }
+
+    // 3. Evaluate 0-overshoot Auto-Pause at Frame K / tape end BEFORE calling orig
+    if (pendingAutoPause_) {
+        pendingAutoPause_ = false;
+        const EngineMode prevMode = static_cast<EngineMode>(mode_.load(std::memory_order_acquire));
+        CancelCondStepInternal();
+        hasActiveInjectFrame_.store(false, std::memory_order_release);
+        ApplyTurboState(mhMain, false);
+        ApplyPauseRegisters(mhMain, true, 0);
+        const std::uint32_t curF = curFrame_.load(std::memory_order_acquire);
+        paused_.store(true, std::memory_order_release);
+        const bool wasRec = (prevMode == EngineMode::Recording);
+        pausedFromRecording_.store(wasRec, std::memory_order_release);
+        pausedFromPlaying_.store(!wasRec && curF < frames_.size(), std::memory_order_release);
+        hasFfTarget_.store(false, std::memory_order_release);
+        mode_.store(static_cast<std::uint8_t>(EngineMode::Paused), std::memory_order_release);
+        shmDirty_.store(true, std::memory_order_release);
+        LogWwiseHealthOnMainThread("auto-pause");
+        if (host_ && host_->ChatPrintfAsync) {
+            if (!refFingerprints_.empty() && !hasFirstDivergence_.load(std::memory_order_acquire)) {
+                host_->ChatPrintfAsync(
+                    "[tas] Auto-paused at Frame %u (0-frame overshoot, 0 desyncs vs %zu refFPs; type '$rng tas stop' or '$rng tas resume' to unfreeze).",
+                    curF, refFingerprints_.size());
+            } else {
+                host_->ChatPrintfAsync(
+                    "[tas] Auto-paused at Frame %u (0-frame overshoot; type '$rng tas stop' or '$rng tas resume' to unfreeze).",
+                    curF);
+            }
+        }
+    }
+
+    // 4. Step Frame-0 Sync Barrier if restarting
+    if (GetRestartStage() != RestartStage::None) {
+        StepRestartStateMachine(mhMain);
+    }
+
+    const EngineMode curMode = static_cast<EngineMode>(mode_.load(std::memory_order_acquire));
+
+    // 5. External pause mutation detection (#9 §3)
+    if (curMode != EngineMode::Idle && !tasOwnsPause_ && !externalPauseWarned_.load(std::memory_order_acquire)) {
+        std::uint8_t pNext = 0U;
+        if (ReadPauseNextFrameSEH(mhMain, pNext) && pNext != 0U) {
+            externalPauseWarned_.store(true, std::memory_order_release);
+            if (host_ && host_->ChatPrintAsync) {
+                host_->ChatPrintAsync("[tas] WARNING: sMain+0x8E mutated externally (avoid mhw_hfi [I]/[O] during TAS).");
+            }
+        }
+    }
+
+    // 5b. Defensive 1-shot warning if MHW native chat (`sMhGUI+0x146CA`) is open during active Playing/Verify10 (#199/#200)
+    if (curMode == EngineMode::Playing ||
+        (curMode == EngineMode::Verify10 && GetRestartStage() == RestartStage::None)) {
+        CheckAndWarnNativeChatOpenOnMainThread();
+    }
+
+    // 6. Slow-Mo exact-60Hz 1/N cadence (NEVER scales mDeltaTime!)
+    const bool isPausedNow = paused_.load(std::memory_order_acquire);
+    const bool isTurboNow  = turboActive_.load(std::memory_order_acquire);
+    const std::uint32_t slowNow = slowFactor_.load(std::memory_order_acquire);
+    if ((curMode == EngineMode::Playing || curMode == EngineMode::Recording) &&
+        !isPausedNow && !isTurboNow && slowNow > 1U) {
+        ++slowCadenceTick_;
+        const std::int32_t step = ((slowCadenceTick_ % slowNow) == 0ULL) ? 1 : 0;
+        ApplyPauseRegisters(mhMain, true, step);
+    }
+
+    // 6b. Condition-Gated Stepping in Paused mode: arm next exact 1F step
+    if (condStepArmNextTick_) {
+        condStepArmNextTick_ = false;
+        if (condStepActive_.load(std::memory_order_acquire) &&
+            !pendingAutoPause_ &&
+            curMode == EngineMode::Paused) {
+            ApplyPauseRegisters(mhMain, true, 1);
+        }
+    }
+
+    // 7. Re-assert true single-thread (+0xCC=1 & +0xD0=1), cpuopt parallel_contacts neutralizer,
+    //    temporary Steam session join-block, & FPS/Turbo Tier-1 registers right before orig while active.
+    SyncJoinBlockOnMainThread(ShouldBlockJoinsForCurrentMode());
+    const bool  detActive = determinismActive_.load(std::memory_order_acquire);
+    const float activeFps = GetTargetFps();
+    if (detActive) {
+        EnsureSingleThreadEnabled(mhMain);
+        SaveUserTurboSettingsIfNeeded(mhMain);
+    }
+    if (isTurboNow) {
+        // Scope +0x60=0 / +0x5C=1e6f strictly inside orig(mhMain) (#236/#237)
+        WriteMainTurboRegsSEH(exeBase_, mhMain, 0U, kTurboFpsLimit, 0U);
+    } else if (detActive) {
+        // Pace 1x at exact deterministic activeFps:
+        //   60 FPS     -> (+0x60=1, +0x5C=60.0f) [bit-exact legacy]
+        //   Non-60 FPS -> (+0x60=0, +0x5C=activeFps, VSync off above 60Hz so display VSync cannot cap 90/120 FPS!)
+        const std::uint8_t  fixReg  = IsLegacyFixed60Fps(activeFps) ? 1U : 0U;
+        const std::uint32_t swapInt = (activeFps > 60.5f) ? 0U : savedSwapInterval_;
+        WriteMainTurboRegsSEH(exeBase_, mhMain, fixReg, activeFps, swapInt);
+    }
+
+    // 8. Invoke vanilla `sMain::updateTiming`
+#if TAS_DEV_TOOLS
+    const bool profOrig = prof_.enabled.load(std::memory_order_relaxed);
+    if (profOrig) prof_.marks.origBegin = ProfNow();
+    orig(mhMain);
+    if (profOrig) prof_.marks.origEnd = ProfNow();
+#else
+    orig(mhMain);
+#endif
+
+    // 9. Post-orig: check whether this iteration is an active simulation tick (`+0x8F == 0`)
+    std::uint8_t idleFlag = 0U;
+    (void)ReadPausedIdleFlagSEH(mhMain, idleFlag);
+    const bool activeSim = (idleFlag == 0U);
+
+    // Enforce fixed activeFps delta & virtualized wall-clock whenever TAS determinism is engaged
+    if (detActive) {
+        if (!virtualClockAnchored_) {
+            std::uint64_t wallMs = 0ULL;
+            std::uint32_t wallF  = 0U;
+            std::uint8_t  fixFr  = 0U;
+            float         fpsLim = 60.0f;
+            std::uint32_t reqThr = 0U;
+            std::uint8_t  pNext  = 0U;
+            std::uint8_t  pIdle  = 0U;
+            if (ReadMainTimingFieldsSEH(mhMain, wallMs, wallF, fixFr, fpsLim, reqThr, pNext, pIdle)) {
+                AlignVirtualClockBases(wallMs, wallF, virtualBaseMs_, virtualBaseWallFrame_);
+                virtualSimFrames_     = 0ULL;
+                virtualClockAnchored_ = true;
+            }
+        }
+        if (activeSim) {
+            ++virtualSimFrames_;
+        }
+        const std::uint64_t vMs = ComputeVirtualClockMs(virtualBaseMs_, virtualSimFrames_, activeFps);
+        const std::uint32_t vWf = virtualBaseWallFrame_ + static_cast<std::uint32_t>(virtualSimFrames_);
+        EnforceFixedFpsAndVirtualClockSEH(mhMain, activeFps, vMs, vWf);
+        // Post-orig cpuopt parallel_contacts neutralizer (#254/#256): beats cpuopt's pre-updateTiming
+        // rewrite under BOTH hook chain orders (rng_tas-outer AND cpuopt-outer) before sMhCollision::move!
+        EnsureParallelContactsDisabled(mhMain);
+    }
+
+    inActiveSimTick_.store(activeSim, std::memory_order_release);
+    UpdateLiveSimFpsOnMainThread(activeSim);
+
+    bool approachingStop = false;
+
+    if (!activeSim) {
+        hasActiveInjectFrame_.store(false, std::memory_order_release);
+        if (isPausedNow) {
+            // Prevent live mouse drift while paused
+            SuppressLiveMouseAndKbCamSEH(exeBase_, false);
+        }
+        PublishShmOnMainThread(nullptr, nullptr, false);
+    } else {
+        // Active simulation tick started
+        simTickCounter_.fetch_add(1ULL, std::memory_order_acq_rel);
+        lastTickWasActiveSim_ = true;
+        lastTickWasRecording_ = false;
+        lastTickWasPlaying_   = false;
+        lastTickWasLatchStep_ = false;
+        recTickFrame_         = TasFrame{};
+        hasActiveInjectFrame_.store(false, std::memory_order_release);
+
+        const std::uint32_t curF = curFrame_.load(std::memory_order_acquire);
+
+        if (curMode == EngineMode::Recording) {
+            lastActiveFrame_      = curF;
+            lastTickWasRecording_ = true;
+        } else if (curMode == EngineMode::Playing) {
+            if (curF < frames_.size()) {
+                activeInjectFrame_    = frames_[curF];
+                lastActiveFrame_      = curF;
+                lastTickWasPlaying_   = true;
+                hasActiveInjectFrame_.store(true, std::memory_order_release);
+                const std::uint32_t nextF = curF + 1U;
+                curFrame_.store(nextF, std::memory_order_release);
+
+                if (nextF >= frames_.size() ||
+                    (hasFfTarget_.load(std::memory_order_acquire) &&
+                     nextF >= ffTargetFrame_.load(std::memory_order_acquire))) {
+                    pendingAutoPause_ = true;
+                    approachingStop   = true;
+                }
+            } else {
+                pendingAutoPause_ = true;
+                approachingStop   = true;
+            }
+        } else if (curMode == EngineMode::Verify10 &&
+                   GetRestartStage() == RestartStage::None &&
+                   verify10Active_.load(std::memory_order_acquire)) {
+            if (curF < verify10TargetFrames_) {
+                if (curF < frames_.size()) {
+                    activeInjectFrame_ = frames_[curF];
+                } else {
+                    activeInjectFrame_ = TasFrame{}; // Neutral deterministic hold
+                    activeInjectFrame_.flags = static_cast<std::uint8_t>(
+                        kTasFrameFlagHasPad0 | kTasFrameFlagHasPad1 | kTasFrameFlagHasCmdCtrl);
+                }
+                lastActiveFrame_    = curF;
+                lastTickWasPlaying_ = true;
+                hasActiveInjectFrame_.store(true, std::memory_order_release);
+                const std::uint32_t nextF = curF + 1U;
+                curFrame_.store(nextF, std::memory_order_release);
+                if (nextF >= verify10TargetFrames_) {
+                    approachingStop = true;
+                }
+            } else {
+                approachingStop = true;
+            }
+        } else if (curMode == EngineMode::Paused) {
+            // Stepped frame while paused! Check if Pause-Time Input Latch (or trailing 1F release) is active
+            bool latchArmed = false;
+            {
+                std::lock_guard<std::mutex> lk(stateMx_);
+                latchArmed = latch_.armed;
+            }
+            const bool releasePend = latchReleasePending_.load(std::memory_order_acquire);
+            if (latchArmed || releasePend) {
+                const bool wasReleaseOnly = (!latchArmed && releasePend);
+                latchReleasePending_.store(false, std::memory_order_release);
+                BuildLatchFrame(activeInjectFrame_);
+                if (wasReleaseOnly) {
+                    // Guarantee kbmHotbarRel / padRel injection & unfocused neutralization on the release frame
+                    activeInjectFrame_.flags |= kTasFrameFlagHasKbm;
+                }
+                lastTickWasLatchStep_ = true;
+                hasActiveInjectFrame_.store(true, std::memory_order_release);
+                if (pausedFromRecording_.load(std::memory_order_acquire)) {
+                    recTickFrame_         = activeInjectFrame_;
+                    lastActiveFrame_      = curF;
+                    lastTickWasRecording_ = true;
+                }
+            } else if (pausedFromPlaying_.load(std::memory_order_acquire) && curF < frames_.size()) {
+                activeInjectFrame_  = frames_[curF];
+                lastActiveFrame_    = curF;
+                lastTickWasPlaying_ = true;
+                hasActiveInjectFrame_.store(true, std::memory_order_release);
+                const std::uint32_t nextF = curF + 1U;
+                curFrame_.store(nextF, std::memory_order_release);
+                if (nextF >= frames_.size()) {
+                    pendingAutoPause_ = true;
+                }
+            } else if (pausedFromRecording_.load(std::memory_order_acquire)) {
+                lastActiveFrame_      = curF;
+                lastTickWasRecording_ = true;
+            }
+        } else {
+            // Idle / Restarting live telemetry refresh (throttled ~60Hz inside PublishShmOnMainThread)
+            PublishShmOnMainThread(nullptr, nullptr, false);
+        }
+    }
+
+    // Evaluate GPU-safe Turbo Tier-2 (Backend cDraw Neutralizer) & Deterministic Scope-MT FF
+    // once per frame before `sRender::beginFrame`.
+    ffMtMainTid_.store(static_cast<std::uint32_t>(::GetCurrentThreadId()), std::memory_order_release);
+    if (!patchP1AttemptedOnMain_) {
+        patchP1AttemptedOnMain_ = true;
+        bool applied = false;
+        bool already = false;
+        if (exeBase_ != 0U && exeBase_ + addr::kRvaStampCurFrameDrawnPassMask + 16U <= exeEnd_) {
+            (void)ApplyPatchP1AtomicSEH(exeBase_ + addr::kRvaStampCurFrameDrawnPassMask, applied, already);
+        }
+        patchP1Applied_.store(applied, std::memory_order_release);
+        patchP1AlreadyPatched_.store(already, std::memory_order_release);
+        if (host_ && host_->Log) {
+            host_->Log(selfId_,
+                       "[tas] Patch P1 (@ +0x%X, main-thread lazy): applied=%d alreadyPatched=%d (RenderMove MT %s)",
+                       addr::kRvaStampCurFrameDrawnPassMask,
+                       applied ? 1 : 0, already ? 1 : 0,
+                       IsPatchP1Active() ? "READY" : "GATED OFF");
+        }
+    }
+    UpdateRenderSkipForTick(activeSim, curMode, approachingStop);
+    UpdateFfMtForTick(mhMain, activeSim, curMode, approachingStop);
+    FfMtTripDiag pendingTripDiag{};
+    if (ffMtCtrl_.ConsumeTripDiagLogPending(pendingTripDiag) && host_ && host_->Log) {
+        const std::string resolved = FormatFfMtTripDiag(pendingTripDiag, /*resolveNonExeModules=*/true);
+        host_->Log(selfId_, "[tas] FF-MT tripwire stack (resolved): %s", resolved.c_str());
+    }
+}
+
+
+} // namespace tas

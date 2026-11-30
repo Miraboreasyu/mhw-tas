@@ -1,0 +1,468 @@
+#include "tas_engine_internal.h"
+
+namespace tas {
+using namespace engine_detail;
+
+namespace engine_detail {
+thread_local std::uint32_t  g_guiObjEffectDrawDepth   = 0U;
+
+} // namespace engine_detail
+
+void __fastcall TasEngine::Hook_DispatchRenderWorkers(std::uintptr_t sMhRender) {
+    TasEngine& self = Instance();
+    AtomicDetour& d = self.hooks_[addr::kHookDispatchRenderWorkers];
+    AtomicDetour::ScopedCall callGuard(d);
+    const auto orig = d.Original<DispatchRenderWorkersFn>();
+    if (!orig) return;
+
+#if TAS_DEV_TOOLS
+    struct ProfDispatchScope {
+        TasEngine&    s;
+        bool          on;
+        bool          isMain;
+        std::uint64_t t0;
+        explicit ProfDispatchScope(TasEngine& e) noexcept
+            : s(e), on(e.prof_.enabled.load(std::memory_order_relaxed)), isMain(false), t0(0ULL) {
+            if (on) {
+                isMain = s.ProfOnMainThread();
+                if (!isMain) s.prof_.renderThreadActive.store(true, std::memory_order_relaxed);
+                t0 = ProfNow();
+            }
+        }
+        ~ProfDispatchScope() noexcept {
+            if (!on) return;
+            const std::uint64_t dt = ProfNow() - t0;
+            if (isMain) {
+                s.prof_.extras.dispatchMainTicks += dt;
+                ++s.prof_.extras.dispatchMainCalls;
+            } else {
+                s.prof_.renderThreadActive.store(false, std::memory_order_relaxed);
+                s.prof_.renderDispTicks.fetch_add(dt, std::memory_order_relaxed);
+                s.prof_.renderDispCalls.fetch_add(1ULL, std::memory_order_relaxed);
+            }
+        }
+    } profDispatch(self);
+#endif
+
+    if (!d.IsShuttingDown() &&
+        !self.shuttingDown_.load(std::memory_order_acquire) &&
+        IsUserPtr(sMhRender)) {
+        std::uint32_t curParity = 0U;
+        bool parallel = true;
+        bool isD3D12  = false;
+        if (ReadRenderDispatchMetaSEH(self.exeBase_, self.exeEnd_, sMhRender,
+                                      curParity, parallel, isD3D12) &&
+            self.renderSkipCtrl_.ConsumeDispatchSkip(curParity, parallel)) {
+            const std::uint32_t readParity = RenderSkipController::ComputeReadParity(curParity, parallel);
+            DrawNeutralizeStats stats{};
+            (void)NeutralizeRenderDrawListsSEH(sMhRender, readParity, isD3D12, &self.preserveComputeKeys_, stats);
+        }
+    }
+
+    // ALWAYS forward to orig(sMhRender): DX12 workers/barriers/cmdList closes, DX11 executor,
+    // System_CopyToBackBuffer (sortKey == 0x8FFFFFFF), and SPL/ImGui run 100% vanilla.
+    orig(sMhRender);
+}
+
+// ---- Hooks #9..#14: Deterministic Scope-MT Fast-Forward Wrappers ----
+
+void __fastcall TasEngine::Hook_SMhRenderMove(std::uintptr_t sMhRender) {
+    TasEngine& self = Instance();
+    AtomicDetour& d = self.hooks_[addr::kHookSMhRenderMove];
+    AtomicDetour::ScopedCall callGuard(d);
+    const auto orig = d.Original<SMhRenderMoveFn>();
+    if (!orig) return;
+
+    std::atomic<std::uintptr_t>* profSlot = nullptr;
+#if TAS_DEV_TOOLS
+    if (self.prof_.enabled.load(std::memory_order_relaxed) && self.ProfOnMainThread()) {
+        const int l2Idx = prof::FindLevel2SpecForSite(0x01AF3E0DU);
+        if (l2Idx >= 0) profSlot = &self.prof_.hookedL2Slot[l2Idx];
+    }
+#endif
+
+    std::uint32_t curParity = 0U;
+    if (!d.IsShuttingDown() &&
+        !self.shuttingDown_.load(std::memory_order_acquire) &&
+        ReadRenderDrawBufParitySEH(sMhRender, curParity)) {
+        self.renderSkipCtrl_.CommitWriteParity(curParity);
+    }
+
+    if (!d.IsShuttingDown() &&
+        !self.shuttingDown_.load(std::memory_order_acquire) &&
+        self.ffMtCtrl_.AllowsRenderMove(self.IsPatchP1Active()) &&
+        static_cast<std::uint32_t>(::GetCurrentThreadId()) == self.ffMtMainTid_.load(std::memory_order_relaxed)) {
+        const std::uintptr_t mhMain = self.cachedMhMain_.load(std::memory_order_acquire);
+        const std::uint32_t  effThr = self.ffMtCtrl_.EffectiveThreads();
+        bool raised = false;
+        InvokeMainThreadScope1ArgSEH(orig, sMhRender, mhMain, effThr,
+                                     &self.ffMtScopeState_, kFfMtScopeRenderMove, raised, profSlot);
+        if (raised) self.ffMtCtrl_.NoteScopeEntry(kFfMtScopeRenderMove);
+        return;
+    }
+#if TAS_DEV_TOOLS
+    if (profSlot) {
+        Invoke1ArgWithProfSlotSEH(orig, sMhRender, profSlot);
+        return;
+    }
+#else
+    (void)profSlot;
+#endif
+    orig(sMhRender);
+}
+
+std::uint8_t __fastcall TasEngine::Hook_UmbraShadowCull(std::uintptr_t sUmbra,
+                                                        std::uintptr_t camData,
+                                                        std::uintptr_t shadowData) {
+    TasEngine& self = Instance();
+    AtomicDetour& d = self.hooks_[addr::kHookUmbraShadowCull];
+    AtomicDetour::ScopedCall callGuard(d);
+    const auto orig = d.Original<UmbraShadowCullFn>();
+    if (!orig) return 0U;
+
+    if (!d.IsShuttingDown() &&
+        !self.shuttingDown_.load(std::memory_order_acquire)) {
+        // P2-A: strictly on non-preview ff_mode=skip frames, shadow Umbra culling has zero
+        // impact on cUnit+0x54 gameplay masks (sInstancing tests bit 1 only; uModel/uSpeedTree
+        // test bit 1 only; uMhEffect+0x50 is unread in move). Return 0 cleanly so [cDraw+0x190]&2==0.
+        if (self.renderSkipCtrl_.ShouldSkipQueuedThisTick()) {
+            self.renderSkipCtrl_.NoteShadowCullSkipped();
+            return 0U;
+        }
+        // Preview frames or ff_mode=render: `sUmbra::shadowCull` reuses `QueryA[0..3]` without calling
+        // `vft[+0x28]`, so only `QueryA[0]` is rebound unless `cameraCull` ran 4T MT on the same tick.
+        const std::uint64_t curTick = self.simTickCounter_.load(std::memory_order_acquire);
+        if (self.ffMtCtrl_.AllowsTier1b() &&
+            static_cast<std::uint32_t>(::GetCurrentThreadId()) == self.ffMtMainTid_.load(std::memory_order_relaxed) &&
+            self.umbraCamMtTick_.load(std::memory_order_acquire) == curTick &&
+            self.umbraCamMtPtr_.load(std::memory_order_acquire) == sUmbra) {
+            const std::uint32_t effThr = self.ffMtCtrl_.EffectiveThreads();
+            bool raised = false;
+            const std::uint8_t ret = InvokeUmbraShadowScopeSEH(orig, sUmbra, camData, shadowData,
+                                                               effThr, &self.ffMtScopeState_, raised);
+            if (raised) self.ffMtCtrl_.NoteScopeEntry(kFfMtScopeUmbraShadow);
+            return ret;
+        }
+    }
+    return orig(sUmbra, camData, shadowData);
+}
+
+std::uint8_t __fastcall TasEngine::Hook_UmbraCameraCull(std::uintptr_t sUmbra,
+                                                        std::uintptr_t camData) {
+    TasEngine& self = Instance();
+    AtomicDetour& d = self.hooks_[addr::kHookUmbraCameraCull];
+    AtomicDetour::ScopedCall callGuard(d);
+    const auto orig = d.Original<UmbraCameraCullFn>();
+    if (!orig) return 0U;
+
+    const std::uint32_t curTid = static_cast<std::uint32_t>(::GetCurrentThreadId());
+    const bool onMain = (curTid == self.ffMtMainTid_.load(std::memory_order_relaxed));
+
+    // Strictly Tier 1b ONLY (Tier 1a keeps cameraCull serial!)
+    if (!d.IsShuttingDown() &&
+        !self.shuttingDown_.load(std::memory_order_acquire) &&
+        self.ffMtCtrl_.AllowsTier1b() &&
+        onMain) {
+        const std::uint32_t effThr = self.ffMtCtrl_.EffectiveThreads();
+        bool raised = false;
+        const std::uint8_t ret = InvokeUmbraCameraScopeSEH(orig, sUmbra, camData,
+                                                           effThr, &self.ffMtScopeState_, raised);
+        if (raised) self.ffMtCtrl_.NoteScopeEntry(kFfMtScopeUmbraCamera);
+        if (raised && ret != 0U) {
+            self.umbraCamMtPtr_.store(sUmbra, std::memory_order_release);
+            self.umbraCamMtTick_.store(self.simTickCounter_.load(std::memory_order_acquire), std::memory_order_release);
+        } else {
+            self.umbraCamMtTick_.store(~0ULL, std::memory_order_release);
+        }
+        return ret;
+    }
+    if (onMain) {
+        self.umbraCamMtTick_.store(~0ULL, std::memory_order_release);
+    }
+    return orig(sUmbra, camData);
+}
+
+void __fastcall TasEngine::Hook_SMhSceneMove(std::uintptr_t sMhScene) {
+    TasEngine& self = Instance();
+    AtomicDetour& d = self.hooks_[addr::kHookSMhSceneMove];
+    AtomicDetour::ScopedCall callGuard(d);
+    const auto orig = d.Original<SMhSceneMoveFn>();
+    if (!orig) return;
+
+    if (!d.IsShuttingDown() &&
+        !self.shuttingDown_.load(std::memory_order_acquire) &&
+        self.ffMtCtrl_.AllowsTier1a() &&
+        static_cast<std::uint32_t>(::GetCurrentThreadId()) == self.ffMtMainTid_.load(std::memory_order_relaxed)) {
+        const std::uintptr_t mhMain = self.cachedMhMain_.load(std::memory_order_acquire);
+        const std::uint32_t  effThr = self.ffMtCtrl_.EffectiveThreads();
+        bool raised = false;
+        InvokeMainThreadScope1ArgSEH(orig, sMhScene, mhMain, effThr,
+                                     &self.ffMtScopeState_, kFfMtScopeSceneMove, raised);
+        if (raised) self.ffMtCtrl_.NoteScopeEntry(kFfMtScopeSceneMove);
+        return;
+    }
+    orig(sMhScene);
+}
+
+
+void __fastcall TasEngine::Hook_GuiObjEffectDraw(std::uintptr_t guiObjEffect,
+                                                 std::uintptr_t guiDrawCtx) {
+    TasEngine& self = Instance();
+    AtomicDetour& d = self.hooks_[addr::kHookGuiObjEffectDraw];
+    AtomicDetour::ScopedCall callGuard(d);
+    const auto orig = d.Original<GuiObjEffectDrawFn>();
+    if (!orig) return;
+
+    // Ultra-fast single acquire load when outside FF-MT scopes (100% of 1x / Record / Idle / serial sim)
+    if (d.IsShuttingDown() ||
+        self.shuttingDown_.load(std::memory_order_acquire) ||
+        self.ffMtScopeState_.Depth() == 0U) {
+        orig(guiObjEffect, guiDrawCtx);
+        return;
+    }
+
+    const bool useFastBypass = (self.ffMtScopeState_.ActiveMask() == FfMtScopeBit(kFfMtScopeRenderMove));
+    InvokeGuiObjEffectDrawSEH(orig, guiObjEffect, guiDrawCtx, &g_guiObjEffectDrawDepth,
+                              useFastBypass ? self.host_ : nullptr);
+}
+
+// ---- Hook #16: sUmbra::shadowCull2 (`0x1426E44C0`) — Non-Preview Skip + 4T Preview MT ----
+std::uint8_t __fastcall TasEngine::Hook_UmbraShadowCull2(std::uintptr_t sUmbra,
+                                                         std::uintptr_t camData,
+                                                         std::uintptr_t shadowData) {
+    TasEngine& self = Instance();
+    AtomicDetour& d = self.hooks_[addr::kHookUmbraShadowCull2];
+    AtomicDetour::ScopedCall callGuard(d);
+    const auto orig = d.Original<UmbraShadowCullFn>();
+    if (!orig) return 0U;
+
+    if (!d.IsShuttingDown() &&
+        !self.shuttingDown_.load(std::memory_order_acquire)) {
+        if (self.renderSkipCtrl_.ShouldSkipQueuedThisTick()) {
+            self.renderSkipCtrl_.NoteShadowCullSkipped();
+            return 0U;
+        }
+        if (self.ffMtCtrl_.AllowsTier1a() &&
+            static_cast<std::uint32_t>(::GetCurrentThreadId()) == self.ffMtMainTid_.load(std::memory_order_relaxed)) {
+            const std::uint32_t effThr = self.ffMtCtrl_.EffectiveThreads();
+            bool raised = false;
+            const std::uint8_t ret = InvokeUmbraShadowScopeSEH(orig, sUmbra, camData, shadowData,
+                                                               effThr, &self.ffMtScopeState_, raised);
+            if (raised) self.ffMtCtrl_.NoteScopeEntry(kFfMtScopeUmbraShadow);
+            return ret;
+        }
+    }
+    return orig(sUmbra, camData, shadowData);
+}
+
+// ---- Hook #17: uBaseModel::drawModel (`0x14222E630`, vft+0x1A0) — Non-Preview `cDraw` Command Strip ----
+void __fastcall TasEngine::Hook_BaseModelDrawModel(std::uintptr_t model,
+                                                   std::uintptr_t cDraw,
+                                                   std::uintptr_t modelRes,
+                                                   std::uintptr_t matRes,
+                                                   std::uintptr_t drawCtx) {
+    TasEngine& self = Instance();
+    AtomicDetour& d = self.hooks_[addr::kHookBaseModelDrawModel];
+    AtomicDetour::ScopedCall callGuard(d);
+
+    // Single atomic load fast-path: strictly skips mesh cDraw recording ONLY on non-preview
+    // ff_mode=skip frames while preserving 0x142231AC0 cull, vft+0x150/0x142236DF0 bone ring,
+    // 0x1422290F0 cUnit+0x54 stamp, sCamera RNG, nPrim, and preview frames.
+    if (self.renderSkipCtrl_.ShouldSkipQueuedThisTick() &&
+        !d.IsShuttingDown() &&
+        !self.shuttingDown_.load(std::memory_order_acquire)) {
+        self.renderSkipCtrl_.NoteDrawModelSkipped();
+        return;
+    }
+
+    const auto orig = d.Original<BaseModelDrawModelFn>();
+    if (orig) {
+        orig(model, cDraw, modelRes, matRes, drawCtx);
+    }
+}
+
+// ---- Hook #18: sMhInstancing.v50 (`0x1422E2210`) — Tier 1a/1b Scoped-MT ----
+void __fastcall TasEngine::Hook_SMhInstancingV50(std::uintptr_t sMhInstancing) {
+    TasEngine& self = Instance();
+    AtomicDetour& d = self.hooks_[addr::kHookSMhInstancingV50];
+    AtomicDetour::ScopedCall callGuard(d);
+    const auto orig = d.Original<SMhInstancingV50Fn>();
+    if (!orig) return;
+
+    std::atomic<std::uintptr_t>* profSlot = nullptr;
+#if TAS_DEV_TOOLS
+    if (self.prof_.enabled.load(std::memory_order_relaxed) && self.ProfOnMainThread()) {
+        const int l2Idx = prof::FindLevel2SpecForSite(0x01AF3D69U);
+        if (l2Idx >= 0) profSlot = &self.prof_.hookedL2Slot[l2Idx];
+    }
+#endif
+
+    if (!d.IsShuttingDown() &&
+        !self.shuttingDown_.load(std::memory_order_acquire) &&
+        self.ffMtCtrl_.AllowsTier1a() &&
+        static_cast<std::uint32_t>(::GetCurrentThreadId()) == self.ffMtMainTid_.load(std::memory_order_relaxed)) {
+        const std::uintptr_t mhMain = self.cachedMhMain_.load(std::memory_order_acquire);
+        const std::uint32_t  effThr = self.ffMtCtrl_.EffectiveThreads();
+        bool raised = false;
+        InvokeMainThreadScope1ArgSEH(orig, sMhInstancing, mhMain, effThr,
+                                     &self.ffMtScopeState_, kFfMtScopeInstancingV50, raised, profSlot);
+        if (raised) self.ffMtCtrl_.NoteScopeEntry(kFfMtScopeInstancingV50);
+        return;
+    }
+#if TAS_DEV_TOOLS
+    if (profSlot) {
+        Invoke1ArgWithProfSlotSEH(orig, sMhInstancing, profSlot);
+        return;
+    }
+#else
+    (void)profSlot;
+#endif
+    orig(sMhInstancing);
+}
+
+// ---- Hook #19: sNetwork::move (`0x1422ADAE0`) — Dual-Tier Non-Preview Throttle ----
+// Tier 1 (Strictly Offline — all 4 session slots offline): skip unconditionally on non-preview FF ticks.
+// Tier 2 (Solo quest in Online Steam Lobby — >=1 session online & !IsMultiplayerQuestLive()):
+//   rate-limit to 10 Hz (`kNetMoveOnlineLobbyIntervalMs = 100 ms` wall-clock) so Steamworks
+//   `RunCallbacks` + lobby heartbeats stay well inside Steam's 30s timeout while cutting CPU ~93%.
+// Multiplayer quest (`IsMultiplayerQuestLive()`), preview frames, non-FF, or SEH fault: passthrough.
+void __fastcall TasEngine::Hook_NetworkMove(std::uintptr_t sNet) {
+    TasEngine& self = Instance();
+    AtomicDetour& d = self.hooks_[addr::kHookNetworkMove];
+    AtomicDetour::ScopedCall callGuard(d);
+
+    const bool skipTick = self.renderSkipCtrl_.ShouldSkipQueuedThisTick() &&
+                          !d.IsShuttingDown() &&
+                          !self.shuttingDown_.load(std::memory_order_acquire) &&
+                          !self.isMultiplayerQuestLive_.load(std::memory_order_acquire);
+    if (skipTick) {
+        if (!self.IsMultiplayerQuestLive()) {
+            const NetSessionStatus netSt = ClassifyNetworkSessionSEH(sNet);
+            if (netSt == NetSessionStatus::StrictlyOffline) {
+                self.renderSkipCtrl_.NoteNetworkMoveSkipped();
+                return;
+            }
+            if (netSt == NetSessionStatus::OnlineSession) {
+                const std::uint64_t nowMs = ::GetTickCount64();
+                if (self.lastNetMoveMs_ != 0ULL &&
+                    nowMs >= self.lastNetMoveMs_ &&
+                    (nowMs - self.lastNetMoveMs_) < kNetMoveOnlineLobbyIntervalMs) {
+                    self.renderSkipCtrl_.NoteNetworkMoveSkipped();
+                    return;
+                }
+                self.lastNetMoveMs_ = nowMs;
+            }
+        } else {
+            self.lastNetMoveMs_ = 0ULL;
+        }
+    } else if (!self.renderSkipCtrl_.IsActive()) {
+        self.lastNetMoveMs_ = 0ULL;
+    } else {
+        // Active ff_mode=skip preview frame: update throttle clock after running orig so the
+        // immediately following non-preview tick doesn't double-poll sNetwork::move 7ms later.
+        self.lastNetMoveMs_ = ::GetTickCount64();
+    }
+
+    const auto orig = d.Original<NetworkMoveFn>();
+    if (orig) {
+        orig(sNet);
+    }
+}
+
+
+using Draw3ArgSkipFn = void(__fastcall*)(std::uintptr_t, std::uintptr_t, std::uintptr_t);
+
+// ---- Hook #21: uBaseModel::setupMaterialConstants (`0x1422302B0`, vft+0x150) — Non-Preview `cDraw` CB Skip (B2-a) ----
+void __fastcall TasEngine::Hook_BaseModelMatCb(std::uintptr_t model,
+                                               std::uintptr_t cDraw,
+                                               std::uintptr_t drawCtx) {
+    TasEngine& self = Instance();
+    AtomicDetour& d = self.hooks_[addr::kHookBaseModelMatCb];
+    AtomicDetour::ScopedCall callGuard(d);
+    if (self.renderSkipCtrl_.ShouldSkipQueuedThisTick() &&
+        !d.IsShuttingDown() &&
+        !self.shuttingDown_.load(std::memory_order_acquire)) {
+        self.renderSkipCtrl_.NoteMatCbSkipped();
+        return;
+    }
+    const auto orig = d.Original<Draw3ArgSkipFn>();
+    if (orig) orig(model, cDraw, drawCtx);
+}
+
+// ---- Hook #22: uSpeedTree::setupMaterialConstants (`0x1426DC690`, vft+0x150) — Non-Preview `cDraw` CB Skip (B2-a) ----
+void __fastcall TasEngine::Hook_SpeedTreeMatCb(std::uintptr_t tree,
+                                               std::uintptr_t cDraw,
+                                               std::uintptr_t drawCtx) {
+    TasEngine& self = Instance();
+    AtomicDetour& d = self.hooks_[addr::kHookSpeedTreeMatCb];
+    AtomicDetour::ScopedCall callGuard(d);
+    if (self.renderSkipCtrl_.ShouldSkipQueuedThisTick() &&
+        !d.IsShuttingDown() &&
+        !self.shuttingDown_.load(std::memory_order_acquire)) {
+        self.renderSkipCtrl_.NoteMatCbSkipped();
+        return;
+    }
+    const auto orig = d.Original<Draw3ArgSkipFn>();
+    if (orig) orig(tree, cDraw, drawCtx);
+}
+
+// ---- Hook #23: cEffectEmitter::drawSubA (`0x14262DFE0`) — Post-Stamp Non-Preview Particle Draw Skip (B2-b) ----
+void __fastcall TasEngine::Hook_EffEmitterDrawA(std::uintptr_t cDraw,
+                                                std::uintptr_t arg2,
+                                                std::uintptr_t emitter) {
+    TasEngine& self = Instance();
+    AtomicDetour& d = self.hooks_[addr::kHookEffEmitterDrawA];
+    AtomicDetour::ScopedCall callGuard(d);
+    if (self.renderSkipCtrl_.ShouldSkipQueuedThisTick() &&
+        !d.IsShuttingDown() &&
+        !self.shuttingDown_.load(std::memory_order_acquire)) {
+        self.renderSkipCtrl_.NoteEffDrawSkipped();
+        return;
+    }
+    const auto orig = d.Original<Draw3ArgSkipFn>();
+    if (orig) orig(cDraw, arg2, emitter);
+}
+
+// ---- Hook #24: cEffectEmitter::drawSubB (`0x14262E8B0`) — Post-Stamp Non-Preview Particle Draw Skip (B2-b) ----
+void __fastcall TasEngine::Hook_EffEmitterDrawB(std::uintptr_t cDraw,
+                                                std::uintptr_t arg2,
+                                                std::uintptr_t emitter) {
+    TasEngine& self = Instance();
+    AtomicDetour& d = self.hooks_[addr::kHookEffEmitterDrawB];
+    AtomicDetour::ScopedCall callGuard(d);
+    if (self.renderSkipCtrl_.ShouldSkipQueuedThisTick() &&
+        !d.IsShuttingDown() &&
+        !self.shuttingDown_.load(std::memory_order_acquire)) {
+        self.renderSkipCtrl_.NoteEffDrawSkipped();
+        return;
+    }
+    const auto orig = d.Original<Draw3ArgSkipFn>();
+    if (orig) orig(cDraw, arg2, emitter);
+}
+
+// ---- Hook #25: uBaseModel::uploadInstanceLightCb (`0x142231130`) — Non-Preview `sInstancing` CB Upload Skip (B2-d) ----
+void __fastcall TasEngine::Hook_InstancingLightCb(std::uintptr_t model,
+                                                  std::uintptr_t cDraw,
+                                                  std::uintptr_t drawCtx) {
+    TasEngine& self = Instance();
+    AtomicDetour& d = self.hooks_[addr::kHookInstancingLightCb];
+    AtomicDetour::ScopedCall callGuard(d);
+    if (self.renderSkipCtrl_.ShouldSkipQueuedThisTick() &&
+        !d.IsShuttingDown() &&
+        !self.shuttingDown_.load(std::memory_order_acquire)) {
+        self.renderSkipCtrl_.NoteInstDrawSkipped();
+        return;
+    }
+    const auto orig = d.Original<Draw3ArgSkipFn>();
+    if (orig) orig(model, cDraw, drawCtx);
+}
+
+double TasEngine::GetWwiseWaitMs() const noexcept {
+    const std::uint64_t ticks = wwiseWaitTicks_.load(std::memory_order_acquire);
+    if (ticks == 0ULL) return 0.0;
+    const std::uint64_t freq = GetQpcFreqCached();
+    return (static_cast<double>(ticks) * 1000.0) / static_cast<double>(freq);
+}
+
+
+} // namespace tas

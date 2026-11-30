@@ -51,7 +51,7 @@ public:
 
     // Phase 2 of shutdown: join pipe thread, mark SHM closed, unmap view & close handles.
     // Call ONLY AFTER all main-thread hooks/watchdogs that invoke PublishShm/PumpMainThreadRpc have drained.
-    void JoinAndCleanup() noexcept;
+    void JoinAndCleanup(bool skipViewUnmap = false) noexcept;
 
     // Convenience two-phase stop (`SignalStop()` + `JoinAndCleanup()`).
     void Stop() noexcept;
@@ -93,6 +93,7 @@ private:
 
     std::atomic<bool> running_{ false };
     std::atomic<bool> stopRequested_{ false };
+    bool              poisoned_ = false;
 
     std::string       shmName_;
     std::string       pipeName_;

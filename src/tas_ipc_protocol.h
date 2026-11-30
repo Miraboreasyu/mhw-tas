@@ -275,6 +275,7 @@ static_assert(sizeof(TasIpcInfoData) == 340, "TasIpcInfoData must be 340 bytes")
 struct TasIpcStepReq {
     std::uint32_t count;
 };
+static_assert(sizeof(TasIpcStepReq) == 4, "TasIpcStepReq must be 4 bytes");
 
 // Better-IN-Q loadout selection sentinels across IPC & TasEngine launchers:
 //   kBiqSetAuto (-2): Play/Rerun uses tape's [betterinq] set (if matched); Record uses activeSet.
@@ -290,6 +291,7 @@ struct TasIpcRecPlayReq {
     char          tapeName[64];
     std::int32_t  biqSetId; // kBiqSetAuto (-2), kBiqSetSkip (-1), or explicit set ID (> 0)
 };
+static_assert(sizeof(TasIpcRecPlayReq) == 76, "TasIpcRecPlayReq must be 76 bytes");
 
 struct TasIpcFfReq {
     std::uint8_t  enable;
@@ -298,10 +300,12 @@ struct TasIpcFfReq {
     std::uint32_t targetFrame;
     char          markerName[64];
 };
+static_assert(sizeof(TasIpcFfReq) == 72, "TasIpcFfReq must be 72 bytes");
 
 struct TasIpcSlowMoReq {
     std::uint32_t factor;
 };
+static_assert(sizeof(TasIpcSlowMoReq) == 4, "TasIpcSlowMoReq must be 4 bytes");
 
 struct TasIpcRestartReq {
     std::uint32_t questId;
@@ -309,14 +313,16 @@ struct TasIpcRestartReq {
     std::uint8_t  pad[3];
     std::int32_t  biqSetId;   // kBiqSetAuto (-2), kBiqSetSkip (-1), or explicit set ID (> 0)
 };
+static_assert(sizeof(TasIpcRestartReq) == 12, "TasIpcRestartReq must be 12 bytes");
 
 struct TasIpcRerunToReq {
     std::uint32_t targetFrame;
     std::uint32_t questId;
-    std::uint8_t  useTurbo; // 1 = Turbo Tier-1 fast-forward, 0 = 1x
+    std::uint8_t  useTurbo; // 1 = Turbo fast-forward, 0 = 1x
     std::uint8_t  pad[3];
     std::int32_t  biqSetId; // kBiqSetAuto (-2), kBiqSetSkip (-1), or explicit set ID (> 0)
 };
+static_assert(sizeof(TasIpcRerunToReq) == 16, "TasIpcRerunToReq must be 16 bytes");
 
 struct TasIpcBiqSetEntry {
     std::int32_t  id;
@@ -368,6 +374,7 @@ static_assert(sizeof(TasIpcSetAutoRecReq) == 8, "TasIpcSetAutoRecReq must be 8 b
 struct TasIpcTapeNameReq {
     char tapeName[64];
 };
+static_assert(sizeof(TasIpcTapeNameReq) == 64, "TasIpcTapeNameReq must be 64 bytes");
 
 struct TasIpcFramesRangeReq {
     std::uint32_t startFrame;
@@ -376,10 +383,12 @@ struct TasIpcFramesRangeReq {
     // For InsertFrames  : if payload > sizeof(TasIpcFramesRangeReq), followed by `count * sizeof(TasFrame)` bytes;
     //                     otherwise zero-initialized neutral frames are inserted.
 };
+static_assert(sizeof(TasIpcFramesRangeReq) == 8, "TasIpcFramesRangeReq must be 8 bytes");
 
 struct TasIpcTruncateReq {
     std::uint32_t newCount;
 };
+static_assert(sizeof(TasIpcTruncateReq) == 4, "TasIpcTruncateReq must be 4 bytes");
 
 struct TasIpcMarkerEntry {
     std::uint32_t frame;
@@ -390,6 +399,7 @@ static_assert(sizeof(TasIpcMarkerEntry) == 68, "TasIpcMarkerEntry must be 68 byt
 struct TasIpcTextReq {
     char text[256];
 };
+static_assert(sizeof(TasIpcTextReq) == 256, "TasIpcTextReq must be 256 bytes");
 #pragma pack(pop)
 
 } // namespace tas

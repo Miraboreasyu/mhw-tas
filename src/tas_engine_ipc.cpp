@@ -1,0 +1,777 @@
+#include "tas_engine_internal.h"
+
+namespace tas {
+using namespace engine_detail;
+
+void TasEngine::PublishShmOnMainThread(const TasTelemetrySnapshot* optFreshSnap,
+                                       const TasDesyncFingerprint* optNewFp,
+                                       bool forcePublish) noexcept {
+    if (!ipcServer_.IsRunning() || shuttingDown_.load(std::memory_order_acquire)) return;
+
+    try {
+        if (optNewFp != nullptr) {
+            const std::size_t slot = static_cast<std::size_t>(shmFpRingWriteCount_ % kTasShmFpRingSz);
+            shmScratch_.fpRing[slot] = *optNewFp;
+            ++shmFpRingWriteCount_;
+            shmDirty_.store(true, std::memory_order_release);
+        }
+        if (optFreshSnap != nullptr) {
+            lastPublishedSnap_    = *optFreshSnap;
+            hasLastPublishedSnap_ = true;
+            shmDirty_.store(true, std::memory_order_release);
+        }
+
+        const std::uint64_t nowMs     = ::GetTickCount64();
+        const bool          highSpeed = turboActive_.load(std::memory_order_acquire) ||
+                                        verify10Active_.load(std::memory_order_acquire);
+        const bool          due16ms   = (nowMs - shmLastPublishMs_) >= 16ULL;
+        if (!forcePublish && !due16ms && (highSpeed || !shmDirty_.load(std::memory_order_acquire))) {
+            return;
+        }
+
+        // If no fresh telemetry was passed and we're due for a periodic refresh, collect read-only SEH telemetry
+        if (optFreshSnap == nullptr && exeBase_ && exeEnd_ > exeBase_ && (forcePublish || due16ms)) {
+            std::uint16_t liveThkSeq  = 0U;
+            std::uint16_t liveCritSeq = 0U;
+            QueryLiveThkCritSeq(liveThkSeq, liveCritSeq);
+            TasTelemetrySnapshot liveSnap{};
+            const std::uint32_t curF = curFrame_.load(std::memory_order_acquire);
+            if (CollectTelemetrySEH(exeBase_, exeEnd_, curF, liveThkSeq, liveCritSeq, liveSnap, GetTargetFps())) {
+                lastPublishedSnap_    = liveSnap;
+                hasLastPublishedSnap_ = true;
+            }
+        }
+
+        shmLastPublishMs_ = nowMs;
+        shmDirty_.store(false, std::memory_order_release);
+
+        auto copyStr = [](char* dst, std::size_t cap, const std::string& src) noexcept {
+            if (!dst || cap == 0U) return;
+            const std::size_t n = (src.size() < cap - 1U) ? src.size() : (cap - 1U);
+            if (n > 0U) std::memcpy(dst, src.data(), n);
+            dst[n] = '\0';
+        };
+        auto copyCStr = [](char* dst, std::size_t cap, const char* src) noexcept {
+            if (!dst || cap == 0U) return;
+            if (!src) { dst[0] = '\0'; return; }
+            const std::size_t len = std::strlen(src);
+            const std::size_t n   = (len < cap - 1U) ? len : (cap - 1U);
+            if (n > 0U) std::memcpy(dst, src, n);
+            dst[n] = '\0';
+        };
+
+        // Refresh Better-IN-Q live stage/activeSet for Studio (throttled; auto-connect every 2s)
+        if (!betterInq_.IsConnected()) {
+            if (lastShmBiqConnectTryMs_ == 0ULL || (nowMs - lastShmBiqConnectTryMs_) >= 2000ULL) {
+                lastShmBiqConnectTryMs_ = nowMs;
+                (void)betterInq_.EnsureConnected();
+            }
+        }
+        const RestartStage curRstStage = GetRestartStage();
+        if (betterInq_.IsConnected()) {
+            if (forcePublish || curRstStage != RestartStage::None ||
+                lastShmBiqPollMs_ == 0ULL || (nowMs - lastShmBiqPollMs_) >= 250ULL) {
+                BetterINQ_Status liveBiSt{};
+                if (betterInq_.GetStatus(liveBiSt)) {
+                    ObserveBiqStatus(liveBiSt);
+                    cachedShmBiqStatus_ = liveBiSt;
+                    lastShmBiqPollMs_   = nowMs;
+                    // If the player returned to Gathering Hub outside TAS restart, clear cached in-quest applied set
+                    // so the next Hub departure always applies cleanly.
+                    if (curRstStage == RestartStage::None && liveBiSt.stage == 1U) {
+                        lastAppliedBiqSetId_.store(-1, std::memory_order_release);
+                    }
+                }
+            }
+        } else {
+            cachedShmBiqStatus_ = BetterINQ_Status{};
+            cachedShmBiqStatus_.activeSet = -1;
+            cachedShmBiqStatus_.food      = -1;
+        }
+
+        std::uint32_t flags = kShmFlagNone;
+        if (paused_.load(std::memory_order_acquire))                flags |= kShmFlagPaused;
+        if (turboActive_.load(std::memory_order_acquire))           flags |= kShmFlagTurbo;
+        if (hasFfTarget_.load(std::memory_order_acquire))           flags |= kShmFlagHasFfTarget;
+        if (verify10Active_.load(std::memory_order_acquire))        flags |= kShmFlagVerifyActive;
+        if (condStepActive_.load(std::memory_order_acquire))        flags |= kShmFlagCondStepActive;
+        if (betterInq_.IsConnected())                               flags |= kShmFlagBiqConnected;
+        if (hasFirstDivergence_.load(std::memory_order_acquire))    flags |= kShmFlagHasDivergence;
+        if (hasLastPublishedSnap_)                                  flags |= kShmFlagHasTelemetry;
+        if (hasUnsavedRecording_.load(std::memory_order_acquire) ||
+            (splicedRecording_ && hasUnsavedEdits_.load(std::memory_order_acquire))) {
+            flags |= kShmFlagHasUnsavedRec;
+        }
+        if (hasUnsavedEdits_.load(std::memory_order_acquire))       flags |= kShmFlagHasUnsavedEdits;
+        if (autoSkipCg_.load(std::memory_order_acquire))            flags |= kShmFlagAutoSkipCg;
+        if (pausedFromRecording_.load(std::memory_order_acquire))   flags |= kShmFlagPausedFromRec;
+        if (pausedFromPlaying_.load(std::memory_order_acquire))     flags |= kShmFlagPausedFromPlay;
+        if (sweetspotActive_.load(std::memory_order_acquire))       flags |= kShmFlagSweetspotActive;
+        if (condStepTriggered_)                                     flags |= kShmFlagCondStepTriggered;
+        if (condStepTimedOut_)                                      flags |= kShmFlagCondStepTimedOut;
+        if (externalPauseWarned_.load(std::memory_order_acquire))   flags |= kShmFlagExternalPauseWarn;
+        const bool skipActNow = IsRenderSkipActive();
+        if (skipActNow)                                             flags |= kShmFlagRenderSkipActive;
+        if (autoRecEnabled_.load(std::memory_order_acquire))        flags |= kShmFlagAutoRecEnabled;
+        if (autoRecActiveAtomic_.load(std::memory_order_acquire))   flags |= kShmFlagAutoRecActive;
+
+        shmScratch_.pid                   = static_cast<std::uint32_t>(::GetCurrentProcessId());
+        shmScratch_.flags                 = flags;
+        shmScratch_.exeBase               = static_cast<std::uint64_t>(exeBase_);
+        shmScratch_.mainTimingTicks       = mainTimingTicks_.load(std::memory_order_acquire);
+        shmScratch_.simTickCounter        = simTickCounter_.load(std::memory_order_acquire);
+        shmScratch_.tapeEditGen           = tapeEditGen_.load(std::memory_order_acquire);
+        shmScratch_.fpRingWriteCount      = shmFpRingWriteCount_;
+        shmScratch_.curFrame              = curFrame_.load(std::memory_order_acquire);
+        shmScratch_.totalFrames           = frameCount_.load(std::memory_order_acquire);
+        shmScratch_.ffTargetFrame         = ffTargetFrame_.load(std::memory_order_acquire);
+        shmScratch_.slowFactor            = slowFactor_.load(std::memory_order_acquire);
+        shmScratch_.installedHookMask     = installedHookMask_.load(std::memory_order_acquire);
+        shmScratch_.rngMode               = HostSupportsEngineMode(host_) ? host_->GetEngineMode() : 0U;
+        shmScratch_.recFpCount            = recFpCount_.load(std::memory_order_acquire);
+        shmScratch_.refFpCount            = refFpCount_.load(std::memory_order_acquire);
+        shmScratch_.verifyTrial           = verify10Trial_.load(std::memory_order_acquire);
+        shmScratch_.verifyTotalTrials     = verify10TotalTrials_.load(std::memory_order_acquire);
+        shmScratch_.verifyPassed          = verify10Passed_.load(std::memory_order_acquire);
+        shmScratch_.condStepParam         = condStepSpec_.param;
+        shmScratch_.condStepMaxFrames     = condStepSpec_.maxFrames;
+        shmScratch_.condStepElapsedFrames = condStepElapsed_;
+        shmScratch_.mode                  = mode_.load(std::memory_order_acquire);
+        shmScratch_.hook0Health           = static_cast<std::uint8_t>(GetHook0Health());
+        shmScratch_.condStepKind          = static_cast<std::uint8_t>(condStepSpec_.kind);
+        shmScratch_.masterSeed            = (host_ && host_->GetMasterSeed) ? host_->GetMasterSeed() : 0ULL;
+        shmScratch_.biqStage              = betterInq_.IsConnected() ? cachedShmBiqStatus_.stage : 0U;
+        shmScratch_.biqActiveSetId        = betterInq_.IsConnected() ? EffectiveBiqActiveSet(cachedShmBiqStatus_) : -1;
+        shmScratch_.biqAppliedSetId       = lastAppliedBiqSetId_.load(std::memory_order_acquire);
+        shmScratch_.restartSubStage       = static_cast<std::uint8_t>(curRstStage);
+
+        std::uint8_t  thrCreated = 0U;
+        std::uint32_t curThr     = 0U;
+        std::uint32_t curReqThr  = 0U;
+        const std::uintptr_t mhMain = cachedMhMain_.load(std::memory_order_acquire);
+        if (ReadMainThreadFieldsSEH(mhMain, thrCreated, curThr, curReqThr)) {
+            shmScratch_.liveThreadNum = curThr;
+        }
+
+        // Refresh lightweight live `mhw.thk` / `mhw.crit` status for Studio (throttled ~4Hz or immediate on dirty)
+        if (host_ && !shuttingDown_.load(std::memory_order_acquire) &&
+            (forcePublish || lastShmRngPollMs_ == 0ULL || (nowMs - lastShmRngPollMs_) >= 250ULL)) {
+            lastShmRngPollMs_  = nowMs;
+            hasCachedLiveThk_  = false;
+            hasCachedLiveCrit_ = false;
+            {
+                MhwRngServiceGuard<MhwThkServiceApi> thk(host_, kMhwThkServiceName, kMhwThkApiVersion);
+                if (thk && thk->GetConfigSnapshot) {
+                    char presetBuf[128]{};
+                    (void)thk->GetConfigSnapshot(presetBuf, sizeof(presetBuf),
+                                                 nullptr, 0U, nullptr, 0U,
+                                                 nullptr, 0U, nullptr, nullptr, 0U, nullptr);
+                    hasCachedLiveThk_    = true;
+                    cachedLiveThkPreset_ = presetBuf;
+                }
+            }
+            {
+                MhwRngServiceGuard<MhwCritServiceApi> crit(host_, kMhwCritServiceName, kMhwCritApiVersion);
+                if (crit && crit->GetConfigSnapshot) {
+                    char modeBuf[128]{};
+                    char rateBuf[32]{};
+                    if (crit->GetConfigSnapshot(modeBuf, sizeof(modeBuf), rateBuf, sizeof(rateBuf))) {
+                        hasCachedLiveCrit_  = true;
+                        cachedLiveCritMode_ = modeBuf;
+                        cachedLiveCritRate_ = (rateBuf[0] != '\0') ? rateBuf : "auto";
+                    }
+                }
+            }
+        }
+
+        // Zero-allocation direct POD/char copy under stateMx_ (never deep-copy TasTapeMeta!)
+        {
+            std::lock_guard<std::mutex> lk(stateMx_);
+            shmScratch_.latch.holdPadButtons  = latch_.holdPadButtons;
+            shmScratch_.latch.pulsePadButtons = latch_.pulsePadButtons;
+            shmScratch_.latch.cmdButtons      = latch_.cmdButtons;
+            shmScratch_.latch.lx              = latch_.lx;
+            shmScratch_.latch.ly              = latch_.ly;
+            shmScratch_.latch.rx              = latch_.rx;
+            shmScratch_.latch.ry              = latch_.ry;
+            shmScratch_.latch.lt              = latch_.lt;
+            shmScratch_.latch.rt              = latch_.rt;
+            shmScratch_.latch.camPitch        = latch_.camPitch;
+            shmScratch_.latch.camYaw          = latch_.camYaw;
+            shmScratch_.latch.holdHotbar      = latch_.holdHotbar;
+            shmScratch_.latch.pulseHotbar     = latch_.pulseHotbar;
+            shmScratch_.latch.armed           = latch_.armed ? 1U : 0U;
+            shmScratch_.latch.hasStick        = latch_.hasStick ? 1U : 0U;
+            shmScratch_.latch.hasCam          = latch_.hasCam ? 1U : 0U;
+            shmScratch_.latch.hasCmdOverride  = latch_.hasCmdOverride ? 1U : 0U;
+
+            copyStr(shmScratch_.tapeName, sizeof(shmScratch_.tapeName), tapeName_);
+            if (hasCachedLiveThk_) {
+                copyStr(shmScratch_.thkPreset, sizeof(shmScratch_.thkPreset), cachedLiveThkPreset_);
+            } else {
+                copyStr(shmScratch_.thkPreset, sizeof(shmScratch_.thkPreset), tapeMeta_.rngThkPreset);
+            }
+            if (hasCachedLiveCrit_) {
+                copyCStr(shmScratch_.critMode, sizeof(shmScratch_.critMode),
+                         cachedLiveCritMode_.empty() ? "vanilla" : cachedLiveCritMode_.c_str());
+                copyCStr(shmScratch_.critRate, sizeof(shmScratch_.critRate),
+                         cachedLiveCritRate_.empty() ? "auto" : cachedLiveCritRate_.c_str());
+            } else {
+                copyCStr(shmScratch_.critMode, sizeof(shmScratch_.critMode),
+                         tapeMeta_.rngCritMode.empty() ? "vanilla" : tapeMeta_.rngCritMode.c_str());
+                copyCStr(shmScratch_.critRate, sizeof(shmScratch_.critRate),
+                         tapeMeta_.rngCritRate.empty() ? "auto" : tapeMeta_.rngCritRate.c_str());
+            }
+            shmScratch_.tapeBiqSetId     = tapeMeta_.biqSetId;
+            shmScratch_.tapeBiqEquip     = tapeMeta_.biqEquip;
+            shmScratch_.tapeBiqItemStore = tapeMeta_.biqItemStore;
+            shmScratch_.tapeBiqFoodId    = tapeMeta_.biqFoodId;
+            shmScratch_.tapeF0Anchor     = IsEarlyCtrlF0Anchor(tapeMeta_.f0Anchor) ? 1U : 0U;
+            shmScratch_.ffMode           = static_cast<std::uint8_t>(GetFfMode());
+            shmScratch_.renderSkipActive = skipActNow ? 1U : 0U;
+            shmScratch_.targetFps        = GetTargetFps();
+            shmScratch_.tapeFps          = SanitizeTargetFps(tapeMeta_.fps);
+            shmScratch_.liveSimFps       = GetLiveSimFps();
+            shmScratch_.ffPreviewMs      = GetFfPreviewMs();
+            shmScratch_.ffPad            = 0U;
+            copyStr(shmScratch_.tapeBiqSetName, sizeof(shmScratch_.tapeBiqSetName), tapeMeta_.biqSetName);
+            copyStr(shmScratch_.tapeBiqFoodName, sizeof(shmScratch_.tapeBiqFoodName), tapeMeta_.biqFoodName);
+            shmScratch_.firstDivergence = firstDivergence_;
+        }
+
+        std::string swspMode;
+        GetSweetspotSnapshot(swspMode, shmScratch_.sweetspotStats);
+        copyStr(shmScratch_.sweetspotMode, sizeof(shmScratch_.sweetspotMode), swspMode);
+        copyStr(shmScratch_.lastCondStepReason, sizeof(shmScratch_.lastCondStepReason), condStepLastReason_);
+
+        shmScratch_.telemetry = lastPublishedSnap_;
+
+        ipcServer_.PublishShm(shmScratch_);
+    } catch (...) {
+    }
+}
+
+void TasEngine::DispatchIpcRpcStatic(TasIpcRpcInvocation& inv, void* userCtx) noexcept {
+    auto* self = static_cast<TasEngine*>(userCtx);
+    if (self) self->DispatchIpcRpcOnMainThread(inv);
+}
+
+void TasEngine::DispatchIpcRpcOnMainThread(TasIpcRpcInvocation& inv) noexcept {
+    auto setResp = [&](TasIpcStatus st, const char* msg) noexcept {
+        inv.respHeader.status      = static_cast<std::int32_t>(st);
+        inv.respHeader.tapeEditGen = tapeEditGen_.load(std::memory_order_acquire);
+        inv.respHeader.curFrame    = curFrame_.load(std::memory_order_acquire);
+        inv.respHeader.totalFrames = frameCount_.load(std::memory_order_acquire);
+        if (msg) {
+            std::snprintf(inv.respHeader.message, sizeof(inv.respHeader.message), "%s", msg);
+        } else {
+            inv.respHeader.message[0] = '\0';
+        }
+    };
+
+    if (!initialized_.load(std::memory_order_acquire) ||
+        shuttingDown_.load(std::memory_order_acquire)) {
+        setResp(TasIpcStatus::NotInitialized, "TAS engine not initialized");
+        return;
+    }
+
+    auto readPod = [&](void* dst, std::size_t sz) noexcept -> bool {
+        if (inv.reqPayload.size() < sz) return false;
+        std::memcpy(dst, inv.reqPayload.data(), sz);
+        return true;
+    };
+
+    auto finiteOrZero = [](float v) noexcept -> float {
+        return std::isfinite(v) ? v : 0.0f;
+    };
+
+    try {
+        switch (inv.op) {
+        case TasIpcOp::GetInfo: {
+            TasIpcInfoData info{};
+            info.pid             = static_cast<std::uint32_t>(::GetCurrentProcessId());
+            info.ipcVersion      = kTasIpcVersion;
+            info.shmVersion      = kTasShmVersion;
+            info.frameStructSize = static_cast<std::uint32_t>(sizeof(TasFrame));
+            std::snprintf(info.tasDir, sizeof(info.tasDir), "%s", tasDir_.c_str());
+            {
+                std::lock_guard<std::mutex> lk(stateMx_);
+                std::snprintf(info.tapeName, sizeof(info.tapeName), "%s", tapeName_.c_str());
+            }
+            inv.respData.resize(sizeof(info));
+            std::memcpy(inv.respData.data(), &info, sizeof(info));
+            setResp(TasIpcStatus::Ok, "ok");
+            break;
+        }
+        case TasIpcOp::Pause:
+            setResp(Pause() ? TasIpcStatus::Ok : TasIpcStatus::BusyOrInvalid, "pause queued");
+            break;
+        case TasIpcOp::Resume:
+            setResp(Resume() ? TasIpcStatus::Ok : TasIpcStatus::BusyOrInvalid, "resume queued");
+            break;
+        case TasIpcOp::Stop:
+            setResp(Stop() ? TasIpcStatus::Ok : TasIpcStatus::BusyOrInvalid, "stop queued");
+            break;
+        case TasIpcOp::StepFrames: {
+            TasIpcStepReq req{};
+            if (!readPod(&req, sizeof(req))) { setResp(TasIpcStatus::BadRequest, "bad StepFrames payload"); break; }
+            setResp(StepFrames(req.count) ? TasIpcStatus::Ok : TasIpcStatus::BusyOrInvalid, "step queued");
+            break;
+        }
+        case TasIpcOp::Record: {
+            TasIpcRecPlayReq req{};
+            req.biqSetId = kBiqSetAuto;
+            constexpr std::size_t kLegacyRecSz = offsetof(TasIpcRecPlayReq, biqSetId);
+            if (inv.reqPayload.size() >= sizeof(req)) {
+                std::memcpy(&req, inv.reqPayload.data(), sizeof(req));
+            } else if (inv.reqPayload.size() >= kLegacyRecSz) {
+                std::memcpy(&req, inv.reqPayload.data(), kLegacyRecSz);
+            } else {
+                setResp(TasIpcStatus::BadRequest, "bad Record payload");
+                break;
+            }
+            req.tapeName[sizeof(req.tapeName) - 1U] = '\0';
+            if (IsMultiplayerQuestLive()) {
+                setResp(TasIpcStatus::BusyOrInvalid, "Cannot record in multiplayer quest (solo only)");
+                break;
+            }
+            const bool ok = StartRecord(req.tapeName[0] ? req.tapeName : nullptr,
+                                        req.viaRestart != 0U,
+                                        req.questId,
+                                        req.biqSetId);
+            setResp(ok ? TasIpcStatus::Ok : TasIpcStatus::BusyOrInvalid, ok ? "record queued" : "record failed");
+            break;
+        }
+        case TasIpcOp::Play: {
+            TasIpcRecPlayReq req{};
+            req.biqSetId = kBiqSetAuto;
+            constexpr std::size_t kLegacyPlaySz = offsetof(TasIpcRecPlayReq, biqSetId);
+            if (inv.reqPayload.size() >= sizeof(req)) {
+                std::memcpy(&req, inv.reqPayload.data(), sizeof(req));
+            } else if (inv.reqPayload.size() >= kLegacyPlaySz) {
+                std::memcpy(&req, inv.reqPayload.data(), kLegacyPlaySz);
+            } else {
+                setResp(TasIpcStatus::BadRequest, "bad Play payload");
+                break;
+            }
+            req.tapeName[sizeof(req.tapeName) - 1U] = '\0';
+            const bool ok = StartPlay(req.tapeName[0] ? req.tapeName : nullptr,
+                                      req.viaRestart != 0U,
+                                      req.questId,
+                                      req.biqSetId);
+            setResp(ok ? TasIpcStatus::Ok : TasIpcStatus::BusyOrInvalid, ok ? "play queued" : "play failed");
+            break;
+        }
+        case TasIpcOp::SetFastForward: {
+            TasIpcFfReq req{};
+            if (!readPod(&req, sizeof(req))) { setResp(TasIpcStatus::BadRequest, "bad SetFastForward payload"); break; }
+            req.markerName[sizeof(req.markerName) - 1U] = '\0';
+            bool ok = false;
+            if (!req.enable) {
+                ok = DisableFastForward();
+            } else if (req.markerName[0] != '\0') {
+                ok = SetFastForwardMarker(req.markerName);
+            } else {
+                ok = SetFastForward(true, req.hasTarget ? req.targetFrame : 0xFFFFFFFFU);
+            }
+            setResp(ok ? TasIpcStatus::Ok : TasIpcStatus::BusyOrInvalid, ok ? "ff updated" : "ff rejected");
+            break;
+        }
+        case TasIpcOp::SetSlowMo: {
+            TasIpcSlowMoReq req{};
+            if (!readPod(&req, sizeof(req))) { setResp(TasIpcStatus::BadRequest, "bad SetSlowMo payload"); break; }
+            const bool ok = SetSlowMo(req.factor);
+            setResp(ok ? TasIpcStatus::Ok : TasIpcStatus::BusyOrInvalid, ok ? "slowmo updated" : "slowmo failed");
+            break;
+        }
+        case TasIpcOp::RequestRestart: {
+            TasIpcRestartReq req{};
+            req.biqSetId = kBiqSetAuto;
+            constexpr std::size_t kLegacyRstSz = offsetof(TasIpcRestartReq, biqSetId);
+            if (inv.reqPayload.size() >= sizeof(req)) {
+                std::memcpy(&req, inv.reqPayload.data(), sizeof(req));
+            } else if (inv.reqPayload.size() >= kLegacyRstSz) {
+                std::memcpy(&req, inv.reqPayload.data(), kLegacyRstSz);
+            } else {
+                setResp(TasIpcStatus::BadRequest, "bad RequestRestart payload");
+                break;
+            }
+            const PostRestartAction act = (req.postAction <= static_cast<std::uint8_t>(PostRestartAction::Play))
+                ? static_cast<PostRestartAction>(req.postAction)
+                : PostRestartAction::Pause;
+            if (act == PostRestartAction::Record && IsMultiplayerQuestLive()) {
+                setResp(TasIpcStatus::BusyOrInvalid, "Cannot record in multiplayer quest (solo only)");
+                break;
+            }
+            const bool ok = RequestRestart(req.questId, act, req.biqSetId);
+            setResp(ok ? TasIpcStatus::Ok : TasIpcStatus::BusyOrInvalid, ok ? "restart queued" : "restart failed");
+            break;
+        }
+        case TasIpcOp::RerunTo: {
+            TasIpcRerunToReq req{};
+            req.biqSetId = kBiqSetAuto;
+            constexpr std::size_t kLegacyRerunSz = offsetof(TasIpcRerunToReq, biqSetId);
+            if (inv.reqPayload.size() >= sizeof(req)) {
+                std::memcpy(&req, inv.reqPayload.data(), sizeof(req));
+            } else if (inv.reqPayload.size() >= kLegacyRerunSz) {
+                std::memcpy(&req, inv.reqPayload.data(), kLegacyRerunSz);
+            } else {
+                setResp(TasIpcStatus::BadRequest, "bad RerunTo payload");
+                break;
+            }
+            const bool ok = RerunTo(req.targetFrame, req.useTurbo != 0U,
+                                    req.questId,
+                                    req.biqSetId);
+            setResp(ok ? TasIpcStatus::Ok : TasIpcStatus::BusyOrInvalid, ok ? "rerun queued" : "rerun failed");
+            break;
+        }
+        case TasIpcOp::StepUntil: {
+            TasCondStepSpec spec{};
+            if (!readPod(&spec, sizeof(spec))) { setResp(TasIpcStatus::BadRequest, "bad StepUntil payload"); break; }
+            const bool ok = StepUntil(spec);
+            setResp(ok ? TasIpcStatus::Ok : TasIpcStatus::BusyOrInvalid, ok ? "stepuntil armed" : "stepuntil rejected");
+            break;
+        }
+        case TasIpcOp::CancelStepUntil:
+            setResp(CancelStepUntil() ? TasIpcStatus::Ok : TasIpcStatus::BusyOrInvalid, "stepuntil cancelled");
+            break;
+        case TasIpcOp::TakeOverRecord: {
+            TasIpcTakeOverReq req{};
+            if (!readPod(&req, sizeof(req))) { setResp(TasIpcStatus::BadRequest, "bad TakeOverRecord payload"); break; }
+            if (IsAutoRecActive()) {
+                setResp(TasIpcStatus::BusyOrInvalid, "Cannot TakeOver during active Auto-Record (stop/save or load an auto/ tape first)");
+                break;
+            }
+            if (IsMultiplayerQuestLive()) {
+                setResp(TasIpcStatus::BusyOrInvalid, "Cannot record in multiplayer quest (solo only)");
+                break;
+            }
+            const bool ok = TakeOverRecord(req.startPaused != 0U, req.slowFactor);
+            setResp(ok ? TasIpcStatus::Ok : TasIpcStatus::BusyOrInvalid,
+                    ok ? (req.startPaused ? "takeover (paused rec) queued" : "takeover (live rec) queued")
+                       : "takeover requires PAUSED or PLAYING mode");
+            break;
+        }
+        case TasIpcOp::SetTargetFps: {
+            TasIpcFpsReq req{};
+            if (!readPod(&req, sizeof(req))) { setResp(TasIpcStatus::BadRequest, "bad SetTargetFps payload"); break; }
+            std::string err;
+            const bool ok = SetTargetFps(req.targetFps, &err);
+            char okBuf[64]{};
+            std::snprintf(okBuf, sizeof(okBuf), "target FPS set to %.0f", static_cast<double>(GetTargetFps()));
+            setResp(ok ? TasIpcStatus::Ok : TasIpcStatus::BusyOrInvalid,
+                    ok ? okBuf : (err.empty() ? "failed to set FPS" : err.c_str()));
+            break;
+        }
+        case TasIpcOp::AbortRecord: {
+            const bool ok = AbortRecord();
+            setResp(ok ? TasIpcStatus::Ok : TasIpcStatus::NotInitialized,
+                    ok ? "aborting recording (unsaved discarded, disk untouched)" : "engine not initialized");
+            break;
+        }
+        case TasIpcOp::RebaselineFp: {
+            std::string okMsg, errMsg;
+            const bool ok = RebaselineFpOnMainThread(&okMsg, &errMsg);
+            setResp(ok ? TasIpcStatus::Ok : TasIpcStatus::BusyOrInvalid,
+                    ok ? okMsg.c_str() : (errMsg.empty() ? "re-baseline failed" : errMsg.c_str()));
+            break;
+        }
+        case TasIpcOp::SetFfMode: {
+            TasIpcSetFfModeReq req{};
+            if (!readPod(&req, sizeof(req))) { setResp(TasIpcStatus::BadRequest, "bad SetFfMode payload"); break; }
+            if (req.ffMode > static_cast<std::uint32_t>(TasFfMode::RenderSkip)) {
+                setResp(TasIpcStatus::OutOfRange, "invalid ffMode (expected 0=Render or 1=RenderSkip)");
+                break;
+            }
+            std::string err;
+            const bool ok = SetFfMode(static_cast<TasFfMode>(req.ffMode), req.previewMs, &err);
+            char okBuf[96]{};
+            std::snprintf(okBuf, sizeof(okBuf), "ffMode=%s previewMs=%u",
+                          FfModeName(GetFfMode()), static_cast<unsigned>(GetFfPreviewMs()));
+            setResp(ok ? TasIpcStatus::Ok : TasIpcStatus::BadRequest,
+                    ok ? okBuf : (err.empty() ? "failed to set ffMode" : err.c_str()));
+            break;
+        }
+        case TasIpcOp::SetAutoRec: {
+            TasIpcSetAutoRecReq req{};
+            if (!readPod(&req, sizeof(req))) { setResp(TasIpcStatus::BadRequest, "bad SetAutoRec payload"); break; }
+            std::string msg;
+            const bool ok = SetAutoRec(req.enabled != 0U, &msg);
+            setResp(ok ? TasIpcStatus::Ok : TasIpcStatus::NotInitialized,
+                    msg.empty() ? (ok ? "autorec updated" : "autorec failed") : msg.c_str());
+            break;
+        }
+        case TasIpcOp::SetLatch: {
+            TasShmLatchPod pod{};
+            if (!readPod(&pod, sizeof(pod))) { setResp(TasIpcStatus::BadRequest, "bad SetLatch payload"); break; }
+            {
+                std::lock_guard<std::mutex> lk(stateMx_);
+                latch_.armed           = (pod.armed != 0U);
+                latch_.holdPadButtons  = pod.holdPadButtons & 0xFFFFU;
+                latch_.pulsePadButtons = pod.pulsePadButtons & 0xFFFFU;
+                latch_.holdHotbar      = static_cast<std::uint16_t>(pod.holdHotbar & kHotbarAllMask);
+                latch_.pulseHotbar     = static_cast<std::uint16_t>(pod.pulseHotbar & kHotbarAllMask);
+                latch_.hasStick        = (pod.hasStick != 0U);
+                latch_.lx              = ClampUnit(finiteOrZero(pod.lx));
+                latch_.ly              = ClampUnit(finiteOrZero(pod.ly));
+                latch_.rx              = ClampUnit(finiteOrZero(pod.rx));
+                latch_.ry              = ClampUnit(finiteOrZero(pod.ry));
+                latch_.lt              = Clamp01(finiteOrZero(pod.lt));
+                latch_.rt              = Clamp01(finiteOrZero(pod.rt));
+                latch_.hasCam          = (pod.hasCam != 0U);
+                latch_.camPitch        = finiteOrZero(pod.camPitch);
+                latch_.camYaw          = finiteOrZero(pod.camYaw);
+                latch_.hasCmdOverride  = (pod.hasCmdOverride != 0U);
+                latch_.cmdButtons      = pod.cmdButtons & addr::kCmdCtrlButtonsMask;
+            }
+            shmDirty_.store(true, std::memory_order_release);
+            setResp(TasIpcStatus::Ok, "latch updated");
+            break;
+        }
+        case TasIpcOp::ClearLatch:
+            ClearLatch();
+            shmDirty_.store(true, std::memory_order_release);
+            setResp(TasIpcStatus::Ok, "latch cleared");
+            break;
+        case TasIpcOp::SaveTape: {
+            TasIpcTapeNameReq req{};
+            if (!readPod(&req, sizeof(req))) { setResp(TasIpcStatus::BadRequest, "bad SaveTape payload"); break; }
+            req.tapeName[sizeof(req.tapeName) - 1U] = '\0';
+            const std::string clean = req.tapeName[0] ? SanitizeTapeName(req.tapeName) : std::string();
+            const bool ok = SaveTapeOnMainThread(clean);
+            if (ok) {
+                PublishShmOnMainThread(nullptr, nullptr, /*forcePublish=*/true);
+            }
+            setResp(ok ? TasIpcStatus::Ok : TasIpcStatus::InternalError, ok ? "saved" : "save failed");
+            break;
+        }
+        case TasIpcOp::LoadTape: {
+            TasIpcTapeNameReq req{};
+            if (!readPod(&req, sizeof(req))) { setResp(TasIpcStatus::BadRequest, "bad LoadTape payload"); break; }
+            req.tapeName[sizeof(req.tapeName) - 1U] = '\0';
+            std::string err;
+            {
+                std::lock_guard<std::mutex> lk(stateMx_);
+                if (!IsHotEditAllowedLocked(&err)) {
+                    setResp(TasIpcStatus::BusyOrInvalid, err.c_str());
+                    break;
+                }
+            }
+            const std::string clean = SanitizeTapeName(req.tapeName);
+            const bool ok = LoadTapeOnMainThread(clean, &err);
+            if (ok) {
+                // Synchronously publish updated `tapeName` / `tapeBiqSetId` / `totalFrames` to SHM
+                // BEFORE returning the RPC response so Studio's immediate PollShm never sees stale SHM.
+                PublishShmOnMainThread(nullptr, nullptr, /*forcePublish=*/true);
+            }
+            setResp(ok ? TasIpcStatus::Ok : TasIpcStatus::InternalError, ok ? "loaded" : err.c_str());
+            break;
+        }
+        case TasIpcOp::GetFramesRange: {
+            TasIpcFramesRangeReq req{};
+            if (!readPod(&req, sizeof(req))) { setResp(TasIpcStatus::BadRequest, "bad GetFramesRange payload"); break; }
+            std::vector<TasFrame> slice;
+            if (!EditGetFramesRange(req.startFrame, req.count, slice)) {
+                setResp(TasIpcStatus::OutOfRange, "frame batch exceeds max limit");
+                break;
+            }
+            const std::size_t bytes = slice.size() * sizeof(TasFrame);
+            inv.respData.resize(bytes);
+            if (bytes > 0U) {
+                std::memcpy(inv.respData.data(), slice.data(), bytes);
+            }
+            setResp(TasIpcStatus::Ok, "ok");
+            break;
+        }
+        case TasIpcOp::SetFramesRange: {
+            TasIpcFramesRangeReq req{};
+            if (!readPod(&req, sizeof(req))) { setResp(TasIpcStatus::BadRequest, "bad SetFramesRange payload"); break; }
+            const std::size_t need = sizeof(req) + static_cast<std::size_t>(req.count) * sizeof(TasFrame);
+            if (req.count == 0U || req.count > kTasIpcMaxFrameBatch || inv.reqPayload.size() < need) {
+                setResp(TasIpcStatus::BadRequest, "truncated SetFramesRange frames");
+                break;
+            }
+            const auto* src = reinterpret_cast<const TasFrame*>(inv.reqPayload.data() + sizeof(req));
+            std::string err;
+            const bool ok = EditSetFramesRange(req.startFrame, src, req.count, &err);
+            setResp(ok ? TasIpcStatus::Ok : TasIpcStatus::BusyOrInvalid, ok ? "frames updated" : err.c_str());
+            break;
+        }
+        case TasIpcOp::InsertFrames: {
+            TasIpcFramesRangeReq req{};
+            if (!readPod(&req, sizeof(req))) { setResp(TasIpcStatus::BadRequest, "bad InsertFrames payload"); break; }
+            const TasFrame* src = nullptr;
+            if (inv.reqPayload.size() > sizeof(req)) {
+                const std::size_t need = sizeof(req) + static_cast<std::size_t>(req.count) * sizeof(TasFrame);
+                if (inv.reqPayload.size() < need) {
+                    setResp(TasIpcStatus::BadRequest, "truncated InsertFrames frames");
+                    break;
+                }
+                src = reinterpret_cast<const TasFrame*>(inv.reqPayload.data() + sizeof(req));
+            }
+            std::string err;
+            const bool ok = EditInsertFrames(req.startFrame, req.count, src, &err);
+            setResp(ok ? TasIpcStatus::Ok : TasIpcStatus::BusyOrInvalid, ok ? "frames inserted" : err.c_str());
+            break;
+        }
+        case TasIpcOp::DeleteFrames: {
+            TasIpcFramesRangeReq req{};
+            if (!readPod(&req, sizeof(req))) { setResp(TasIpcStatus::BadRequest, "bad DeleteFrames payload"); break; }
+            std::string err;
+            const bool ok = EditDeleteFrames(req.startFrame, req.count, &err);
+            setResp(ok ? TasIpcStatus::Ok : TasIpcStatus::BusyOrInvalid, ok ? "frames deleted" : err.c_str());
+            break;
+        }
+        case TasIpcOp::TruncateFrames: {
+            TasIpcTruncateReq req{};
+            if (!readPod(&req, sizeof(req))) { setResp(TasIpcStatus::BadRequest, "bad TruncateFrames payload"); break; }
+            std::string err;
+            const bool ok = EditTruncateFrames(req.newCount, &err);
+            setResp(ok ? TasIpcStatus::Ok : TasIpcStatus::BusyOrInvalid, ok ? "frames truncated" : err.c_str());
+            break;
+        }
+        case TasIpcOp::GetMarkers: {
+            const auto mks = GetMarkersSnapshot();
+            inv.respData.resize(mks.size() * sizeof(TasIpcMarkerEntry));
+            auto* dst = reinterpret_cast<TasIpcMarkerEntry*>(inv.respData.data());
+            for (std::size_t i = 0U; i < mks.size(); ++i) {
+                dst[i] = TasIpcMarkerEntry{};
+                dst[i].frame = mks[i].frame;
+                std::snprintf(dst[i].name, sizeof(dst[i].name), "%s", mks[i].name.c_str());
+            }
+            setResp(TasIpcStatus::Ok, "ok");
+            break;
+        }
+        case TasIpcOp::SetMarker: {
+            TasIpcMarkerEntry req{};
+            if (!readPod(&req, sizeof(req))) { setResp(TasIpcStatus::BadRequest, "bad SetMarker payload"); break; }
+            req.name[sizeof(req.name) - 1U] = '\0';
+            std::string err;
+            const bool ok = AddOrUpdateMarker(req.frame, req.name, &err);
+            setResp(ok ? TasIpcStatus::Ok : TasIpcStatus::BadRequest, ok ? "marker set" : err.c_str());
+            break;
+        }
+        case TasIpcOp::DeleteMarker: {
+            TasIpcMarkerEntry req{};
+            if (!readPod(&req, sizeof(req))) { setResp(TasIpcStatus::BadRequest, "bad DeleteMarker payload"); break; }
+            req.name[sizeof(req.name) - 1U] = '\0';
+            std::string err;
+            const bool ok = DeleteMarker(req.name, &err);
+            setResp(ok ? TasIpcStatus::Ok : TasIpcStatus::OutOfRange, ok ? "marker deleted" : err.c_str());
+            break;
+        }
+        case TasIpcOp::SetSweetspot: {
+            TasIpcTextReq req{};
+            if (!readPod(&req, sizeof(req))) { setResp(TasIpcStatus::BadRequest, "bad SetSweetspot payload"); break; }
+            req.text[sizeof(req.text) - 1U] = '\0';
+            std::string applied, err;
+            const bool ok = SetSweetspotMode(req.text, &applied, &err);
+            if (ok && !frames_.empty()) {
+                std::lock_guard<std::mutex> lk(stateMx_);
+                if (IsHotEditAllowedLocked(nullptr)) {
+                    tapeMeta_.rngSweetspotMode = applied;
+                    hasUnsavedEdits_.store(true, std::memory_order_release);
+                }
+            }
+            shmDirty_.store(true, std::memory_order_release);
+            setResp(ok ? TasIpcStatus::Ok : TasIpcStatus::BadRequest, ok ? applied.c_str() : err.c_str());
+            break;
+        }
+        case TasIpcOp::ExecMiraCmd: {
+            TasIpcTextReq req{};
+            if (!readPod(&req, sizeof(req))) { setResp(TasIpcStatus::BadRequest, "bad ExecMiraCmd payload"); break; }
+            req.text[sizeof(req.text) - 1U] = '\0';
+            if (!host_ || !host_->ExecuteCommand || req.text[0] == '\0') {
+                setResp(TasIpcStatus::NotInitialized, "MIRA ExecuteCommand unavailable");
+                break;
+            }
+            // Reject self-lifecycle commands (`reload`/`unload`) over IPC to prevent AB-BA Shutdown self-deadlock
+            std::string low = TrimAscii(req.text);
+            for (char& c : low) {
+                if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+            }
+            if (low.rfind("$rng ", 0U) == 0U) {
+                low = TrimAscii(low.substr(5U));
+            }
+            const bool isLifecycle =
+                (low == "reload" || low == "unload" ||
+                 low.rfind("reload ", 0U) == 0U || low.rfind("unload ", 0U) == 0U ||
+                 low.rfind("plugin reload", 0U) == 0U || low.rfind("plugin unload", 0U) == 0U);
+            if (isLifecycle) {
+                setResp(TasIpcStatus::BusyOrInvalid, "Plugin reload/unload cannot be executed over TAS IPC (use in-game ~ console)");
+                break;
+            }
+            const bool ok = host_->ExecuteCommand(req.text);
+            if (ok && !frames_.empty() &&
+                (low.rfind("thk ", 0U) == 0U || low.rfind("crit ", 0U) == 0U ||
+                 low.rfind("seed ", 0U) == 0U)) {
+                bool canPin = false;
+                {
+                    std::lock_guard<std::mutex> lk(stateMx_);
+                    canPin = IsHotEditAllowedLocked(nullptr);
+                }
+                if (canPin) {
+                    SnapshotLiveRngProfileIntoMeta(/*isFrame0Latch=*/false);
+                    hasUnsavedEdits_.store(true, std::memory_order_release);
+                }
+            }
+            lastShmRngPollMs_ = 0ULL;
+            shmDirty_.store(true, std::memory_order_release);
+            setResp(ok ? TasIpcStatus::Ok : TasIpcStatus::BadRequest, ok ? "executed" : "command rejected");
+            break;
+        }
+        case TasIpcOp::GetBetterInqSets: {
+            std::vector<TasIpcBiqSetEntry> sets;
+            if (!GetBetterInqSetsSnapshot(sets)) {
+                setResp(TasIpcStatus::BusyOrInvalid, "BetterINQ unavailable or ListSets failed");
+                break;
+            }
+            const std::size_t bytes = sets.size() * sizeof(TasIpcBiqSetEntry);
+            inv.respData.resize(bytes);
+            if (bytes > 0U) {
+                std::memcpy(inv.respData.data(), sets.data(), bytes);
+            }
+            setResp(TasIpcStatus::Ok, "ok");
+            break;
+        }
+        case TasIpcOp::SetTapeBiqMeta: {
+            TasIpcSetTapeBiqReq req{};
+            if (!readPod(&req, sizeof(req))) { setResp(TasIpcStatus::BadRequest, "bad SetTapeBiqMeta payload"); break; }
+            req.setName[sizeof(req.setName) - 1U]   = '\0';
+            req.foodName[sizeof(req.foodName) - 1U] = '\0';
+            std::string err;
+            const bool ok = SetTapeBiqMeta(req, &err);
+            if (ok) {
+                PublishShmOnMainThread(nullptr, nullptr, /*forcePublish=*/true);
+            }
+            setResp(ok ? TasIpcStatus::Ok : TasIpcStatus::BusyOrInvalid,
+                    ok ? "tape loadout binding updated" : err.c_str());
+            break;
+        }
+        case TasIpcOp::ApplyTapeRng: {
+            TasIpcTextReq req{};
+            if (readPod(&req, sizeof(req))) {
+                req.text[sizeof(req.text) - 1U] = '\0';
+            }
+            std::string summary, err;
+            const bool ok = ApplyTapeRngDirectOnMainThread(req.text, &summary, &err);
+            setResp(ok ? TasIpcStatus::Ok : TasIpcStatus::BusyOrInvalid,
+                    ok ? summary.c_str() : err.c_str());
+            break;
+        }
+        default:
+            setResp(TasIpcStatus::UnsupportedOp, "unsupported IPC op");
+            break;
+        }
+    } catch (...) {
+        inv.respData.clear();
+        setResp(TasIpcStatus::InternalError, "Unhandled C++ exception in RPC dispatch");
+    }
+}
+
+// ============================================================================
+//  Opt-in Phase Profiler (`$rng tas prof`) — engine side (see tas_profiler.h)
+//  100% read-only: no new hooks, no writes to game memory, no RNG draws.
+// ============================================================================
+
+} // namespace tas

@@ -1,6 +1,7 @@
 #include "tas_betterinq.h"
 
 #include <windows.h>
+#include <cstddef>
 #include <cstring>
 
 namespace tas {
@@ -13,6 +14,84 @@ constexpr const char*    kBetterInqCallerTag  = "rng_tas";
 
 inline bool IsSessionRevokedError(std::int32_t res) noexcept {
     return res == BETTERINQ_ERR_INVALID_SESSION || res == BETTERINQ_ERR_DISABLED;
+}
+
+bool CallAcquireApiSEH(BetterINQ_AcquireApiFn fn,
+                       std::uint32_t apiVer,
+                       const char* tag,
+                       BetterINQ_Session* outSess,
+                       BetterINQ_ApiV1* outApi,
+                       std::int32_t& outRes) noexcept {
+    outRes = BETTERINQ_ERR_NOT_READY;
+    __try {
+        outRes = fn(apiVer, tag, outSess, outApi);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        outRes = BETTERINQ_ERR_NOT_READY;
+        return false;
+    }
+}
+
+void CallReleaseSEH(std::int32_t(__cdecl* fn)(BetterINQ_Session), BetterINQ_Session sess) noexcept {
+    if (!fn || sess == 0ULL) return;
+    __try {
+        (void)fn(sess);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+}
+
+bool CallGetStatusSEH(std::int32_t(__cdecl* fn)(BetterINQ_Session, BetterINQ_Status*),
+                      BetterINQ_Session sess,
+                      BetterINQ_Status* st,
+                      std::int32_t& outRes) noexcept {
+    outRes = BETTERINQ_ERR_NOT_READY;
+    if (!fn) return false;
+    __try {
+        outRes = fn(sess, st);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        outRes = BETTERINQ_ERR_NOT_READY;
+        return false;
+    }
+}
+
+template <typename Fn, typename A1>
+bool CallApi1SEH(Fn fn, BetterINQ_Session sess, A1 a1, std::int32_t& outRes) noexcept {
+    outRes = BETTERINQ_ERR_NOT_READY;
+    if (!fn) return false;
+    __try {
+        outRes = fn(sess, a1);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        outRes = BETTERINQ_ERR_NOT_READY;
+        return false;
+    }
+}
+
+template <typename Fn, typename A1, typename A2>
+bool CallApi2SEH(Fn fn, BetterINQ_Session sess, A1 a1, A2 a2, std::int32_t& outRes) noexcept {
+    outRes = BETTERINQ_ERR_NOT_READY;
+    if (!fn) return false;
+    __try {
+        outRes = fn(sess, a1, a2);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        outRes = BETTERINQ_ERR_NOT_READY;
+        return false;
+    }
+}
+
+template <typename Fn, typename A1, typename A2, typename A3>
+bool CallApi3SEH(Fn fn, BetterINQ_Session sess, A1 a1, A2 a2, A3 a3, std::int32_t& outRes) noexcept {
+    outRes = BETTERINQ_ERR_NOT_READY;
+    if (!fn) return false;
+    __try {
+        outRes = fn(sess, a1, a2, a3);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        outRes = BETTERINQ_ERR_NOT_READY;
+        return false;
+    }
 }
 
 } // namespace
@@ -29,6 +108,7 @@ void BetterInqClient::ClearSessionLocal() noexcept {
     m_customOverride = false;
 }
 
+#if TAS_UNIT_TESTS_ENABLED
 void BetterInqClient::AttachCustomApiForTest(const BetterINQ_ApiV1& api, BetterINQ_Session session) noexcept {
     std::lock_guard<std::mutex> lk(m_mx);
     ShutdownLocked();
@@ -40,6 +120,7 @@ void BetterInqClient::AttachCustomApiForTest(const BetterINQ_ApiV1& api, BetterI
     m_customOverride = true;
     m_lastAcquireErr = BETTERINQ_OK;
 }
+#endif
 
 bool BetterInqClient::IsConnected() const noexcept {
     std::lock_guard<std::mutex> lk(m_mx);
@@ -81,23 +162,35 @@ bool BetterInqClient::EnsureConnectedLocked() noexcept {
 
     BetterINQ_Session session = 0ULL;
     BetterINQ_ApiV1 api{};
-    const std::int32_t res = acquireFn(BETTERINQ_API_VERSION_1, kBetterInqCallerTag, &session, &api);
+    std::int32_t res = BETTERINQ_ERR_NOT_READY;
+    if (!CallAcquireApiSEH(acquireFn, BETTERINQ_API_VERSION_1, kBetterInqCallerTag, &session, &api, res)) {
+        m_lastAcquireErr = res;
+        ClearSessionLocal();
+        return false;
+    }
+    constexpr std::uint32_t kMinStructSize =
+        static_cast<std::uint32_t>(offsetof(BetterINQ_ApiV1, RequestRestart) + sizeof(api.RequestRestart));
     if (res != BETTERINQ_OK || session == 0ULL ||
         api.version != BETTERINQ_API_VERSION_1 ||
-        api.structSize < sizeof(BetterINQ_ApiV1) ||
+        api.structSize < kMinStructSize ||
         !api.Release || !api.GetStatus || !api.RequestRestart || !api.GetCommandStatus) {
         m_lastAcquireErr = (res == BETTERINQ_OK) ? BETTERINQ_ERR_BAD_VERSION : res;
         if (res == BETTERINQ_OK && session != 0ULL && api.Release) {
-            (void)api.Release(session);
+            CallReleaseSEH(api.Release, session);
         }
         ClearSessionLocal();
         return false;
     }
 
+    BetterINQ_ApiV1 boundedApi{};
+    const std::size_t copyBytes = (api.structSize < sizeof(BetterINQ_ApiV1))
+        ? static_cast<std::size_t>(api.structSize) : sizeof(BetterINQ_ApiV1);
+    std::memcpy(&boundedApi, &api, copyBytes);
+
     m_lastAcquireErr = BETTERINQ_OK;
     m_module         = static_cast<void*>(mod);
     m_session        = session;
-    m_api            = api;
+    m_api            = boundedApi;
     m_connected      = true;
     return true;
 }
@@ -109,7 +202,7 @@ bool BetterInqClient::EnsureConnected() noexcept {
 
 void BetterInqClient::ShutdownLocked() noexcept {
     if (m_connected && m_session != 0ULL && m_api.Release && VerifyModuleStillLoaded()) {
-        (void)m_api.Release(m_session);
+        CallReleaseSEH(m_api.Release, m_session);
     }
     ClearSessionLocal();
 }
@@ -125,11 +218,17 @@ bool BetterInqClient::GetStatus(BetterINQ_Status& outStatus) noexcept {
 
     std::lock_guard<std::mutex> lk(m_mx);
     if (!EnsureConnectedLocked() || !m_api.GetStatus) return false;
-    const std::int32_t res = m_api.GetStatus(m_session, &outStatus);
-    if (res != BETTERINQ_OK) {
+    std::int32_t res = BETTERINQ_ERR_NOT_READY;
+    if (!CallGetStatusSEH(m_api.GetStatus, m_session, &outStatus, res) || res != BETTERINQ_OK) {
         if (IsSessionRevokedError(res)) {
             ClearSessionLocal();
         }
+        return false;
+    }
+    constexpr std::uint32_t kMinStatusSize =
+        static_cast<std::uint32_t>(offsetof(BetterINQ_Status, wyvern) + sizeof(outStatus.wyvern));
+    if (outStatus.structSize < kMinStatusSize) {
+        std::memset(&outStatus, 0, sizeof(outStatus));
         return false;
     }
     return true;
@@ -146,8 +245,8 @@ bool BetterInqClient::ListSets(std::vector<BetterINQ_SetInfo>& outSets) noexcept
             outSets.assign(cap, BetterINQ_SetInfo{});
             for (auto& s : outSets) s.structSize = sizeof(BetterINQ_SetInfo);
             count = 0U;
-            const std::int32_t res = m_api.ListSets(m_session, outSets.data(), cap, &count);
-            if (res != BETTERINQ_OK) {
+            std::int32_t res = BETTERINQ_ERR_NOT_READY;
+            if (!CallApi3SEH(m_api.ListSets, m_session, outSets.data(), cap, &count, res) || res != BETTERINQ_OK) {
                 outSets.clear();
                 if (IsSessionRevokedError(res)) ClearSessionLocal();
                 return false;
@@ -179,8 +278,8 @@ bool BetterInqClient::ListFoods(std::vector<BetterINQ_FoodInfo>& outFoods) noexc
             outFoods.assign(cap, BetterINQ_FoodInfo{});
             for (auto& f : outFoods) f.structSize = sizeof(BetterINQ_FoodInfo);
             count = 0U;
-            const std::int32_t res = m_api.ListFoods(m_session, outFoods.data(), cap, &count);
-            if (res != BETTERINQ_OK) {
+            std::int32_t res = BETTERINQ_ERR_NOT_READY;
+            if (!CallApi3SEH(m_api.ListFoods, m_session, outFoods.data(), cap, &count, res) || res != BETTERINQ_OK) {
                 outFoods.clear();
                 if (IsSessionRevokedError(res)) ClearSessionLocal();
                 return false;
@@ -213,9 +312,10 @@ bool BetterInqClient::RequestResetOnly(std::uint64_t* outReqId,
     }
 
     std::uint64_t reqId = 0ULL;
-    const std::int32_t res = m_api.RequestResetOnly(m_session, &reqId);
+    std::int32_t res = BETTERINQ_ERR_NOT_READY;
+    const bool called = CallApi1SEH(m_api.RequestResetOnly, m_session, &reqId, res);
     if (outApiErr) *outApiErr = res;
-    if (res != BETTERINQ_OK) {
+    if (!called || res != BETTERINQ_OK) {
         if (IsSessionRevokedError(res)) ClearSessionLocal();
         return false;
     }
@@ -236,9 +336,10 @@ bool BetterInqClient::RequestQueueSet(std::int32_t setId,
     }
 
     std::uint64_t reqId = 0ULL;
-    const std::int32_t res = m_api.RequestQueueSet(m_session, setId, &reqId);
+    std::int32_t res = BETTERINQ_ERR_NOT_READY;
+    const bool called = CallApi2SEH(m_api.RequestQueueSet, m_session, setId, &reqId, res);
     if (outApiErr) *outApiErr = res;
-    if (res != BETTERINQ_OK) {
+    if (!called || res != BETTERINQ_OK) {
         if (IsSessionRevokedError(res)) ClearSessionLocal();
         return false;
     }
@@ -276,9 +377,10 @@ bool BetterInqClient::PatchSessionConfig(const BetterINQ_ConfigPatch& patch,
     BetterINQ_ConfigPatch copy = patch;
     copy.structSize = sizeof(BetterINQ_ConfigPatch);
     std::uint64_t reqId = 0ULL;
-    const std::int32_t res = m_api.PatchSessionConfig(m_session, &copy, &reqId);
+    std::int32_t res = BETTERINQ_ERR_NOT_READY;
+    const bool called = CallApi2SEH(m_api.PatchSessionConfig, m_session, &copy, &reqId, res);
     if (outApiErr) *outApiErr = res;
-    if (res != BETTERINQ_OK) {
+    if (!called || res != BETTERINQ_OK) {
         if (IsSessionRevokedError(res)) ClearSessionLocal();
         return false;
     }
@@ -301,9 +403,10 @@ bool BetterInqClient::RequestApplyLoadout(const BetterINQ_LoadoutParams& params,
     BetterINQ_LoadoutParams copy = params;
     copy.structSize = sizeof(BetterINQ_LoadoutParams);
     std::uint64_t reqId = 0ULL;
-    const std::int32_t res = m_api.RequestApplyLoadout(m_session, &copy, &reqId);
+    std::int32_t res = BETTERINQ_ERR_NOT_READY;
+    const bool called = CallApi2SEH(m_api.RequestApplyLoadout, m_session, &copy, &reqId, res);
     if (outApiErr) *outApiErr = res;
-    if (res != BETTERINQ_OK) {
+    if (!called || res != BETTERINQ_OK) {
         if (IsSessionRevokedError(res)) ClearSessionLocal();
         return false;
     }
@@ -323,9 +426,10 @@ bool BetterInqClient::RequestPouchRefill(std::uint64_t* outReqId,
     }
 
     std::uint64_t reqId = 0ULL;
-    const std::int32_t res = m_api.RequestPouchRefill(m_session, &reqId);
+    std::int32_t res = BETTERINQ_ERR_NOT_READY;
+    const bool called = CallApi1SEH(m_api.RequestPouchRefill, m_session, &reqId, res);
     if (outApiErr) *outApiErr = res;
-    if (res != BETTERINQ_OK) {
+    if (!called || res != BETTERINQ_OK) {
         if (IsSessionRevokedError(res)) ClearSessionLocal();
         return false;
     }
@@ -373,7 +477,7 @@ bool BetterInqClient::RequestRestartQuest(std::int32_t questId,
 
     std::lock_guard<std::mutex> lk(m_mx);
     if (!EnsureConnectedLocked() || !m_api.RequestRestart) {
-        if (outApiErr) *outApiErr = m_lastAcquireErr;
+        if (outApiErr) *outApiErr = m_connected ? BETTERINQ_ERR_BAD_VERSION : m_lastAcquireErr;
         return false;
     }
 
@@ -381,9 +485,10 @@ bool BetterInqClient::RequestRestartQuest(std::int32_t questId,
     const BetterINQ_RestartParams* ptr   = (params.flags != 0U) ? &params : nullptr;
     std::uint64_t reqId = 0ULL;
 
-    const std::int32_t res = m_api.RequestRestart(m_session, ptr, &reqId);
+    std::int32_t res = BETTERINQ_ERR_NOT_READY;
+    const bool called = CallApi2SEH(m_api.RequestRestart, m_session, ptr, &reqId, res);
     if (outApiErr) *outApiErr = res;
-    if (res != BETTERINQ_OK) {
+    if (!called || res != BETTERINQ_OK) {
         if (IsSessionRevokedError(res)) {
             ClearSessionLocal();
         }
@@ -400,8 +505,8 @@ bool BetterInqClient::PollCommandStatus(std::uint64_t requestId,
 
     std::lock_guard<std::mutex> lk(m_mx);
     if (requestId == 0ULL || !EnsureConnectedLocked() || !m_api.GetCommandStatus) return false;
-    const std::int32_t res = m_api.GetCommandStatus(m_session, requestId, &outStatus);
-    if (res != BETTERINQ_OK) {
+    std::int32_t res = BETTERINQ_ERR_NOT_READY;
+    if (!CallApi2SEH(m_api.GetCommandStatus, m_session, requestId, &outStatus, res) || res != BETTERINQ_OK) {
         if (IsSessionRevokedError(res)) {
             ClearSessionLocal();
         }

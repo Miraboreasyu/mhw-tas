@@ -318,6 +318,7 @@ struct RenderSkipTickInput {
     bool          isPaused          = false;
     bool          pendingAutoPause  = false;
     bool          approachingStop   = false; // curFrame + 1 >= target/total
+    bool          deferParityCommit = false; // If true, Hook #9 commits skipForParity_[curParity] after beginFrame
     std::uint64_t nowMs             = 0ULL;
     std::uint16_t previewIntervalMs = kTasFfPreviewDefaultMs;
     std::uint32_t drawBufParity     = 0U;    // sMhRender + 0x1F200 (& 1) read BEFORE beginFrame
@@ -372,7 +373,7 @@ inline bool ComputeMonotonicStartQpcTick(std::int64_t  nowTick,
     if (aheadMs >= 86400000ULL) return false;
     const std::uint64_t shiftTicks =
         (aheadMs / 1000ULL) * uFreq + ((aheadMs % 1000ULL) * uFreq) / 1000ULL;
-    if (shiftTicks == 0ULL) return false;
+    if (shiftTicks == 0ULL || static_cast<std::uint64_t>(curStartTick) <= shiftTicks) return false;
     outNewStartTick = curStartTick - static_cast<std::int64_t>(shiftTicks);
     return true;
 }
@@ -434,9 +435,11 @@ public:
     void NoteInstDrawSkipped() noexcept { instDrawSkipped_.fetch_add(1ULL, std::memory_order_relaxed); }
     void NoteWwiseSkipped() noexcept { wwiseSkipped_.fetch_add(1ULL, std::memory_order_relaxed); }
     std::uint64_t LastPreviewMs() const noexcept { return lastPreviewMs_; }
+#if TAS_UNIT_TESTS_ENABLED
     std::uint8_t  PeekParitySlotForTest(std::uint32_t parity) const noexcept {
         return skipForParity_[parity & 1U].load(std::memory_order_acquire);
     }
+#endif
 
     // Verified against sRender::beginFrame @ 0x1422932A4/0x142293305:
     // OnMainUpdateTiming runs BEFORE beginFrame; if mRenderingBusy==0, beginFrame
@@ -472,6 +475,7 @@ public:
             active_         = false;
             hasLastPreview_ = false;
             lastPreviewMs_  = 0ULL;
+            skipQueuedThisTick_.store(false, std::memory_order_release);
             ClearPendingSkips();
             return;
         }
@@ -481,17 +485,25 @@ public:
         const bool previewDue  = !hasLastPreview_ ||
                                  (in.nowMs < lastPreviewMs_) ||
                                  ((in.nowMs - lastPreviewMs_) >= static_cast<std::uint64_t>(iv));
-        const std::uint32_t writeParity = ComputeTargetWriteParity(in.drawBufParity, in.renderingBusy);
         if (previewDue) {
             skipQueuedThisTick_.store(false, std::memory_order_release);
             hasLastPreview_     = true;
             lastPreviewMs_      = in.nowMs;
             ++previewFrameCount_;
-            skipForParity_[writeParity].store(0U, std::memory_order_release);
         } else {
             skipQueuedThisTick_.store(true, std::memory_order_release);
-            skipForParity_[writeParity].store(1U, std::memory_order_release);
         }
+        if (!in.deferParityCommit) {
+            const std::uint32_t writeParity = ComputeTargetWriteParity(in.drawBufParity, in.renderingBusy);
+            skipForParity_[writeParity].store(previewDue ? 0U : 1U, std::memory_order_release);
+        }
+    }
+
+    // Called on Main Thread at entry of Hook #9 (`sMhRender::move`) AFTER `sRender::beginFrame` has already
+    // atomically updated `mDrawBufParity`, eliminating any TOCTOU race with `RenderingThread` clearing `mRenderingBusy`.
+    void CommitWriteParity(std::uint32_t curParity) noexcept {
+        const std::uint8_t val = skipQueuedThisTick_.load(std::memory_order_acquire) ? 1U : 0U;
+        skipForParity_[curParity & 1U].store(val, std::memory_order_release);
     }
 
     // Called from Hook #8 (`sRender::dispatchRenderWorkers @ RVA 0x0229CD20`)

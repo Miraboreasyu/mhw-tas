@@ -29,11 +29,14 @@ constexpr int              kMaxCasRetries    = 4;
 static_assert(kPagesPerArena == 32U, "SharedReserveArena expects 32 isolated 4KB pages per 128KB arena");
 
 struct SharedReserveArena {
-    std::uintptr_t base       = 0U; // 128KB MEM_RESERVE base
-    std::uint32_t  activeMask = 0U; // Bit i = 4KB page i currently committed & owned by a live detour
-    std::uint32_t  leakedMask = 0U; // Bit i = 4KB page i retained alive for 3-layer unload passthrough
+    std::uintptr_t base              = 0U; // 128KB MEM_RESERVE base
+    std::uint32_t  activeMask        = 0U; // Bit i = 4KB page i currently owned by a live detour
+    std::uint32_t  leakedMask        = 0U; // Bit i = 4KB page i retained alive for unload passthrough
+    std::uint32_t  retiredMask       = 0U; // Bit i = 4KB page i drained cleanly; kept committed RX and reusable
+    std::uint32_t  everActivatedMask = 0U; // Bit i = 4KB page i ever became executable (NEVER MEM_DECOMMIT)
 };
 
+std::mutex         g_codePatchMx; // Serializes all code patches & relay writes (acquired before g_arenaMx)
 std::mutex         g_arenaMx;
 SharedReserveArena g_arenas[kMaxArenas]{};
 
@@ -195,31 +198,34 @@ std::uintptr_t ReserveArena64KFast(std::uintptr_t reqMin,
 bool AllocIsolatedHookPage(std::uintptr_t site,
                            std::uint32_t& outArenaIdx,
                            std::uint32_t& outPageIdx,
-                           std::uintptr_t& outPageAddr) noexcept {
-    outArenaIdx = 0xFFFFFFFFU;
-    outPageIdx  = 0xFFFFFFFFU;
-    outPageAddr = 0U;
+                           std::uintptr_t& outPageAddr,
+                           bool& outWasRetired) noexcept {
+    outArenaIdx   = 0xFFFFFFFFU;
+    outPageIdx    = 0xFFFFFFFFU;
+    outPageAddr   = 0U;
+    outWasRetired = false;
 
     std::lock_guard<std::mutex> lk(g_arenaMx);
 
-    // 1. Commit an isolated 4KB page inside an existing 128KB arena within +/-2GB of `site`
+    // 1. Prefer a fresh uncommitted 4KB page inside an existing 128KB arena within +/-2GB of `site`
     for (std::uint32_t a = 0U; a < kMaxArenas; ++a) {
         SharedReserveArena& ar = g_arenas[a];
         if (!ar.base) continue;
-        const std::uint32_t used = ar.activeMask | ar.leakedMask;
-        if (used == 0xFFFFFFFFU) continue;
+        const std::uint32_t usedOrRetired = ar.activeMask | ar.leakedMask | ar.retiredMask;
+        if (usedOrRetired == 0xFFFFFFFFU) continue;
         for (std::uint32_t p = 0U; p < kPagesPerArena; ++p) {
             const std::uint32_t bit = (1U << p);
-            if ((used & bit) != 0U) continue;
+            if ((usedOrRetired & bit) != 0U) continue;
             const std::uintptr_t pageAddr = ar.base + static_cast<std::uintptr_t>(p) * kHookPageSize;
             if (!InRel32(site + 5U, pageAddr + kRelayOffset)) continue;
             if (::VirtualAlloc(reinterpret_cast<void*>(pageAddr), kHookPageSize,
                                MEM_COMMIT, PAGE_READWRITE)) {
                 std::memset(reinterpret_cast<void*>(pageAddr), 0xCC, kHookPageSize);
                 ar.activeMask |= bit;
-                outArenaIdx   = a;
-                outPageIdx    = p;
-                outPageAddr   = pageAddr;
+                outArenaIdx    = a;
+                outPageIdx     = p;
+                outPageAddr    = pageAddr;
+                outWasRetired  = false;
                 return true;
             }
         }
@@ -233,41 +239,63 @@ bool AllocIsolatedHookPage(std::uintptr_t site,
             break;
         }
     }
-    if (freeArena >= kMaxArenas) return false;
-
-    const std::uintptr_t reqMin = (site > kMaxRel32Span) ? (site - kMaxRel32Span) : 0x10000ULL;
-    const std::uintptr_t reqMax = (site <= UINTPTR_MAX - kMaxRel32Span) ? (site + kMaxRel32Span) : UINTPTR_MAX;
-    const std::uintptr_t base = ReserveArena64KFast(reqMin, reqMax, site);
-    if (!base || !InRel32(site + 5U, base + kRelayOffset)) {
+    if (freeArena < kMaxArenas) {
+        const std::uintptr_t reqMin = (site > kMaxRel32Span) ? (site - kMaxRel32Span) : 0x10000ULL;
+        const std::uintptr_t reqMax = (site <= UINTPTR_MAX - kMaxRel32Span) ? (site + kMaxRel32Span) : UINTPTR_MAX;
+        const std::uintptr_t base = ReserveArena64KFast(reqMin, reqMax, site);
+        if (base && InRel32(site + 5U, base + kRelayOffset)) {
+            if (::VirtualAlloc(reinterpret_cast<void*>(base), kHookPageSize, MEM_COMMIT, PAGE_READWRITE)) {
+                std::memset(reinterpret_cast<void*>(base), 0xCC, kHookPageSize);
+                g_arenas[freeArena].base              = base;
+                g_arenas[freeArena].activeMask        = 1U;
+                g_arenas[freeArena].leakedMask        = 0U;
+                g_arenas[freeArena].retiredMask       = 0U;
+                g_arenas[freeArena].everActivatedMask = 0U;
+                outArenaIdx   = freeArena;
+                outPageIdx    = 0U;
+                outPageAddr   = base;
+                outWasRetired = false;
+                return true;
+            }
+        }
         if (base) ::VirtualFree(reinterpret_cast<void*>(base), 0U, MEM_RELEASE);
-        return false;
     }
 
-    if (!::VirtualAlloc(reinterpret_cast<void*>(base), kHookPageSize, MEM_COMMIT, PAGE_READWRITE)) {
-        ::VirtualFree(reinterpret_cast<void*>(base), 0U, MEM_RELEASE);
-        return false;
+    // 3. Last resort only: recycle a retired committed RX page (keeps EXECUTE intact on rewrite)
+    for (std::uint32_t a = 0U; a < kMaxArenas; ++a) {
+        SharedReserveArena& ar = g_arenas[a];
+        if (!ar.base || ar.retiredMask == 0U) continue;
+        for (std::uint32_t p = 0U; p < kPagesPerArena; ++p) {
+            const std::uint32_t bit = (1U << p);
+            if ((ar.retiredMask & bit) == 0U || ((ar.activeMask | ar.leakedMask) & bit) != 0U) continue;
+            const std::uintptr_t pageAddr = ar.base + static_cast<std::uintptr_t>(p) * kHookPageSize;
+            if (!InRel32(site + 5U, pageAddr + kRelayOffset)) continue;
+            ar.retiredMask &= ~bit;
+            ar.activeMask  |= bit;
+            outArenaIdx     = a;
+            outPageIdx      = p;
+            outPageAddr     = pageAddr;
+            outWasRetired   = true;
+            return true;
+        }
     }
-    std::memset(reinterpret_cast<void*>(base), 0xCC, kHookPageSize);
-
-    g_arenas[freeArena].base       = base;
-    g_arenas[freeArena].activeMask = 1U;
-    g_arenas[freeArena].leakedMask = 0U;
-    outArenaIdx = freeArena;
-    outPageIdx  = 0U;
-    outPageAddr = base;
-    return true;
+    return false;
 }
 
 bool WriteAndSealIsolatedPage(std::uintptr_t pageAddr,
                               const std::uint8_t* codeBuf,
-                              std::size_t codeLen) noexcept {
+                              std::size_t codeLen,
+                              bool wasRetired) noexcept {
     if (!pageAddr || !codeBuf || codeLen == 0U || codeLen > kHookPageSize) return false;
     DWORD oldProt = 0;
-    // Page is exclusive to this hook (not yet patched into target site): strict W^X RW -> RX!
-    if (!::VirtualProtect(reinterpret_cast<void*>(pageAddr), kHookPageSize, PAGE_READWRITE, &oldProt)) {
+    // Retired pages remain executable (RX -> RWX -> RX) so preempted threads exiting origTramp never hit DEP/0xCC.
+    const DWORD writeProt = wasRetired ? PAGE_EXECUTE_READWRITE : PAGE_READWRITE;
+    if (!::VirtualProtect(reinterpret_cast<void*>(pageAddr), kHookPageSize, writeProt, &oldProt)) {
         return false;
     }
-    std::memset(reinterpret_cast<void*>(pageAddr), 0xCC, kHookPageSize);
+    if (!wasRetired) {
+        std::memset(reinterpret_cast<void*>(pageAddr), 0xCC, kHookPageSize);
+    }
     std::memcpy(reinterpret_cast<void*>(pageAddr), codeBuf, codeLen);
     if (!::VirtualProtect(reinterpret_cast<void*>(pageAddr), kHookPageSize, PAGE_EXECUTE_READ, &oldProt)) {
         return false;
@@ -276,20 +304,34 @@ bool WriteAndSealIsolatedPage(std::uintptr_t pageAddr,
     return true;
 }
 
-void RedirectIsolatedPageRelay(std::uintptr_t pageAddr, std::uintptr_t newTarget) noexcept {
+bool WriteRelayTargetSEH(std::uintptr_t pageAddr, std::uintptr_t newTarget) noexcept {
+    __try {
+        auto* targetSlot = reinterpret_cast<volatile LONG64*>(pageAddr + kRelayTargetOff);
+        _InterlockedExchange64(targetSlot, static_cast<LONG64>(newTarget));
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+void RedirectIsolatedPageRelayLocked(std::uintptr_t pageAddr, std::uintptr_t newTarget) noexcept {
     if (!pageAddr) return;
     DWORD oldProt = 0;
     // Page is live (threads may execute its relay): flip RX -> RWX -> RX (never dropping EXECUTE)
     if (::VirtualProtect(reinterpret_cast<void*>(pageAddr), 64U, PAGE_EXECUTE_READWRITE, &oldProt)) {
-        auto* targetSlot = reinterpret_cast<volatile LONG64*>(pageAddr + kRelayTargetOff);
-        _InterlockedExchange64(targetSlot, static_cast<LONG64>(newTarget));
+        const bool ok = WriteRelayTargetSEH(pageAddr, newTarget);
         DWORD tmpProt = 0;
         ::VirtualProtect(reinterpret_cast<void*>(pageAddr), 64U, oldProt, &tmpProt);
-        ::FlushInstructionCache(::GetCurrentProcess(), reinterpret_cast<void*>(pageAddr), 64U);
+        if (ok) {
+            ::FlushInstructionCache(::GetCurrentProcess(), reinterpret_cast<void*>(pageAddr), 64U);
+        }
     }
 }
 
-void ReleaseIsolatedHookPage(std::uint32_t arenaIdx, std::uint32_t pageIdx, bool retainLeaked) noexcept {
+void ReleaseIsolatedHookPage(std::uint32_t arenaIdx,
+                             std::uint32_t pageIdx,
+                             bool retainLeaked,
+                             bool neverActivated = false) noexcept {
     std::lock_guard<std::mutex> lk(g_arenaMx);
     if (arenaIdx >= kMaxArenas || pageIdx >= kPagesPerArena) return;
     SharedReserveArena& ar = g_arenas[arenaIdx];
@@ -300,9 +342,19 @@ void ReleaseIsolatedHookPage(std::uint32_t arenaIdx, std::uint32_t pageIdx, bool
         ar.leakedMask |= bit;
         return;
     }
+    if (!neverActivated) {
+        // Never MEM_DECOMMIT a page that live game threads could still be exiting from.
+        ar.everActivatedMask |= bit;
+        ar.retiredMask       |= bit;
+        return;
+    }
+    if ((ar.everActivatedMask & bit) != 0U) {
+        ar.retiredMask |= bit;
+        return;
+    }
     const std::uintptr_t pageAddr = ar.base + static_cast<std::uintptr_t>(pageIdx) * kHookPageSize;
     ::VirtualFree(reinterpret_cast<void*>(pageAddr), kHookPageSize, MEM_DECOMMIT);
-    if (ar.activeMask == 0U && ar.leakedMask == 0U) {
+    if (ar.activeMask == 0U && ar.leakedMask == 0U && ar.retiredMask == 0U && ar.everActivatedMask == 0U) {
         ::VirtualFree(reinterpret_cast<void*>(ar.base), 0U, MEM_RELEASE);
         ar.base = 0U;
     }
@@ -328,52 +380,40 @@ bool IsCanonicalExecutableAddr(std::uintptr_t addr) noexcept {
     return (mbi.Protect & kExecMask) != 0U;
 }
 
-bool CompareAndPatchBytesAtomic(std::uintptr_t      site,
-                                const std::uint8_t* expected,
-                                const std::uint8_t* desired,
-                                std::size_t         len) noexcept {
-    if (!site || !expected || !desired || len < 5U || len > 15U) return false;
-
-    const std::uintptr_t siteOff8  = site & 7ULL;
-    const std::uintptr_t siteOff16 = site & 15ULL;
-
-    std::uintptr_t protBase = site;
-    std::size_t    protLen  = len;
-    if (siteOff8 + len <= 8U) {
-        protBase = site & ~7ULL;
-        protLen  = 8U;
-    } else if (siteOff16 + len <= 16U) {
-        protBase = site & ~15ULL;
-        protLen  = 16U;
-    }
-
-    DWORD oldProt = 0;
-    if (!::VirtualProtect(reinterpret_cast<void*>(protBase), protLen, PAGE_EXECUTE_READWRITE, &oldProt)) {
-        return false;
-    }
-
-    bool patched = false;
-    if (siteOff8 + len <= 8U) {
+bool CompareAndPatch8SEH(std::uintptr_t      site,
+                           std::size_t         siteOff8,
+                           const std::uint8_t* expected,
+                           const std::uint8_t* desired,
+                           std::size_t         len) noexcept {
+    __try {
         auto* qwordPtr = reinterpret_cast<volatile LONG64*>(site & ~7ULL);
         LONG64 cur = *qwordPtr;
         for (;;) {
             std::uint8_t buf[8];
             std::memcpy(buf, &cur, 8U);
             if (std::memcmp(buf + siteOff8, expected, len) != 0) {
-                patched = false;
-                break;
+                return false;
             }
             std::memcpy(buf + siteOff8, desired, len);
             LONG64 next = 0;
             std::memcpy(&next, buf, 8U);
             const LONG64 prev = _InterlockedCompareExchange64(qwordPtr, next, cur);
             if (prev == cur) {
-                patched = true;
-                break;
+                return true;
             }
             cur = prev;
         }
-    } else if (siteOff16 + len <= 16U) {
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+bool CompareAndPatch16SEH(std::uintptr_t      site,
+                            std::size_t         siteOff16,
+                            const std::uint8_t* expected,
+                            const std::uint8_t* desired,
+                            std::size_t         len) noexcept {
+    __try {
         auto* dqPtr = reinterpret_cast<volatile LONG64*>(site & ~15ULL);
         LONG64 cur[2];
         cur[0] = dqPtr[0];
@@ -382,23 +422,44 @@ bool CompareAndPatchBytesAtomic(std::uintptr_t      site,
             std::uint8_t buf[16];
             std::memcpy(buf, cur, 16U);
             if (std::memcmp(buf + siteOff16, expected, len) != 0) {
-                patched = false;
-                break;
+                return false;
             }
             std::memcpy(buf + siteOff16, desired, len);
             LONG64 next[2];
             std::memcpy(next, buf, 16U);
             if (_InterlockedCompareExchange128(dqPtr, next[1], next[0], cur) != 0) {
-                patched = true;
-                break;
+                return true;
             }
         }
-    } else {
-        if (std::memcmp(reinterpret_cast<const void*>(site), expected, len) == 0) {
-            std::memcpy(reinterpret_cast<void*>(site), desired, len);
-            patched = true;
-        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
     }
+}
+
+bool CompareAndPatchBytesAtomicLocked(std::uintptr_t      site,
+                                      const std::uint8_t* expected,
+                                      const std::uint8_t* desired,
+                                      std::size_t         len) noexcept {
+    if (!site || !expected || !desired || len < 5U || len > 15U) return false;
+
+    const std::uintptr_t siteOff8  = site & 7ULL;
+    const std::uintptr_t siteOff16 = site & 15ULL;
+    // Reject patches crossing a 16-byte atomic cmpxchg16b boundary (never fall back to non-atomic memcpy)
+    if (siteOff16 + len > 16U) {
+        return false;
+    }
+
+    std::uintptr_t protBase = (siteOff8 + len <= 8U) ? (site & ~7ULL) : (site & ~15ULL);
+    std::size_t    protLen  = (siteOff8 + len <= 8U) ? 8U : 16U;
+
+    DWORD oldProt = 0;
+    if (!::VirtualProtect(reinterpret_cast<void*>(protBase), protLen, PAGE_EXECUTE_READWRITE, &oldProt)) {
+        return false;
+    }
+
+    const bool patched = (siteOff8 + len <= 8U)
+        ? CompareAndPatch8SEH(site, siteOff8, expected, desired, len)
+        : CompareAndPatch16SEH(site, siteOff16, expected, desired, len);
 
     DWORD tmpProt = 0;
     ::VirtualProtect(reinterpret_cast<void*>(protBase), protLen, oldProt, &tmpProt);
@@ -571,7 +632,7 @@ bool DecodeOneX64(const std::uint8_t* code, std::size_t maxLen, DecodedInsn& out
         immBytes = rexW ? 8U : (has66 ? 2U : 4U);
     } else if (op == 0x68U || op == 0x05U || op == 0x0DU || op == 0x15U || op == 0x1DU ||
                op == 0x25U || op == 0x2DU || op == 0x35U || op == 0x3DU || op == 0xA9U) {
-        immBytes = has66 ? 2U : 4U;
+        immBytes = (!rexW && has66) ? 2U : 4U;
     } else if (op == 0xC2U) {
         immBytes = 2U;
     } else if (op == 0xC8U) {
@@ -607,7 +668,7 @@ bool DecodeOneX64(const std::uint8_t* code, std::size_t maxLen, DecodedInsn& out
                 break;
             case 0x69: case 0x81: case 0xC7:
                 hasModRm = true;
-                immBytes = has66 ? 2U : 4U;
+                immBytes = (!rexW && has66) ? 2U : 4U;
                 break;
             case 0xF6:
             case 0xF7:
@@ -624,7 +685,7 @@ bool DecodeOneX64(const std::uint8_t* code, std::size_t maxLen, DecodedInsn& out
         std::uint8_t reg     = 0U;
         if (!ParseModRm(code, maxLen, pos, has67, isRip, dispOff, reg)) return false;
         if (op == 0xF6U && (reg == 0U || reg == 1U)) immBytes = 1U;
-        if (op == 0xF7U && (reg == 0U || reg == 1U)) immBytes = has66 ? 2U : 4U;
+        if (op == 0xF7U && (reg == 0U || reg == 1U)) immBytes = (!rexW && has66) ? 2U : 4U;
         if (isRip) {
             out.isRipRel = true;
             out.relKind  = 1U;
@@ -752,9 +813,10 @@ std::uintptr_t ReserveHookArena(std::uintptr_t minSite, std::uintptr_t maxSite) 
     const std::uintptr_t base = ReserveArena64KFast(reqMin, reqMax, maxSite);
     if (!base) return 0U;
 
-    g_arenas[freeArena].base       = base;
-    g_arenas[freeArena].activeMask = 0U;
-    g_arenas[freeArena].leakedMask = 0U;
+    g_arenas[freeArena].base        = base;
+    g_arenas[freeArena].activeMask  = 0U;
+    g_arenas[freeArena].leakedMask  = 0U;
+    g_arenas[freeArena].retiredMask = 0U;
     return base;
 }
 
@@ -774,12 +836,18 @@ bool AtomicDetour::Install(std::uintptr_t      site,
         return false;
     }
 
+    std::lock_guard<std::mutex> codeLk(g_codePatchMx);
+    if (installed_.load(std::memory_order_acquire)) {
+        return true;
+    }
+
     // Commit one isolated 4KB W^X page inside our shared 64KB +/-2GB reservation ONCE
     // before the CAS retry loop (zero interference with sibling live hooks, <1ms total).
     std::uint32_t  arenaIdx = 0xFFFFFFFFU;
     std::uint32_t  pageIdx  = 0xFFFFFFFFU;
     std::uintptr_t pageAddr = 0U;
-    if (!AllocIsolatedHookPage(site, arenaIdx, pageIdx, pageAddr)) {
+    bool           wasRetired = false;
+    if (!AllocIsolatedHookPage(site, arenaIdx, pageIdx, pageAddr, wasRetired)) {
         FormatErr(errBuf, errCap, "failed to allocate +/-2GB relay near 0x%llX",
                   static_cast<unsigned long long>(site));
         return false;
@@ -790,7 +858,7 @@ bool AtomicDetour::Install(std::uintptr_t      site,
     for (int attempt = 0; attempt < kMaxCasRetries; ++attempt) {
         std::uint8_t curBytes[16]{};
         if (!TryReadBytesSEH(site, curBytes, patchLen)) {
-            ReleaseIsolatedHookPage(arenaIdx, pageIdx, false);
+            ReleaseIsolatedHookPage(arenaIdx, pageIdx, false, /*neverActivated=*/true);
             FormatErr(errBuf, errCap, "unreadable target at 0x%llX", static_cast<unsigned long long>(site));
             return false;
         }
@@ -807,7 +875,7 @@ bool AtomicDetour::Install(std::uintptr_t      site,
                 prevTarget = static_cast<std::uintptr_t>(
                     static_cast<std::int64_t>(site + 5U) + static_cast<std::int64_t>(prevRel));
                 if (!IsCanonicalExecutableAddr(prevTarget)) {
-                    ReleaseIsolatedHookPage(arenaIdx, pageIdx, false);
+                    ReleaseIsolatedHookPage(arenaIdx, pageIdx, false, /*neverActivated=*/true);
                     FormatErr(errBuf, errCap,
                               "chained E9 target 0x%llX at 0x%llX is not canonical executable memory",
                               static_cast<unsigned long long>(prevTarget),
@@ -829,7 +897,7 @@ bool AtomicDetour::Install(std::uintptr_t      site,
                     }
                 }
                 if (!IsCanonicalExecutableAddr(prevTarget)) {
-                    ReleaseIsolatedHookPage(arenaIdx, pageIdx, false);
+                    ReleaseIsolatedHookPage(arenaIdx, pageIdx, false, /*neverActivated=*/true);
                     FormatErr(errBuf, errCap,
                               "chained FF 25 target 0x%llX at 0x%llX is not canonical executable memory",
                               static_cast<unsigned long long>(prevTarget),
@@ -839,7 +907,7 @@ bool AtomicDetour::Install(std::uintptr_t      site,
                 isChained         = true;
                 effectivePatchLen = 5U; // Restore exact first 5 bytes on uninstall (byte [5] untouched)
             } else {
-                ReleaseIsolatedHookPage(arenaIdx, pageIdx, false);
+                ReleaseIsolatedHookPage(arenaIdx, pageIdx, false, /*neverActivated=*/true);
                 FormatErr(errBuf, errCap,
                           "prologue mismatch at 0x%llX (got %02X %02X %02X %02X %02X, exp %02X %02X %02X %02X %02X)",
                           static_cast<unsigned long long>(site),
@@ -866,7 +934,7 @@ bool AtomicDetour::Install(std::uintptr_t      site,
                 site, expectedPrologue, patchLen,
                 trampAddr, pageBuf + kTrampolineOffset, sizeof(pageBuf) - kTrampolineOffset - 16U);
             if (relocLen == 0U) {
-                ReleaseIsolatedHookPage(arenaIdx, pageIdx, false);
+                ReleaseIsolatedHookPage(arenaIdx, pageIdx, false, /*neverActivated=*/true);
                 FormatErr(errBuf, errCap, "failed to relocate %zu-byte prologue at 0x%llX",
                           patchLen, static_cast<unsigned long long>(site));
                 return false;
@@ -874,8 +942,8 @@ bool AtomicDetour::Install(std::uintptr_t      site,
             EmitAbsJmp14(pageBuf + kTrampolineOffset + relocLen, site + patchLen);
         }
 
-        if (!WriteAndSealIsolatedPage(pageAddr, pageBuf, sizeof(pageBuf))) {
-            ReleaseIsolatedHookPage(arenaIdx, pageIdx, false);
+        if (!WriteAndSealIsolatedPage(pageAddr, pageBuf, sizeof(pageBuf), wasRetired)) {
+            ReleaseIsolatedHookPage(arenaIdx, pageIdx, false, /*neverActivated=*/true);
             FormatErr(errBuf, errCap, "WriteAndSealIsolatedPage failed at 0x%llX",
                       static_cast<unsigned long long>(pageAddr));
             return false;
@@ -893,7 +961,7 @@ bool AtomicDetour::Install(std::uintptr_t      site,
         shuttingDown_.store(false, std::memory_order_release);
         origTramp_.store(reinterpret_cast<void*>(trampAddr), std::memory_order_release);
 
-        if (CompareAndPatchBytesAtomic(site, origBytes_, patchBytes_, effectivePatchLen)) {
+        if (CompareAndPatchBytesAtomicLocked(site, origBytes_, patchBytes_, effectivePatchLen)) {
             site_          = site;
             slotAddr_      = pageAddr;
             arenaIdx_      = arenaIdx;
@@ -911,7 +979,7 @@ bool AtomicDetour::Install(std::uintptr_t      site,
         ::_mm_pause();
     }
 
-    ReleaseIsolatedHookPage(arenaIdx, pageIdx, false);
+    ReleaseIsolatedHookPage(arenaIdx, pageIdx, false, /*neverActivated=*/true);
     FormatErr(errBuf, errCap, "atomic CAS patch failed after %d retries at 0x%llX",
               kMaxCasRetries, static_cast<unsigned long long>(site));
     return false;
@@ -932,18 +1000,15 @@ bool AtomicDetour::Uninstall(std::uint32_t maxDrainMs) noexcept {
 
     shuttingDown_.store(true, std::memory_order_release);
 
-    auto redirectRelayToTrampoline = [&]() noexcept {
+    bool unpatched = false;
+    {
+        std::lock_guard<std::mutex> codeLk(g_codePatchMx);
+        // Cut off new callers immediately at the isolated relay BEFORE unpatching & draining.
         void* const tramp = origTramp_.load(std::memory_order_acquire);
         if (tramp && slotAddr_) {
-            RedirectIsolatedPageRelay(slotAddr_, reinterpret_cast<std::uintptr_t>(tramp));
+            RedirectIsolatedPageRelayLocked(slotAddr_, reinterpret_cast<std::uintptr_t>(tramp));
         }
-    };
-
-    const bool unpatched = CompareAndPatchBytesAtomic(site_, patchBytes_, origBytes_, patchLen_);
-    if (!unpatched) {
-        // Another hook chained above us: cut off new callers via atomic 8B relay redirect
-        // BEFORE draining so all in-flight threads finish cleanly prior to FreeLibrary (#39).
-        redirectRelayToTrampoline();
+        unpatched = CompareAndPatchBytesAtomicLocked(site_, patchBytes_, origBytes_, patchLen_);
     }
 
     // Give any thread that already branched through the relay a moment to enter/exit ScopedCall.
@@ -965,35 +1030,36 @@ bool AtomicDetour::Uninstall(std::uint32_t maxDrainMs) noexcept {
     if (unpatched && drained) {
         lastUninstallPinned_.store(false, std::memory_order_release);
         origTramp_.store(nullptr, std::memory_order_release);
-        ReleaseIsolatedHookPage(arenaIdx_, slotIdx_, /*retainLeaked=*/false);
+        ReleaseIsolatedHookPage(arenaIdx_, slotIdx_, /*retainLeaked=*/false, /*neverActivated=*/false);
     } else {
-        if (unpatched && !drained) {
-            redirectRelayToTrampoline();
-        }
         if (!drained) {
-            // Pin module so FreeLibrary NEVER unmaps an active call stack on drain timeout (P0-4).
+            // Pin module so FreeLibrary NEVER unmaps an active call stack on drain timeout.
             PinCurrentModuleForActiveStack();
             lastUninstallPinned_.store(true, std::memory_order_release);
         } else {
             lastUninstallPinned_.store(false, std::memory_order_release);
         }
-        ReleaseIsolatedHookPage(arenaIdx_, slotIdx_, /*retainLeaked=*/true);
+        ReleaseIsolatedHookPage(arenaIdx_, slotIdx_, /*retainLeaked=*/true, /*neverActivated=*/false);
     }
 
     // Publish installed_=false BEFORE clearing site_/patchLen_ so lock-free readers never observe
     // zeroed metadata while installed_ is still true (P0-4).
     installed_.store(false, std::memory_order_release);
     chained_.store(false, std::memory_order_release);
-    slotAddr_      = 0U;
-    arenaIdx_      = 0xFFFFFFFFU;
-    slotIdx_       = 0xFFFFFFFFU;
-    site_          = 0U;
-    chainedTarget_ = 0U;
-    patchLen_      = 0U;
+    {
+        std::lock_guard<std::mutex> codeLk(g_codePatchMx);
+        slotAddr_      = 0U;
+        arenaIdx_      = 0xFFFFFFFFU;
+        slotIdx_       = 0xFFFFFFFFU;
+        site_          = 0U;
+        chainedTarget_ = 0U;
+        patchLen_      = 0U;
+    }
     return unpatched && drained;
 }
 
 bool AtomicDetour::MatchesInstalledPatchAtSite() const noexcept {
+    std::lock_guard<std::mutex> codeLk(g_codePatchMx);
     if (!installed_.load(std::memory_order_acquire) || !site_ || patchLen_ < 5U || patchLen_ > 15U) {
         return false;
     }
@@ -1008,6 +1074,7 @@ bool AtomicDetour::ReadLiveSiteBytes(std::uint8_t outBytes[8], std::size_t& outL
     outLen = 0U;
     if (!outBytes) return false;
     std::memset(outBytes, 0, 8U);
+    std::lock_guard<std::mutex> codeLk(g_codePatchMx);
     if (!installed_.load(std::memory_order_acquire) || !site_) return false;
     const std::size_t n = (patchLen_ >= 5U && patchLen_ <= 8U) ? patchLen_ : 8U;
     if (!TryReadBytesSEH(site_, outBytes, n)) return false;

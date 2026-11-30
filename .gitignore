@@ -1,5 +1,6 @@
-# Build artifacts
+# Build artifacts & release packages
 build/
+dist/
 out/
 *.dll
 *.exe
@@ -8,7 +9,11 @@ out/
 *.lib
 *.exp
 *.ilk
+*.iobj
+*.ipdb
 *.log
+__pycache__/
+*.pyc
 
 # Recorded tapes, fingerprints, reports, and local runtime configs
 *.mtas
@@ -20,6 +25,8 @@ mhw_tas.ini
 imgui.ini
 verify10_report.txt
 desync_last.txt
+prof_last.txt
+prof_classes_last.txt
 
 # IDE / editor files
 .vs/

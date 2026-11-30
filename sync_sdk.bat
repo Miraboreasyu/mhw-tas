@@ -1,6 +1,6 @@
 @echo off
 :: ============================================================================
-:: Sync MIRA v3.5 SDK headers & Better-IN-Q API header into `include\`.
+:: Sync MIRA v3.7 SDK headers & Better-IN-Q API header into `include\`.
 :: Usage:
 ::   sync_sdk.bat
 ::   sync_sdk.bat <path-to-mhw-rng> [path-to-Better-IN-Q]
@@ -40,7 +40,7 @@ if "%BIQ_INC%"=="" if not "%BETTERINQ_SDK_DIR%"=="" (
     if exist "%BETTERINQ_SDK_DIR%\betterinq_api.h" set "BIQ_INC=%BETTERINQ_SDK_DIR%"
 )
 if "%BIQ_INC%"=="" (
-    if exist "%ROOT%..\..\work\repos\Better-IN-Q\include\betterinq_api.h" set "BIQ_INC=%ROOT%..\..\work\repos\Better-IN-Q\include"
+    if exist "%ROOT%..\Better-IN-Q\include\betterinq_api.h" set "BIQ_INC=%ROOT%..\Better-IN-Q\include"
 )
 
 if "%BIQ_INC%"=="" (

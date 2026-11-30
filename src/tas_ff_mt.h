@@ -34,6 +34,8 @@
 //    SEH depth counter) — the tripwire immediately disables FF-MT and records
 //    the offending RVA + 1-shot stack.
 // ============================================================================
+#include "tas_config_macros.h"
+
 #include <atomic>
 #include <cctype>
 #include <cstddef>
@@ -43,7 +45,7 @@ namespace tas {
 
 enum class TasFfMtMode : std::uint8_t {
     Off    = 0, // Pure single-threaded FF (legacy baseline)
-    Tier1a = 1, // Default ON: RenderMove (w/ Patch P1) + UmbraShadow + SceneMove + SpeedTree (UnitV50 kept serial)
+    Tier1a = 1, // Default ON: RenderMove (w/ Patch P1) + UmbraShadow + SceneMove + SpeedTree
     Tier1b = 2  // Opt-in: Tier 1a + UmbraCameraCull
 };
 
@@ -53,13 +55,12 @@ enum FfMtScope : std::size_t {
     kFfMtScopeUmbraCamera   = 2,
     kFfMtScopeSceneMove     = 3,
     kFfMtScopeSpeedTree     = 4,
-    kFfMtScopeUnitMoveAfter = 5,
-    kFfMtScopeInstancingV50 = 6,
-    kFfMtScopeMoveLine15    = 7,
-    kFfMtScopeMoveLine10    = 8,
-    kFfMtScopeMoveLine19    = 9,
-    kFfMtScopeMoveLine34    = 10,
-    kFfMtScopeCount         = 11
+    kFfMtScopeInstancingV50 = 5,
+    kFfMtScopeMoveLine15    = 6,
+    kFfMtScopeMoveLine10    = 7,
+    kFfMtScopeMoveLine19    = 8,
+    kFfMtScopeMoveLine34    = 9,
+    kFfMtScopeCount         = 10
 };
 
 constexpr std::uint32_t kFfMtThreadsAuto             = 0U;
@@ -70,12 +71,12 @@ constexpr std::uint32_t kFfMtMaxUmbraThreads         = 4U;  // sUmbra+0x30A358 a
 constexpr std::uint32_t kFfMtMoveLineMax             = 64U;
 constexpr std::uint32_t kFfMtLine10Index             = 10U;
 constexpr std::uint32_t kFfMtLine15Index             = 15U;
-constexpr std::uint32_t kFfMtLine19Index             = 19U;
-constexpr std::uint32_t kFfMtLine34Index             = 34U;
 constexpr std::uint32_t kFfMtLine10MinPureBatch      = 16U; // Minimum pure uBind* batch on Line 10 to dispatch via executeJob
 constexpr std::uint32_t kFfMtLine15MinPureBatch      = 16U; // Minimum pure unit batch on Line 15 to dispatch via executeJob
-constexpr std::uint32_t kFfMtLine19MinPureBatch      = 16U; // Minimum pure uMhEffect/uBindMhEffect batch on Line 19 (opt-in)
-constexpr std::uint32_t kFfMtLine34MinPureBatch      = 16U; // Minimum pure uMhEffect/uBindMhEffect batch on Line 34 (opt-in)
+constexpr std::uint32_t kFfMtLine19Index             = 19U;
+constexpr std::uint32_t kFfMtLine34Index             = 34U;
+constexpr std::uint32_t kFfMtLine19MinPureBatch      = 16U; // Minimum pure uMhEffect/uBindMhEffect batch on Line 19
+constexpr std::uint32_t kFfMtLine34MinPureBatch      = 16U; // Minimum pure uMhEffect/uBindMhEffect batch on Line 34
 constexpr std::uint64_t kNetMoveOnlineLobbyIntervalMs = 100ULL; // 10 Hz Steam heartbeat ceiling for solo quests in online lobby
 
 // Exact 32-byte `sMain::executeJob @ 0x14225E840` job item layout (verified @ 0x14221B285..0x14221B294).
@@ -170,7 +171,7 @@ inline bool IsLine15UnitPureForMt(const Line15UnitPurityInput& in) noexcept {
     }
 }
 
-// Stage P2-B opt-in VFX split-pass purity predicate (Line 19 & Line 34 ONLY; NEVER Line 10/15):
+// Stage P2-B VFX split-pass purity predicate (Line 19 & Line 34 ONLY; NEVER Line 10/15):
 //   - Whitelist ONLY uMhEffect (+0x03498318) and uBindMhEffect (+0x031EB888, inherits uMhEffect, sizeof=0x6B0).
 //   - uEpv (+0x03512F30) MUST stay strictly serial (timer expiry spawns child uEffect via sMhEffect->vft[+0x108]).
 //   - Requires unit+0x88 == 0 (no attached cpWwise* or custom components),
@@ -201,16 +202,6 @@ inline bool IsVfxUnitPureForMt(const VfxUnitPurityInput& in) noexcept {
            in.wwiseContainer == 0U &&
            in.seTriggerCount == 0U;
 }
-// Strict proven-safe MoveLine allowlist bitmask for Hook #14 (`sMhUnit.v50` / `cUnit::moveAfter`).
-// Currently EMPTY (`0ULL` -> all 64 MoveLines stay strictly serial in Tier1a & Tier1b):
-//   - Character `moveAfter` (`uEnemy` L8, `uPlayer`/`uHuman` L10, `uOtomo`/`uNpc`/`uPugee` L10/L12)
-//     calls `0x141BFE980 -> cpContactManager (0x141203B90/470/930) -> cMhEfcParam::ctor ->
-//     sEffect::createEffect -> 0x14232F940 (+0x0232FFDF, global MtRandom src=1)`, spawning real
-//     simulation `uMhEffect` units.
-//   - Total `sMhUnit.v58` cost across all 64 lines is only ~2.26% (0.242 ms/frame), so keeping
-//     `UnitV50` serial preserves 100% of the ~39% zero-trip Render+Umbra+Scene+SpeedTree gain
-//     with zero risk across all maps/quests.
-constexpr std::uint64_t kFfMtUnitMoveAfterAllowMask = 0ULL;
 constexpr std::size_t   kFfMtMaxTripFrames          = 16U;
 
 inline constexpr std::uint32_t FfMtScopeBit(FfMtScope scope) noexcept {
@@ -219,7 +210,8 @@ inline constexpr std::uint32_t FfMtScopeBit(FfMtScope scope) noexcept {
 
 inline const char* FfMtScopeShortName(std::size_t scope) noexcept {
     static constexpr const char* kShortNames[kFfMtScopeCount] = {
-        "Render", "UmbraSh", "UmbraCam", "Scene", "SpeedTree", "UnitV50", "InstV50", "MoveL15", "MoveL10", "MoveL19", "MoveL34"
+        "Render", "UmbraSh", "UmbraCam", "Scene", "SpeedTree", "InstV50", "MoveL15", "MoveL10",
+        "MoveL19", "MoveL34"
     };
     return (scope < kFfMtScopeCount) ? kShortNames[scope] : "?";
 }
@@ -251,7 +243,6 @@ struct FfMtScopeState {
     std::atomic<std::uint32_t> totalDepth{ 0U };
     std::atomic<std::uint32_t> activeMask{ 0U };
     std::atomic<std::uint32_t> perScopeDepth[kFfMtScopeCount]{};
-    std::atomic<std::uint32_t> activeUnitV50Line{ 0xFFFFFFFFU };
 
     void Reset() noexcept {
         totalDepth.store(0U, std::memory_order_release);
@@ -259,7 +250,6 @@ struct FfMtScopeState {
         for (std::size_t i = 0U; i < kFfMtScopeCount; ++i) {
             perScopeDepth[i].store(0U, std::memory_order_release);
         }
-        activeUnitV50Line.store(0xFFFFFFFFU, std::memory_order_release);
     }
 
     void Enter(FfMtScope scope) noexcept {
@@ -288,10 +278,6 @@ struct FfMtScopeState {
 
     std::uint32_t ActiveMask() const noexcept {
         return activeMask.load(std::memory_order_acquire);
-    }
-
-    std::uint32_t ActiveUnitV50Line() const noexcept {
-        return activeUnitV50Line.load(std::memory_order_acquire);
     }
 };
 
@@ -359,7 +345,7 @@ inline bool IsFfMtExemptGuiEffectVfxRng(std::uint32_t srcKind,
            IsFfMtMtRandomSrc(srcKind);
 }
 
-// Opt-in Line 19 / Line 34 VFX MoveLine (`uMhEffect` / `uBindMhEffect`) MtRandom exemption.
+// Line 19 / Line 34 VFX MoveLine (`uMhEffect` / `uBindMhEffect`) MtRandom exemption.
 // Requires ALL THREE predicates:
 //   1. Worker thread is inside `VfxUnitMoveTrampoline` (`vfxUnitMoveDepth > 0`)
 //   2. Active FF-MT scope mask is PURELY `kFfMtScopeMoveLine19` or `kFfMtScopeMoveLine34`
@@ -373,11 +359,6 @@ inline bool IsFfMtExemptVfxMoveLineRng(std::uint32_t srcKind,
            IsFfMtMtRandomSrc(srcKind);
 }
 
-inline bool IsUnitMoveAfterLineStaticAllowed(std::uint32_t lineIdx) noexcept {
-    return lineIdx < kFfMtMoveLineMax &&
-           ((kFfMtUnitMoveAfterAllowMask & (1ULL << lineIdx)) != 0ULL);
-}
-
 inline const char* FfMtModeName(TasFfMtMode mode) noexcept {
     switch (mode) {
     case TasFfMtMode::Off:    return "off";
@@ -389,7 +370,8 @@ inline const char* FfMtModeName(TasFfMtMode mode) noexcept {
 
 inline const char* FfMtScopeName(std::size_t scope) noexcept {
     static constexpr const char* kNames[kFfMtScopeCount] = {
-        "RenderMove", "UmbraShadow", "UmbraCamera", "SceneMove", "SpeedTree", "UnitMoveAfter", "InstancingV50", "MoveLine15", "MoveLine10", "MoveLine19", "MoveLine34"
+        "RenderMove", "UmbraShadow", "UmbraCamera", "SceneMove", "SpeedTree", "InstancingV50", "MoveLine15", "MoveLine10",
+        "MoveLine19", "MoveLine34"
     };
     return (scope < kFfMtScopeCount) ? kNames[scope] : "?";
 }
@@ -406,10 +388,10 @@ inline bool FfMtStrIEqAscii(const char* a, const char* b) noexcept {
 }
 } // namespace detail
 
-inline bool ParseFfMtMode(const char* raw, TasFfMtMode& out) noexcept {
+inline bool ParseFfMtMode(const char* raw, TasFfMtMode& out, bool allowNumeric = true) noexcept {
     if (!raw || raw[0] == '\0') return false;
     if (detail::FfMtStrIEqAscii(raw, "off") ||
-        detail::FfMtStrIEqAscii(raw, "0") ||
+        (allowNumeric && detail::FfMtStrIEqAscii(raw, "0")) ||
         detail::FfMtStrIEqAscii(raw, "false") ||
         detail::FfMtStrIEqAscii(raw, "none") ||
         detail::FfMtStrIEqAscii(raw, "st")) {
@@ -419,7 +401,7 @@ inline bool ParseFfMtMode(const char* raw, TasFfMtMode& out) noexcept {
     if (detail::FfMtStrIEqAscii(raw, "tier1a") ||
         detail::FfMtStrIEqAscii(raw, "1a") ||
         detail::FfMtStrIEqAscii(raw, "on") ||
-        detail::FfMtStrIEqAscii(raw, "1") ||
+        (allowNumeric && detail::FfMtStrIEqAscii(raw, "1")) ||
         detail::FfMtStrIEqAscii(raw, "true") ||
         detail::FfMtStrIEqAscii(raw, "default")) {
         out = TasFfMtMode::Tier1a;
@@ -428,7 +410,7 @@ inline bool ParseFfMtMode(const char* raw, TasFfMtMode& out) noexcept {
     if (detail::FfMtStrIEqAscii(raw, "tier1b") ||
         detail::FfMtStrIEqAscii(raw, "1b") ||
         detail::FfMtStrIEqAscii(raw, "all") ||
-        detail::FfMtStrIEqAscii(raw, "2")) {
+        (allowNumeric && detail::FfMtStrIEqAscii(raw, "2"))) {
         out = TasFfMtMode::Tier1b;
         return true;
     }
@@ -526,7 +508,6 @@ struct FfMtStatusSnapshot {
     FfMtBlockReason gateBlockedReason  = FfMtBlockReason::NotTurbo;
     FfMtBlockReason turboBlockedReason = FfMtBlockReason::None;
     bool            activeThisTick     = false;
-    bool            vfxLinesEnabled    = false;
     bool            tripwireTripped    = false;
     std::uint32_t   tripwireRva        = 0U;
     std::uint32_t   tripwireSrcKind    = 0U;
@@ -537,6 +518,7 @@ struct FfMtStatusSnapshot {
     std::uint64_t   l15SerialUnits     = 0ULL;
     std::uint64_t   l10MtUnits         = 0ULL;
     std::uint64_t   l10SerialUnits     = 0ULL;
+    bool            vfxLinesEnabled    = true;
     std::uint64_t   l19MtUnits         = 0ULL;
     std::uint64_t   l19SerialUnits     = 0ULL;
     std::uint64_t   l34MtUnits         = 0ULL;
@@ -552,7 +534,7 @@ public:
     void ResetAll() noexcept {
         configMode_.store(static_cast<std::uint8_t>(TasFfMtMode::Tier1a), std::memory_order_release);
         requestedThreads_.store(kFfMtThreadsAuto, std::memory_order_release);
-        vfxLinesEnabled_.store(false, std::memory_order_release);
+        vfxLinesEnabled_.store(true, std::memory_order_release);
         active_.store(false, std::memory_order_release);
         activeMode_.store(static_cast<std::uint8_t>(TasFfMtMode::Off), std::memory_order_release);
         effectiveThreads_.store(1U, std::memory_order_release);
@@ -564,11 +546,11 @@ public:
 
     void ResetCounters() noexcept {
         exemptSnowHits_.store(0ULL, std::memory_order_release);
-        exemptVfxHits_.store(0ULL, std::memory_order_release);
         l15MtUnits_.store(0ULL, std::memory_order_release);
         l15SerialUnits_.store(0ULL, std::memory_order_release);
         l10MtUnits_.store(0ULL, std::memory_order_release);
         l10SerialUnits_.store(0ULL, std::memory_order_release);
+        exemptVfxHits_.store(0ULL, std::memory_order_release);
         l19MtUnits_.store(0ULL, std::memory_order_release);
         l19SerialUnits_.store(0ULL, std::memory_order_release);
         l34MtUnits_.store(0ULL, std::memory_order_release);
@@ -863,16 +845,6 @@ public:
         l10SerialUnits_.fetch_add(serialUnits, std::memory_order_relaxed);
     }
 
-    void NoteLine19SplitUnits(std::uint64_t mtUnits, std::uint64_t serialUnits) noexcept {
-        l19MtUnits_.fetch_add(mtUnits, std::memory_order_relaxed);
-        l19SerialUnits_.fetch_add(serialUnits, std::memory_order_relaxed);
-    }
-
-    void NoteLine34SplitUnits(std::uint64_t mtUnits, std::uint64_t serialUnits) noexcept {
-        l34MtUnits_.fetch_add(mtUnits, std::memory_order_relaxed);
-        l34SerialUnits_.fetch_add(serialUnits, std::memory_order_relaxed);
-    }
-
     std::uint64_t Line15MtUnits() const noexcept {
         return l15MtUnits_.load(std::memory_order_relaxed);
     }
@@ -887,6 +859,16 @@ public:
 
     std::uint64_t Line10SerialUnits() const noexcept {
         return l10SerialUnits_.load(std::memory_order_relaxed);
+    }
+
+    void NoteLine19SplitUnits(std::uint64_t mtUnits, std::uint64_t serialUnits) noexcept {
+        l19MtUnits_.fetch_add(mtUnits, std::memory_order_relaxed);
+        l19SerialUnits_.fetch_add(serialUnits, std::memory_order_relaxed);
+    }
+
+    void NoteLine34SplitUnits(std::uint64_t mtUnits, std::uint64_t serialUnits) noexcept {
+        l34MtUnits_.fetch_add(mtUnits, std::memory_order_relaxed);
+        l34SerialUnits_.fetch_add(serialUnits, std::memory_order_relaxed);
     }
 
     std::uint64_t Line19MtUnits() const noexcept {
@@ -919,7 +901,6 @@ public:
         s.gateBlockedReason  = GateBlockedReason();
         s.turboBlockedReason = TurboBlockedReason();
         s.activeThisTick     = IsActive();
-        s.vfxLinesEnabled    = VfxLinesEnabled();
         s.tripwireTripped    = IsTripwireTripped();
         s.tripwireRva        = TripwireRva();
         s.tripwireSrcKind    = TripwireSrcKind();
@@ -930,6 +911,7 @@ public:
         s.l15SerialUnits     = Line15SerialUnits();
         s.l10MtUnits         = Line10MtUnits();
         s.l10SerialUnits     = Line10SerialUnits();
+        s.vfxLinesEnabled    = VfxLinesEnabled();
         s.l19MtUnits         = Line19MtUnits();
         s.l19SerialUnits     = Line19SerialUnits();
         s.l34MtUnits         = Line34MtUnits();
@@ -944,7 +926,6 @@ public:
 private:
     std::atomic<std::uint8_t>  configMode_{ static_cast<std::uint8_t>(TasFfMtMode::Tier1a) };
     std::atomic<std::uint32_t> requestedThreads_{ kFfMtThreadsAuto };
-    std::atomic<bool>          vfxLinesEnabled_{ false };
     std::atomic<bool>          active_{ false };
     std::atomic<std::uint8_t>  activeMode_{ static_cast<std::uint8_t>(TasFfMtMode::Off) };
     std::atomic<std::uint32_t> effectiveThreads_{ 1U };
@@ -962,6 +943,7 @@ private:
     std::atomic<std::uint64_t> l15SerialUnits_{ 0ULL };
     std::atomic<std::uint64_t> l10MtUnits_{ 0ULL };
     std::atomic<std::uint64_t> l10SerialUnits_{ 0ULL };
+    std::atomic<bool>          vfxLinesEnabled_{ true };
     std::atomic<std::uint64_t> l19MtUnits_{ 0ULL };
     std::atomic<std::uint64_t> l19SerialUnits_{ 0ULL };
     std::atomic<std::uint64_t> l34MtUnits_{ 0ULL };

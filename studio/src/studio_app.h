@@ -105,18 +105,32 @@ private:
 
     // Panels
     void RenderMenuAndToolbar();
+    void RenderToolbarBiqAndModals(float uiScale);
     void RenderTelemetryPanel();
     void RenderPianoRollPanel();
+    void OpenKbmEditorPopupFromFrame(std::int32_t frameIdx, bool rangeMode);
+    void RenderPianoKbmEditorPopup(float uiScale, std::int32_t total);
     void RenderStepAndLatchPanel();
     void RenderRngMarkersDesyncPanel();
 
     // Frame edit helpers (updates local mirror + pushes RPC + records Undo)
-    void RecomputeEdgesForRange(std::uint32_t firstFrame, std::uint32_t lastFrame);
+    enum EdgeRecomputeMask : std::uint8_t {
+        kEdgeRecomputeNone   = 0U,
+        kEdgeRecomputePad    = 1U << 0,
+        kEdgeRecomputeHotbar = 1U << 1,
+        kEdgeRecomputeKbm    = 1U << 2,
+        kEdgeRecomputeMouse  = 1U << 3,
+        kEdgeRecomputeAll    = 0x0FU
+    };
+    void RecomputeEdgesForRange(std::uint32_t firstFrame,
+                                std::uint32_t lastFrame,
+                                std::uint8_t edgeMask = kEdgeRecomputeAll);
     bool PushFramesRangeToRemote(std::uint32_t startFrame, std::uint32_t count);
     bool ApplyFrameEdit(std::uint32_t startFrame,
                         const std::vector<tas::TasFrame>& newFrames,
                         bool recordUndo = true,
-                        bool recomputeEdges = true);
+                        bool recomputeEdges = true,
+                        std::uint8_t edgeMask = kEdgeRecomputePad);
     bool ApplyInsert(std::uint32_t atFrame,
                      std::uint32_t count,
                      const tas::TasFrame* srcOrNull,
@@ -151,7 +165,7 @@ private:
     tas::TasTapeMeta                offlineMeta_{};
     std::string                     tasDir_;
     std::vector<std::string>        availableTapes_;
-    char                            tapeNameBuf_[64] = "p2_nova";
+    char                            tapeNameBuf_[64] = "tas_01";
     int                             tapeListFilter_  = 0; // 0=All, 1=Manual, 2=Auto
     bool                            lastAutoRecActive_ = false;
 
@@ -166,7 +180,7 @@ private:
     std::uint32_t              scrollTargetFrame_  = 0U;
     int                        insertCountInput_   = 1;
     int                        slowFactorInput_    = 1;
-    int                        questIdInput_       = 66845;
+    int                        questIdInput_       = 0;
     bool                       questIdUserEdited_  = false;
 
     // Range cam/stick editor inputs
@@ -190,6 +204,18 @@ private:
     float                      stickPopupAngleDeg_ = 0.0f;
     float                      stickPopupMag_      = 0.0f;
     bool                       openStickPopupReq_  = false;
+    std::int32_t               kbmPopupFrame_      = -1;
+    bool                       openKbmPopupReq_    = false;
+    bool                       kbmPopupRangeMode_  = false;
+    int                        kbmPopupActiveDev_  = 0;
+    std::uint16_t              kbmPopupHotbarOn_   = 0U;
+    std::uint32_t              kbmPopupPlOn_[4]{};
+    std::uint64_t              kbmPopupUiOn_       = 0ULL;
+    std::uint32_t              kbmPopupMsPlOn_     = 0U;
+    int                        kbmPopupMsPlWheel_  = 0;
+    std::uint32_t              kbmPopupMsUiOn_     = 0U;
+    int                        kbmPopupMsUiWheel_  = 0;
+    int                        kbmPopupActionIdInput_ = 0;
     float                      editCamPitch0_      = 0.0f;
     float                      editCamYaw0_        = 0.0f;
     float                      editCamPitch1_      = 0.0f;
@@ -199,7 +225,7 @@ private:
 
     // Branches & Milestone Comparison state
     std::vector<BranchSummary> branches_;
-    char                       forkNameBuf_[64]    = "p2_nova_b2";
+    char                       forkNameBuf_[64]    = "tas_01_b2";
     std::string                compareBranchName_;
     std::string                confirmDeleteBranch_;
     int                        branchCmpFrame_     = 0;

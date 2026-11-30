@@ -3,6 +3,8 @@
 //  MHW:I 15.23 Standalone TAS Plugin — Read-Only SEH Telemetry, 64-Byte
 //  Desync Fingerprinting, Cause Classification & Phase-0 Live Probe Dumper
 // ============================================================================
+#include "tas_config_macros.h"
+#include "tas_diag_types.h"
 #include "tas_types.h"
 
 #include <cmath>
@@ -122,16 +124,18 @@ std::uint32_t FormatAnimDiagDiff(const TasAnimDiag& expected,
                                  char* outBuf,
                                  std::size_t outCap) noexcept;
 
-// Logs/formats live values for the 4 Phase-0 micro-constants into `outBuf`:
+#if TAS_DEV_TOOLS
+// Logs/formats live values for the Phase-0 micro-constants into `outBuf` (dev builds only):
 //   1. `cWp00Param` (`*(uPlayer + 0x7810)`) Lv1..Lv3 charge thresholds (+0x800..+0x868)
 //   2. `PlMotionInput` (`*(uPlayer + 0xE480)`) active GS derive bit indices (0..255)
 //   3. `FLOAT_142f0ff30` (`exeBase + 0x2F0FF30`, deg->rad) & `FLOAT_142f16ec4` (`exeBase + 0x2F16EC4`)
-//   4. `cEmUniqueEm013 + 0xC8` (Fatalis P1->P2 threshold raw & scaled %)
+//   4. `cEmUniqueEm013 + 0xC8` (P1->P2 threshold raw & scaled %)
 // Pure read-only SEH; safe even outside a quest (reports unavailable sections cleanly).
 bool DumpPhase0ProbeSEH(std::uintptr_t exeBase,
                         std::uintptr_t exeEnd,
                         char* outBuf,
                         std::size_t outCap) noexcept;
+#endif
 
 // ============================================================================
 //  Exact MHW:I 15.23 `uMhCamera` (`0x141FA37E0` / `0x1404DA5A0`) Angle Math

@@ -409,6 +409,13 @@ bool StudioIpcClient::GetInfo(tas::TasIpcInfoData& outInfo) {
     std::memcpy(&outInfo, data.data(), sizeof(outInfo));
     outInfo.tasDir[sizeof(outInfo.tasDir) - 1U]     = '\0';
     outInfo.tapeName[sizeof(outInfo.tapeName) - 1U] = '\0';
+    if (outInfo.frameStructSize != sizeof(tas::TasFrame)) {
+        char buf[96]{};
+        std::snprintf(buf, sizeof(buf), "IPC TasFrame size mismatch (remote=%u, local=%zu)",
+                      outInfo.frameStructSize, sizeof(tas::TasFrame));
+        lastErr_ = buf;
+        return false;
+    }
     return true;
 }
 

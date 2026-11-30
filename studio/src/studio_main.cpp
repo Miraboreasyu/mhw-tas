@@ -4,6 +4,10 @@
 //    mhw_tas_studio.exe [--pid <pid>] [--suffix <str>] [--tape <path>] [--smoke-test]
 // ============================================================================
 #include "studio_app.h"
+#include "tas_config_macros.h"
+
+#define TAS_WIDE_IMPL_(s) L##s
+#define TAS_WIDE_(s) TAS_WIDE_IMPL_(s)
 
 #include "imgui.h"
 #include "imgui_impl_dx11.h"
@@ -17,6 +21,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <cwchar>
 #include <string>
 
 extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam);
@@ -111,21 +116,32 @@ LRESULT WINAPI WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     return ::DefWindowProcW(hWnd, msg, wParam, lParam);
 }
 
+std::string WideToCodePage(const wchar_t* ws, UINT cp) {
+    if (!ws || ws[0] == L'\0') return std::string();
+    const int need = ::WideCharToMultiByte(cp, 0U, ws, -1, nullptr, 0, nullptr, nullptr);
+    if (need <= 1) return std::string();
+    std::string out(static_cast<std::size_t>(need - 1), '\0');
+    ::WideCharToMultiByte(cp, 0U, ws, -1, out.data(), need, nullptr, nullptr);
+    return out;
+}
+
 void LoadFontsWithCjkFallback(ImGuiIO& io, float dpiScale) {
     const float fontPx = 16.0f * dpiScale;
-    char winDir[MAX_PATH]{};
-    const UINT n = ::GetWindowsDirectoryA(winDir, MAX_PATH);
+    wchar_t winDir[MAX_PATH]{};
+    const UINT n = ::GetWindowsDirectoryW(winDir, MAX_PATH);
     if (n > 0U && n < MAX_PATH - 32U) {
-        const std::string fontsDir = std::string(winDir) + "\\Fonts\\";
-        const char* cjkCandidates[] = { "msyh.ttc", "msyh.ttf", "simhei.ttf", "segoeui.ttf" };
-        for (const char* fname : cjkCandidates) {
-            const std::string full = fontsDir + fname;
-            const DWORD attr = ::GetFileAttributesA(full.c_str());
+        const std::wstring fontsDir = std::wstring(winDir) + L"\\Fonts\\";
+        const wchar_t* cjkCandidates[] = { L"msyh.ttc", L"msyh.ttf", L"simhei.ttf", L"segoeui.ttf" };
+        for (const wchar_t* fname : cjkCandidates) {
+            const std::wstring fullW = fontsDir + fname;
+            const DWORD attr = ::GetFileAttributesW(fullW.c_str());
             if (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) == 0U) {
-                const ImWchar* ranges = (std::strcmp(fname, "segoeui.ttf") == 0)
+                const ImWchar* ranges = (std::wcscmp(fname, L"segoeui.ttf") == 0)
                     ? io.Fonts->GetGlyphRangesDefault()
                     : io.Fonts->GetGlyphRangesChineseSimplifiedCommon();
-                if (io.Fonts->AddFontFromFileTTF(full.c_str(), fontPx, nullptr, ranges) != nullptr) {
+                const std::string fullUtf8 = WideToCodePage(fullW.c_str(), CP_UTF8);
+                if (!fullUtf8.empty() &&
+                    io.Fonts->AddFontFromFileTTF(fullUtf8.c_str(), fontPx, nullptr, ranges) != nullptr) {
                     return;
                 }
             }
@@ -155,15 +171,6 @@ void ApplyStudioDarkTheme(float dpiScale) {
     }
 }
 
-std::string WideToCodePage(const wchar_t* ws, UINT cp) {
-    if (!ws || ws[0] == L'\0') return std::string();
-    const int need = ::WideCharToMultiByte(cp, 0U, ws, -1, nullptr, 0, nullptr, nullptr);
-    if (need <= 1) return std::string();
-    std::string out(static_cast<std::size_t>(need - 1), '\0');
-    ::WideCharToMultiByte(cp, 0U, ws, -1, out.data(), need, nullptr, nullptr);
-    return out;
-}
-
 } // namespace
 
 int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
@@ -184,8 +191,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
             } else if (arg == "--suffix" && i + 1 < argc) {
                 attachSuffix = WideToCodePage(argv[++i], CP_ACP);
             } else if (arg == "--tape" && i + 1 < argc) {
-                // Use CP_ACP to match Win32 ANSI file APIs (`GetFileAttributesA` / `fopen_s`) on non-ASCII Windows paths
-                initialTape = WideToCodePage(argv[++i], CP_ACP);
+                initialTape = WideToCodePage(argv[++i], CP_UTF8);
             }
         }
         ::LocalFree(argv);
@@ -204,7 +210,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
     const DWORD winStyle = WS_OVERLAPPEDWINDOW;
     HWND hwnd = ::CreateWindowW(
         wc.lpszClassName,
-        L"MHW:I 15.23 TAS Studio",
+        L"MHW:I 15.23 TAS Studio v" TAS_WIDE_(TAS_STUDIO_VERSION_STR),
         winStyle,
         CW_USEDEFAULT, CW_USEDEFAULT,
         1600, 960,

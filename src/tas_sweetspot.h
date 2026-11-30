@@ -450,7 +450,7 @@ inline bool ClassifySweetspotTieGroupSEH(std::uintptr_t exeBase,
     __try {
         const std::uint32_t plAlive = *reinterpret_cast<const std::uint32_t*>(
             pl + addr::kOffUnitAliveFlags);
-        if (plAlive == 0U) return false;
+        if ((plAlive & 0x0EU) == 0U) return false;
 
         // 1. Collect local player & weapon unit pointers (`uPlayer` / `wpMain` / `wpSub` / `wpAux`).
         //    NOTE: In `cpObjCollision::consumeContacts`, `cpObjCol` (`rbx`) is the DEFENDER's collision

@@ -600,11 +600,18 @@ inline TasCondStepEvalResult EvaluateCondStep(const TasCondStepSpec& spec,
                                       curSnap.emActId, curSnap.frame, elapsedFrames);
                         return res;
                     }
-                } else if (startHasEm && curSnap.emActId != startSnap.emActId) {
+                } else if ((startHasEm &&
+                            (curSnap.emActSet != startSnap.emActSet || curSnap.emActId != startSnap.emActId)) ||
+                           (!startHasEm && prevHasEm &&
+                            (curSnap.emActSet != prevSnap.emActSet || curSnap.emActId != prevSnap.emActId))) {
+                    const std::int32_t fromSet = startHasEm ? startSnap.emActSet : prevSnap.emActSet;
+                    const std::int32_t fromId  = startHasEm ? startSnap.emActId  : prevSnap.emActId;
                     res.triggered = true;
                     std::snprintf(res.reason, sizeof(res.reason),
-                                  "Monster action changed %d -> %d @ F%u (+%uF)",
-                                  startSnap.emActId, curSnap.emActId, curSnap.frame, elapsedFrames);
+                                  "Monster action changed %d:%d -> %d:%d @ F%u (+%uF)",
+                                  fromSet, fromId,
+                                  curSnap.emActSet, curSnap.emActId,
+                                  curSnap.frame, elapsedFrames);
                     return res;
                 }
             }
