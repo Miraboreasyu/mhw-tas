@@ -54,7 +54,7 @@ All 27 `.text` detours (indices `0..26` in `src/addr/tas_addr_hooks.h`) are veri
   - Captures/injects Gamepad, full 102-action KBM + UI, `cmdCtrl`, `uMhCamera`, and `sMhMouse`, equalizes `sMhMouse` `prev=cur`, locks `sMhGUI+0x15D74/+0x15D78`, and snapshots/restores `[activeSave+0xF4938]` / `[sUserData+0x17CA8]`.
 - **Companion RNG Interop (`mhw.thk` / `mhw.crit`), Generic Sweetspot (`'SWSP'`) & Ambient Isolation (`'AMB0'`)**:
   - Automatically toggles MIRA `TAKEOVER`, executes `ResetEpoch()` + `thk reset` + `crit reset` on restart & Frame-0, and bundles `[thk_preset_body]` / `crit` / `sweetspot` inside `.mtas` for cross-machine reproducibility.
-- **Zero Hook Pollution**: No DirectX/`Present`, `WndProc`, `WH_KEYBOARD`, `MtRandom`, `HitDispatch`, or `GuardDispatch` hooks. Hook #0 includes a watchdog that auto-rechains over third-party non-CAS `E9` detours (e.g., `cpuopt.dll`). When using `cpuopt.dll`, setting `parallel_contacts = off` and `multi_hit_timing = off` in `cpuopt.ini` beforehand is recommended for guaranteed 0-desync determinism.
+- **Zero Hook Pollution**: No DirectX/`Present`, `WndProc`, `WH_KEYBOARD`, `MtRandom`, `HitDispatch`, or `GuardDispatch` hooks. Hook #0 includes a watchdog that auto-rechains over third-party non-CAS `E9` detours.
 
 ---
 

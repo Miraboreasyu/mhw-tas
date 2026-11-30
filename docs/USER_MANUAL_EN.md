@@ -241,9 +241,8 @@ Launch `mhw_tas_studio.exe` directly (optional switches: `--pid <pid>`, `--tape 
 1. **Better-IN-Q returns `ERR_NOT_WHITELISTED` or `ERR_DISABLED`**:
    - Set `[Api] Enabled=1` and `Whitelist=tas.*.dll,rng_tas.dll` in `nativePC\plugins\BetterINQ\BetterINQ.ini`.
    - Ensure you are not on a quest Clear/Fail reward screen (restarts are safely rejected during settlement).
-2. **What `cpuopt.dll` settings are required, and what does `H0=CHAINED` mean?**
-   - If you use `cpuopt.dll`, set **`parallel_contacts = off`** and **`multi_hit_timing = off`** in `cpuopt.ini` beforehand for guaranteed 0-desync determinism on complex maps such as Ancient Forest (`remove_fps_cap = on` is safe to keep enabled for high-speed fast-forward).
-   - If another plugin (such as `cpuopt.dll`) installed a MinHook detour on `sMain::updateTiming`, the Hook #0 watchdog automatically re-chains over it safely (shown as `H0=CHAINED` in `$rng tas status`).
+2. **`H0=CHAINED` in `tas status`**:
+   - Another plugin installed a detour on `sMain::updateTiming`; the Hook #0 watchdog automatically re-chained over it safely (`rech >= 1`), requiring no manual action.
 3. **`ref_fp_status=DIFF` when verifying an older tape even though trials match (`2/2 PASS`)**:
    - The current run is deterministic (`trials_passed` 100%), while the older `.fp.bin` baseline came from a different state/save/build. Run `$rng tas rebaseline` after a clean full replay/verify.
 4. **Steam Overlay or Alt-Tab locks inputs**:

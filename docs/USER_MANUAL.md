@@ -301,9 +301,8 @@ crit_rate = "auto"
 1. **`restart` / `verify` / `record -r` 提示 `ERR_NOT_WHITELISTED` 或未响应？**
    - 检查 `<GameDir>\nativePC\plugins\BetterINQ\BetterINQ.ini` 中 `[Api]` 是否设置 `Enabled=1` 且 `Whitelist` 包含 `tas.*.dll,rng_tas.dll`。
    - 检查角色是否处于**任务结算/领奖画面**：插件出于安全考虑会在结算画面拒绝重开，请先领取奖励或返回据点后再操作。
-2. **使用 `cpuopt.dll` 时需要注意哪些配置？遇到 `H0=CHAINED` 怎么办？**
-   - 如果安装了 `cpuopt.dll`，请务必**提前在 `cpuopt.ini` 中设置 `parallel_contacts = off` 与 `multi_hit_timing = off`**，以确保古代树森林等复杂地图严格 0-desync；`remove_fps_cap = on` 可安全保留开启以解锁高倍快进帧率。
-   - 当 `cpuopt.dll` 抢先 Hook 了 `sMain::updateTiming` 时，`rng_tas.dll` 内置的 Hook #0 存活看门狗会自动重新接入现有跳转链（`status` 中显示 `H0=CHAINED` 且 `rech >= 1`），无需手动处理。
+2. **开局如果被其他插件抢先 Hook 了 `sMain::updateTiming`（`status` 显示 `H0=CHAINED`）怎么办？**
+   - `rng_tas.dll` 内置 Hook #0 存活看门狗，会在检测到第三方 E9 跳转链断链时自动重新接入现有跳转链（`status` 中显示 `H0=CHAINED` 且 `rech >= 1`），无需手动处理。
 3. **打开 Steam 覆盖层或切屏后按键失灵？**
    - `rng_tas.dll` 会在回放/验证/暂停/重开期间自动清除 `0xFFFFFFFF` 失焦锁罩；若同时安装了 SharpPluginLoader，请使用已修复 `ResizeBuffers` 重挂窗口过程问题的 `winmm.dll`。
 4. **回放老录像时提示与 `.fp.bin` 不一致 (`ref_fp_status=DIFF`)，但连续两次回放自身 `2/2 PASS`？**
