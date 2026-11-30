@@ -264,10 +264,16 @@ void __fastcall Cmd_Tas(int argc, const char* const* argv, const char* /*rawArgS
             } else {
                 std::snprintf(reqBuf, sizeof(reqBuf), "%u", static_cast<unsigned>(ms.requestedThreads));
             }
+            const char* mode1xSuffix =
+                (ms.config1xMode == tas::TasFfMt1xMode::Auto)
+                    ? (ms.autoState.latched ? "(latched)" : "(standby)")
+                    : "";
             ChatPrintfSafe(
                 host,
-                "[tas] FF-MT=%s | active=%s | vfxLines=%s | fastBypass=%s | threads=req:%s/eff:%u/maxEffThreads:%u | liveWorkers=%u | gateBlockedReason=%s(turbo=%s) | PatchP1=%s",
+                "[tas] FF-MT=%s | 1x=%s%s | active=%s | vfxLines=%s | fastBypass=%s | threads=req:%s/eff:%u/maxEffThreads:%u | liveWorkers=%u | gateBlockedReason=%s(turbo=%s) | PatchP1=%s",
                 tas::FfMtModeName(ms.configMode),
+                tas::FfMt1xModeName(ms.config1xMode),
+                mode1xSuffix,
                 ms.activeThisTick ? "ON" : "OFF",
                 ms.vfxLinesEnabled ? "on" : "off",
                 eng.HasHostThreadFastBypass() ? "on" : "off",
@@ -330,6 +336,35 @@ void __fastcall Cmd_Tas(int argc, const char* const* argv, const char* /*rawArgS
             }
             return;
         }
+        if (StrIEq(argv[1], "1x") || StrIEq(argv[1], "rt") || StrIEq(argv[1], "realtime")) {
+            if (argc < 3 || StrIEq(argv[2], "status")) {
+                const tas::FfMtStatusSnapshot ms = eng.GetFfMtStatusSnapshot();
+                ChatPrintfSafe(
+                    host,
+                    "[tas] FF-MT 1x (Rec/Play) = %s (latched=%s, score=%u/%u, warmup=%u, lastCpu=%.1fms, lastFrame=%.1fms).",
+                    tas::FfMt1xModeName(ms.config1xMode),
+                    ms.autoState.latched ? "yes" : "no",
+                    static_cast<unsigned>(ms.autoState.score),
+                    static_cast<unsigned>(tas::kFfMtAutoTriggerScore),
+                    static_cast<unsigned>(ms.autoState.warmupRemaining),
+                    ms.autoState.lastCpuMs,
+                    ms.autoState.lastTotalMs);
+                return;
+            }
+            tas::TasFfMt1xMode parsed1x = tas::TasFfMt1xMode::Auto;
+            if (!tas::ParseFfMt1xMode(argv[2], parsed1x, /*allowNumeric=*/true)) {
+                ChatPrintfSafe(host, "[tas] Invalid ffmt 1x mode '%s' (expected off|auto|on|status).", argv[2]);
+                return;
+            }
+            std::string err1x;
+            if (eng.SetFfMt1xMode(parsed1x, &err1x)) {
+                ChatPrintfSafe(host, "[tas] FF-MT 1x (Rec/Play) -> %s (saved to mhw_tas.ini).",
+                               tas::FfMt1xModeName(eng.GetFfMt1xMode()));
+            } else {
+                ChatPrintfSafe(host, "[tas] FF-MT 1x update failed: %s", err1x.empty() ? "invalid value" : err1x.c_str());
+            }
+            return;
+        }
         if (StrIEq(argv[1], "vfx") || StrIEq(argv[1], "vfx_lines") || StrIEq(argv[1], "vfxlines")) {
             if (argc < 3 || StrIEq(argv[2], "status")) {
                 ChatPrintfSafe(host, "[tas] FF-MT VFX lines (L19/L34 uMhEffect/uBindMhEffect) = %s (requires TAKEOVER).",
@@ -375,7 +410,7 @@ void __fastcall Cmd_Tas(int argc, const char* const* argv, const char* /*rawArgS
                 reqThreads    = parsedThr;
                 nextArg       = 2;
             } else {
-                ChatPrintfSafe(host, "[tas] Invalid ffmt arg '%s' (usage: $rng tas ffmt [off|tier1a|tier1b|on|all|vfx|status|reset] [auto|2..15]).", argv[1]);
+                ChatPrintfSafe(host, "[tas] Invalid ffmt arg '%s' (usage: $rng tas ffmt [off|tier1a|tier1b|1x|vfx|status|reset] [auto|2..15]).", argv[1]);
                 return;
             }
         }

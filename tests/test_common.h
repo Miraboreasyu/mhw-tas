@@ -348,3 +348,4 @@ bool Test_Phase3_Wave2_FastBypassAndNonPreviewRenderSkips();
 bool Test_WwiseQueue1BackpressureAndSafetyFixes();
 bool Test_Frame0AnimSlotOverFrameResetAndAnimDiag();
 bool Test_V100ReleaseHardeningRegressions();
+bool Test_1xScopedMtAutoAndSessionLifecycle();

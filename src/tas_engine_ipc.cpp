@@ -103,6 +103,10 @@ void TasEngine::PublishShmOnMainThread(const TasTelemetrySnapshot* optFreshSnap,
             flags |= kShmFlagHasUnsavedRec;
         }
         if (hasUnsavedEdits_.load(std::memory_order_acquire))       flags |= kShmFlagHasUnsavedEdits;
+        const FfMtStatusSnapshot ffMtSnap = ffMtCtrl_.Snapshot();
+        if (ffMtSnap.activeThisTick)      flags |= kShmFlagFfMtActive;
+        if (ffMtSnap.autoState.latched)   flags |= kShmFlagFfMtAutoLatched;
+        if (ffMtSnap.tripwireTripped)     flags |= kShmFlagFfMtTripped;
         if (autoSkipCg_.load(std::memory_order_acquire))            flags |= kShmFlagAutoSkipCg;
         if (pausedFromRecording_.load(std::memory_order_acquire))   flags |= kShmFlagPausedFromRec;
         if (pausedFromPlaying_.load(std::memory_order_acquire))     flags |= kShmFlagPausedFromPlay;
@@ -233,7 +237,10 @@ void TasEngine::PublishShmOnMainThread(const TasTelemetrySnapshot* optFreshSnap,
             shmScratch_.tapeFps          = SanitizeTargetFps(tapeMeta_.fps);
             shmScratch_.liveSimFps       = GetLiveSimFps();
             shmScratch_.ffPreviewMs      = GetFfPreviewMs();
-            shmScratch_.ffPad            = 0U;
+            shmScratch_.ffMtPacked       = PackShmFfMt(static_cast<std::uint8_t>(ffMtSnap.configMode),
+                                                       static_cast<std::uint8_t>(ffMtSnap.config1xMode),
+                                                       ffMtSnap.effectiveThreads);
+            shmScratch_.ffMtPad          = 0U;
             copyStr(shmScratch_.tapeBiqSetName, sizeof(shmScratch_.tapeBiqSetName), tapeMeta_.biqSetName);
             copyStr(shmScratch_.tapeBiqFoodName, sizeof(shmScratch_.tapeBiqFoodName), tapeMeta_.biqFoodName);
             shmScratch_.firstDivergence = firstDivergence_;
@@ -499,6 +506,24 @@ void TasEngine::DispatchIpcRpcOnMainThread(TasIpcRpcInvocation& inv) noexcept {
             const bool ok = SetAutoRec(req.enabled != 0U, &msg);
             setResp(ok ? TasIpcStatus::Ok : TasIpcStatus::NotInitialized,
                     msg.empty() ? (ok ? "autorec updated" : "autorec failed") : msg.c_str());
+            break;
+        }
+        case TasIpcOp::SetFfMt1x: {
+            TasIpcSetFfMt1xReq req{};
+            if (!readPod(&req, sizeof(req))) { setResp(TasIpcStatus::BadRequest, "bad SetFfMt1x payload"); break; }
+            if (req.mode1x > static_cast<std::uint32_t>(TasFfMt1xMode::On)) {
+                setResp(TasIpcStatus::OutOfRange, "invalid ff_mt_1x mode (expected 0=Off, 1=Auto, 2=On)");
+                break;
+            }
+            std::string err;
+            const bool ok = SetFfMt1xMode(static_cast<TasFfMt1xMode>(req.mode1x), &err);
+            if (ok) {
+                PublishShmOnMainThread(nullptr, nullptr, /*forcePublish=*/true);
+            }
+            char okBuf[64]{};
+            std::snprintf(okBuf, sizeof(okBuf), "ff_mt_1x=%s", FfMt1xModeName(GetFfMt1xMode()));
+            setResp(ok ? TasIpcStatus::Ok : TasIpcStatus::BadRequest,
+                    ok ? okBuf : (err.empty() ? "failed to set ff_mt_1x" : err.c_str()));
             break;
         }
         case TasIpcOp::SetLatch: {

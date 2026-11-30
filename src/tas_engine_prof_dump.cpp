@@ -249,8 +249,10 @@ bool TasEngine::ProfDump(std::string* outPath, std::string* outBrief) {
 
     char ffMtDiag[1536];
     std::snprintf(ffMtDiag, sizeof(ffMtDiag),
-                  "ff_mt_diag: mode=%s req=%s eff=%u maxEffThreads=%u liveWorkers=%u vfxLines=%s fastBypass=%s gateBlockedReason=%s (turboBlockedReason=%s) P1=%s trip=%d(rva=+0x%08X,hits=%llu,snowExempt=%llu,vfxExempt=%llu) | scopeHits[Render=%llu,UmbraSh=%llu,UmbraCam=%llu,Scene=%llu,SpeedTree=%llu,InstV50=%llu,MoveL15=%llu,MoveL10=%llu,MoveL19=%llu,MoveL34=%llu] | l15Split[mt=%llu,ser=%llu] l10Split[mt=%llu,ser=%llu] l19Split[mt=%llu,ser=%llu] l34Split[mt=%llu,ser=%llu] | skipHits[shadowCull=%llu,drawModel=%llu,netMove=%llu,matCb=%llu,effDraw=%llu,instDraw=%llu] | wwise[wwiseSkip=%llu,q1Drops=%llu,q1Max=%u,wwiseWaitMs=%.2f]",
+                  "ff_mt_diag: mode=%s mode1x=%s(latched=%d) req=%s eff=%u maxEffThreads=%u liveWorkers=%u vfxLines=%s fastBypass=%s gateBlockedReason=%s (turboBlockedReason=%s) P1=%s trip=%d(rva=+0x%08X,hits=%llu,snowExempt=%llu,vfxExempt=%llu) | scopeHits[Render=%llu,UmbraSh=%llu,UmbraCam=%llu,Scene=%llu,SpeedTree=%llu,InstV50=%llu,MoveL15=%llu,MoveL10=%llu,MoveL19=%llu,MoveL34=%llu] | l15Split[mt=%llu,ser=%llu] l10Split[mt=%llu,ser=%llu] l19Split[mt=%llu,ser=%llu] l34Split[mt=%llu,ser=%llu] | skipHits[shadowCull=%llu,drawModel=%llu,netMove=%llu,matCb=%llu,effDraw=%llu,instDraw=%llu] | wwise[wwiseSkip=%llu,q1Drops=%llu,q1Max=%u,wwiseWaitMs=%.2f]",
                   FfMtModeName(ms.configMode),
+                  FfMt1xModeName(ms.config1xMode),
+                  ms.autoState.latched ? 1 : 0,
                   reqBuf,
                   static_cast<unsigned>(ms.effectiveThreads),
                   static_cast<unsigned>(winMaxEff),

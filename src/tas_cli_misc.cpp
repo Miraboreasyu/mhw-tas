@@ -369,7 +369,22 @@ bool HandleMiscConfigCmd(const MhwRngHostApi* host,
                            val ? "ON" : "OFF", saved ? "saved to mhw_tas.ini" : "in-memory only");
             return true;
         }
-        ChatPrintfSafe(host, "[tas] Unknown config key '%s'. Supported: auto_skip_cg [on|off], join_block [on|off], ff_mt_vfx_lines [on|off], auto_rec_max_resets [1..500]", argv[1]);
+        if (StrIEq(argv[1], "ff_mt_1x") || StrIEq(argv[1], "mt_1x") || StrIEq(argv[1], "ffmt_1x")) {
+            if (argc < 3) {
+                ChatPrintfSafe(host, "[tas] Config ff_mt_1x = %s", tas::FfMt1xModeName(eng.GetFfMt1xMode()));
+                return true;
+            }
+            tas::TasFfMt1xMode parsed1x = tas::TasFfMt1xMode::Auto;
+            if (!tas::ParseFfMt1xMode(argv[2], parsed1x, /*allowNumeric=*/true)) {
+                ChatPrintfSafe(host, "[tas] Invalid value '%s' for ff_mt_1x (expected off|auto|on).", argv[2]);
+                return true;
+            }
+            const bool ok = eng.SetFfMt1xMode(parsed1x);
+            ChatPrintfSafe(host, "[tas] Config ff_mt_1x = %s (%s).",
+                           tas::FfMt1xModeName(eng.GetFfMt1xMode()), ok ? "saved to mhw_tas.ini" : "failed");
+            return true;
+        }
+        ChatPrintfSafe(host, "[tas] Unknown config key '%s'. Supported: auto_skip_cg [on|off], join_block [on|off], ff_mt_1x [off|auto|on], ff_mt_vfx_lines [on|off], auto_rec_max_resets [1..500]", argv[1]);
         return true;
     }
 

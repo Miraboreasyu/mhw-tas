@@ -182,12 +182,12 @@ void PrintHelp(const MhwRngHostApi* host) {
     if (en) {
         host->ChatPrint("[tas] Commands ($rng tas <cmd>):");
 #if TAS_DEV_TOOLS
-        host->ChatPrint("  status | probe | fps [30..240] | joinblock [on|off|status] | config [auto_skip_cg|join_block|ff_mt_vfx_lines|auto_rec_max_resets] | help");
+        host->ChatPrint("  status | probe | fps [30..240] | joinblock [on|off|status] | config [auto_skip_cg|join_block|ff_mt_1x|ff_mt_vfx_lines|auto_rec_max_resets] | help");
 #else
-        host->ChatPrint("  status | fps [30..240] | joinblock [on|off|status] | config [auto_skip_cg|join_block|ff_mt_vfx_lines|auto_rec_max_resets] | help");
+        host->ChatPrint("  status | fps [30..240] | joinblock [on|off|status] | config [auto_skip_cg|join_block|ff_mt_1x|ff_mt_vfx_lines|auto_rec_max_resets] | help");
 #endif
         host->ChatPrint("  record [-r] [name] | autorec [on|off|status] | play [-r] [name] | takeover [slowN|paused] | stop | abort");
-        host->ChatPrint("  pause | resume | step [N] | stepuntil <cond> [arg] [maxF] | ff [-r <name>] [frame|marker|off] | ffmode [render|skip] [ms] | ffmt [off|tier1a|tier1b|vfx|status|reset] [threads] | slow <N>");
+        host->ChatPrint("  pause | resume | step [N] | stepuntil <cond> [arg] [maxF] | ff [-r <name>] [frame|marker|off] | ffmode [render|skip] [ms] | ffmt [off|tier1a|tier1b|1x|vfx|status|reset] [arg] | slow <N>");
         host->ChatPrint("  restart [questId] [pause|rec|play] | rerun <frame> [1x|turbo] [questId] | verify [N] [name] [--ff|--ff-all] [--frames K] | rebaseline");
         host->ChatPrint("  marker [list|add <name> [frame]|del <name>]");
         host->ChatPrint("  latch status|clear | latch btn <Y+B> [pulse|hold]");
@@ -201,12 +201,12 @@ void PrintHelp(const MhwRngHostApi* host) {
     } else {
         host->ChatPrint(u8"[tas] 指令列表 ($rng tas <指令>):");
 #if TAS_DEV_TOOLS
-        host->ChatPrint(u8"  status | probe | fps [30..240] | joinblock [on|off|status] | config [auto_skip_cg|join_block|ff_mt_vfx_lines|auto_rec_max_resets] | help");
+        host->ChatPrint(u8"  status | probe | fps [30..240] | joinblock [on|off|status] | config [auto_skip_cg|join_block|ff_mt_1x|ff_mt_vfx_lines|auto_rec_max_resets] | help");
 #else
-        host->ChatPrint(u8"  status | fps [30..240] | joinblock [on|off|status] | config [auto_skip_cg|join_block|ff_mt_vfx_lines|auto_rec_max_resets] | help");
+        host->ChatPrint(u8"  status | fps [30..240] | joinblock [on|off|status] | config [auto_skip_cg|join_block|ff_mt_1x|ff_mt_vfx_lines|auto_rec_max_resets] | help");
 #endif
         host->ChatPrint(u8"  record [-r] [名] | autorec [on|off|status] (自动录制) | play [-r] [名] | takeover [慢放N|paused] (接管续录) | stop (停止) | abort (放弃录制不覆盖)");
-        host->ChatPrint(u8"  pause | resume | step [N] | stepuntil <条件> [参数] [最大帧] | ff [-r <录像名>] [目标帧|标记|off] | ffmode [render|skip] [ms] | ffmt [off|tier1a|tier1b|vfx|status|reset] [线程数] | slow <N>");
+        host->ChatPrint(u8"  pause | resume | step [N] | stepuntil <条件> [参数] [最大帧] | ff [-r <录像名>] [目标帧|标记|off] | ffmode [render|skip] [ms] | ffmt [off|tier1a|tier1b|1x|vfx|status|reset] [参数] | slow <N>");
         host->ChatPrint(u8"  restart [任务ID] [pause|rec|play] | rerun <目标帧> [1x|turbo] [任务ID] | verify [次数] [名] [--ff|--ff-all] [--frames 帧数] | rebaseline (更新基准)");
         host->ChatPrint(u8"  marker [list|add <名> [帧]|del <名>]");
         host->ChatPrint(u8"  latch status|clear | latch btn <Y+B> [pulse|hold]");

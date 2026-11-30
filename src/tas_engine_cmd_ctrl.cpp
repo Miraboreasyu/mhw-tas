@@ -146,6 +146,8 @@ void TasEngine::ProcessPendingActionOnMainThread(std::uintptr_t mhMain) noexcept
             pendingAutoPause_ = false;
             hasFfTarget_.store(false, std::memory_order_release);
             ApplyPauseRegisters(mhMain, true, 0);
+            ffMtCtrl_.ResetAutoTransient();
+            ffMtAutoTiming_.Clear();
             mode_.store(static_cast<std::uint8_t>(EngineMode::Paused), std::memory_order_release);
             break;
         }
@@ -158,6 +160,8 @@ void TasEngine::ProcessPendingActionOnMainThread(std::uintptr_t mhMain) noexcept
             paused_.store(false, std::memory_order_release);
             pendingAutoPause_ = false;
             ApplyPauseRegisters(mhMain, false, 0);
+            ffMtCtrl_.ResetAutoTransient();
+            ffMtAutoTiming_.Clear();
             const std::uint32_t curF = curFrame_.load(std::memory_order_acquire);
             if (pausedFromRecording_.load(std::memory_order_acquire)) {
                 pausedFromRecording_.store(false, std::memory_order_release);
@@ -198,6 +202,8 @@ void TasEngine::ProcessPendingActionOnMainThread(std::uintptr_t mhMain) noexcept
             pendingAutoPause_ = false;
             hasFfTarget_.store(false, std::memory_order_release);
             ApplyPauseRegisters(mhMain, true, n);
+            ffMtCtrl_.ResetAutoTransient();
+            ffMtAutoTiming_.Clear();
             break;
         }
         case PendingCmdKind::StartRec: {
@@ -278,6 +284,8 @@ void TasEngine::ProcessPendingActionOnMainThread(std::uintptr_t mhMain) noexcept
             curFrame_.store(0U, std::memory_order_release);
             virtualClockAnchored_ = false;
             warnedNativeChatOpen_ = false;
+            ffMtCtrl_.ResetAutoSession();
+            ffMtAutoTiming_.Clear();
             mode_.store(static_cast<std::uint8_t>(EngineMode::Recording), std::memory_order_release);
             if (host_ && host_->Log) {
                 host_->Log(selfId_, "[tas] Main-thread StartRec active (tape='%s', rng=%s)",
@@ -356,6 +364,8 @@ void TasEngine::ProcessPendingActionOnMainThread(std::uintptr_t mhMain) noexcept
                 ffTargetFrame_.store(0U, std::memory_order_release);
                 ApplyTurboState(mhMain, false);
             }
+            ffMtCtrl_.ResetAutoSession();
+            ffMtAutoTiming_.Clear();
             mode_.store(static_cast<std::uint8_t>(EngineMode::Playing), std::memory_order_release);
             if (host_ && host_->Log) {
                 const std::string activeTape = copyTapeNameLocked();

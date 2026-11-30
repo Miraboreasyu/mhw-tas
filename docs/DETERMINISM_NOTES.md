@@ -46,7 +46,7 @@ All 27 `.text` detours (indices `0..26` in `src/addr/tas_addr_hooks.h`) are veri
 
 ### 1.2 Clock, Threading, Input, RNG & Audio Guarantees
 
-- **True Single-Thread Baseline**: Locks both `sMain+0xCC` (`mThreadNum`) and `sMain+0xD0` (`mRequestThreadNum`), strictly guarded on `sMain+0x90 != 0` (`mThreadsCreated`), transiently raising `+0xCC` only inside verified SEH-guarded FF-MT pure scopes equipped with a foreign-thread RNG tripwire (`OnGlobalRngObserver`).
+- **True Single-Thread Baseline & Bounded 1x Scoped-MT**: Locks both `sMain+0xCC` (`mThreadNum`) and `sMain+0xD0` (`mRequestThreadNum`), strictly guarded on `sMain+0x90 != 0` (`mThreadsCreated`), transiently raising `+0xCC` only inside verified SEH-guarded pure scopes equipped with a foreign-thread RNG tripwire (`OnGlobalRngObserver`). For 1x `Recording` / `Playing`, `ff_mt_1x = off|auto|on` (default `auto`) uses a dual-path CPU-work / frame-budget leaky-bucket one-way session latch with session-level observer stability across `Pause` / `Slow-Mo`, while `Verify10` 1x trials remain strictly 1T serial for cross-verification.
 - **Fixed Selectable FPS & Phase-Aligned Virtual Clock**:
   - Supports deterministic `30..240` FPS (`deltaSec = 1.0f / targetFps`) with phase-aligned bases (`kWallFramePhaseAlign = 420,000`, `kWallMsPhaseAlign = 60,000`) and monotonic `mStartQpcTick` adjustment (`ComputeMonotonicStartQpcTick`) on exit so `mWallMs` never snaps backward.
 - **Gamepad Rumble Silencing, Multi-Device Input & Radial Page Parity**:
@@ -75,7 +75,7 @@ Executed symmetrically inside `ExecuteFrame0SyncBarrier` -> `FlushCmdCtrlAndCame
 
 ## 3. Verification Coverage & Diagnostic Workflow
 
-- **Offline Verification Suite (`run_tests.bat`)**: **63/63 suites pass** (`test_tas_offline.exe`), covering byte-exact prologue checks against `text_1523.bin` for all 27 hooks + Patch P1 + `cSteamSession` + `sMhCollision::vft` + MoveLine queue helpers + `cWwiseUpdateThread::wake`, atomic CAS detour install/quiescence, 3-layer E9 chaining, `.mtas`/`.fp.bin` round-trips, BetterINQ loadout & `PatchSessionConfig` handling, Seqlock SHM & Named Pipe IPC, Render-Skip DX11/DX12 neutralization, Scope-MT SEH unwind & tripwires, Wwise Queue1 backpressure, animation slot reset, and v1.0.0 release hardening.
+- **Offline Verification Suite (`run_tests.bat`)**: **64/64 suites pass** (`test_tas_offline.exe`), covering byte-exact prologue checks against `text_1523.bin` for all 27 hooks + Patch P1 + `cSteamSession` + `sMhCollision::vft` + MoveLine queue helpers + `cWwiseUpdateThread::wake`, atomic CAS detour install/quiescence, 3-layer E9 chaining, `.mtas`/`.fp.bin` round-trips, BetterINQ loadout & `PatchSessionConfig` handling, Seqlock SHM & Named Pipe IPC, Render-Skip DX11/DX12 neutralization, Scope-MT SEH unwind & tripwires, Wwise Queue1 backpressure, animation slot reset, v1.0.0 release hardening, and 1x Scoped-MT `auto` overload detector & session lifecycle (Test 64).
 - **In-Game Diagnostic Workflow**:
   1. Run `$rng tas status`: confirm `Hooks=0x07FFFFFF`, `H0=OK` or `H0=CHAINED` with incrementing `ticks`, `thr=1`, `RNG=TAKEOVER`, and `BetterINQ` ready.
   2. Run `$rng tas verify 2 <tape> --ff --frames <N>` (or `--ff-all`).

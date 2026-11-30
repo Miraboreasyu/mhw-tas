@@ -406,6 +406,28 @@ bool TasEngine::SetFfMtConfig(TasFfMtMode mode, bool updateThreads, std::uint32_
     return true;
 }
 
+bool TasEngine::SetFfMt1xMode(TasFfMt1xMode mode, std::string* outErr) {
+    if (mode != TasFfMt1xMode::Off && mode != TasFfMt1xMode::Auto && mode != TasFfMt1xMode::On) {
+        if (outErr) *outErr = "Invalid FF-MT 1x mode (expected off, auto, or on)";
+        return false;
+    }
+    ffMtCtrl_.SetConfig1xMode(mode);
+    ffMtAutoTiming_.Clear();
+    (void)SaveConfigIni();
+    shmDirty_.store(true, std::memory_order_release);
+    if (host_ && host_->Log) {
+        host_->Log(selfId_, "[tas] FF-MT 1x config updated: 1x=%s",
+                   FfMt1xModeName(GetFfMt1xMode()));
+    }
+    return true;
+}
+
+#if TAS_UNIT_TESTS_ENABLED
+bool TasEngine::FeedFfMtAutoSampleForTest(const FfMtAutoSample& sample) noexcept {
+    return ffMtCtrl_.ObserveAutoSample(sample);
+}
+#endif
+
 bool TasEngine::SetFfMtVfxLinesEnabled(bool enable) {
     ffMtCtrl_.SetVfxLinesEnabled(enable);
     shmDirty_.store(true, std::memory_order_release);

@@ -43,6 +43,24 @@ public:
     static bool IsAutoRecActive(const tas::TasShmBody& shm) noexcept {
         return (shm.flags & tas::kShmFlagAutoRecActive) != 0U;
     }
+    static bool HasFfMtInfo(const tas::TasShmBody& shm) noexcept {
+        return tas::HasShmFfMtInfo(shm.ffMtPacked);
+    }
+    static bool IsFfMtActive(const tas::TasShmBody& shm) noexcept {
+        return (shm.flags & tas::kShmFlagFfMtActive) != 0U;
+    }
+    static bool IsFfMtAutoLatched(const tas::TasShmBody& shm) noexcept {
+        return (shm.flags & tas::kShmFlagFfMtAutoLatched) != 0U;
+    }
+    static bool IsFfMtTripped(const tas::TasShmBody& shm) noexcept {
+        return (shm.flags & tas::kShmFlagFfMtTripped) != 0U;
+    }
+    static std::uint8_t FfMt1xMode(const tas::TasShmBody& shm) noexcept {
+        return tas::UnpackShmFfMt1x(shm.ffMtPacked);
+    }
+    static std::uint8_t FfMtEffThreads(const tas::TasShmBody& shm) noexcept {
+        return tas::UnpackShmFfMtEffThreads(shm.ffMtPacked);
+    }
 
     // Non-blocking lock-free Seqlock SHM read (call every UI frame).
     // Returns true on a fresh consistent snapshot; returns false on transient contention
@@ -72,6 +90,7 @@ public:
     bool SetFastForward(bool enable, bool hasTarget, std::uint32_t targetFrame, const char* markerOrNull, std::string* outMsg = nullptr);
     bool SetFfMode(std::uint8_t mode, std::uint16_t previewMs, std::string* outMsg = nullptr);
     bool SetAutoRec(bool enabled, std::string* outMsg = nullptr);
+    bool SetFfMt1x(std::uint8_t mode1x, std::string* outMsg = nullptr);
     bool SetSlowMo(std::uint32_t factor, std::string* outMsg = nullptr);
     bool RequestRestart(std::uint32_t questId, std::uint8_t postAction,
                         std::string* outMsg = nullptr, std::int32_t biqSetId = tas::kBiqSetAuto);

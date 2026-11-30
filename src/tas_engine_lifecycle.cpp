@@ -295,6 +295,8 @@ bool TasEngine::Init(const MhwRngHostApi* host, MhwRngPluginId selfId) noexcept 
     // on the main sim thread inside `OnMainUpdateTiming` (top of frame, strictly outside
     // `sMhRender::move`).
     ffMtCtrl_.Deactivate();
+    ffMtCtrl_.ResetAutoSession();
+    ffMtAutoTiming_.Clear();
     ffMtCtrl_.ResetTripwire();
     ffMtCtrl_.ResetCounters();
     {
@@ -533,6 +535,8 @@ void TasEngine::Shutdown() noexcept {
     renderSkipActive_.store(false, std::memory_order_release);
     lastNetMoveMs_ = 0ULL;
     ffMtCtrl_.Deactivate();
+    ffMtCtrl_.ResetAutoSession();
+    ffMtAutoTiming_.Clear();
     liveSimFps_.store(0.0f, std::memory_order_release);
     CancelCondStepInternal();
     // Signal IPC pipe thread to stop early (non-blocking); join/unmap SHM ONLY AFTER

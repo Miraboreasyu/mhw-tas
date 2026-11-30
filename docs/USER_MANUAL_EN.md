@@ -136,12 +136,14 @@ $rng tas ff off                    # Disable fast-forward
 $rng tas ffmode skip 200           # GPU render-skip on non-preview frames (preview every 200ms)
 $rng tas ffmode render             # Full 3D rendering at unlocked FPS
 
-$rng tas ffmt tier1a auto          # Deterministic scope-MT FF (recommended default; includes L19/34 VFX by default)
+$rng tas ffmt tier1a auto          # Deterministic scope-MT (recommended default; includes L19/34 VFX by default)
 $rng tas ffmt tier1b 8             # Also parallelize Umbra camera cull with 8 threads (2..15)
+$rng tas ffmt 1x auto              # 1x Recording/Playback MT policy: off | auto (default) | on | status
 $rng tas ffmt vfx off              # Optional toggle for MoveL19/34 VFX MT (default: on)
-$rng tas ffmt off                  # Pure single-thread fast-forward
+$rng tas ffmt off                  # Pure single-thread mode
 ```
-If the foreign-thread RNG tripwire detects an unsafe RNG call outside exempt scopes, `ffmt` falls back to serial automatically to preserve 0-diff determinism; use `$rng tas ffmt reset` to re-arm.
+- **Bounded 1x Auto-MT (`ff_mt_1x = auto`)**: defaults to latching one-way for the session with an in-game chat notification if sustained CPU overload drops 1x below target FPS; observer stability is preserved across `Pause` / `Slow-Mo` and disarmed on `Stop`, while `$rng tas verify` 1x trials strictly stay 1T serial for 0-diff cross-verification.
+- If the foreign-thread RNG tripwire detects an unsafe RNG call outside exempt scopes, `ffmt` falls back to serial automatically to preserve 0-diff determinism; use `$rng tas ffmt reset` to re-arm.
 
 ---
 
@@ -172,7 +174,7 @@ Launch `mhw_tas_studio.exe` directly (optional switches: `--pid <pid>`, `--tape 
 
 - **Live Attach or Offline**: Auto-attaches to `MonsterHunterWorld.exe` over 64 KB Seqlock SHM + Named Pipe RPC; works completely offline via toolbar `Open...` / `Save As...`.
 - **Top Toolbar & Controls**:
-  - Transport & speed: `Rec -r`, `Play -r`, `Stop`, `Pause`/`Resume`, `Step +1/+5/+10`, `FF`, `FF Mode (render|skip)`, `Target FPS`, and `AutoRec`.
+  - Transport & speed: `Rec -r`, `Play -r`, `Stop`, `Pause`/`Resume`, `Step +1/+5/+10`, `FF`, `FF Mode (render|skip)`, `Target FPS`, `1xMT:Off|Auto|On` (with `MT:NT` / `MT:TRIP` pills), and `AutoRec`.
   - Quest & loadout selectors: `Q` quest ID input and `BIQ Set` selector bound to tape `[betterinq]` metadata or local Better-IN-Q sets.
   - Explicit tape I/O: `Save` / `Reload` / `Bind` prevent silent disk overwrites until you choose to save.
 - **Piano Roll**: Virtualized 22-column multi-thousand-frame table separating clickable gamepad action buttons (`Y/B/A/X/LB/RB/LT/RT/L3/R3`), clickable **D-Pad (`DU/DR/DD/DL`)**, clickable **`ST/BK`**, 2D popup **L-Stick / R-Stick** editors, `CAM(pitch, yaw)` / `CAM->` interpolation, standalone **Marker** column, plus clickable **Hotbar** and **KBM/Mouse** cells (and range batch `Edit KBM / Mouse [Range]...`) opening an editor for `F1..F4`/`K1..K8`, PL actions `0..101`, PL/UI mouse buttons & wheels, `Active Device`, and raw hex masks — with range insert/delete/truncate, full **Undo (`Ctrl+Z`) / Redo (`Ctrl+Y`)**, and one-click **RerunTo** testing.
@@ -202,7 +204,7 @@ Launch `mhw_tas_studio.exe` directly (optional switches: `--pid <pid>`, `--tape 
 | `rerun` | `rerun <frame> [1x\|turbo] [questId] [set=...]` | Restart from F0 using current in-memory tape and pause at `<frame>` |
 | `ff` / `turbo` | `ff [-r <name>] [frame\|marker\|off]` | Toggle or run fast-forward to frame/marker, or disable (`off`) |
 | `ffmode` | `ffmode [render\|skip] [preview_ms]` | Select `render` or GPU `skip` mode with preview interval (`16..1000` ms) |
-| `ffmt` | `ffmt [off\|tier1a\|tier1b\|vfx [on\|off]\|reset\|status] [auto\|2..15]` | Configure deterministic scope-MT fast-forward, L19/34 VFX toggle (default `on`), or re-arm tripwire |
+| `ffmt` | `ffmt [off\|tier1a\|tier1b\|1x [off\|auto\|on\|status]\|vfx [on\|off]\|reset\|status] [auto\|2..15]` | Configure deterministic scope-MT tier, 1x policy (default `auto`), L19/34 VFX toggle, or re-arm tripwire |
 | `fps` | `fps [status\|30..240]` | Query or persist target simulation FPS |
 | `slow` | `slow <1..60>` | Set exact `1/N` slow-motion divisor |
 | `restart` | `restart [questId] [pause\|rec\|play] [set=...]` | Trigger Better-IN-Q Frame-0 sync restart |
@@ -212,7 +214,7 @@ Launch `mhw_tas_studio.exe` directly (optional switches: `--pid <pid>`, `--tape 
 | `latch` | `latch <status\|clear\|btn\|hotbar\|stick\|cam>` | Arm pause-time input latch overrides |
 | `sweetspot` / `swsp` | `sweetspot [status\|vanilla\|always\|never\|seq <pat> [loop\|hold\|vanilla]\|rate <0..100>\|reset]` | Generic GS/LS `1.03x` sweetspot tie-break control (mixed-hit fairness guarded) |
 | `joinblock` | `joinblock [on\|off\|status]` | Toggle auto-locking hosted quest/lobby sessions during solo TAS |
-| `config` / `cfg` | `config [auto_skip_cg on\|off \| join_block on\|off \| ff_mt_vfx_lines on\|off \| auto_rec_max_resets N]` | Query or persist `mhw_tas.ini` settings |
+| `config` / `cfg` | `config [auto_skip_cg on\|off \| join_block on\|off \| ff_mt_1x off\|auto\|on \| ff_mt_vfx_lines on\|off \| auto_rec_max_resets N]` | Query or persist `mhw_tas.ini` settings |
 | `save` / `load` | `save [name]` / `load [name]` | Save or load `tas\<name>.mtas` |
 | `help` | `$rng tas help` | Print command summary in console |
 
@@ -249,3 +251,6 @@ Launch `mhw_tas_studio.exe` directly (optional switches: `--pid <pid>`, `--tape 
    - `rng_tas.dll` automatically strips `0xFFFFFFFF` focus/overlay lockouts during active playback/verify/pause/restart; pair with the patched `winmm.dll` when using SharpPluginLoader to avoid `ResizeBuffers` `WndProc` hook loops.
 5. **`ffmt` reports `TRIPPED` and falls back to single-threaded fast-forward**:
    - An un-exempt worker thread invoked MIRA RNG, so the tripwire automatically degraded `ffmt` to serial mode to guarantee 0-diff determinism. Inspect details with `$rng tas status` and run `$rng tas ffmt reset` to re-arm.
+6. **1x slow-motion still happens during Recording or Playback (CPU vs GPU)**:
+   - **CPU-bound slow-motion** (dense zones, `90/120+` FPS, or mid-range CPUs): `ff_mt_1x = auto` (default) automatically latches Scoped-MT ON for the session with a chat notification (or force it via `$rng tas ffmt 1x on`).
+   - **GPU-bound slow-motion** (e.g., 4K HDR heavy particle overdraw/volumetric fog blocking DX12 `present`): CPU multithreading cannot speed up GPU rasterization/fillrate. Lowering resolution or graphics settings during recording and switching back to 4K max quality for final playback/capture is 0-diff compatible because MHW performs zero GPU-to-CPU gameplay readbacks.

@@ -88,10 +88,13 @@ void __fastcall TasEngine::Hook_SMhRenderMove(std::uintptr_t sMhRender) {
         self.renderSkipCtrl_.CommitWriteParity(curParity);
     }
 
+    const bool onMain =
+        (static_cast<std::uint32_t>(::GetCurrentThreadId()) == self.ffMtMainTid_.load(std::memory_order_relaxed));
+
     if (!d.IsShuttingDown() &&
         !self.shuttingDown_.load(std::memory_order_acquire) &&
         self.ffMtCtrl_.AllowsRenderMove(self.IsPatchP1Active()) &&
-        static_cast<std::uint32_t>(::GetCurrentThreadId()) == self.ffMtMainTid_.load(std::memory_order_relaxed)) {
+        onMain) {
         const std::uintptr_t mhMain = self.cachedMhMain_.load(std::memory_order_acquire);
         const std::uint32_t  effThr = self.ffMtCtrl_.EffectiveThreads();
         bool raised = false;
@@ -103,12 +106,17 @@ void __fastcall TasEngine::Hook_SMhRenderMove(std::uintptr_t sMhRender) {
 #if TAS_DEV_TOOLS
     if (profSlot) {
         Invoke1ArgWithProfSlotSEH(orig, sMhRender, profSlot);
-        return;
-    }
+    } else
 #else
     (void)profSlot;
 #endif
-    orig(sMhRender);
+    {
+        orig(sMhRender);
+    }
+    if (onMain && self.ffMtAutoTiming_.armRenderMark) {
+        self.ffMtAutoTiming_.renderMoveEndQpc = GetQpcTicksNow();
+        self.ffMtAutoTiming_.armRenderMark    = false;
+    }
 }
 
 std::uint8_t __fastcall TasEngine::Hook_UmbraShadowCull(std::uintptr_t sUmbra,

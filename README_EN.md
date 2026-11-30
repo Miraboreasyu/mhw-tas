@@ -11,7 +11,7 @@ Deterministic Tool-Assisted Speedrun (TAS) runtime plugin and standalone Dear Im
 - **27 Byte-Verified Engine Hooks + 1 MIRA RNG Pre-Hook + Patch P1**:
   - Locks fixed simulation delta across selectable `30..240` FPS (`60`, `90`, `120`, `144`, `165`, `240`) with phase-aligned virtual clock registers (`mWallFrame`/`mWallMs`), eliminating real-time QPC drift.
   - Full multi-device input capture & replay: XInput/DirectInput gamepad (`cPad[0/1/Merged]` + hold timers), full 102-action KBM + 64-bit UI bitmaps, `F1..F4`/`1..8` hotbar slots, `cPlayerCommandController` 46-bit commands/sticks, mouse buttons/wheel, and zero-parallax native `uMhCamera` pitch/yaw synchronization.
-  - **Turbo Tier-2 Render-Skip (`ffmode skip`) + Deterministic Scope-MT Fast-Forward (`ffmt tier1a|tier1b`)**: safely neutralizes heavy GPU draw/clear/blit and post-FX compute commands on non-preview Turbo frames in `sRender::dispatchRenderWorkers` (preserving `System_CopyToBackBuffer` previews and DX12 barriers), while raising worker threads strictly inside verified pure scopes.
+  - **Turbo Tier-2 Render-Skip (`ffmode skip`) + Deterministic Scope-MT (`ffmt tier1a|tier1b`, plus 1x `ff_mt_1x = off|auto|on`)**: safely neutralizes heavy GPU draw/clear/blit and post-FX compute commands on non-preview Turbo frames in `sRender::dispatchRenderWorkers` (preserving `System_CopyToBackBuffer` previews and DX12 barriers), while raising worker threads strictly inside verified pure scopes. Defaults to **`ff_mt_1x = auto`** for 1x recording/playback—automatically latching one-way for the session with an in-game chat notice when CPU overload threatens real-time pacing—while keeping `verify` 1x trials strictly 1T serial for cross-verification.
   - **Wwise Queue1 Backpressure**: filters stateless spatial audio telemetry (`op 4/5/6/17`) on non-preview fast-forward frames to prevent audio queue saturation at high speedup factors.
   - **Symmetric Frame-0 Sync Barrier (`f0_anchor = "ctrl"`)**: clears camera wall-probe rings, auto-framing springs, 50-frame `dt` rings, shoulder-lead IIR, easing lerp anchors, stale `cpAnimationLayer` slots, and lazy weapon collision `cNode`s at the first controllable quest frame.
   - **AutoRec & Solo Join-Block**: optional `autorec on` rolls fresh seeds and records consecutive attempts into `tas/auto/` with bounded pruning; `joinblock` temporarily locks hosted quest/lobby sessions during active solo TAS runs.
@@ -90,7 +90,7 @@ build.bat --dev --deploy
 :: 3. Build standalone build\mhw_tas_studio.exe
 studio\build_studio.bat
 
-:: 4. Run all 63 offline unit & IPC verification suites
+:: 4. Run all 64 offline unit & IPC verification suites
 ::    (Set MHW_TEXT_BIN=path\to\text_1523.bin to also verify all 27 hook prologues byte-for-byte)
 run_tests.bat
 

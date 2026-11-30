@@ -5,10 +5,12 @@
 //  snow-map RNG exemption list, and foreign-thread RNG tripwire state.
 //
 //  Architecture (Tier 1a + Tier 1b, 0-ULP determinism verified by audit):
-//    During active Turbo FF in Playing / Verify10 (NEVER Idle / Record /
-//    Paused / 1x / Restart / Load), selected provably-safe main-thread
-//    sub-scopes transiently restore `sMain+0xCC mThreadNum` (NEVER `+0xD0`!)
-//    or `sUmbra+0x30A418` for the duration of a single function call and
+//    During active Turbo FF in Playing / Verify10 — OR during unpaused non-SlowMo
+//    1x Recording / Playing when `ff_mt_1x` is `on` or `auto`-latched on CPU overload
+//    (Verify10 1x trials ALWAYS remain strictly 1T serial; NEVER Idle / Paused /
+//    SlowMo / Restart / Load) — selected provably-safe main-thread sub-scopes
+//    transiently restore `sMain+0xCC mThreadNum` (NEVER `+0xD0`!) or
+//    `sUmbra+0x30A418` for the duration of a single function call and
 //    unconditionally restore `1` via SEH `__finally` before returning:
 //      Tier 1a (default ON):
 //        - Hook #9  `sMhRender::move`         @ 0x0229A080 (requires Patch P1)
@@ -35,6 +37,7 @@
 //    the offending RVA + 1-shot stack.
 // ============================================================================
 #include "tas_config_macros.h"
+#include "tas_ff_mt_auto.h"
 
 #include <atomic>
 #include <cctype>
@@ -459,7 +462,9 @@ enum class FfMtBlockReason : std::uint8_t {
     ApproachingStop     = 10,
     RestartOrLoad       = 11,
     EffectiveLt2        = 12,
-    ObserverUnavailable = 13
+    ObserverUnavailable = 13,
+    AutoStandby         = 14,
+    SlowMo              = 15
 };
 
 inline const char* FfMtBlockReasonName(FfMtBlockReason r) noexcept {
@@ -478,29 +483,36 @@ inline const char* FfMtBlockReasonName(FfMtBlockReason r) noexcept {
     case FfMtBlockReason::RestartOrLoad:       return "restart_or_load";
     case FfMtBlockReason::EffectiveLt2:        return "eff_lt_2";
     case FfMtBlockReason::ObserverUnavailable: return "observer_unavailable";
+    case FfMtBlockReason::AutoStandby:         return "auto_standby";
+    case FfMtBlockReason::SlowMo:              return "slow_mo";
     default:                                   return "unknown";
     }
 }
 
 struct FfMtTickInput {
-    TasFfMtMode   mode             = TasFfMtMode::Tier1a;
-    std::uint32_t requestedThreads = kFfMtThreadsAuto;
-    std::uint32_t availableThreads = 1U;    // 1 + liveSpawnedWorkers (clamped by saved sMain+0xCC)
-    std::uint32_t liveWorkers      = 0U;    // live worker slots counted from sMain+0x9E8F8+i*0x48
-    bool          threadsCreated   = false; // sMain+0x90 != 0
-    bool          turboActive      = false;
-    bool          modeAllowsMt     = false; // Playing || (Verify10 && RestartStage::None && verify10Active)
-    bool          isActiveSimTick  = false;
-    bool          isPaused         = false;
-    bool          pendingAutoPause = false;
-    bool          approachingStop  = false;
-    bool          isRestartOrLoad  = false;
-    bool          tripwireTripped  = false;
-    bool          observerArmed    = true;  // fail-closed gate: global RNG tripwire observer must be armed
+    TasFfMtMode   mode               = TasFfMtMode::Tier1a;
+    TasFfMt1xMode mode1x             = TasFfMt1xMode::Off;
+    std::uint32_t requestedThreads   = kFfMtThreadsAuto;
+    std::uint32_t availableThreads   = 1U;    // 1 + liveSpawnedWorkers (clamped by saved sMain+0xCC)
+    std::uint32_t liveWorkers        = 0U;    // live worker slots counted from sMain+0x9E8F8+i*0x48
+    bool          threadsCreated     = false; // sMain+0x90 != 0
+    bool          turboActive        = false;
+    bool          modeAllowsMt       = false; // Recording || Playing || (Verify10 && RestartStage::None && verify10Active)
+    bool          allow1xForMode     = false; // True only for solo Recording || Playing (false keeps Verify10 1x strictly 1T)
+    bool          isSlowMo           = false;
+    bool          pausedSessionCanMt = false; // True when Paused from Recording/Playing (keeps observer armed across pauses)
+    bool          isActiveSimTick    = false;
+    bool          isPaused           = false;
+    bool          pendingAutoPause   = false;
+    bool          approachingStop    = false;
+    bool          isRestartOrLoad    = false;
+    bool          tripwireTripped    = false;
+    bool          observerArmed      = true;  // fail-closed gate: global RNG tripwire observer must be armed
 };
 
 struct FfMtStatusSnapshot {
     TasFfMtMode     configMode         = TasFfMtMode::Tier1a;
+    TasFfMt1xMode   config1xMode       = TasFfMt1xMode::Auto;
     std::uint32_t   requestedThreads   = kFfMtThreadsAuto;
     std::uint32_t   effectiveThreads   = 1U;
     std::uint32_t   liveWorkers        = 0U;
@@ -525,6 +537,7 @@ struct FfMtStatusSnapshot {
     std::uint64_t   l34SerialUnits     = 0ULL;
     std::uint64_t   scopeEntries[kFfMtScopeCount]{};
     FfMtTripDiag    tripDiag{};
+    FfMtAutoSnapshot autoState{};
 };
 
 class FfMtController {
@@ -533,6 +546,7 @@ public:
 
     void ResetAll() noexcept {
         configMode_.store(static_cast<std::uint8_t>(TasFfMtMode::Tier1a), std::memory_order_release);
+        config1xMode_.store(static_cast<std::uint8_t>(TasFfMt1xMode::Auto), std::memory_order_release);
         requestedThreads_.store(kFfMtThreadsAuto, std::memory_order_release);
         vfxLinesEnabled_.store(true, std::memory_order_release);
         active_.store(false, std::memory_order_release);
@@ -540,6 +554,7 @@ public:
         effectiveThreads_.store(1U, std::memory_order_release);
         lastLiveWorkers_.store(0U, std::memory_order_release);
         lastBlockedReason_.store(static_cast<std::uint8_t>(FfMtBlockReason::NotTurbo), std::memory_order_release);
+        autoDetector_.ResetSession();
         ResetTripwire();
         ResetCounters();
     }
@@ -566,6 +581,34 @@ public:
         return static_cast<TasFfMtMode>(configMode_.load(std::memory_order_acquire));
     }
 
+    TasFfMt1xMode Config1xMode() const noexcept {
+        return static_cast<TasFfMt1xMode>(config1xMode_.load(std::memory_order_acquire));
+    }
+
+    void SetConfig1xMode(TasFfMt1xMode mode) noexcept {
+        if (mode != TasFfMt1xMode::Off && mode != TasFfMt1xMode::Auto && mode != TasFfMt1xMode::On) {
+            mode = TasFfMt1xMode::Auto;
+        }
+        config1xMode_.store(static_cast<std::uint8_t>(mode), std::memory_order_release);
+        autoDetector_.ResetSession();
+    }
+
+    bool IsAutoLatched() const noexcept {
+        return autoDetector_.IsLatched();
+    }
+
+    bool NeedsAutoSample() const noexcept {
+        const TasFfMtMode tier = ConfigMode();
+        return (tier == TasFfMtMode::Tier1a || tier == TasFfMtMode::Tier1b) &&
+               Config1xMode() == TasFfMt1xMode::Auto &&
+               !autoDetector_.IsLatched() &&
+               !IsTripwireTripped();
+    }
+
+    void ResetAutoSession() noexcept { autoDetector_.ResetSession(); }
+    void ResetAutoTransient() noexcept { autoDetector_.ResetTransient(); }
+    bool ObserveAutoSample(const FfMtAutoSample& s) noexcept { return autoDetector_.ObserveSample(s); }
+
     std::uint32_t RequestedThreads() const noexcept {
         return requestedThreads_.load(std::memory_order_acquire);
     }
@@ -584,6 +627,7 @@ public:
         }
         configMode_.store(static_cast<std::uint8_t>(mode), std::memory_order_release);
         if (mode == TasFfMtMode::Off) {
+            autoDetector_.ResetSession();
             Deactivate();
             lastBlockedReason_.store(static_cast<std::uint8_t>(FfMtBlockReason::ModeOff), std::memory_order_release);
         }
@@ -625,7 +669,15 @@ public:
             return FfMtBlockReason::Paused;
         }
         if (!in.turboActive) {
-            return FfMtBlockReason::NotTurbo;
+            if (!in.allow1xForMode || in.mode1x == TasFfMt1xMode::Off) {
+                return FfMtBlockReason::NotTurbo;
+            }
+            if (in.isSlowMo) {
+                return FfMtBlockReason::SlowMo;
+            }
+            if (in.mode1x == TasFfMt1xMode::Auto && !autoDetector_.IsLatched()) {
+                return FfMtBlockReason::AutoStandby;
+            }
         }
         if (!in.isActiveSimTick) {
             return FfMtBlockReason::NotActiveSimTick;
@@ -644,6 +696,33 @@ public:
 
     bool WouldActivate(const FfMtTickInput& in) const noexcept {
         return ComputeBlockReason(in) == FfMtBlockReason::None;
+    }
+
+    // Session-lifetime observer hold check: avoids Register/UnregisterGlobalObserver thrashing
+    // during Slow-Mo alternating idle ticks, brief pauses, or single-stepping while still
+    // disarming immediately on ModeOff / Tripwire / NoLiveWorkers / Idle / Load / Stop.
+    bool ShouldKeepObserverArmed(const FfMtTickInput& in, bool currentlyArmed) const noexcept {
+        if (!currentlyArmed) return false;
+        const bool tripped = in.tripwireTripped || tripwireTripped_.load(std::memory_order_acquire);
+        const std::uint32_t eff = ComputeFfMtEffectiveThreads(in.requestedThreads, in.availableThreads);
+        if ((in.mode != TasFfMtMode::Tier1a && in.mode != TasFfMtMode::Tier1b) ||
+            tripped ||
+            !in.threadsCreated ||
+            in.availableThreads < kFfMtMinThreads ||
+            eff < kFfMtMinThreads ||
+            in.isRestartOrLoad) {
+            return false;
+        }
+        if (!in.modeAllowsMt && !in.pausedSessionCanMt) {
+            return false;
+        }
+        if (in.turboActive) {
+            return true;
+        }
+        const bool session1xAllowed = in.allow1xForMode || in.pausedSessionCanMt;
+        if (!session1xAllowed) return false;
+        return (in.mode1x == TasFfMt1xMode::On) ||
+               (in.mode1x == TasFfMt1xMode::Auto && autoDetector_.IsLatched());
     }
 
     // Evaluates once per main sim tick (right beside UpdateRenderSkipForTick).
@@ -894,6 +973,7 @@ public:
     FfMtStatusSnapshot Snapshot() const noexcept {
         FfMtStatusSnapshot s{};
         s.configMode         = ConfigMode();
+        s.config1xMode       = Config1xMode();
         s.requestedThreads   = RequestedThreads();
         s.effectiveThreads   = EffectiveThreads();
         s.liveWorkers        = LiveWorkers();
@@ -920,12 +1000,15 @@ public:
             s.scopeEntries[i] = scopeEntries_[i].load(std::memory_order_relaxed);
         }
         s.tripDiag           = ReadTripDiag();
+        s.autoState          = autoDetector_.Snapshot();
         return s;
     }
 
 private:
     std::atomic<std::uint8_t>  configMode_{ static_cast<std::uint8_t>(TasFfMtMode::Tier1a) };
+    std::atomic<std::uint8_t>  config1xMode_{ static_cast<std::uint8_t>(TasFfMt1xMode::Auto) };
     std::atomic<std::uint32_t> requestedThreads_{ kFfMtThreadsAuto };
+    FfMtAutoDetector           autoDetector_{};
     std::atomic<bool>          active_{ false };
     std::atomic<std::uint8_t>  activeMode_{ static_cast<std::uint8_t>(TasFfMtMode::Off) };
     std::atomic<std::uint32_t> effectiveThreads_{ 1U };

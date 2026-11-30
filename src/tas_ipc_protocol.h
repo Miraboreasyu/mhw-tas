@@ -57,7 +57,10 @@ enum TasShmFlags : std::uint32_t {
     kShmFlagRenderSkipActive   = 1U << 16,
     kShmFlagAutoRecEnabled     = 1U << 17,
     kShmFlagAutoRecActive      = 1U << 18,
-    kShmFlagHasUnsavedEdits    = 1U << 19
+    kShmFlagHasUnsavedEdits    = 1U << 19,
+    kShmFlagFfMtActive         = 1U << 20,
+    kShmFlagFfMtAutoLatched    = 1U << 21,
+    kShmFlagFfMtTripped        = 1U << 22
 };
 
 // Pure POD mirror of `TasLatchState` with explicit layout (no `bool` ABI drift)
@@ -140,7 +143,8 @@ struct alignas(8) TasShmBody {
     float                tapeFps;             // Loaded/active tape [meta] fps
     float                liveSimFps;          // Rolling wall-clock simulation FPS (updated ~every 250ms)
     std::uint16_t        ffPreviewMs;         // Turbo Tier-2 preview frame interval in ms (16..1000, default 100)
-    std::uint16_t        ffPad;               // Explicit padding
+    std::uint8_t         ffMtPacked;          // bits 0..1: tier, bits 2..3: 1x mode, bits 4..7: effThreads (1..15, 0=legacy)
+    std::uint8_t         ffMtPad;             // Explicit padding (0)
     char                 tapeBiqSetName[128]; // Loaded/recorded tape [betterinq] set_name
     char                 tapeBiqFoodName[64]; // Loaded/recorded tape [betterinq] food_name
 
@@ -163,6 +167,27 @@ struct alignas(64) TasShmLayout {
 };
 static_assert(offsetof(TasShmLayout, body) == 64U, "TasShmLayout header must be 64 bytes");
 static_assert(sizeof(TasShmLayout) == kTasShmSize, "TasShmLayout must be exactly 65536 bytes");
+
+inline constexpr std::uint8_t PackShmFfMt(std::uint8_t tier,
+                                          std::uint8_t mode1x,
+                                          std::uint32_t effThreads) noexcept {
+    const std::uint32_t clamped = (effThreads < 1U) ? 1U : ((effThreads > 15U) ? 15U : effThreads);
+    return static_cast<std::uint8_t>((tier & 0x03U) |
+                                     ((mode1x & 0x03U) << 2U) |
+                                     ((clamped & 0x0FU) << 4U));
+}
+inline constexpr bool HasShmFfMtInfo(std::uint8_t packed) noexcept {
+    return (packed >> 4U) != 0U;
+}
+inline constexpr std::uint8_t UnpackShmFfMtTier(std::uint8_t packed) noexcept {
+    return static_cast<std::uint8_t>(packed & 0x03U);
+}
+inline constexpr std::uint8_t UnpackShmFfMt1x(std::uint8_t packed) noexcept {
+    return static_cast<std::uint8_t>((packed >> 2U) & 0x03U);
+}
+inline constexpr std::uint8_t UnpackShmFfMtEffThreads(std::uint8_t packed) noexcept {
+    return static_cast<std::uint8_t>((packed >> 4U) & 0x0FU);
+}
 
 // ============================================================================
 //  2. Length-Prefixed Binary Named Pipe RPC (`\\.\pipe\mhw_tas_ctrl_<pid>`)
@@ -199,6 +224,7 @@ enum class TasIpcOp : std::uint16_t {
     RebaselineFp    = 25,
     SetFfMode       = 26,
     SetAutoRec      = 27,
+    SetFfMt1x       = 28,
 
     // Input Latch
     SetLatch        = 30,
@@ -371,6 +397,12 @@ struct TasIpcSetAutoRecReq {
     std::uint32_t reserved;    // Must be 0
 };
 static_assert(sizeof(TasIpcSetAutoRecReq) == 8, "TasIpcSetAutoRecReq must be 8 bytes");
+
+struct TasIpcSetFfMt1xReq {
+    std::uint32_t mode1x;      // TasFfMt1xMode: 0 = Off, 1 = Auto, 2 = On
+    std::uint32_t reserved;    // Must be 0
+};
+static_assert(sizeof(TasIpcSetFfMt1xReq) == 8, "TasIpcSetFfMt1xReq must be 8 bytes");
 
 struct TasIpcTapeNameReq {
     char tapeName[64];

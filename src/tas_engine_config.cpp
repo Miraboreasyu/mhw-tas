@@ -123,6 +123,7 @@ void TasEngine::LoadConfigIni() noexcept {
     ffMode_.store(static_cast<std::uint8_t>(TasFfMode::RenderSkip), std::memory_order_release);
     ffPreviewMs_.store(kTasFfPreviewDefaultMs, std::memory_order_release);
     ffMtCtrl_.SetConfigMode(TasFfMtMode::Tier1a);
+    ffMtCtrl_.SetConfig1xMode(TasFfMt1xMode::Auto);
     ffMtCtrl_.SetRequestedThreads(kFfMtThreadsAuto);
     ffMtCtrl_.SetVfxLinesEnabled(true); // Default ON: deterministic Line 19/34 VFX split-pass MT (toggle via ff_mt_vfx_lines=0)
     try {
@@ -189,6 +190,11 @@ void TasEngine::LoadConfigIni() noexcept {
                 if (ParseFfMtMode(val.c_str(), parsedMt)) {
                     ffMtCtrl_.SetConfigMode(parsedMt);
                 }
+            } else if (StrIEqAscii(key, "ff_mt_1x")) {
+                TasFfMt1xMode parsed1x = TasFfMt1xMode::Auto;
+                if (ParseFfMt1xMode(val.c_str(), parsed1x)) {
+                    ffMtCtrl_.SetConfig1xMode(parsed1x);
+                }
             } else if (StrIEqAscii(key, "ff_mt_threads")) {
                 if (StrIEqAscii(val, "auto")) {
                     ffMtCtrl_.SetRequestedThreads(kFfMtThreadsAuto);
@@ -204,7 +210,7 @@ void TasEngine::LoadConfigIni() noexcept {
         }
         if (host_ && host_->Log) {
             host_->Log(selfId_,
-                       "[tas] Loaded %s (auto_skip_cg=%d, join_block=%d, auto_rec=%d, auto_rec_max_resets=%u, target_fps=%.1f, ff_mode=%s, ff_preview_ms=%u, ff_mt_mode=%s, ff_mt_threads=%u, ff_mt_vfx_lines=%d)",
+                       "[tas] Loaded %s (auto_skip_cg=%d, join_block=%d, auto_rec=%d, auto_rec_max_resets=%u, target_fps=%.1f, ff_mode=%s, ff_preview_ms=%u, ff_mt_mode=%s, ff_mt_1x=%s, ff_mt_threads=%u, ff_mt_vfx_lines=%d)",
                        cfgPath.c_str(),
                        autoSkipCg_.load(std::memory_order_acquire) ? 1 : 0,
                        joinBlockEnabled_.load(std::memory_order_acquire) ? 1 : 0,
@@ -214,6 +220,7 @@ void TasEngine::LoadConfigIni() noexcept {
                        FfModeName(GetFfMode()),
                        static_cast<unsigned>(GetFfPreviewMs()),
                        FfMtModeName(GetFfMtMode()),
+                       FfMt1xModeName(GetFfMt1xMode()),
                        static_cast<unsigned>(GetFfMtRequestedThreads()),
                        GetFfMtVfxLinesEnabled() ? 1 : 0);
         }
@@ -227,7 +234,7 @@ bool TasEngine::SaveConfigIni() const noexcept {
         if (tasDir_.empty()) return false;
         MakeDirectoryRecursiveA(tasDir_);
         const std::string cfgPath = tasDir_ + "\\mhw_tas.ini";
-        char buf[512]{};
+        char buf[640]{};
         std::snprintf(buf, sizeof(buf),
                       "# MHW:I 15.23 rng_tas persistent config\n"
                       "[tas]\n"
@@ -239,6 +246,7 @@ bool TasEngine::SaveConfigIni() const noexcept {
                       "ff_mode = %s\n"
                       "ff_preview_ms = %u\n"
                       "ff_mt_mode = %s\n"
+                      "ff_mt_1x = %s\n"
                       "ff_mt_threads = %u\n"
                       "ff_mt_vfx_lines = %d\n",
                       autoSkipCg_.load(std::memory_order_acquire) ? 1 : 0,
@@ -249,6 +257,7 @@ bool TasEngine::SaveConfigIni() const noexcept {
                       FfModeName(GetFfMode()),
                       static_cast<unsigned>(GetFfPreviewMs()),
                       FfMtModeName(GetFfMtMode()),
+                      FfMt1xModeName(GetFfMt1xMode()),
                       static_cast<unsigned>(GetFfMtRequestedThreads()),
                       GetFfMtVfxLinesEnabled() ? 1 : 0);
         return WriteTextFileAtomic(cfgPath, buf);

@@ -453,22 +453,32 @@ bool TasEngine::SyncFfMtTripwireObserverOnMainThread(bool wantRegistered) noexce
 void TasEngine::UpdateFfMtForTick(std::uintptr_t mhMain,
                                   bool activeSim,
                                   EngineMode curMode,
-                                  bool approachingStop) noexcept {
+                                  bool approachingStop,
+                                  const FfMtAutoSample* completedAutoSample) noexcept {
     FfMtTickInput in{};
     in.mode             = ffMtCtrl_.ConfigMode();
+    in.mode1x           = ffMtCtrl_.Config1xMode();
     in.requestedThreads = ffMtCtrl_.RequestedThreads();
     in.turboActive      = turboActive_.load(std::memory_order_acquire);
     const bool isMpLive = isMultiplayerQuestLive_.load(std::memory_order_acquire);
     const RestartStage rstStage = GetRestartStage();
-    in.modeAllowsMt     = !isMpLive &&
-                          ((curMode == EngineMode::Playing) ||
-                           (curMode == EngineMode::Verify10 && rstStage == RestartStage::None &&
-                            verify10Active_.load(std::memory_order_acquire)));
-    in.isActiveSimTick  = activeSim;
-    in.isPaused         = paused_.load(std::memory_order_acquire);
-    in.pendingAutoPause = pendingAutoPause_;
-    in.approachingStop  = approachingStop;
-    in.tripwireTripped  = ffMtCtrl_.IsTripwireTripped();
+    const bool isRecOrPlay = (curMode == EngineMode::Recording || curMode == EngineMode::Playing);
+    const bool isVerifyActive =
+        (curMode == EngineMode::Verify10 && rstStage == RestartStage::None &&
+         verify10Active_.load(std::memory_order_acquire));
+    const bool pausedFromRecOrPlay =
+        (curMode == EngineMode::Paused && !isMpLive &&
+         (pausedFromRecording_.load(std::memory_order_acquire) ||
+          pausedFromPlaying_.load(std::memory_order_acquire)));
+    in.modeAllowsMt       = !isMpLive && (isRecOrPlay || isVerifyActive);
+    in.allow1xForMode     = !isMpLive && isRecOrPlay;
+    in.isSlowMo           = (slowFactor_.load(std::memory_order_acquire) > 1U);
+    in.pausedSessionCanMt = pausedFromRecOrPlay;
+    in.isActiveSimTick    = activeSim;
+    in.isPaused           = paused_.load(std::memory_order_acquire);
+    in.pendingAutoPause   = pendingAutoPause_;
+    in.approachingStop    = approachingStop;
+    in.tripwireTripped    = ffMtCtrl_.IsTripwireTripped();
 
     bool nativeLoading = false;
     (void)ReadNativeLoadingStateSEH(exeBase_, exeEnd_, nativeLoading);
@@ -498,17 +508,77 @@ void TasEngine::UpdateFfMtForTick(std::uintptr_t mhMain,
         }
     }
 
+    bool justAutoLatched = false;
+    const bool autoSampleEligible =
+        in.allow1xForMode &&
+        !in.turboActive &&
+        !in.isPaused &&
+        !in.isSlowMo &&
+        !in.isRestartOrLoad &&
+        in.isActiveSimTick &&
+        (in.mode == TasFfMtMode::Tier1a || in.mode == TasFfMtMode::Tier1b) &&
+        in.mode1x == TasFfMt1xMode::Auto;
+    if (autoSampleEligible) {
+        if (completedAutoSample != nullptr && completedAutoSample->valid) {
+            justAutoLatched = ffMtCtrl_.ObserveAutoSample(*completedAutoSample);
+        }
+    } else if (in.mode1x == TasFfMt1xMode::Auto && !ffMtCtrl_.IsAutoLatched()) {
+        if (in.isPaused || in.isSlowMo || in.turboActive || in.isRestartOrLoad || !in.isActiveSimTick) {
+            ffMtCtrl_.ResetAutoTransient();
+        }
+    }
+
     // Arm the MIRA global RNG observer strictly on demand BEFORE activating FF-MT,
-    // and disarm immediately whenever FF-MT is inactive (zero observer cost in MP/Hub/Idle/Record/1x).
-    // Fail closed (`in.observerArmed = false`) if registration fails so FF-MT NEVER runs unguarded!
+    // holding it steady across Pause/Step/SlowMo inside an active MT session and
+    // disarming immediately on Stop/Idle/Load/ModeOff/Tripwire/Turbo-exit.
+    // Fail closed (`in.observerArmed = false`) if registration fails so MT NEVER runs unguarded!
     in.observerArmed = true;
+    const bool obsCurArmed = IsFfMtObserverRegistered();
     if (ffMtCtrl_.WouldActivate(in)) {
         in.observerArmed = SyncFfMtTripwireObserverOnMainThread(true);
-    } else {
+    } else if (!ffMtCtrl_.ShouldKeepObserverArmed(in, obsCurArmed)) {
         (void)SyncFfMtTripwireObserverOnMainThread(false);
     }
 
     const bool active = ffMtCtrl_.EvaluateTick(in);
+    if (justAutoLatched) {
+        shmDirty_.store(true, std::memory_order_release);
+        const FfMtStatusSnapshot snap = ffMtCtrl_.Snapshot();
+        const double metricMs = snap.autoState.triggerUsedCpu
+            ? snap.autoState.triggerCpuMs
+            : snap.autoState.triggerTotalMs;
+        const char* metricName = snap.autoState.triggerUsedCpu ? "cpu" : "frame";
+        if (active) {
+            if (host_ && host_->Log) {
+                host_->Log(selfId_,
+                           "[tas] 1x Scoped-MT auto-engaged (%s, %uT, %s=%.1fms / %.1fms budget, F%u)",
+                           ModeName(curMode),
+                           static_cast<unsigned>(snap.effectiveThreads),
+                           metricName,
+                           metricMs,
+                           snap.autoState.triggerBudgetMs,
+                           snap.autoState.triggerFrame);
+            }
+            if (host_ && host_->ChatPrintfAsync) {
+                const bool en = MhwRng_HostIsEnglish(host_);
+                host_->ChatPrintfAsync(
+                    en ? "[tas] 1x MT auto-engaged (%s=%.1fms / %.1fms budget, %uT, %s)."
+                       : u8"[tas] 1x 多线程已自动开启 (%s=%.1fms / %.1fms 预算, %u线程, %s)。",
+                    metricName,
+                    metricMs,
+                    snap.autoState.triggerBudgetMs,
+                    static_cast<unsigned>(snap.effectiveThreads),
+                    ModeName(curMode));
+            }
+        } else if (host_ && host_->Log) {
+            host_->Log(selfId_,
+                       "[tas] 1x Scoped-MT auto-latch armed (%s=%.1fms / %.1fms), waiting for gate (%s)",
+                       metricName,
+                       metricMs,
+                       snap.autoState.triggerBudgetMs,
+                       FfMtBlockReasonName(snap.gateBlockedReason));
+        }
+    }
 #if TAS_DEV_TOOLS
     if (prof_.enabled.load(std::memory_order_relaxed)) {
         if (active) {

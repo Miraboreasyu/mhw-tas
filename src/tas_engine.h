@@ -118,10 +118,13 @@ public:
                patchP1AlreadyPatched_.load(std::memory_order_acquire);
     }
     bool SetFfMtConfig(TasFfMtMode mode, bool updateThreads, std::uint32_t threads, std::string* outErr = nullptr);
+    TasFfMt1xMode GetFfMt1xMode() const noexcept { return ffMtCtrl_.Config1xMode(); }
+    bool SetFfMt1xMode(TasFfMt1xMode mode, std::string* outErr = nullptr);
     void ResetFfMtTripwire() noexcept;
     std::string FormatFfMtTripDiag(const FfMtTripDiag& diag, bool resolveNonExeModules) const;
 #if TAS_UNIT_TESTS_ENABLED
     std::uint32_t GetFfMtActiveScopeMaskForTest() const noexcept { return ffMtScopeState_.ActiveMask(); }
+    bool FeedFfMtAutoSampleForTest(const FfMtAutoSample& sample) noexcept;
 #endif
 
 #if TAS_DEV_TOOLS
@@ -377,7 +380,8 @@ private:
     void UpdateFfMtForTick(std::uintptr_t mhMain,
                            bool activeSim,
                            EngineMode curMode,
-                           bool approachingStop) noexcept;
+                           bool approachingStop,
+                           const FfMtAutoSample* completedAutoSample = nullptr) noexcept;
     bool SyncFfMtTripwireObserverOnMainThread(bool wantRegistered) noexcept;
     bool IsRngTakeoverActiveForFfMt() const noexcept;
     void UpdateLiveSimFpsOnMainThread(bool activeSim) noexcept;
@@ -710,6 +714,7 @@ private:
     std::atomic<std::uint64_t>  umbraCamMtTick_{ ~0ULL };
     std::atomic<std::uintptr_t> umbraCamMtPtr_{ 0U };
     FfMtScopeState ffMtScopeState_{};
+    FfMtAutoTimingState ffMtAutoTiming_{};
     std::atomic<bool> patchP1Applied_{ false };
     std::atomic<bool> patchP1AlreadyPatched_{ false };
     bool patchP1AttemptedOnMain_ = false;

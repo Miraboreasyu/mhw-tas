@@ -521,6 +521,16 @@ bool StudioIpcClient::SetAutoRec(bool enabled, std::string* outMsg) {
     return ok;
 }
 
+bool StudioIpcClient::SetFfMt1x(std::uint8_t mode1x, std::string* outMsg) {
+    tas::TasIpcSetFfMt1xReq req{};
+    req.mode1x   = static_cast<std::uint32_t>(mode1x);
+    req.reserved = 0U;
+    tas::TasIpcRespHeader resp{};
+    const bool ok = CallRpc(tas::TasIpcOp::SetFfMt1x, &req, sizeof(req), resp);
+    if (outMsg) *outMsg = resp.message;
+    return ok;
+}
+
 bool StudioIpcClient::SetSlowMo(std::uint32_t factor, std::string* outMsg) {
     tas::TasIpcSlowMoReq req{ factor };
     tas::TasIpcRespHeader resp{};

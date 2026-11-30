@@ -76,12 +76,13 @@ int main() {
     runSuite(&Test_WwiseQueue1BackpressureAndSafetyFixes);
     runSuite(&Test_Frame0AnimSlotOverFrameResetAndAnimDiag);
     runSuite(&Test_V100ReleaseHardeningRegressions);
+    runSuite(&Test_1xScopedMtAutoAndSessionLifecycle);
 
     (void)RemoveDirectoryRecursiveA("build\\test_tas_engine_tmp");
     if (!ok || g_failed > 0) {
         std::printf("=== FAILED (%d failures) ===\n", g_failed);
         return 1;
     }
-    std::printf("=== ALL 63 OFFLINE TEST SUITES PASSED ===\n");
+    std::printf("=== ALL 64 OFFLINE TEST SUITES PASSED ===\n");
     return 0;
 }

@@ -340,6 +340,8 @@ void TasEngine::ProcessPendingTailCmdOnMainThread(std::uintptr_t mhMain,
             EnsureSingleThreadEnabled(mhMain);
             EnsureRngTakeoverEnabled(false);
             ApplyTurboState(mhMain, false);
+            ffMtCtrl_.ResetAutoTransient();
+            ffMtAutoTiming_.Clear();
             hasFfTarget_.store(false, std::memory_order_release);
             ffTargetFrame_.store(0U, std::memory_order_release);
             pendingAutoPause_ = false;

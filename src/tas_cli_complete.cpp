@@ -76,7 +76,7 @@ void __fastcall Complete_Tas(const char* /*subcmd*/,
             addCand("skip", sinkCtx);
             addCand("render", sinkCtx);
         } else if (StrIEq(argv[0], "ffmt") || StrIEq(argv[0], "ff_mt") || StrIEq(argv[0], "mtff")) {
-            static constexpr const char* kFfMt[] = { "status", "tier1a", "tier1b", "off", "vfx", "reset", "auto", "4", "8", "15" };
+            static constexpr const char* kFfMt[] = { "status", "1x", "tier1a", "tier1b", "off", "vfx", "reset", "auto", "4", "8", "15" };
             for (const char* c : kFfMt) addCand(c, sinkCtx);
         } else if (StrIEq(argv[0], "autorec") || StrIEq(argv[0], "auto_rec") || StrIEq(argv[0], "ar") ||
                    StrIEq(argv[0], "joinblock") || StrIEq(argv[0], "join_block") || StrIEq(argv[0], "blockjoin")) {
@@ -86,6 +86,7 @@ void __fastcall Complete_Tas(const char* /*subcmd*/,
         } else if (StrIEq(argv[0], "config") || StrIEq(argv[0], "cfg")) {
             addCand("auto_skip_cg", sinkCtx);
             addCand("join_block", sinkCtx);
+            addCand("ff_mt_1x", sinkCtx);
             addCand("ff_mt_vfx_lines", sinkCtx);
             addCand("auto_rec_max_resets", sinkCtx);
         } else if (StrIEq(argv[0], "record") || StrIEq(argv[0], "play")) {
@@ -126,6 +127,13 @@ void __fastcall Complete_Tas(const char* /*subcmd*/,
 
     if (argc == 2 && argv && argv[0] && argv[1] &&
         (StrIEq(argv[0], "ffmt") || StrIEq(argv[0], "ff_mt") || StrIEq(argv[0], "mtff"))) {
+        if (StrIEq(argv[1], "1x") || StrIEq(argv[1], "rt") || StrIEq(argv[1], "realtime")) {
+            addCand("off", sinkCtx);
+            addCand("auto", sinkCtx);
+            addCand("on", sinkCtx);
+            addCand("status", sinkCtx);
+            return;
+        }
         if (StrIEq(argv[1], "vfx") || StrIEq(argv[1], "vfx_lines") || StrIEq(argv[1], "vfxlines")) {
             addCand("on", sinkCtx);
             addCand("off", sinkCtx);
@@ -140,13 +148,20 @@ void __fastcall Complete_Tas(const char* /*subcmd*/,
     }
 
     if (argc == 2 && argv && argv[0] && argv[1] &&
-        (StrIEq(argv[0], "config") || StrIEq(argv[0], "cfg")) &&
-        (StrIEq(argv[1], "auto_skip_cg") || StrIEq(argv[1], "autoskipcg") || StrIEq(argv[1], "skipcg") ||
-         StrIEq(argv[1], "join_block") || StrIEq(argv[1], "joinblock") || StrIEq(argv[1], "blockjoin") ||
-         StrIEq(argv[1], "ff_mt_vfx_lines") || StrIEq(argv[1], "mt_vfx_lines") || StrIEq(argv[1], "ffmt_vfx"))) {
-        addCand("on", sinkCtx);
-        addCand("off", sinkCtx);
-        return;
+        (StrIEq(argv[0], "config") || StrIEq(argv[0], "cfg"))) {
+        if (StrIEq(argv[1], "ff_mt_1x") || StrIEq(argv[1], "mt_1x") || StrIEq(argv[1], "ffmt_1x")) {
+            addCand("off", sinkCtx);
+            addCand("auto", sinkCtx);
+            addCand("on", sinkCtx);
+            return;
+        }
+        if (StrIEq(argv[1], "auto_skip_cg") || StrIEq(argv[1], "autoskipcg") || StrIEq(argv[1], "skipcg") ||
+            StrIEq(argv[1], "join_block") || StrIEq(argv[1], "joinblock") || StrIEq(argv[1], "blockjoin") ||
+            StrIEq(argv[1], "ff_mt_vfx_lines") || StrIEq(argv[1], "mt_vfx_lines") || StrIEq(argv[1], "ffmt_vfx")) {
+            addCand("on", sinkCtx);
+            addCand("off", sinkCtx);
+            return;
+        }
     }
 
     if (argc >= 2 && argv && argv[0] && (StrIEq(argv[0], "verify") || StrIEq(argv[0], "verify10"))) {

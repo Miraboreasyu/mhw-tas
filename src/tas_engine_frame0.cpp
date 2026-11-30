@@ -192,6 +192,8 @@ void TasEngine::ExecuteFrame0SyncBarrier(std::uintptr_t mhMain) noexcept {
             }
             ApplyTurboState(mhMain, false);
             ApplyPauseRegisters(mhMain, true, 0);
+            ffMtCtrl_.ResetAutoSession();
+            ffMtAutoTiming_.Clear();
             paused_.store(true, std::memory_order_release);
             pausedFromPlaying_.store(hasTape, std::memory_order_release);
             mode_.store(static_cast<std::uint8_t>(EngineMode::Paused), std::memory_order_release);
@@ -250,6 +252,8 @@ void TasEngine::ExecuteFrame0SyncBarrier(std::uintptr_t mhMain) noexcept {
             ClearPreRestartInputBlockSEH(exeBase_, exeEnd_);
             ApplyTurboState(mhMain, false);
             ApplyPauseRegisters(mhMain, false, 0);
+            ffMtCtrl_.ResetAutoSession();
+            ffMtAutoTiming_.Clear();
             paused_.store(false, std::memory_order_release);
             mode_.store(static_cast<std::uint8_t>(EngineMode::Recording), std::memory_order_release);
             tapeEditGen_.fetch_add(1ULL, std::memory_order_release);
@@ -305,6 +309,8 @@ void TasEngine::ExecuteFrame0SyncBarrier(std::uintptr_t mhMain) noexcept {
             hasFfTarget_.store(hasTgt, std::memory_order_release);
             ffTargetFrame_.store(hasTgt ? tgtFrame : 0U, std::memory_order_release);
             // Engage Turbo Tier-1 ONLY AFTER Frame-0 latches (#129)
+            ffMtCtrl_.ResetAutoSession();
+            ffMtAutoTiming_.Clear();
             ApplyTurboState(mhMain, engageTurbo);
             mode_.store(static_cast<std::uint8_t>(EngineMode::Playing), std::memory_order_release);
             if (host_ && host_->Log) {
@@ -364,6 +370,8 @@ void TasEngine::ExecuteFrame0SyncBarrier(std::uintptr_t mhMain) noexcept {
             verify10TrialFfMode_    = GetFfMode();
             verify10TrialSkipBase_  = renderSkipCtrl_.SkippedFrameCount();
             verify10TrialStartMs_   = ::GetTickCount64();
+            ffMtCtrl_.ResetAutoSession();
+            ffMtAutoTiming_.Clear();
             ApplyTurboState(mhMain, useTurbo);
             mode_.store(static_cast<std::uint8_t>(EngineMode::Verify10), std::memory_order_release);
             if (host_ && host_->Log) {

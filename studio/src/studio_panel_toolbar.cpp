@@ -28,6 +28,13 @@ void TasStudioApp::RenderMenuAndToolbar() {
     const bool autoRecSuspended = autoRecEnabled && !autoRecActive && (shm_.mode != 0U);
     const bool renderSkipActive = conn && hasShm_ &&
         ((shm_.renderSkipActive != 0U) || ((shm_.flags & tas::kShmFlagRenderSkipActive) != 0U));
+    const bool hasFfMtInfo      = conn && hasShm_ && StudioIpcClient::HasFfMtInfo(shm_);
+    const bool ffMtActive       = hasFfMtInfo && StudioIpcClient::IsFfMtActive(shm_);
+    const bool ffMtAutoLatched  = hasFfMtInfo && StudioIpcClient::IsFfMtAutoLatched(shm_);
+    const bool ffMtTripped      = hasFfMtInfo && StudioIpcClient::IsFfMtTripped(shm_);
+    const std::uint8_t activeFfMt1x = hasFfMtInfo ? StudioIpcClient::FfMt1xMode(shm_) : 1U;
+    const std::uint8_t activeFfMtThr = hasFfMtInfo ? StudioIpcClient::FfMtEffThreads(shm_) : 1U;
+    const bool show1xMtPill     = hasFfMtInfo && (ffMtTripped || (ffMtActive && !turbo));
     const std::uint8_t activeFfMode = (conn && hasShm_)
         ? ((shm_.ffMode == static_cast<std::uint8_t>(tas::TasFfMode::Render))
             ? static_cast<std::uint8_t>(tas::TasFfMode::Render)
@@ -160,8 +167,9 @@ void TasStudioApp::RenderMenuAndToolbar() {
     }
 
     sameLineOrWrap(autoRecSuspended ? (365.0f * uiScale)
-                                    : ((renderSkipActive || turbo || autoRecEnabled || autoRecActive) ? (330.0f * uiScale)
-                                                                                                      : (240.0f * uiScale)));
+                                    : ((renderSkipActive || turbo || autoRecEnabled || autoRecActive || show1xMtPill)
+                                           ? (350.0f * uiScale)
+                                           : (240.0f * uiScale)));
 
     if (conn && hasShm_) {
         const bool pausedRec  = paused && ((shm_.flags & tas::kShmFlagPausedFromRec) != 0U);
@@ -222,6 +230,35 @@ void TasStudioApp::RenderMenuAndToolbar() {
                 ImGui::SetTooltip("Turbo Tier-2 Render-Skip ACTIVE (preview every %ums).\n"
                                   "Simulation runs full-speed while 3D scene rendering is skipped between previews.",
                                   static_cast<unsigned>(activePreviewMs));
+            }
+        }
+        if (ffMtTripped) {
+            ImGui::SameLine(0.0f, 6.0f * uiScale);
+            DrawStatusPill("MT:TRIP",
+                           IM_COL32(138, 28, 28, 245),
+                           IM_COL32(255, 110, 90, 255),
+                           IM_COL32(255, 236, 232, 255),
+                           uiScale);
+            if (ImGui::IsItemHovered()) {
+                ImGui::SetTooltip("Scoped-MT foreign-thread RNG tripwire triggered (fell back safely to 1T).\n"
+                                  "Run '$rng tas ffmt status' for RVA/stack or '$rng tas ffmt reset' to re-arm.");
+            }
+        } else if (ffMtActive && !turbo) {
+            char mtLbl[24]{};
+            std::snprintf(mtLbl, sizeof(mtLbl), ffMtAutoLatched ? "MT:%uT*" : "MT:%uT",
+                          static_cast<unsigned>(activeFfMtThr));
+            ImGui::SameLine(0.0f, 6.0f * uiScale);
+            DrawStatusPill(mtLbl,
+                           IM_COL32(22, 92, 62, 240),
+                           IM_COL32(72, 224, 152, 255),
+                           IM_COL32(214, 255, 236, 255),
+                           uiScale);
+            if (ImGui::IsItemHovered()) {
+                ImGui::SetTooltip("1x Bounded Scoped-MT ACTIVE (%u threads, mode=%s%s).\n"
+                                  "Accelerates safe Render/Umbra/Scene/Unit scopes during 1x Record/Play.",
+                                  static_cast<unsigned>(activeFfMtThr),
+                                  (activeFfMt1x == 2U) ? "On" : ((activeFfMt1x == 1U) ? "Auto" : "Off"),
+                                  ffMtAutoLatched ? " - auto-latched on overload" : "");
             }
         }
         ImGui::SameLine();
@@ -804,6 +841,51 @@ void TasStudioApp::RenderMenuAndToolbar() {
                               static_cast<unsigned>(tas::kTasFfPreviewMinMs),
                               static_cast<unsigned>(tas::kTasFfPreviewMaxMs));
         }
+    }
+
+    // Compact 1x Bounded Scoped-MT Mode Selector (`ff_mt_1x`: Off / Auto / On)
+    {
+        const char* mt1xPreview =
+            (activeFfMt1x == 0U) ? "1xMT:Off"
+                                 : ((activeFfMt1x == 2U) ? "1xMT:On"
+                                                        : (ffMtAutoLatched ? "1xMT:Auto*" : "1xMT:Auto"));
+        const float mt1xW = std::max(ImGui::CalcTextSize("1xMT:Auto*").x, ImGui::CalcTextSize(mt1xPreview).x) + comboChromeW;
+        sameLineOrWrap(mt1xW);
+        ImGui::BeginDisabled(!conn || !hasFfMtInfo);
+        const bool highlight1x = hasFfMtInfo && (ffMtAutoLatched || activeFfMt1x == 2U);
+        const ImVec4 mt1xCol = ffMtAutoLatched
+            ? ImVec4(0.32f, 0.94f, 0.62f, 1.0f)
+            : ImVec4(0.55f, 0.92f, 0.78f, 1.0f);
+        if (highlight1x) ImGui::PushStyleColor(ImGuiCol_Text, mt1xCol);
+        ImGui::SetNextItemWidth(mt1xW);
+        if (ImGui::BeginCombo("##FfMt1x", mt1xPreview)) {
+            if (highlight1x) ImGui::PopStyleColor();
+            static constexpr struct { std::uint8_t val; const char* lbl; } kMt1xOpts[] = {
+                { 1U, "Auto (On CPU Overload, default)" },
+                { 2U, "On (Always 1x Rec/Play + FF)" },
+                { 0U, "Off (Turbo FF Only)" }
+            };
+            for (const auto& opt : kMt1xOpts) {
+                const bool sel = (activeFfMt1x == opt.val);
+                if (ImGui::Selectable(opt.lbl, sel)) {
+                    std::string msg;
+                    const bool ok = ipc_.SetFfMt1x(opt.val, &msg);
+                    SetStatusBanner(ok ? (msg.empty() ? "1x MT mode updated" : msg) : ipc_.LastError(), !ok);
+                }
+                if (sel) ImGui::SetItemDefaultFocus();
+            }
+            ImGui::EndCombo();
+            if (highlight1x) ImGui::PushStyleColor(ImGuiCol_Text, mt1xCol);
+        }
+        if (highlight1x) ImGui::PopStyleColor();
+        if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+            ImGui::SetTooltip("1x Bounded Scoped-MT (persisted in mhw_tas.ini as ff_mt_1x):\n"
+                              "- Auto (default): Starts 1T; latches MT on for the session when CPU frame work nears overload.\n"
+                              "- On: Always uses Scoped-MT during 1x Recording & Playback (skips Slow-Mo).\n"
+                              "- Off: Strictly 1T during 1x (Turbo FF only).%s",
+                              !hasFfMtInfo && conn ? "\n(Reconnect to updated rng_tas.dll to enable)" : "");
+        }
+        ImGui::EndDisabled();
     }
 
     // Compact Auto-Record Mode Toggle (fresh random seed per hunt/reset, auto-save to tas\auto\)

@@ -449,6 +449,30 @@ void TasEngine::OnMainUpdateTiming(std::uintptr_t mhMain) noexcept {
     const auto orig = hooks_[addr::kHookMainUpdateTiming].Original<MainUpdateTimingFn>();
     if (!orig) return;
 
+    FfMtAutoSample completedAutoSample{};
+    std::uint64_t  curEnterQpc = 0ULL;
+    if (ffMtAutoTiming_.prevFrameArmed || ffMtCtrl_.NeedsAutoSample()) {
+        curEnterQpc = GetQpcTicksNow();
+    }
+    if (ffMtAutoTiming_.prevFrameArmed) {
+        const std::uint64_t qpcFreq   = GetQpcFreqCached();
+        const double        invFreqMs = 1000.0 / static_cast<double>(qpcFreq);
+        completedAutoSample.valid = (curEnterQpc > ffMtAutoTiming_.prevEnterQpc);
+        if (completedAutoSample.valid) {
+            completedAutoSample.totalFrameMs =
+                static_cast<double>(curEnterQpc - ffMtAutoTiming_.prevEnterQpc) * invFreqMs;
+            if (ffMtAutoTiming_.renderMoveEndQpc > ffMtAutoTiming_.prevPostOrigQpc) {
+                completedAutoSample.hasCpuWork = true;
+                completedAutoSample.cpuWorkMs  =
+                    static_cast<double>(ffMtAutoTiming_.renderMoveEndQpc - ffMtAutoTiming_.prevPostOrigQpc) * invFreqMs;
+            }
+            completedAutoSample.budgetMs =
+                1000.0 / static_cast<double>(SanitizeTargetFps(ffMtAutoTiming_.prevTargetFps));
+            completedAutoSample.frameIdx = lastActiveFrame_;
+        }
+        ffMtAutoTiming_.Clear();
+    }
+
     // 0. Check external Better-IN-Q restart/reset BEFORE finalizing the previous recording tick so
     //    the frame during which the reset hotkey initiated quest teardown is never committed/fingerprinted.
     CheckExternalBetterInqRestartDuringRecord(mhMain);
@@ -594,6 +618,7 @@ void TasEngine::OnMainUpdateTiming(std::uintptr_t mhMain) noexcept {
 #endif
 
     // 9. Post-orig: check whether this iteration is an active simulation tick (`+0x8F == 0`)
+    const std::uint64_t curPostOrigQpc = ffMtCtrl_.NeedsAutoSample() ? GetQpcTicksNow() : 0ULL;
     std::uint8_t idleFlag = 0U;
     (void)ReadPausedIdleFlagSEH(mhMain, idleFlag);
     const bool activeSim = (idleFlag == 0U);
@@ -757,7 +782,26 @@ void TasEngine::OnMainUpdateTiming(std::uintptr_t mhMain) noexcept {
         }
     }
     UpdateRenderSkipForTick(activeSim, curMode, approachingStop);
-    UpdateFfMtForTick(mhMain, activeSim, curMode, approachingStop);
+    UpdateFfMtForTick(mhMain, activeSim, curMode, approachingStop, &completedAutoSample);
+    if (ffMtCtrl_.NeedsAutoSample() &&
+        activeSim &&
+        (curMode == EngineMode::Recording || curMode == EngineMode::Playing) &&
+        !turboActive_.load(std::memory_order_acquire) &&
+        !paused_.load(std::memory_order_acquire) &&
+        slowFactor_.load(std::memory_order_acquire) == 1U &&
+        GetRestartStage() == RestartStage::None &&
+        !isMultiplayerQuestLive_.load(std::memory_order_acquire) &&
+        !approachingStop &&
+        !pendingAutoPause_ &&
+        curEnterQpc != 0ULL &&
+        curPostOrigQpc != 0ULL) {
+        ffMtAutoTiming_.prevEnterQpc     = curEnterQpc;
+        ffMtAutoTiming_.prevPostOrigQpc  = curPostOrigQpc;
+        ffMtAutoTiming_.renderMoveEndQpc = 0ULL;
+        ffMtAutoTiming_.prevTargetFps    = activeFps;
+        ffMtAutoTiming_.prevFrameArmed   = true;
+        ffMtAutoTiming_.armRenderMark    = true;
+    }
     FfMtTripDiag pendingTripDiag{};
     if (ffMtCtrl_.ConsumeTripDiagLogPending(pendingTripDiag) && host_ && host_->Log) {
         const std::string resolved = FormatFfMtTripDiag(pendingTripDiag, /*resolveNonExeModules=*/true);

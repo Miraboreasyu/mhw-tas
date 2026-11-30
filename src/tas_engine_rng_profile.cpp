@@ -711,6 +711,8 @@ void TasEngine::RestoreAllEngineOverrides(std::uintptr_t mhMain) noexcept {
     renderSkipActive_.store(false, std::memory_order_release);
     lastNetMoveMs_ = 0ULL;
     ffMtCtrl_.Deactivate();
+    ffMtCtrl_.ResetAutoSession();
+    ffMtAutoTiming_.Clear();
     (void)SyncFfMtTripwireObserverOnMainThread(false);
     StopPadVibrationViaExeSEH(exeBase_, exeEnd_, true);
     ClearPreRestartInputBlockSEH(exeBase_, exeEnd_);

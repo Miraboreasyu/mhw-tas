@@ -523,6 +523,7 @@ void TasEngine::WriteVerify10ReportFile(bool announceToChat, const char* statusL
                       "turbo_ff_mode = %s\n"
                       "turbo_preview_ms = %u\n"
                       "ff_mt_mode = %s\n"
+                      "ff_mt_1x = %s\n"
                       "ff_mt_threads = %u\n"
                       "ff_mt_vfx_lines = %d\n"
                       "ff_mt_live_workers = %u\n"
@@ -550,6 +551,7 @@ void TasEngine::WriteVerify10ReportFile(bool announceToChat, const char* statusL
                       FfModeName(GetFfMode()),
                       static_cast<unsigned>(GetFfPreviewMs()),
                       FfMtModeName(ffMtSnap.configMode),
+                      FfMt1xModeName(ffMtSnap.config1xMode),
                       static_cast<unsigned>(ffMtSnap.requestedThreads),
                       ffMtSnap.vfxLinesEnabled ? 1 : 0,
                       static_cast<unsigned>(ffMtSnap.liveWorkers),

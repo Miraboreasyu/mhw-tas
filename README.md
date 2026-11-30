@@ -11,7 +11,7 @@
 - **27 个静态校验底层 Hook + 1 个 MIRA RNG Pre-Hook + Patch P1**：
   - 全确定性 60 Hz / 多帧率（`30..240 FPS`，含 `60`/`90`/`120`/`144`/`165`/`240`）虚拟时钟与固定步长，消除真实 QPC 计时、单位排序与动画插值漂移。
   - 完整多设备输入捕获与回放：手柄 `cPad[0/1/Merged]` + `mHoldSec[32]`、完整 102 动作键鼠动作位图与 64-bit UI 位图、快捷栏 `F1..F4`/`1..8`、`cPlayerCommandController` 46-bit 指令/摇杆、鼠标按键/滚轮以及无视差 `uMhCamera` 绝对视角强制同步。
-  - **Turbo Tier-2 渲染跳帧（`ffmode skip`）+ 确定性作用域多线程快进（`ffmt tier1a|tier1b`）**：非预览帧在 `sRender::dispatchRenderWorkers` 层安全中和重型渲染与后处理计算着色器（保留 `System_CopyToBackBuffer` 屏幕预览与 DX12 Barrier），并在受控作用域内开启多线程场景/摄影机/Instance 与纯单位 MoveLine 并行执行，兼顾 3x–4.5x+ 快进速度与 0-diff 确定性。
+  - **Turbo Tier-2 渲染跳帧（`ffmode skip`）+ 确定性作用域多线程（`ffmt tier1a|tier1b`，支持 `ff_mt_1x = off|auto|on`）**：非预览帧在 `sRender::dispatchRenderWorkers` 层安全中和重型渲染与后处理计算着色器（保留 `System_CopyToBackBuffer` 屏幕预览与 DX12 Barrier），并在受控作用域内开启多线程场景/摄影机/Instance 与纯单位 MoveLine 并行执行，兼顾 3x–4.5x+ 快进速度与 0-diff 确定性；默认开启 **1x 录制/回放有界多线程 `ff_mt_1x = auto`**，当实时 1x 帧率因 CPU 过载低于目标帧率时自动单向锁存介入并发送一条聊天提示，同时严格保持 `verify` 1x 试炼纯单线程交叉验证。
   - **Wwise Queue1 背压与降噪**：高倍快进期间安全过滤非预览帧的无状态空间音频遥测（op 4/5/6/17），防止音频队列溢出卡死。
   - **Frame-0 同步屏障与状态清零**：在首个可操作帧（`f0_anchor = "ctrl"`）对称清零墙体探测环、自动运镜弹簧、50 帧 `dt` 环、肩部领先 IIR、Lerp 锚点、`cpAnimationLayer` 残留态以及惰性武器攻击碰撞节点。
   - **AutoRec 自动循环录制与防切入保护**：`autorec on` 自动按每次重启滚存至 `tas/auto/` 并带 RNG 自动重随与上限裁剪；`joinblock` 在单人 TAS 期间自动锁定房间防止中途加入破坏确定性。
@@ -91,7 +91,7 @@ build.bat --dev --deploy
 :: 3. 编译独立编辑器 build\mhw_tas_studio.exe
 studio\build_studio.bat
 
-:: 4. 运行全部 63 个离线单元测试与 IPC 回归套件
+:: 4. 运行全部 64 个离线单元测试与 IPC 回归套件
 ::    （可选：设置 MHW_TEXT_BIN=path\to\text_1523.bin 开启机器码与 Hook 序言字节级校验）
 run_tests.bat
 

@@ -145,12 +145,14 @@ $rng tas ff off                    # 关闭快进
 $rng tas ffmode skip 200           # 使用 GPU 跳渲染模式，每 200ms 刷新一次预览画面（16..1000ms）
 $rng tas ffmode render             # 保留完整 3D 渲染画面仅解除 FPS 限制
 
-$rng tas ffmt tier1a auto          # 开启确定性作用域多线程快进（推荐默认，含默认开启的 VFX L19/34）
+$rng tas ffmt tier1a auto          # 开启确定性作用域多线程（推荐默认，含默认开启的 VFX L19/34）
 $rng tas ffmt tier1b 8             # 进阶开启相机 Umbra 剔除并行，指定 8 线程（2..15）
+$rng tas ffmt 1x auto              # 1x 录制/回放多线程策略：off | auto(默认) | on | status（持久化至 mhw_tas.ini）
 $rng tas ffmt vfx off              # 如需对比或排查可单独关闭 L19/34 VFX 多线程（默认为 on）
-$rng tas ffmt off                  # 退回纯单线程快进
+$rng tas ffmt off                  # 退回纯单线程
 ```
-> 当触发保护性跳线（foreign-thread RNG tripwire）时，`ffmt` 会立即自动退回单线程保护确定性；可用 `$rng tas ffmt reset` 重新武装。
+> - **1x 有界自动多线程（`ff_mt_1x = auto`）**：默认在检测到持续 CPU 过载时单向锁存开启并在游戏内发送一条聊天提示，帮助 1x 录制/回放尽量稳住目标帧率；`Pause` / `Slow-Mo` / 换段仍稳态保持护盾，`Stop` 后自动复位，且 `$rng tas verify` 的 1x 试炼始终锁定纯单线程用于 0-diff 交叉验证。
+> - 当触发保护性跳线（foreign-thread RNG tripwire）时，`ffmt` 会立即自动退回单线程保护确定性；可用 `$rng tas ffmt reset` 重新武装。
 
 ---
 
@@ -189,7 +191,7 @@ $rng tas verify 2 my_tape --ff-all --frames 25000
   - 游戏运行时自动检测 `MonsterHunterWorld.exe` 并建立共享内存 + 管道双通道连接。
   - 游戏未运行时作为纯离线编辑器使用：支持工具栏 `Open...` / `Save As...` 浏览、编辑、保存任意 `.mtas` 文件。
 - **顶部工具栏与控制区**：
-  - `Rec -r` / `Play -r` / `Stop` / `Pause` / `Step +1/+5/+10` / `FF` / `FF Mode (render|skip)` / `Target FPS`。
+  - `Rec -r` / `Play -r` / `Stop` / `Pause` / `Step +1/+5/+10` / `FF` / `FF Mode (render|skip)` / `Target FPS` / `1xMT:Off|Auto|On`（以及 `MT:NT` / `MT:TRIP` 状态徽标）。
   - `Q` 任务 ID 与 `BIQ Set` 配装选择器，支持在本地配装与录像 `[betterinq]` 配装间绑定切换。
   - `Save` / `Reload` / `Bind`：显式读写磁盘 `.mtas`，防止误覆盖。
 - **Piano Roll 帧表（22 列分离、支持虚拟化万帧流畅滚动）**：
@@ -231,7 +233,7 @@ $rng tas verify 2 my_tape --ff-all --frames 25000
 | `rerun` | `rerun <frame> [1x\|turbo] [questId] [set=...]` | 从 F0 重跑当前内存录像至指定帧暂停（不落盘覆盖） |
 | `ff` / `turbo` | `ff [-r <name>] [frame\|marker\|off]` | 切换、定时帧/标记、重开快进，或 `ff off` 关闭 |
 | `ffmode` | `ffmode [render\|skip] [preview_ms]` | 切换 `render`（纯解除帧率）与 `skip`（GPU 跳场景渲染 + `16..1000` ms 预览间隔） |
-| `ffmt` | `ffmt [off\|tier1a\|tier1b\|vfx [on\|off]\|reset\|status] [auto\|2..15]` | 配置确定性作用域多线程快进模式、L19/34 VFX 开关（默认 `on`）与线程数，或重置保护跳线 |
+| `ffmt` | `ffmt [off\|tier1a\|tier1b\|1x [off\|auto\|on\|status]\|vfx [on\|off]\|reset\|status] [auto\|2..15]` | 配置确定性作用域多线程模式、1x 策略（默认 `auto`）、L19/34 VFX 开关与线程数，或重置保护跳线 |
 | `fps` | `fps [status\|30..240]` | 查询或设置目标确定性帧率（保存至 `mhw_tas.ini`） |
 | `slow` | `slow <1..60>` | 精确 `1/N` 慢放倍率（`1` 为原速） |
 | `restart` | `restart [questId] [pause\|rec\|play] [set=...]` | 手动触发 Better-IN-Q Frame-0 同步重开 |
@@ -241,7 +243,7 @@ $rng tas verify 2 my_tape --ff-all --frames 25000
 | `latch` | `latch <status\|clear\|btn\|hotbar\|stick\|cam>` | 配置暂停输入锁存（如 `latch btn Y+B pulse`、`latch hotbar F1+3 pulse`、`latch cam 5 180`） |
 | `sweetspot` / `swsp` | `sweetspot [status\|vanilla\|always\|never\|seq <pat> [loop\|hold\|vanilla]\|rate <0..100>\|reset]` | 控制通用武器刃中运（仅在甜点与非甜点碰撞胶囊同时命中时公平介入） |
 | `joinblock` | `joinblock [on\|off\|status]` | 控制单人 TAS 期间是否自动锁定房间防他人加入 |
-| `config` / `cfg` | `config [auto_skip_cg on\|off \| join_block on\|off \| ff_mt_vfx_lines on\|off \| auto_rec_max_resets N]` | 查询或持久化配置项到 `mhw_tas.ini` |
+| `config` / `cfg` | `config [auto_skip_cg on\|off \| join_block on\|off \| ff_mt_1x off\|auto\|on \| ff_mt_vfx_lines on\|off \| auto_rec_max_resets N]` | 查询或持久化配置项到 `mhw_tas.ini` |
 | `save` / `load` | `save [name]` / `load [name]` | 将当前内存录像读写至 `tas\<name>.mtas` |
 | `help` | `$rng tas help` | 在控制台打印命令摘要 |
 
@@ -309,3 +311,6 @@ crit_rate = "auto"
    - 说明当前游戏存档状态（例如猫饭、护石、装备或版本更新前的旧录制基准）与当初录制 `.fp.bin` 时的基准不同，而回放引擎本身 100% 确定性一致。运行 `$rng tas rebaseline` 刷新 `.fp.bin` 即可。
 5. **快进时 `ffmt` 显示 `TRIPPED` 降级回单线程？**
    - 说明游戏某个非豁免线程触发了 MIRA RNG 调用（保护机制自动生效以确保 0-diff 确定性）。可先使用 `$rng tas status` 查看信息，并运行 `$rng tas ffmt reset` 重新武装。
+6. **1x 录制/回放遇到慢放怎么办（CPU vs GPU 排查）？**
+   - **CPU 瓶颈**（高单位数地图、90/120+ FPS 或中端 CPU）：默认的 `ff_mt_1x = auto` 会在检测到持续 CPU 过载后自动开启多线程加速并给出聊天提示，也可手动设为 `$rng tas ffmt 1x on`。
+   - **GPU 瓶颈**（如 4K HDR 全屏火焰/体积雾导致 DX12 `present` 等待显卡）：多线程只能加速 CPU，无法突破纯 GPU 渲染上限；此时建议**录制时先降低游戏分辨率或画质/体积渲染**，录制完成并校验后，**回放出片再切回 4K 最高画质**——由于引擎不存在 GPU→CPU 玩法回读，低画质录制与高画质回放保持 0-diff 兼容。
