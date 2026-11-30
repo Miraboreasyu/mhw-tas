@@ -5,6 +5,7 @@
 #include "tas_engine_internal.h"
 
 #include <cmath>
+#include <cstddef>
 #include <cstring>
 #include <limits>
 #include <vector>
@@ -487,7 +488,10 @@ bool Test_V100ReleaseHardeningRegressions() {
             EXPECT(tas::engine_detail::ReadTextFileSimple(iniPath, savedOffIni) &&
                    savedOffIni.find("ff_mt_vfx_lines = 0") != std::string::npos,
                    "Test 63(11F): SaveConfigIni must persist ff_mt_vfx_lines=0");
+            tas::engine_detail::g_vfxActiveHost.store(&host, std::memory_order_release);
             eng.Shutdown();
+            EXPECT(tas::engine_detail::g_vfxActiveHost.load(std::memory_order_acquire) == nullptr,
+                   "Test 63(11G): Shutdown() must unconditionally clear g_vfxActiveHost in both Release and Dev builds");
             ::DeleteFileA(iniPath.c_str());
         }
 
@@ -517,6 +521,50 @@ bool Test_V100ReleaseHardeningRegressions() {
                        exeBase, reinterpret_cast<std::uintptr_t>(fakeMain.data()), vals, collEn) &&
                    collEn == 1U && vals[0] == 0U && vals[1] == 1U && vals[2] == 0U,
                    "Test 63(11F): ReadParallelContactsStateSEH must read exact collision flags");
+        }
+
+        // 11G: HostSupportsEngineMode ABI bounds + EvaluateWaitingControlQuestMatch quest_id=0 adopt
+        {
+            MhwRngHostApi h{};
+            h.SetEngineMode = &Fake_SetEngineMode;
+            h.GetEngineMode = &Fake_GetEngineMode;
+            h.structSize    = static_cast<std::uint32_t>(offsetof(MhwRngHostApi, SetEngineMode) + sizeof(h.SetEngineMode));
+            EXPECT(!tas::engine_detail::HostSupportsEngineMode(&h),
+                   "Test 63(11G): HostSupportsEngineMode must reject structSize truncated before GetEngineMode");
+            h.structSize    = static_cast<std::uint32_t>(offsetof(MhwRngHostApi, GetEngineMode) + sizeof(h.GetEngineMode));
+            EXPECT(tas::engine_detail::HostSupportsEngineMode(&h),
+                   "Test 63(11G): HostSupportsEngineMode must accept structSize covering GetEngineMode");
+
+            tas::TasEngine::WaitingControlQuestInput qin{};
+            qin.inQuest           = true;
+            qin.enteredQuestId    = 651U;
+            qin.expectedQuestId   = 0U;
+            qin.tapeQuestId       = 0U;
+            qin.preRestartInQuest = false;
+            qin.isSolidLoading    = false;
+            qin.biqRestartActive  = false;
+            qin.postAction        = tas::PostRestartAction::Play;
+            qin.mismatchElapsedMs = 0ULL;
+            qin.mismatchGraceMs   = 2000ULL;
+            EXPECT(tas::TasEngine::EvaluateWaitingControlQuestMatch(qin) ==
+                       tas::TasEngine::WaitingControlQuestAction::AdoptQuestId,
+                   "Test 63(11G): expectedQuestId==0 && tapeQuestId==0 after load must adopt enteredQuestId");
+
+            qin.isSolidLoading = true;
+            EXPECT(tas::TasEngine::EvaluateWaitingControlQuestMatch(qin) ==
+                       tas::TasEngine::WaitingControlQuestAction::Matched,
+                   "Test 63(11G): while solid loading is active, quest=0 adopt must wait cleanly");
+
+            qin.isSolidLoading = false;
+            qin.tapeQuestId    = 66845U;
+            EXPECT(tas::TasEngine::EvaluateWaitingControlQuestMatch(qin) ==
+                       tas::TasEngine::WaitingControlQuestAction::WaitMismatch,
+                   "Test 63(11G): non-zero tapeQuestId != enteredQuestId must wait within grace period");
+
+            qin.mismatchElapsedMs = 2000ULL;
+            EXPECT(tas::TasEngine::EvaluateWaitingControlQuestMatch(qin) ==
+                       tas::TasEngine::WaitingControlQuestAction::AbortMismatch,
+                   "Test 63(11G): non-zero tapeQuestId mismatch past grace must abort");
         }
     }
 

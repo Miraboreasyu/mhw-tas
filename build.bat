@@ -3,7 +3,7 @@
 :: Standalone Build Script for `rng_tas.dll` (MHW:I 15.23 MIRA v3.7 TAS Plugin)
 :: Usage:
 ::   build.bat               -> Release build (build\rng_tas.dll, TAS_DEV_TOOLS=0)
-::   build.bat --dev         -> Developer build (enables prof/probe/vfx/autoverify)
+::   build.bat --dev         -> Developer build (enables prof/probe/autoverify)
 ::   build.bat --deploy      -> Builds Release and copies to nativePC\plugins\mhw_rng\
 ::   build.bat --dev --deploy
 :: ============================================================================

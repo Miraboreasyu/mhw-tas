@@ -215,7 +215,7 @@ bool TasEngine::SetFastForward(bool hasTarget, std::uint32_t targetFrame) {
         return false;
     }
     if (IsMultiplayerQuestLive()) {
-        if (host_ && host_->Log) host_->Log(selfId_, "[tas] StartFastForwardRestart rejected: multiplayer quest active (solo only).");
+        if (host_ && host_->Log) host_->Log(selfId_, "[tas] SetFastForward rejected: multiplayer quest active (solo only).");
         if (host_ && host_->ChatPrint) host_->ChatPrint("[tas] Cannot fast-forward TAS in multiplayer quest (solo only).");
         return false;
     }
@@ -253,7 +253,7 @@ bool TasEngine::SetFastForwardMarker(const char* markerName) {
         return false;
     }
     if (IsMultiplayerQuestLive()) {
-        if (host_ && host_->Log) host_->Log(selfId_, "[tas] StartFastForwardRestart rejected: multiplayer quest active (solo only).");
+        if (host_ && host_->Log) host_->Log(selfId_, "[tas] SetFastForwardMarker rejected: multiplayer quest active (solo only).");
         if (host_ && host_->ChatPrint) host_->ChatPrint("[tas] Cannot fast-forward TAS in multiplayer quest (solo only).");
         return false;
     }

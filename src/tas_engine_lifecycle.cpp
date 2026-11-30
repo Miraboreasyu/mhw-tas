@@ -621,13 +621,13 @@ void TasEngine::Shutdown() noexcept {
     prof_.activeMoveLine.store(0xFFFFFFFFU, std::memory_order_release);
     prof_.classCaptureLine.store(0xFFFFFFFFU, std::memory_order_release);
     prof_.classCaptureRetries = 0U;
-    g_vfxActiveHost.store(nullptr, std::memory_order_release);
     for (std::size_t i = 0U; i < prof::kLevel2SpecCount; ++i) {
         prof_.l2Ok[i]     = false;
         prof_.l2Hooked[i] = false;
         prof_.hookedL2Slot[i].store(0U, std::memory_order_release);
     }
 #endif
+    g_vfxActiveHost.store(nullptr, std::memory_order_release);
     unitQueueHelpersVerified_ = false;
     if (!anyPinned) {
         l15QueueDeferred_.clear();

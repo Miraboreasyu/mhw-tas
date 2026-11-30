@@ -338,7 +338,7 @@ void __fastcall TasEngine::Hook_UnitMoveLine(std::uintptr_t sUnit, std::uint32_t
     }
 #endif
 
-    // ---- Mode 2: Split-Pass Selective MT (L15/L10 core + dev-only L19/L34 VFX; pure batch 8T + strict-order serial tail) ----
+    // ---- Mode 2: Split-Pass Selective MT (L15/L10 core + default-ON L19/L34 VFX; pure batch 8T + strict-order serial tail) ----
     if (!genMoveFn || !execJobFn) {
         orig(sUnit, lineIdx);
         return;

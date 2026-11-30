@@ -202,7 +202,8 @@ bool TasStudioApp::ApplyDelete(std::uint32_t atFrame, std::uint32_t count, bool 
     if (atFrame < frames_.size()) {
         RecomputeEdgesForRange(atFrame, atFrame);
         if (ipc_.IsConnected()) {
-            (void)PushFramesRangeToRemote(atFrame, 1U);
+            (void)PushFramesRangeToRemote(
+                atFrame, std::min<std::uint32_t>(2U, static_cast<std::uint32_t>(frames_.size()) - atFrame));
         }
     }
 

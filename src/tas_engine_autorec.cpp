@@ -757,7 +757,8 @@ TasEngine::WaitingControlQuestAction TasEngine::EvaluateWaitingControlQuestMatch
     if (in.isSolidLoading || in.biqRestartActive) {
         return WaitingControlQuestAction::Matched;
     }
-    if (in.tapeQuestId > 0U && in.tapeQuestId == in.enteredQuestId) {
+    if ((in.tapeQuestId > 0U && in.tapeQuestId == in.enteredQuestId) ||
+        (in.expectedQuestId == 0U && in.tapeQuestId == 0U)) {
         return WaitingControlQuestAction::AdoptQuestId;
     }
     if (in.mismatchElapsedMs >= in.mismatchGraceMs) {

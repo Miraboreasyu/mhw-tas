@@ -17,6 +17,34 @@
 
 namespace studio {
 
+namespace {
+
+void SplitMtasDirAndDisplayName(const std::string& fullPath,
+                                std::string& outDir,
+                                std::string& outDisplayName) {
+    outDir.clear();
+    outDisplayName.clear();
+    const std::size_t sep = fullPath.find_last_of("\\/");
+    const std::string parentDir = (sep != std::string::npos) ? fullPath.substr(0U, sep) : std::string();
+    const std::string fileName  = (sep != std::string::npos) ? fullPath.substr(sep + 1U) : fullPath;
+    const std::string base      = StripMtasExt(fileName);
+    if (!parentDir.empty()) {
+        const std::size_t psep = parentDir.find_last_of("\\/");
+        if (psep != std::string::npos && psep > 0U) {
+            const std::string leaf = parentDir.substr(psep + 1U);
+            if (::_stricmp(leaf.c_str(), "auto") == 0) {
+                outDir         = parentDir.substr(0U, psep);
+                outDisplayName = "auto/" + base;
+                return;
+            }
+        }
+    }
+    outDir         = parentDir;
+    outDisplayName = base;
+}
+
+} // namespace
+
 void TasStudioApp::SetStartupOptions(std::uint32_t attachPid,
                                      const char* attachSuffix,
                                      const char* initialTapePath) {
@@ -368,23 +396,22 @@ bool TasStudioApp::LoadOfflineTapeByName(const char* nameOrPath) {
     biqUserPicked_   = false;
     EvaluateBiqAutoMatch(/*forceResetSelection=*/true);
 
-    // Extract logical name into tapeNameBuf_ (preserving `auto/<stem>` for auto-recorded tapes)
+    // Extract directory + logical name (preserving `auto/<stem>` for auto-recorded tapes)
+    std::string targetDir;
+    std::string splitName;
+    SplitMtasDirAndDisplayName(fullPath, targetDir, splitName);
+    if (!targetDir.empty() && (tasDir_.empty() || ::_stricmp(targetDir.c_str(), tasDir_.c_str()) != 0)) {
+        tasDir_        = targetDir;
+        branchesDirty_ = true;
+        ScanLocalTapeList();
+    }
+
     std::string displayName;
     if (nameOrPath && IsAutoTapeName(std::string(nameOrPath))) {
         displayName = SanitizeTapeNameStudio(nameOrPath);
     }
     if (displayName.empty()) {
-        std::string base = fullPath;
-        const std::size_t sep = base.find_last_of("\\/");
-        std::string parentDir = (sep != std::string::npos) ? base.substr(0U, sep) : std::string();
-        if (sep != std::string::npos) base = base.substr(sep + 1U);
-        base = StripMtasExt(base);
-        const std::string autoDir = JoinPath(tasDir_, "auto");
-        if (!parentDir.empty() && !autoDir.empty() && ::_stricmp(parentDir.c_str(), autoDir.c_str()) == 0) {
-            displayName = "auto/" + base;
-        } else {
-            displayName = base;
-        }
+        displayName = splitName;
     }
     std::snprintf(tapeNameBuf_, sizeof(tapeNameBuf_), "%s", displayName.c_str());
     if (IsAutoTapeName(displayName)) {
@@ -425,14 +452,15 @@ bool TasStudioApp::SaveOfflineTapeByName(const char* nameOrPath) {
         buf.setFrame(i, frames_[i]);
     }
     offlineMeta_.totalFrames = buf.size();
-    const std::string cleanBackupName = (nameOrPath && IsAutoTapeName(std::string(nameOrPath)))
-        ? SanitizeTapeNameStudio(nameOrPath)
-        : SanitizeBranchNameStudio(
-              (fullPath.find_last_of("\\/") != std::string::npos)
-                  ? fullPath.substr(fullPath.find_last_of("\\/") + 1U).c_str()
-                  : fullPath.c_str());
+    std::string targetDir;
+    std::string splitName;
+    SplitMtasDirAndDisplayName(fullPath, targetDir, splitName);
+    const std::string& backupDir = !targetDir.empty() ? targetDir : tasDir_;
+    const std::string cleanBackupName = IsAutoTapeName(splitName)
+        ? SanitizeTapeNameStudio(splitName.c_str())
+        : SanitizeBranchNameStudio(splitName.c_str());
     if (!cleanBackupName.empty()) {
-        (void)BackupExistingTapeOfflineStudio(tasDir_, cleanBackupName);
+        (void)BackupExistingTapeOfflineStudio(backupDir, cleanBackupName);
     }
     std::string err;
     if (!tas::SaveTapeMtas(fullPath.c_str(), buf, offlineMeta_, markers_, &err)) {
@@ -440,6 +468,13 @@ bool TasStudioApp::SaveOfflineTapeByName(const char* nameOrPath) {
         return false;
     }
     offlineDirty_ = false;
+    if (!targetDir.empty() && (tasDir_.empty() || ::_stricmp(targetDir.c_str(), tasDir_.c_str()) != 0)) {
+        tasDir_ = targetDir;
+    }
+    if (!splitName.empty()) {
+        std::snprintf(tapeNameBuf_, sizeof(tapeNameBuf_), "%s", splitName.c_str());
+    }
+    branchesDirty_ = true;
     ScanLocalTapeList();
     char msg[192]{};
     std::snprintf(msg, sizeof(msg), "Saved offline '%s' (%u frames)",
@@ -825,36 +860,84 @@ void TasStudioApp::RecomputeEdgesForRange(std::uint32_t firstFrame,
             cur.pad[1].rep = cur.pad[1].trg;
         }
 
-        if ((edgeMask & kEdgeRecomputeKbm) != 0U) {
-            for (int w = 0; w < 4; ++w) {
-                const std::uint32_t prevOn = prev ? prev->kbm.plOn[w] : 0U;
-                cur.kbm.plTrig[w] = cur.kbm.plOn[w] & ~prevOn;
-                cur.kbm.plRel[w]  = (~cur.kbm.plOn[w]) & prevOn;
-                cur.kbm.plRep[w]  = cur.kbm.plTrig[w];
-            }
-            const std::uint64_t prevUi = prev ? prev->kbm.uiOn : 0ULL;
-            cur.kbm.uiTrig = cur.kbm.uiOn & ~prevUi;
-            cur.kbm.uiRel  = (~cur.kbm.uiOn) & prevUi;
-            cur.kbm.uiRep  = cur.kbm.uiTrig;
+        const std::uint16_t prevHotbar = prev
+            ? static_cast<std::uint16_t>(
+                  (prev->kbmHotbarOn | ((prev->kbm.plOn[1] >> kHotbarShift) & kHotbarMask12)) & kHotbarMask12)
+            : 0U;
 
-            cur.kbmHotbarOn   = static_cast<std::uint16_t>((cur.kbm.plOn[1]   >> kHotbarShift) & kHotbarMask12);
-            cur.kbmHotbarTrig = static_cast<std::uint16_t>((cur.kbm.plTrig[1] >> kHotbarShift) & kHotbarMask12);
-            cur.kbmHotbarRel  = static_cast<std::uint16_t>((cur.kbm.plRel[1]  >> kHotbarShift) & kHotbarMask12);
-            cur.kbmHotbarRep  = static_cast<std::uint16_t>((cur.kbm.plRep[1]  >> kHotbarShift) & kHotbarMask12);
-            if ((cur.kbmHotbarOn | cur.kbmHotbarTrig | cur.kbmHotbarRel | cur.kbmHotbarRep) != 0U) {
-                cur.flags |= tas::kTasFrameFlagHasKbm;
+        if ((edgeMask & kEdgeRecomputeKbm) != 0U) {
+            const bool prevHasFull = prev && ((prev->flags & tas::kTasFrameFlagHasKbmFull) != 0U);
+            const bool curHasFull  = ((cur.flags & tas::kTasFrameFlagHasKbmFull) != 0U) ||
+                                     cur.activeDevice != 0U ||
+                                     tas::TasKbmStatePlAny(cur.kbm) ||
+                                     tas::TasKbmStateUiAny(cur.kbm);
+            if (curHasFull) {
+                for (int w = 0; w < 4; ++w) {
+                    std::uint32_t prevOn = prev ? prev->kbm.plOn[w] : 0U;
+                    if (w == 1 && prev) {
+                        prevOn |= (static_cast<std::uint32_t>(prevHotbar) << kHotbarShift);
+                    }
+                    cur.kbm.plTrig[w] = cur.kbm.plOn[w] & ~prevOn;
+                    cur.kbm.plRel[w]  = (~cur.kbm.plOn[w]) & prevOn;
+                    cur.kbm.plRep[w]  = cur.kbm.plTrig[w];
+                }
+                const std::uint64_t prevUi = prev ? prev->kbm.uiOn : 0ULL;
+                cur.kbm.uiTrig = cur.kbm.uiOn & ~prevUi;
+                cur.kbm.uiRel  = (~cur.kbm.uiOn) & prevUi;
+                cur.kbm.uiRep  = cur.kbm.uiTrig;
+
+                cur.kbmHotbarOn   = static_cast<std::uint16_t>((cur.kbm.plOn[1]   >> kHotbarShift) & kHotbarMask12);
+                cur.kbmHotbarTrig = static_cast<std::uint16_t>((cur.kbm.plTrig[1] >> kHotbarShift) & kHotbarMask12);
+                cur.kbmHotbarRel  = static_cast<std::uint16_t>((cur.kbm.plRel[1]  >> kHotbarShift) & kHotbarMask12);
+                cur.kbmHotbarRep  = static_cast<std::uint16_t>((cur.kbm.plRep[1]  >> kHotbarShift) & kHotbarMask12);
+                if ((cur.kbmHotbarOn | cur.kbmHotbarTrig | cur.kbmHotbarRel | cur.kbmHotbarRep) != 0U) {
+                    cur.flags |= tas::kTasFrameFlagHasKbm;
+                } else {
+                    cur.flags &= static_cast<std::uint8_t>(~tas::kTasFrameFlagHasKbm);
+                }
+                if (cur.activeDevice != 0U || tas::TasKbmStatePlAny(cur.kbm) || tas::TasKbmStateUiAny(cur.kbm)) {
+                    cur.flags |= tas::kTasFrameFlagHasKbmFull;
+                } else {
+                    cur.flags &= static_cast<std::uint8_t>(~tas::kTasFrameFlagHasKbmFull);
+                }
             } else {
-                cur.flags &= static_cast<std::uint8_t>(~tas::kTasFrameFlagHasKbm);
-            }
-            if (cur.activeDevice != 0U || tas::TasKbmStatePlAny(cur.kbm) || tas::TasKbmStateUiAny(cur.kbm)) {
-                cur.flags |= tas::kTasFrameFlagHasKbmFull;
-            } else {
-                cur.flags &= static_cast<std::uint8_t>(~tas::kTasFrameFlagHasKbmFull);
+                cur.kbmHotbarTrig = static_cast<std::uint16_t>(cur.kbmHotbarOn & ~prevHotbar);
+                cur.kbmHotbarRel  = static_cast<std::uint16_t>((~cur.kbmHotbarOn) & prevHotbar);
+                cur.kbmHotbarRep  = cur.kbmHotbarTrig;
+                bool hasNonHotbarRel = false;
+                for (int w = 0; w < 4; ++w) {
+                    cur.kbm.plOn[w]   = 0U;
+                    cur.kbm.plTrig[w] = 0U;
+                    cur.kbm.plRep[w]  = 0U;
+                    std::uint32_t rel = prevHasFull ? prev->kbm.plOn[w] : 0U;
+                    if (w == 1) rel &= ~kHotbarShiftedMask;
+                    cur.kbm.plRel[w] = rel;
+                    if (rel != 0U) hasNonHotbarRel = true;
+                }
+                cur.kbm.uiOn   = 0ULL;
+                cur.kbm.uiTrig = 0ULL;
+                cur.kbm.uiRel  = prevHasFull ? prev->kbm.uiOn : 0ULL;
+                cur.kbm.uiRep  = 0ULL;
+                if (cur.kbm.uiRel != 0ULL) hasNonHotbarRel = true;
+
+                if (hasNonHotbarRel) {
+                    cur.kbm.plOn[1]   |= (static_cast<std::uint32_t>(cur.kbmHotbarOn)   << kHotbarShift);
+                    cur.kbm.plTrig[1] |= (static_cast<std::uint32_t>(cur.kbmHotbarTrig) << kHotbarShift);
+                    cur.kbm.plRel[1]  |= (static_cast<std::uint32_t>(cur.kbmHotbarRel)  << kHotbarShift);
+                    cur.kbm.plRep[1]  |= (static_cast<std::uint32_t>(cur.kbmHotbarRep)  << kHotbarShift);
+                    cur.flags |= tas::kTasFrameFlagHasKbmFull;
+                } else {
+                    cur.flags &= static_cast<std::uint8_t>(~tas::kTasFrameFlagHasKbmFull);
+                }
+                if ((cur.kbmHotbarOn | cur.kbmHotbarTrig | cur.kbmHotbarRel | cur.kbmHotbarRep) != 0U) {
+                    cur.flags |= tas::kTasFrameFlagHasKbm;
+                } else {
+                    cur.flags &= static_cast<std::uint8_t>(~tas::kTasFrameFlagHasKbm);
+                }
             }
         } else if ((edgeMask & kEdgeRecomputeHotbar) != 0U) {
-            const std::uint16_t prevKb = prev ? prev->kbmHotbarOn : 0U;
-            cur.kbmHotbarTrig = static_cast<std::uint16_t>(cur.kbmHotbarOn & ~prevKb);
-            cur.kbmHotbarRel  = static_cast<std::uint16_t>((~cur.kbmHotbarOn) & prevKb);
+            cur.kbmHotbarTrig = static_cast<std::uint16_t>(cur.kbmHotbarOn & ~prevHotbar);
+            cur.kbmHotbarRel  = static_cast<std::uint16_t>((~cur.kbmHotbarOn) & prevHotbar);
             cur.kbmHotbarRep  = cur.kbmHotbarTrig;
             if ((cur.flags & tas::kTasFrameFlagHasKbmFull) != 0U) {
                 cur.kbm.plOn[1]   = (cur.kbm.plOn[1]   & ~kHotbarShiftedMask) | (static_cast<std::uint32_t>(cur.kbmHotbarOn)   << kHotbarShift);

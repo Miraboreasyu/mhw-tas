@@ -11,9 +11,9 @@
 #define TAS_STUDIO_VERSION_STR "1.0.0"
 #endif
 
-// Developer diagnostics & CI automation (`prof`, `probe`, `autoverify.ini`,
-// experimental `ffmt vfx`) are enabled ONLY in Debug builds or when
-// `TAS_ENABLE_DEV_TOOLS` is explicitly passed (`build.bat --dev`).
+// Developer diagnostics & CI automation (`prof`, `probe`, `autoverify.ini`)
+// are enabled ONLY in Debug builds or when `TAS_ENABLE_DEV_TOOLS` is explicitly
+// passed (`build.bat --dev`).
 #if defined(_DEBUG) || defined(TAS_ENABLE_DEV_TOOLS)
 #define TAS_DEV_TOOLS 1
 #else

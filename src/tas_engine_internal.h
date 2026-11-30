@@ -151,7 +151,7 @@ struct AutoExitThreadArgs {
 
 inline bool HostSupportsEngineMode(const MhwRngHostApi* host) noexcept {
     return host != nullptr &&
-           host->structSize >= (offsetof(MhwRngHostApi, SetEngineMode) + sizeof(host->SetEngineMode)) &&
+           host->structSize >= (offsetof(MhwRngHostApi, GetEngineMode) + sizeof(host->GetEngineMode)) &&
            host->SetEngineMode != nullptr &&
            host->GetEngineMode != nullptr;
 }

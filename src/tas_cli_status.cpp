@@ -67,7 +67,7 @@ bool ParseBiqSetArg(const char* s, std::int32_t& outSetId) noexcept {
         outSetId = tas::kBiqSetAuto;
         return true;
     }
-    if (StrIEq(val, "off") || StrIEq(val, "none") || StrIEq(val, "-1") || StrIEq(val, "keep")) {
+    if (StrIEq(val, "off") || StrIEq(val, "none") || StrIEq(val, "-1") || StrIEq(val, "keep") || StrIEq(val, "skip")) {
         outSetId = tas::kBiqSetSkip;
         return true;
     }

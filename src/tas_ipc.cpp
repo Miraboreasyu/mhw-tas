@@ -190,6 +190,17 @@ void TasIpcServer::PublishShm(const TasShmBody& body) noexcept {
     if (!layout || stopRequested_.load(std::memory_order_acquire)) return;
 
     auto* seqAtom = reinterpret_cast<volatile LONG64*>(&layout->seq);
+    if (!running_.load(std::memory_order_acquire)) {
+        if (layout->magic != 0U) {
+            const std::uint64_t oddSeq  = localShmSeq_ + 1ULL;
+            const std::uint64_t evenSeq = localShmSeq_ + 2ULL;
+            ::InterlockedExchange64(seqAtom, static_cast<LONG64>(oddSeq));
+            layout->magic = 0U;
+            ::InterlockedExchange64(seqAtom, static_cast<LONG64>(evenSeq));
+            localShmSeq_ = evenSeq;
+        }
+        return;
+    }
     const std::uint64_t oddSeq  = localShmSeq_ + 1ULL;
     const std::uint64_t evenSeq = localShmSeq_ + 2ULL;
 
@@ -539,14 +550,6 @@ void TasIpcServer::PipeThreadLoop() noexcept {
     if (hPipe == INVALID_HANDLE_VALUE) {
         ::CloseHandle(hConnEv);
         running_.store(false, std::memory_order_release);
-        if (shmView_) {
-            auto* layout = static_cast<TasShmLayout*>(shmView_);
-            const std::uint64_t nextOdd = localShmSeq_ + 1ULL;
-            ::InterlockedExchange64(reinterpret_cast<volatile LONG64*>(&layout->seq), static_cast<LONG64>(nextOdd));
-            layout->magic = 0U;
-            ::InterlockedExchange64(reinterpret_cast<volatile LONG64*>(&layout->seq), static_cast<LONG64>(nextOdd + 1ULL));
-            localShmSeq_ = nextOdd + 1ULL;
-        }
         return;
     }
 

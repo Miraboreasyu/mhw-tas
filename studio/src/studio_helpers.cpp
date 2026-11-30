@@ -453,8 +453,10 @@ void ApplyHotbarBitChangeToFrame(tas::TasFrame& f, std::uint16_t hotbarBit, bool
     } else {
         f.kbmHotbarOn = static_cast<std::uint16_t>((f.kbmHotbarOn & ~hotbarBit) & tas::kHotbarAllMask);
     }
-    f.kbm.plOn[1] = (f.kbm.plOn[1] & ~kHotbarShiftedMask) |
-                    (static_cast<std::uint32_t>(f.kbmHotbarOn) << kHotbarShift);
+    if ((f.flags & tas::kTasFrameFlagHasKbmFull) != 0U) {
+        f.kbm.plOn[1] = (f.kbm.plOn[1] & ~kHotbarShiftedMask) |
+                        (static_cast<std::uint32_t>(f.kbmHotbarOn) << kHotbarShift);
+    }
     if (f.kbmHotbarOn != 0U) {
         f.flags |= tas::kTasFrameFlagHasKbm;
     } else if ((f.kbmHotbarTrig | f.kbmHotbarRel | f.kbmHotbarRep) == 0U) {
