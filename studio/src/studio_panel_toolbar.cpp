@@ -72,6 +72,13 @@ void TasStudioApp::RenderMenuAndToolbar() {
         ImGui::TextColored(ImVec4(0.30f, 0.92f, 0.45f, 1.0f), "[LIVE PID %u]", ipc_.ConnectedPid());
         ImGui::SameLine();
         if (ImGui::SmallButton("Disconnect")) {
+            const std::string curName = (hasShm_ && shm_.tapeName[0] != '\0')
+                ? std::string(shm_.tapeName)
+                : std::string(tapeNameBuf_);
+            SyncOfflineMetaFromRemote(curName);
+            if (hasShm_ && ((shm_.flags & (tas::kShmFlagHasUnsavedEdits | tas::kShmFlagHasUnsavedRec)) != 0U)) {
+                offlineDirty_ = true;
+            }
             autoConnect_ = false;
             ipc_.Disconnect();
             SetStatusBanner("Disconnected (offline mode active)");
@@ -88,8 +95,9 @@ void TasStudioApp::RenderMenuAndToolbar() {
                 : StudioIpcClient::FindMhwProcessId();
             const char* suf = startupSuffix_.empty() ? nullptr : startupSuffix_.c_str();
             if (pid != 0U && ipc_.Connect(pid, suf)) {
-                autoConnect_     = true;
-                detectedMhwPid_  = pid;
+                autoConnect_                  = true;
+                autoConnectPausedBannerShown_ = false;
+                detectedMhwPid_               = pid;
                 lastLaunchMhwMs_ = 0ULL;
                 if (ipc_.RemoteInfo().tasDir[0] != '\0') {
                     tasDir_ = ipc_.RemoteInfo().tasDir;

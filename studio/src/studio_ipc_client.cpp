@@ -618,6 +618,23 @@ bool StudioIpcClient::LoadTape(const char* tapeName, std::string* outMsg) {
     return ok;
 }
 
+bool StudioIpcClient::GetTapeMeta(tas::TasTapeMeta& outMeta) {
+    tas::TasIpcRespHeader resp{};
+    std::vector<std::uint8_t> data;
+    if (!CallRpc(tas::TasIpcOp::GetTapeMeta, nullptr, 0U, resp, &data) || data.empty()) {
+        return false;
+    }
+    std::string text(reinterpret_cast<const char*>(data.data()), data.size());
+    tas::PagedFrameBuffer dummyFrames;
+    std::vector<tas::TasTapeMarker> dummyMarkers;
+    tas::TasTapeMeta parsed{};
+    if (!tas::ParseTapeMtas(text, dummyFrames, parsed, dummyMarkers, nullptr)) {
+        return false;
+    }
+    outMeta = std::move(parsed);
+    return true;
+}
+
 bool StudioIpcClient::GetFramesRange(std::uint32_t startFrame, std::uint32_t count,
                                      std::vector<tas::TasFrame>& outFrames) {
     outFrames.clear();

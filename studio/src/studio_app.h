@@ -36,6 +36,7 @@ private:
         bool                            recomputeEdges = true;
         std::vector<tas::TasFrame>      beforeFrames;
         std::vector<tas::TasFrame>      afterFrames;
+        std::vector<tas::TasFrame>      beforeSuffixFrames;
         std::vector<tas::TasTapeMarker> removedMarkers;
     };
 
@@ -92,6 +93,7 @@ private:
                               std::uint32_t overrideTotal = 0xFFFFFFFFU,
                               const char* overrideTapeName = nullptr);
     void SyncRecordingTailFromRemote(std::uint32_t remoteTotal);
+    void SyncOfflineMetaFromRemote(const std::string& remoteName);
     void ScanLocalTapeList();
     void RefreshBranches();
     void ScanBackups();
@@ -135,8 +137,14 @@ private:
                      std::uint32_t count,
                      const tas::TasFrame* srcOrNull,
                      bool recordUndo = true,
-                     const std::vector<tas::TasTapeMarker>* restoreMarkers = nullptr);
-    bool ApplyDelete(std::uint32_t atFrame, std::uint32_t count, bool recordUndo = true);
+                     const std::vector<tas::TasTapeMarker>* restoreMarkers = nullptr,
+                     bool recomputeEdges = true,
+                     const std::vector<tas::TasFrame>* restoreSuffix = nullptr);
+    bool ApplyDelete(std::uint32_t atFrame,
+                     std::uint32_t count,
+                     bool recordUndo = true,
+                     bool recomputeEdges = true,
+                     const std::vector<tas::TasFrame>* restoreSuffix = nullptr);
     bool ApplyTruncate(std::uint32_t newCount, bool recordUndo = true);
     void PerformUndo();
     void PerformRedo();
@@ -147,8 +155,9 @@ private:
     std::string                startupTapePath_;
     std::string                lastSyncedTapeName_;
     std::uint64_t              lastTailSyncMs_     = 0ULL;
-    bool                       hasSyncedOnce_      = false;
-    bool                       offlineDirty_       = false;
+    bool                       hasSyncedOnce_               = false;
+    bool                       offlineDirty_                = false;
+    bool                       autoConnectPausedBannerShown_ = false;
     int                        ffTargetInput_      = 0;
 
     StudioIpcClient            ipc_;

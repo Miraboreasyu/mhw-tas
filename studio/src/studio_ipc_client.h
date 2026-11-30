@@ -85,6 +85,7 @@ public:
     bool ClearLatch(std::string* outMsg = nullptr);
     bool SaveTape(const char* tapeName, std::string* outMsg = nullptr);
     bool LoadTape(const char* tapeName, std::string* outMsg = nullptr);
+    bool GetTapeMeta(tas::TasTapeMeta& outMeta);
     bool GetFramesRange(std::uint32_t startFrame, std::uint32_t count, std::vector<tas::TasFrame>& outFrames);
     bool SetFramesRange(std::uint32_t startFrame, const tas::TasFrame* frames, std::uint32_t count, std::string* outMsg = nullptr);
     bool InsertFrames(std::uint32_t atFrame, std::uint32_t count, const tas::TasFrame* framesOrNull, std::string* outMsg = nullptr);

@@ -24,7 +24,9 @@ void TasEngine::AutoSaveRecordedTapeOnMainThread(const char* reasonTag, bool for
         const std::string mtasPath = basePath + ".mtas";
         const std::string fpPath   = basePath + ".fp.bin";
 
-        meta.fps         = GetTargetFps();
+        const bool hasValidMetaFps =
+            std::isfinite(meta.fps) && meta.fps >= kMinTargetFps && meta.fps <= kMaxTargetFps;
+        meta.fps         = hasValidMetaFps ? SanitizeTargetFps(meta.fps) : GetTargetFps();
         meta.totalFrames = frames_.size();
         {
             std::lock_guard<std::mutex> lk(stateMx_);
@@ -270,7 +272,9 @@ bool TasEngine::SaveTapeOnMainThread(const std::string& cleanNameOrEmpty) noexce
         const std::string mtasPath = basePath + ".mtas";
         const std::string fpPath   = basePath + ".fp.bin";
 
-        meta.fps         = GetTargetFps();
+        const bool hasValidMetaFps =
+            std::isfinite(meta.fps) && meta.fps >= kMinTargetFps && meta.fps <= kMaxTargetFps;
+        meta.fps         = hasValidMetaFps ? SanitizeTargetFps(meta.fps) : GetTargetFps();
         meta.totalFrames = frames_.size();
         {
             std::lock_guard<std::mutex> lk(stateMx_);
@@ -453,6 +457,12 @@ bool TasEngine::LoadTapeOnMainThread(const std::string& cleanName, std::string* 
         hasUnsavedEdits_.store(false, std::memory_order_release);
         splicedRecording_ = false;
         rngProfileCapturedAtF0_ = true; // Preserve loaded tape's [rng] metadata across re-saves
+        recFingerprints_.clear();
+        recFpCount_.store(0U, std::memory_order_release);
+        recSnaps_.clear();
+        verify10RefStream_.clear();
+        verify10RefSnaps_.clear();
+        verify10RefAnimDiags_.clear();
         refFingerprints_.clear();
         refSnaps_.clear();
         hasPrevPlaySnap_ = false;

@@ -656,26 +656,37 @@ void TasStudioApp::PollConnectionAndShm() {
                 probedThisTick  = true;
             }
             if (pid != 0U) {
-                const char* suf = startupSuffix_.empty() ? nullptr : startupSuffix_.c_str();
-                if (ipc_.Connect(pid, suf)) {
-                    detectedMhwPid_  = pid;
-                    lastLaunchMhwMs_ = 0ULL;
-                    if (ipc_.RemoteInfo().tasDir[0] != '\0') {
-                        tasDir_ = ipc_.RemoteInfo().tasDir;
-                        ScanLocalTapeList();
+                if (offlineDirty_) {
+                    if (!autoConnectPausedBannerShown_) {
+                        autoConnectPausedBannerShown_ = true;
+                        SetStatusBanner("MHW detected (PID " + std::to_string(pid) +
+                                        ") - auto-connect paused to protect unsaved offline edits (Save or click Attach)");
                     }
-                    if (ipc_.RemoteInfo().tapeName[0] != '\0') {
-                        std::snprintf(tapeNameBuf_, sizeof(tapeNameBuf_), "%s", ipc_.RemoteInfo().tapeName);
+                } else {
+                    autoConnectPausedBannerShown_ = false;
+                    const char* suf = startupSuffix_.empty() ? nullptr : startupSuffix_.c_str();
+                    if (ipc_.Connect(pid, suf)) {
+                        detectedMhwPid_  = pid;
+                        lastLaunchMhwMs_ = 0ULL;
+                        if (ipc_.RemoteInfo().tasDir[0] != '\0') {
+                            tasDir_ = ipc_.RemoteInfo().tasDir;
+                            ScanLocalTapeList();
+                        }
+                        if (ipc_.RemoteInfo().tapeName[0] != '\0') {
+                            std::snprintf(tapeNameBuf_, sizeof(tapeNameBuf_), "%s", ipc_.RemoteInfo().tapeName);
+                        }
+                        hasSyncedOnce_          = false;
+                        biqSetsLoadedOnce_      = false;
+                        biqUserPicked_          = false;
+                        lastTapeBiqSigId_       = -999;
+                        lastLiveBiqActiveSetId_ = -999;
+                        lastTapeBiqSigName_.clear();
+                        lastTapeBiqSigTapeName_.clear();
+                        SetStatusBanner("Connected to MonsterHunterWorld.exe (PID " + std::to_string(pid) + ")");
                     }
-                    hasSyncedOnce_          = false;
-                    biqSetsLoadedOnce_      = false;
-                    biqUserPicked_          = false;
-                    lastTapeBiqSigId_       = -999;
-                    lastLiveBiqActiveSetId_ = -999;
-                    lastTapeBiqSigName_.clear();
-                    lastTapeBiqSigTapeName_.clear();
-                    SetStatusBanner("Connected to MonsterHunterWorld.exe (PID " + std::to_string(pid) + ")");
                 }
+            } else {
+                autoConnectPausedBannerShown_ = false;
             }
         }
         if (!ipc_.IsConnected() && !probedThisTick &&
@@ -711,7 +722,9 @@ void TasStudioApp::PollConnectionAndShm() {
                 lastTailSyncMs_ = nowMs;
                 SyncRecordingTailFromRemote(shm_.totalFrames);
             }
-        } else if (shm_.tapeEditGen > lastSyncedEditGen_) {
+        } else if (shm_.tapeEditGen > lastSyncedEditGen_ ||
+                   (shm_.tapeEditGen == lastSyncedEditGen_ &&
+                    shm_.totalFrames != static_cast<std::uint32_t>(frames_.size()))) {
             const bool pausedRecTail =
                 (shm_.mode == 3U) &&
                 ((shm_.flags & tas::kShmFlagPausedFromRec) != 0U) &&
@@ -719,6 +732,12 @@ void TasStudioApp::PollConnectionAndShm() {
                 ((shm_.totalFrames - frames_.size()) <= 64U);
             if (pausedRecTail) {
                 SyncRecordingTailFromRemote(shm_.totalFrames);
+                if (frames_.size() == static_cast<std::size_t>(shm_.totalFrames)) {
+                    const std::string curName = (shm_.tapeName[0] != '\0')
+                        ? std::string(shm_.tapeName)
+                        : std::string(tapeNameBuf_);
+                    SyncOfflineMetaFromRemote(curName);
+                }
             } else {
                 SyncFramesFromRemote(/*clearUndo=*/true);
             }
@@ -748,6 +767,9 @@ void TasStudioApp::PollConnectionAndShm() {
             }
         }
     } else if (!ipc_.IsConnected()) {
+        if (hasShm_ && ((shm_.flags & (tas::kShmFlagHasUnsavedEdits | tas::kShmFlagHasUnsavedRec)) != 0U)) {
+            offlineDirty_ = true;
+        }
         hasShm_                 = false;
         biqSetsLoadedOnce_      = false;
         lastAutoRecActive_      = false;
@@ -757,22 +779,74 @@ void TasStudioApp::PollConnectionAndShm() {
     }
 }
 
+void TasStudioApp::SyncOfflineMetaFromRemote(const std::string& remoteName) {
+    if (!remoteName.empty()) {
+        std::snprintf(tapeNameBuf_, sizeof(tapeNameBuf_), "%s", remoteName.c_str());
+        RefreshSelectedTapeRngHeader(/*force=*/true);
+    }
+
+    tas::TasTapeMeta remoteMeta{};
+    if (ipc_.IsConnected() && ipc_.GetTapeMeta(remoteMeta)) {
+        offlineMeta_ = std::move(remoteMeta);
+    } else {
+        const bool hasMatchingCached =
+            hasCachedTapeRng_ && !remoteName.empty() && (cachedTapeRngName_ == remoteName);
+        offlineMeta_ = hasMatchingCached ? cachedTapeRngMeta_ : tas::TasTapeMeta{};
+        if (hasShm_ &&
+            (shm_.tapeName[0] == '\0' || remoteName.empty() || remoteName == shm_.tapeName)) {
+            if (std::isfinite(shm_.tapeFps) && shm_.tapeFps >= 30.0f && shm_.tapeFps <= 240.0f) {
+                offlineMeta_.fps = shm_.tapeFps;
+            }
+            offlineMeta_.f0Anchor     = (shm_.tapeF0Anchor != 0U) ? "ctrl" : "post_load";
+            offlineMeta_.biqSetId     = shm_.tapeBiqSetId;
+            offlineMeta_.biqSetName   = shm_.tapeBiqSetName;
+            offlineMeta_.biqEquip     = shm_.tapeBiqEquip;
+            offlineMeta_.biqItemStore = shm_.tapeBiqItemStore;
+            offlineMeta_.biqFoodId    = shm_.tapeBiqFoodId;
+            offlineMeta_.biqFoodName  = shm_.tapeBiqFoodName;
+            if (!hasMatchingCached) {
+                if (questIdInput_ > 0) {
+                    offlineMeta_.questId = static_cast<std::uint32_t>(questIdInput_);
+                }
+                if (shm_.masterSeed != 0ULL) {
+                    offlineMeta_.rngMasterSeed    = shm_.masterSeed;
+                    offlineMeta_.hasRngMasterSeed = true;
+                }
+                offlineMeta_.rngThkPreset     = shm_.thkPreset;
+                offlineMeta_.rngCritMode      = shm_.critMode;
+                offlineMeta_.rngCritRate      = shm_.critRate;
+                offlineMeta_.rngSweetspotMode = shm_.sweetspotMode;
+            }
+        }
+    }
+    offlineMeta_.totalFrames = static_cast<std::uint32_t>(frames_.size());
+}
+
 void TasStudioApp::SyncRecordingTailFromRemote(std::uint32_t remoteTotal) {
     if (!ipc_.IsConnected() || remoteTotal <= frames_.size()) return;
     constexpr std::uint32_t kChunk = 2048U;
     std::uint32_t offset = static_cast<std::uint32_t>(frames_.size());
+    bool fetchedAny = false;
     while (offset < remoteTotal) {
         const std::uint32_t want = std::min<std::uint32_t>(kChunk, remoteTotal - offset);
         std::vector<tas::TasFrame> batch;
         if (!ipc_.GetFramesRange(offset, want, batch)) {
             return;
         }
+        fetchedAny = true;
         if (batch.empty()) break;
         frames_.insert(frames_.end(), batch.begin(), batch.end());
         offset += static_cast<std::uint32_t>(batch.size());
         if (batch.size() < want) break;
     }
-    lastSyncedEditGen_ = ipc_.LastRespEditGen();
+    if (!fetchedAny) return;
+    const std::uint32_t respTotal = ipc_.LastRespTotalFrames();
+    if (frames_.size() == static_cast<std::size_t>(respTotal)) {
+        lastSyncedEditGen_ = ipc_.LastRespEditGen();
+    } else if (frames_.size() > static_cast<std::size_t>(respTotal)) {
+        hasSyncedOnce_     = false;
+        lastSyncedEditGen_ = 0ULL;
+    }
 }
 
 void TasStudioApp::SyncFramesFromRemote(bool clearUndo,
@@ -786,6 +860,7 @@ void TasStudioApp::SyncFramesFromRemote(bool clearUndo,
 
     constexpr std::uint32_t kChunk = 2048U;
     std::uint32_t offset = 0U;
+    bool fetchedFramesRpc = false;
     while (offset < total) {
         const std::uint32_t want = std::min<std::uint32_t>(kChunk, total - offset);
         std::vector<tas::TasFrame> batch;
@@ -793,17 +868,39 @@ void TasStudioApp::SyncFramesFromRemote(bool clearUndo,
             SetStatusBanner("Frame sync failed: " + ipc_.LastError(), true);
             return;
         }
+        fetchedFramesRpc = true;
         if (batch.empty()) break;
         pulled.insert(pulled.end(), batch.begin(), batch.end());
         offset += static_cast<std::uint32_t>(batch.size());
         if (batch.size() < want) break;
     }
+    const std::uint32_t framesRespTotal = fetchedFramesRpc ? ipc_.LastRespTotalFrames() : 0U;
+    const std::uint64_t framesEditGen   = fetchedFramesRpc ? ipc_.LastRespEditGen() : 0ULL;
 
     frames_ = std::move(pulled);
-    ipc_.GetMarkers(markers_);
-    lastSyncedEditGen_ = (ipc_.LastRespEditGen() != 0ULL) ? ipc_.LastRespEditGen() : shm_.tapeEditGen;
-    hasSyncedOnce_     = true;
-    offlineDirty_      = false;
+    const bool gotMarkers = ipc_.GetMarkers(markers_);
+    const std::uint32_t afterMarkersTotal = gotMarkers ? ipc_.LastRespTotalFrames() : 0U;
+    const std::uint64_t afterMarkersGen   = gotMarkers ? ipc_.LastRespEditGen() : 0ULL;
+
+    bool pulledComplete = true;
+    if (fetchedFramesRpc && frames_.size() != static_cast<std::size_t>(framesRespTotal)) {
+        pulledComplete = false;
+    }
+    if (gotMarkers && frames_.size() != static_cast<std::size_t>(afterMarkersTotal)) {
+        pulledComplete = false;
+    }
+    if (fetchedFramesRpc && gotMarkers && framesEditGen != 0ULL &&
+        afterMarkersGen != 0ULL && afterMarkersGen != framesEditGen) {
+        pulledComplete = false;
+    }
+
+    lastSyncedEditGen_ = pulledComplete
+        ? ((framesEditGen != 0ULL) ? framesEditGen
+                                   : ((afterMarkersGen != 0ULL) ? afterMarkersGen : shm_.tapeEditGen))
+        : 0ULL;
+    hasSyncedOnce_                 = true;
+    offlineDirty_                  = false;
+    autoConnectPausedBannerShown_  = false;
 
     const std::string remoteName = (overrideTapeName && overrideTapeName[0] != '\0')
         ? std::string(overrideTapeName)
@@ -815,12 +912,14 @@ void TasStudioApp::SyncFramesFromRemote(bool clearUndo,
         lastSyncedTapeName_ = remoteName;
     }
 
-    if (!remoteName.empty()) {
-        std::snprintf(tapeNameBuf_, sizeof(tapeNameBuf_), "%s", remoteName.c_str());
-    }
-    RefreshSelectedTapeRngHeader(/*force=*/false);
-    if (!frames_.empty() && hasCachedTapeRng_ && cachedTapeRngMeta_.questId > 0U && !questIdUserEdited_) {
-        questIdInput_ = static_cast<int>(cachedTapeRngMeta_.questId);
+    SyncOfflineMetaFromRemote(remoteName);
+    if (!frames_.empty() && !questIdUserEdited_) {
+        const std::uint32_t qid = (offlineMeta_.questId > 0U)
+            ? offlineMeta_.questId
+            : (hasCachedTapeRng_ ? cachedTapeRngMeta_.questId : 0U);
+        if (qid > 0U) {
+            questIdInput_ = static_cast<int>(qid);
+        }
     }
     if (shm_.slowFactor >= 1U) {
         slowFactorInput_ = static_cast<int>(shm_.slowFactor);
@@ -832,141 +931,6 @@ void TasStudioApp::SyncFramesFromRemote(bool clearUndo,
     } else {
         selStart_ = 0;
         selEnd_   = 0;
-    }
-}
-
-void TasStudioApp::RecomputeEdgesForRange(std::uint32_t firstFrame,
-                                          std::uint32_t lastFrame,
-                                          std::uint8_t edgeMask) {
-    if (frames_.empty() || edgeMask == kEdgeRecomputeNone) return;
-    constexpr std::uint32_t kHotbarShift       = 14U;
-    constexpr std::uint16_t kHotbarMask12      = 0x0FFFU;
-    constexpr std::uint32_t kHotbarShiftedMask = 0x03FFC000U;
-    const std::uint32_t maxIdx = static_cast<std::uint32_t>(frames_.size()) - 1U;
-    const std::uint32_t start  = std::min(firstFrame, maxIdx);
-    const std::uint32_t end    = (lastFrame < maxIdx) ? (lastFrame + 1U) : maxIdx;
-    for (std::uint32_t i = start; i <= end; ++i) {
-        const tas::TasFrame* prev = (i > 0U) ? &frames_[i - 1U] : nullptr;
-        tas::TasFrame&       cur  = frames_[i];
-
-        if ((edgeMask & kEdgeRecomputePad) != 0U) {
-            const std::uint32_t prevP0 = prev ? prev->pad[0].on : 0U;
-            const std::uint32_t prevP1 = prev ? prev->pad[1].on : 0U;
-            cur.pad[0].trg = cur.pad[0].on & ~prevP0;
-            cur.pad[0].rel = (~cur.pad[0].on) & prevP0;
-            cur.pad[0].rep = cur.pad[0].trg;
-            cur.pad[1].trg = cur.pad[1].on & ~prevP1;
-            cur.pad[1].rel = (~cur.pad[1].on) & prevP1;
-            cur.pad[1].rep = cur.pad[1].trg;
-        }
-
-        const std::uint16_t prevHotbar = prev
-            ? static_cast<std::uint16_t>(
-                  (prev->kbmHotbarOn | ((prev->kbm.plOn[1] >> kHotbarShift) & kHotbarMask12)) & kHotbarMask12)
-            : 0U;
-
-        if ((edgeMask & kEdgeRecomputeKbm) != 0U) {
-            const bool prevHasFull = prev && ((prev->flags & tas::kTasFrameFlagHasKbmFull) != 0U);
-            const bool curHasFull  = ((cur.flags & tas::kTasFrameFlagHasKbmFull) != 0U) ||
-                                     cur.activeDevice != 0U ||
-                                     tas::TasKbmStatePlAny(cur.kbm) ||
-                                     tas::TasKbmStateUiAny(cur.kbm);
-            if (curHasFull) {
-                for (int w = 0; w < 4; ++w) {
-                    std::uint32_t prevOn = prev ? prev->kbm.plOn[w] : 0U;
-                    if (w == 1 && prev) {
-                        prevOn |= (static_cast<std::uint32_t>(prevHotbar) << kHotbarShift);
-                    }
-                    cur.kbm.plTrig[w] = cur.kbm.plOn[w] & ~prevOn;
-                    cur.kbm.plRel[w]  = (~cur.kbm.plOn[w]) & prevOn;
-                    cur.kbm.plRep[w]  = cur.kbm.plTrig[w];
-                }
-                const std::uint64_t prevUi = prev ? prev->kbm.uiOn : 0ULL;
-                cur.kbm.uiTrig = cur.kbm.uiOn & ~prevUi;
-                cur.kbm.uiRel  = (~cur.kbm.uiOn) & prevUi;
-                cur.kbm.uiRep  = cur.kbm.uiTrig;
-
-                cur.kbmHotbarOn   = static_cast<std::uint16_t>((cur.kbm.plOn[1]   >> kHotbarShift) & kHotbarMask12);
-                cur.kbmHotbarTrig = static_cast<std::uint16_t>((cur.kbm.plTrig[1] >> kHotbarShift) & kHotbarMask12);
-                cur.kbmHotbarRel  = static_cast<std::uint16_t>((cur.kbm.plRel[1]  >> kHotbarShift) & kHotbarMask12);
-                cur.kbmHotbarRep  = static_cast<std::uint16_t>((cur.kbm.plRep[1]  >> kHotbarShift) & kHotbarMask12);
-                if ((cur.kbmHotbarOn | cur.kbmHotbarTrig | cur.kbmHotbarRel | cur.kbmHotbarRep) != 0U) {
-                    cur.flags |= tas::kTasFrameFlagHasKbm;
-                } else {
-                    cur.flags &= static_cast<std::uint8_t>(~tas::kTasFrameFlagHasKbm);
-                }
-                if (cur.activeDevice != 0U || tas::TasKbmStatePlAny(cur.kbm) || tas::TasKbmStateUiAny(cur.kbm)) {
-                    cur.flags |= tas::kTasFrameFlagHasKbmFull;
-                } else {
-                    cur.flags &= static_cast<std::uint8_t>(~tas::kTasFrameFlagHasKbmFull);
-                }
-            } else {
-                cur.kbmHotbarTrig = static_cast<std::uint16_t>(cur.kbmHotbarOn & ~prevHotbar);
-                cur.kbmHotbarRel  = static_cast<std::uint16_t>((~cur.kbmHotbarOn) & prevHotbar);
-                cur.kbmHotbarRep  = cur.kbmHotbarTrig;
-                bool hasNonHotbarRel = false;
-                for (int w = 0; w < 4; ++w) {
-                    cur.kbm.plOn[w]   = 0U;
-                    cur.kbm.plTrig[w] = 0U;
-                    cur.kbm.plRep[w]  = 0U;
-                    std::uint32_t rel = prevHasFull ? prev->kbm.plOn[w] : 0U;
-                    if (w == 1) rel &= ~kHotbarShiftedMask;
-                    cur.kbm.plRel[w] = rel;
-                    if (rel != 0U) hasNonHotbarRel = true;
-                }
-                cur.kbm.uiOn   = 0ULL;
-                cur.kbm.uiTrig = 0ULL;
-                cur.kbm.uiRel  = prevHasFull ? prev->kbm.uiOn : 0ULL;
-                cur.kbm.uiRep  = 0ULL;
-                if (cur.kbm.uiRel != 0ULL) hasNonHotbarRel = true;
-
-                if (hasNonHotbarRel) {
-                    cur.kbm.plOn[1]   |= (static_cast<std::uint32_t>(cur.kbmHotbarOn)   << kHotbarShift);
-                    cur.kbm.plTrig[1] |= (static_cast<std::uint32_t>(cur.kbmHotbarTrig) << kHotbarShift);
-                    cur.kbm.plRel[1]  |= (static_cast<std::uint32_t>(cur.kbmHotbarRel)  << kHotbarShift);
-                    cur.kbm.plRep[1]  |= (static_cast<std::uint32_t>(cur.kbmHotbarRep)  << kHotbarShift);
-                    cur.flags |= tas::kTasFrameFlagHasKbmFull;
-                } else {
-                    cur.flags &= static_cast<std::uint8_t>(~tas::kTasFrameFlagHasKbmFull);
-                }
-                if ((cur.kbmHotbarOn | cur.kbmHotbarTrig | cur.kbmHotbarRel | cur.kbmHotbarRep) != 0U) {
-                    cur.flags |= tas::kTasFrameFlagHasKbm;
-                } else {
-                    cur.flags &= static_cast<std::uint8_t>(~tas::kTasFrameFlagHasKbm);
-                }
-            }
-        } else if ((edgeMask & kEdgeRecomputeHotbar) != 0U) {
-            cur.kbmHotbarTrig = static_cast<std::uint16_t>(cur.kbmHotbarOn & ~prevHotbar);
-            cur.kbmHotbarRel  = static_cast<std::uint16_t>((~cur.kbmHotbarOn) & prevHotbar);
-            cur.kbmHotbarRep  = cur.kbmHotbarTrig;
-            if ((cur.flags & tas::kTasFrameFlagHasKbmFull) != 0U) {
-                cur.kbm.plOn[1]   = (cur.kbm.plOn[1]   & ~kHotbarShiftedMask) | (static_cast<std::uint32_t>(cur.kbmHotbarOn)   << kHotbarShift);
-                cur.kbm.plTrig[1] = (cur.kbm.plTrig[1] & ~kHotbarShiftedMask) | (static_cast<std::uint32_t>(cur.kbmHotbarTrig) << kHotbarShift);
-                cur.kbm.plRel[1]  = (cur.kbm.plRel[1]  & ~kHotbarShiftedMask) | (static_cast<std::uint32_t>(cur.kbmHotbarRel)  << kHotbarShift);
-                cur.kbm.plRep[1]  = (cur.kbm.plRep[1]  & ~kHotbarShiftedMask) | (static_cast<std::uint32_t>(cur.kbmHotbarRep)  << kHotbarShift);
-            }
-            if ((cur.kbmHotbarOn | cur.kbmHotbarTrig | cur.kbmHotbarRel | cur.kbmHotbarRep) != 0U) {
-                cur.flags |= tas::kTasFrameFlagHasKbm;
-            } else {
-                cur.flags &= static_cast<std::uint8_t>(~tas::kTasFrameFlagHasKbm);
-            }
-        }
-
-        if ((edgeMask & kEdgeRecomputeMouse) != 0U) {
-            const std::uint32_t prevMPl = prev ? prev->mouse.plOn : 0U;
-            const std::uint32_t prevMUi = prev ? prev->mouse.uiOn : 0U;
-            cur.mouse.plTrig = cur.mouse.plOn & ~prevMPl;
-            cur.mouse.plRel  = (~cur.mouse.plOn) & prevMPl;
-            cur.mouse.plRep  = cur.mouse.plTrig;
-            cur.mouse.uiTrig = cur.mouse.uiOn & ~prevMUi;
-            cur.mouse.uiRel  = (~cur.mouse.uiOn) & prevMUi;
-            cur.mouse.uiRep  = cur.mouse.uiTrig;
-            if (tas::TasMouseStatePlAny(cur.mouse) || tas::TasMouseStateUiAny(cur.mouse)) {
-                cur.flags |= tas::kTasFrameFlagHasMouse;
-            } else {
-                cur.flags &= static_cast<std::uint8_t>(~tas::kTasFrameFlagHasMouse);
-            }
-        }
     }
 }
 

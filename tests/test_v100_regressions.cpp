@@ -566,8 +566,220 @@ bool Test_V100ReleaseHardeningRegressions() {
                        tas::TasEngine::WaitingControlQuestAction::AbortMismatch,
                    "Test 63(11G): non-zero tapeQuestId mismatch past grace must abort");
         }
+
+        // 11H: Engine bugfixes — IPC LoadTape resets pausedFromRecording_, LoadTape clears stale recFp/recSnaps,
+        //      SaveTape after Stop preserves tape FPS (90 vs default 60), & GetTapeMeta IPC returns full metadata
+        {
+            constexpr std::size_t kFakeImageSize = 0x05200000U;
+            auto* fakeExe = static_cast<std::uint8_t*>(
+                ::VirtualAlloc(nullptr, kFakeImageSize, MEM_RESERVE, PAGE_NOACCESS));
+            EXPECT(fakeExe != nullptr, "Test 63(11H): VirtualAlloc reserve failed");
+            const auto exeBase = reinterpret_cast<std::uintptr_t>(fakeExe);
+            const auto exeEnd  = exeBase + kFakeImageSize;
+
+            struct SynthStub { std::size_t epilogueLen; std::uint8_t epilogue[8]; };
+            const SynthStub kStubs[tas::addr::kHookCount] = {
+                { 1U, { 0xC3 } }, { 6U, { 0x41, 0x5F, 0x41, 0x5E, 0x5D, 0xC3 } },
+                { 1U, { 0xC3 } }, { 1U, { 0xC3 } },
+                { 4U, { 0x41, 0x5F, 0x5D, 0xC3 } }, { 3U, { 0x5F, 0x5D, 0xC3 } },
+                { 8U, { 0x48, 0x83, 0xC4, 0x28, 0x41, 0x5F, 0x5B, 0xC3 } }, { 3U, { 0x5B, 0x5D, 0xC3 } },
+                { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 7U, { 0xB0, 0x01, 0x41, 0x5D, 0x5E, 0x5B, 0xC3 } },
+                { 3U, { 0xB0, 0x01, 0xC3 } }, { 5U, { 0x48, 0x83, 0xC4, 0x38, 0xC3 } },
+                { 1U, { 0xC3 } }, { 5U, { 0x5F, 0x5E, 0x5B, 0x5D, 0xC3 } },
+                { 3U, { 0xB0, 0x01, 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } },
+                { 6U, { 0x41, 0x5C, 0x5F, 0x5E, 0x5D, 0xC3 } },
+                { 3U, { 0x5F, 0x5D, 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } }, { 1U, { 0xC3 } },
+                { 1U, { 0xC3 } }, { 8U, { 0x48, 0x83, 0xC4, 0x68, 0x41, 0x5D, 0x5E, 0xC3 } }, { 3U, { 0xB0, 0x01, 0xC3 } }
+            };
+            for (std::size_t i = 0U; i < tas::addr::kHookCount; ++i) {
+                const tas::HookSpec& sp = tas::addr::kHookSpecs[i];
+                const std::uintptr_t site = exeBase + sp.rva;
+                EXPECT(::VirtualAlloc(reinterpret_cast<void*>(site & ~0xFFFULL), 4096U,
+                                      MEM_COMMIT, PAGE_EXECUTE_READWRITE) != nullptr,
+                       "Test 63(11H): commit hook page %zu failed", i);
+                std::memcpy(reinterpret_cast<void*>(site), sp.prologue, sp.patchLen);
+                if (i == 0U) {
+                    auto* tail = reinterpret_cast<std::uint8_t*>(site + sp.patchLen);
+                    tail[0] = 0xFFU; tail[1] = 0x25U; std::memset(tail + 2U, 0, 4U);
+                    const std::uint64_t bodyAddr = reinterpret_cast<std::uintptr_t>(&FakeMainUpdateTimingBody15);
+                    std::memcpy(tail + 6U, &bodyAddr, 8U);
+                } else {
+                    std::memcpy(reinterpret_cast<void*>(site + sp.patchLen), kStubs[i].epilogue, kStubs[i].epilogueLen);
+                }
+                ::FlushInstructionCache(::GetCurrentProcess(), reinterpret_cast<void*>(site), 32U);
+            }
+            const std::uint32_t sPages[] = { 0x0500C000U, 0x0500E000U, 0x05013000U, 0x05123000U, 0x051C4000U, 0x051C5000U };
+            for (std::uint32_t pg : sPages) {
+                EXPECT(::VirtualAlloc(reinterpret_cast<void*>(exeBase + pg), 4096U, MEM_COMMIT, PAGE_READWRITE) != nullptr,
+                       "Test 63(11H): commit singleton page 0x%X failed", pg);
+            }
+
+            std::vector<std::uint8_t> mhMainBuf(0xB1000U, 0U), padBuf(0x2000U, 0U),
+                                      plBuf(0x15000U, 0U), sPlBuf(0xB000U, 0U), sQuestBuf(0x14000U, 0U);
+            const auto mhMainPtr = reinterpret_cast<std::uintptr_t>(mhMainBuf.data());
+            const auto padPtr    = reinterpret_cast<std::uintptr_t>(padBuf.data());
+            const auto plPtr     = reinterpret_cast<std::uintptr_t>(plBuf.data());
+            const auto sPlPtr    = reinterpret_cast<std::uintptr_t>(sPlBuf.data());
+            const auto sQuestPtr = reinterpret_cast<std::uintptr_t>(sQuestBuf.data());
+            *reinterpret_cast<std::uintptr_t*>(exeBase + tas::addr::kRvaSMhMainPtr) = mhMainPtr;
+            *reinterpret_cast<std::uintptr_t*>(exeBase + tas::addr::kRvaSMhPadPtr)  = padPtr;
+            *reinterpret_cast<std::uintptr_t*>(exeBase + tas::addr::kRvaSPlayerPtr) = sPlPtr;
+            *reinterpret_cast<std::uintptr_t*>(exeBase + tas::addr::kRvaSQuestPtr)  = sQuestPtr;
+            *reinterpret_cast<std::uint32_t*>(mhMainPtr + tas::addr::kOffMainRequestThreadNum) = 6U;
+            *reinterpret_cast<float*>(mhMainPtr + tas::addr::kOffMainFpsLimit)                 = 60.0f;
+            *reinterpret_cast<std::uint8_t*>(plPtr + tas::addr::kOffUnitAliveFlags)            = 0x0EU;
+            *reinterpret_cast<std::uint8_t*>(plPtr + tas::addr::kOffPlMainFlags)               = 0x01U;
+            *reinterpret_cast<std::uint32_t*>(sPlPtr + tas::addr::kOffSPlayerGlobalCnt)        = 1U;
+            *reinterpret_cast<std::uintptr_t*>(sPlPtr + tas::addr::kOffSPlayerGlobalArr)       = plPtr;
+            *reinterpret_cast<std::uint32_t*>(sQuestPtr + 0x0038U) = 2U;
+            *reinterpret_cast<std::uint32_t*>(sQuestPtr + 0x004CU) = 66845U;
+
+            MhwRngHostApi fakeHost{};
+            fakeHost.apiVersion      = kMhwRngApiVersion;
+            fakeHost.structSize      = sizeof(MhwRngHostApi);
+            fakeHost.exeBase         = exeBase;
+            fakeHost.exeEnd          = exeEnd;
+            fakeHost.GetSubPluginDir = &Fake_GetSubPluginDir;
+            fakeHost.Log             = &Fake_Log;
+            fakeHost.ChatPrint       = &Fake_ChatPrint;
+            fakeHost.ChatPrintf      = &Fake_ChatPrintf;
+            fakeHost.ChatPrintAsync  = &Fake_ChatPrintAsync;
+            fakeHost.ChatPrintfAsync = &Fake_ChatPrintfAsync;
+            fakeHost.SetEngineMode   = &Fake_SetEngineMode;
+            fakeHost.GetEngineMode   = &Fake_GetEngineMode;
+            fakeHost.ResetEpoch      = &Fake_ResetEpoch;
+            fakeHost.GetMasterSeed   = &Fake_GetMasterSeed;
+            fakeHost.ExecuteCommand  = &Fake_ExecuteCommand;
+
+            auto& eng = tas::TasEngine::Instance();
+            EXPECT(eng.Init(&fakeHost, 1U), "Test 63(11H): Init failed");
+            EXPECT(eng.SetTargetFps(60.0f), "Test 63(11H): SetTargetFps(60) failed");
+
+            using TickFn = void(__fastcall*)(std::uintptr_t);
+            const auto callMain = reinterpret_cast<TickFn>(exeBase + tas::addr::kRvaMainUpdateTiming);
+            const auto callPad  = reinterpret_cast<TickFn>(exeBase + tas::addr::kRvaSMhPadMove);
+
+            const std::string bMtas = eng.GetTasDirectory() + "\\v100_11h_b.mtas";
+            const std::string bFp   = eng.GetTasDirectory() + "\\v100_11h_b.fp.bin";
+            const std::string bCopyMtas = eng.GetTasDirectory() + "\\v100_11h_b_copy.mtas";
+            const std::string bCopyFp   = eng.GetTasDirectory() + "\\v100_11h_b_copy.fp.bin";
+            {
+                tas::PagedFrameBuffer bBuf;
+                bBuf.resize(3U);
+                for (std::uint32_t i = 0U; i < 3U; ++i) {
+                    tas::TasFrame f{};
+                    f.flags = tas::kTasFrameFlagHasPad0;
+                    f.pad[0].on = tas::kPadBitY;
+                    bBuf.setFrame(i, f);
+                }
+                tas::TasTapeMeta bMeta{};
+                bMeta.questId          = 651U;
+                bMeta.fps              = 90.0f;
+                bMeta.f0Anchor         = "ctrl";
+                bMeta.hasRngMasterSeed = true;
+                bMeta.rngMasterSeed    = 0x1122334455667788ULL;
+                std::vector<tas::TasTapeMarker> bMks;
+                std::vector<tas::TasDesyncFingerprint> bFps(3U);
+                for (std::uint32_t i = 0U; i < 3U; ++i) {
+                    bFps[i].frame       = i;
+                    bFps[i].stateHash32 = 0xBBBB0000U + i;
+                }
+                EXPECT(tas::SaveTapeMtas(bMtas.c_str(), bBuf, bMeta, bMks) &&
+                       tas::SaveFingerprintsBin(bFp.c_str(), bFps.data(), bFps.size()),
+                       "Test 63(11H): seed v100_11h_b failed");
+            }
+
+            // Record 3 frames of A so recFingerprints_ & recSnaps_ have size 3, then Pause
+            EXPECT(eng.StartRecord("v100_11h_a", false), "Test 63(11H): StartRecord A failed");
+            for (int f = 0; f < 3; ++f) {
+                callMain(mhMainPtr);
+                callPad(padPtr);
+            }
+            EXPECT(eng.Pause(), "Test 63(11H): Pause A failed");
+            callMain(mhMainPtr); // Finalizes F2 & applies pause -> recFpCount == 3
+            EXPECT(eng.GetStatusSnapshot().mode == tas::EngineMode::Paused &&
+                   eng.GetStatusSnapshot().recFingerprintCount == 3U,
+                   "Test 63(11H): expected PAUSED [REC] with 3 recFPs (rec=%u)",
+                   eng.GetStatusSnapshot().recFingerprintCount);
+
+            // Via Win32 IPC: LoadTape("v100_11h_b") while paused-from-recording, inspect SHM + GetTapeMeta
+            const std::uint32_t pid = static_cast<std::uint32_t>(::GetCurrentProcessId());
+            std::atomic<bool> cliDone{ false };
+            int cliFail = 0;
+            std::string cliErr;
+            tas::TasTapeMeta gotIpcMeta{};
+            std::thread cliThr([&]() {
+                struct Guard { std::atomic<bool>& f; ~Guard() { f.store(true, std::memory_order_release); } } g{ cliDone };
+                studio::StudioIpcClient cli;
+                if (!cli.Connect(pid)) { cliFail = 1; cliErr = cli.LastError(); return; }
+                std::string msg;
+                if (!cli.LoadTape("v100_11h_b", &msg)) { cliFail = 2; cliErr = msg; return; }
+                tas::TasShmBody shm{};
+                if (!cli.PollShm(shm)) { cliFail = 3; cliErr = "PollShm failed"; return; }
+                if ((shm.flags & tas::kShmFlagPausedFromRec) != 0U ||
+                    (shm.flags & tas::kShmFlagPausedFromPlay) == 0U ||
+                    shm.recFpCount != 0U || shm.refFpCount != 3U) {
+                    cliFail = 4; cliErr = "SHM flags/fp counts after LoadTape mismatch"; return;
+                }
+                if (!cli.GetTapeMeta(gotIpcMeta)) { cliFail = 5; cliErr = "GetTapeMeta failed"; return; }
+                cli.Disconnect();
+            });
+            const std::uint64_t t0 = ::GetTickCount64();
+            while (!cliDone.load(std::memory_order_acquire) && (::GetTickCount64() - t0) < 4000ULL) {
+                callMain(mhMainPtr);
+                ::Sleep(2U);
+            }
+            cliThr.join();
+            EXPECT(cliFail == 0, "Test 63(11H): IPC LoadTape/GetTapeMeta failed at step %d (%s)", cliFail, cliErr.c_str());
+            EXPECT(gotIpcMeta.questId == 651U && std::fabs(gotIpcMeta.fps - 90.0f) < 1e-3f &&
+                   gotIpcMeta.f0Anchor == "ctrl" && gotIpcMeta.hasRngMasterSeed &&
+                   gotIpcMeta.rngMasterSeed == 0x1122334455667788ULL,
+                   "Test 63(11H): GetTapeMeta metadata mismatch (q=%u fps=%.1f anchor=%s seed=%llX)",
+                   gotIpcMeta.questId, static_cast<double>(gotIpcMeta.fps),
+                   gotIpcMeta.f0Anchor.c_str(), static_cast<unsigned long long>(gotIpcMeta.rngMasterSeed));
+
+            // Bug #2 check: Resume after LoadTape while paused-from-recording MUST enter Playing (NOT Recording)!
+            EXPECT(eng.Resume(), "Test 63(11H): Resume after LoadTape failed");
+            callMain(mhMainPtr);
+            EXPECT(eng.GetStatusSnapshot().mode == tas::EngineMode::Playing,
+                   "Test 63(11H): Resume after IPC LoadTape entered mode=%u instead of Playing!",
+                   static_cast<unsigned>(eng.GetStatusSnapshot().mode));
+
+            // Bug #3 check: SaveTape("v100_11h_b") while idle/stopped must NOT overwrite B.fp.bin with A's fingerprints!
+            EXPECT(eng.Stop(), "Test 63(11H): Stop failed");
+            callMain(mhMainPtr);
+            EXPECT(std::fabs(eng.GetTargetFps() - 60.0f) < 1e-3f,
+                   "Test 63(11H): Stop did not restore default configured 60 FPS (got %.1f)",
+                   static_cast<double>(eng.GetTargetFps()));
+            EXPECT(eng.SaveTape("v100_11h_b"), "Test 63(11H): SaveTape B failed");
+            callMain(mhMainPtr);
+            std::vector<tas::TasDesyncFingerprint> reloadedFps;
+            EXPECT(tas::LoadFingerprintsBin(bFp.c_str(), reloadedFps) && reloadedFps.size() == 3U &&
+                   reloadedFps[0].stateHash32 == 0xBBBB0000U && reloadedFps[2].stateHash32 == 0xBBBB0002U,
+                   "Test 63(11H): SaveTape B polluted B.fp.bin with A's stale fingerprints (got 0x%08X)!",
+                   reloadedFps.empty() ? 0U : reloadedFps[0].stateHash32);
+
+            // Bug #5 check: SaveTape("v100_11h_b_copy") after Stop (when targetFps_==60) must preserve 90 FPS!
+            EXPECT(eng.SaveTape("v100_11h_b_copy"), "Test 63(11H): SaveTape b_copy failed");
+            callMain(mhMainPtr);
+            tas::TasTapeMeta copyMeta{};
+            std::vector<tas::TasTapeMarker> copyMks;
+            EXPECT(tas::LoadTapeMtasHeaderOnly(bCopyMtas.c_str(), copyMeta, copyMks) &&
+                   std::fabs(copyMeta.fps - 90.0f) < 1e-3f,
+                   "Test 63(11H): SaveTape after Stop overwrote tape FPS (got %.2f, expected 90.0)!",
+                   static_cast<double>(copyMeta.fps));
+
+            eng.Shutdown();
+            ::DeleteFileA(bMtas.c_str());
+            ::DeleteFileA(bFp.c_str());
+            ::DeleteFileA(bCopyMtas.c_str());
+            ::DeleteFileA(bCopyFp.c_str());
+            ::DeleteFileA((eng.GetTasDirectory() + "\\v100_11h_a.mtas").c_str());
+            ::DeleteFileA((eng.GetTasDirectory() + "\\v100_11h_a.fp.bin").c_str());
+            ::VirtualFree(fakeExe, 0U, MEM_RELEASE);
+        }
     }
 
-    std::printf("[PASS] Test 63: v1.0.0 release hardening regressions (27 hooks, deferred parity, IPC reconnect, UTF-8/CRLF/shortest-arc .mtas, markers >= newCount, spurious mantle dirty, ffmt/config/rle/vfx/collDiag hardening) verified!\n");
+    std::printf("[PASS] Test 63: v1.0.0 release hardening regressions (27 hooks, deferred parity, IPC reconnect, UTF-8/CRLF/shortest-arc .mtas, markers >= newCount, spurious mantle dirty, ffmt/config/rle/vfx/collDiag hardening, 8-bug IPC/tape regressions) verified!\n");
     return true;
 }

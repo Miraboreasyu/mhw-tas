@@ -207,6 +207,7 @@ enum class TasIpcOp : std::uint16_t {
     // Tape File I/O
     SaveTape        = 40,
     LoadTape        = 41,
+    GetTapeMeta     = 42,
 
     // Hot-Edit Frame Buffer Operations (strictly main-thread executed)
     GetFramesRange  = 50,

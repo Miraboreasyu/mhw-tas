@@ -560,11 +560,45 @@ void TasEngine::DispatchIpcRpcOnMainThread(TasIpcRpcInvocation& inv) noexcept {
             const std::string clean = SanitizeTapeName(req.tapeName);
             const bool ok = LoadTapeOnMainThread(clean, &err);
             if (ok) {
+                CancelCondStepInternal();
+                const EngineMode curM = static_cast<EngineMode>(mode_.load(std::memory_order_acquire));
+                if (curM == EngineMode::Paused) {
+                    pausedFromRecording_.store(false, std::memory_order_release);
+                    pausedFromPlaying_.store(!frames_.empty(), std::memory_order_release);
+                }
                 // Synchronously publish updated `tapeName` / `tapeBiqSetId` / `totalFrames` to SHM
                 // BEFORE returning the RPC response so Studio's immediate PollShm never sees stale SHM.
                 PublishShmOnMainThread(nullptr, nullptr, /*forcePublish=*/true);
             }
             setResp(ok ? TasIpcStatus::Ok : TasIpcStatus::InternalError, ok ? "loaded" : err.c_str());
+            break;
+        }
+        case TasIpcOp::GetTapeMeta: {
+            TasTapeMeta meta{};
+            {
+                std::lock_guard<std::mutex> lk(stateMx_);
+                meta = tapeMeta_;
+            }
+            PagedFrameBuffer emptyBuf;
+            std::vector<TasTapeMarker> emptyMarkers;
+            std::string text;
+            std::string serErr;
+            bool ok = SerializeTapeMtas(emptyBuf, meta, emptyMarkers, text, &serErr);
+            if (ok && text.size() > kTasIpcMaxPayload) {
+                meta.rngThkPresetBody.clear();
+                text.clear();
+                ok = SerializeTapeMtas(emptyBuf, meta, emptyMarkers, text, &serErr);
+            }
+            if (!ok || text.size() > kTasIpcMaxPayload) {
+                setResp(TasIpcStatus::InternalError,
+                        serErr.empty() ? "failed to serialize tape meta" : serErr.c_str());
+                break;
+            }
+            inv.respData.resize(text.size());
+            if (!text.empty()) {
+                std::memcpy(inv.respData.data(), text.data(), text.size());
+            }
+            setResp(TasIpcStatus::Ok, "ok");
             break;
         }
         case TasIpcOp::GetFramesRange: {
