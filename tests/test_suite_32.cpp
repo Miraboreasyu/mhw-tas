@@ -337,8 +337,8 @@ bool Test_DeterministicScopeMtFfAndMoveLineCensus() {
         host.UnregisterGlobalObserver = &Mock_UnregisterGlobalObserver52;
 
         EXPECT(eng.Init(&host, 52U), "Test 52(3): TasEngine::Init failed");
-        EXPECT(eng.GetStatusSnapshot().installedHookMask == 0x07FFFFFFU,
-               "Test 52(3): expected 21-hook mask 0x1FFFFF");
+        EXPECT(eng.GetStatusSnapshot().installedHookMask == 0x7FFFFFFFU,
+               "Test 52(3): expected 31-hook mask 0x7FFFFFFF");
         // Fix #1: Patch P1 MUST NOT be applied in Init() (background InitWorker safety!)
         EXPECT(!eng.IsPatchP1Active(), "Test 52(3): Patch P1 must stay deferred until first main-thread tick");
         EXPECT(std::memcmp(reinterpret_cast<const void*>(exeBase + tas::addr::kRvaStampCurFrameDrawnPassMask),
@@ -476,7 +476,9 @@ bool Test_DeterministicScopeMtFfAndMoveLineCensus() {
                "Test 52(3): Hook #10 UmbraShadow must skip and return 0 on non-preview ff_mode=skip frame");
 
         // Under ff_mode=render (or preview frames) in Tier1a, Hook #10 MUST stay serial (QueryA[1..3] unbound!)
+        // SetFfMode(Render) takes effect cleanly on the next OnMainTick without wiping an in-flight parity slot!
         EXPECT(eng.SetFfMode(tas::TasFfMode::Render), "Test 52(3): switch to ff_mode=render");
+        callMain(g_t52.fakeMain);
         g_t52.obsShadowActive = 0U;
         const std::uint8_t shRet = callShadow(g_t52.fakeUmbra, 0U, 0U);
         EXPECT(shRet == 0x5AU && g_t52.obsShadowActive == 1U,
@@ -501,10 +503,10 @@ bool Test_DeterministicScopeMtFfAndMoveLineCensus() {
         // Switch to Tier1b @ 6 threads -> shadowCull BEFORE cameraCull on this tick stays serial;
         // after cameraCull runs 4T MT on the same tick, shadowCull activates 4T MT and restores!
         EXPECT(eng.SetFfMtConfig(tas::TasFfMtMode::Tier1b, true, 6U), "Test 52(3): SetFfMtConfig Tier1b/6 failed");
+        EXPECT(eng.SetFfMode(tas::TasFfMode::Render), "Test 52(3): Tier1b switch ff_mode=render");
         callMain(g_t52.fakeMain);
         EXPECT(eng.IsFfMtActive() && eng.GetFfMtEffectiveThreads() == 6U,
                "Test 52(3): expected 6T in Tier1b");
-        EXPECT(eng.SetFfMode(tas::TasFfMode::Render), "Test 52(3): Tier1b switch ff_mode=render");
         g_t52.obsShadowActive = 0U;
         const std::uint8_t shBeforeCam = callShadow(g_t52.fakeUmbra, 0U, 0U);
         EXPECT(shBeforeCam == 0x5AU && g_t52.obsShadowActive == 1U,

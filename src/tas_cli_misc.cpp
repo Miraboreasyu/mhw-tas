@@ -281,8 +281,9 @@ bool HandleMiscConfigCmd(const MhwRngHostApi* host,
 
     if (StrIEq(sub, "config") || StrIEq(sub, "cfg")) {
         if (argc < 2) {
+            const tas::TasRewindConfig rwCfg = eng.GetRewindConfig();
             ChatPrintfSafe(host,
-                           "[tas] Config: auto_skip_cg=%s | join_block=%s | auto_rec=%s(max=%u) | target_fps=%.2f | ff=%s/%ums | mt=%s/%uT | vfx=%s",
+                           "[tas] Config: auto_skip_cg=%s | join_block=%s | auto_rec=%s(max=%u) | target_fps=%.2f | ff=%s/%ums | mt=%s/%uT | vfx=%s | rewind=%s(%uMB/%uF/diag=%s)",
                            eng.GetAutoSkipCg() ? "ON" : "OFF",
                            eng.GetJoinBlockEnabled() ? "ON" : "OFF",
                            eng.GetAutoRecEnabled() ? "ON" : "OFF",
@@ -292,7 +293,11 @@ bool HandleMiscConfigCmd(const MhwRngHostApi* host,
                            static_cast<unsigned>(eng.GetFfPreviewMs()),
                            tas::FfMtModeName(eng.GetFfMtMode()),
                            static_cast<unsigned>(eng.GetFfMtRequestedThreads()),
-                           eng.GetFfMtVfxLinesEnabled() ? "ON" : "OFF");
+                           eng.GetFfMtVfxLinesEnabled() ? "ON" : "OFF",
+                           rwCfg.enabled ? "ON" : "OFF",
+                           static_cast<unsigned>(rwCfg.ramBudgetMb),
+                           static_cast<unsigned>(rwCfg.keyframeIntervalF),
+                           rwCfg.diagScan ? "ON" : "OFF");
             ChatPrintfSafe(host, "[tas] Config INI: %s\\mhw_tas.ini", eng.GetTasDirectory().c_str());
             return true;
         }
@@ -384,7 +389,70 @@ bool HandleMiscConfigCmd(const MhwRngHostApi* host,
                            tas::FfMt1xModeName(eng.GetFfMt1xMode()), ok ? "saved to mhw_tas.ini" : "failed");
             return true;
         }
-        ChatPrintfSafe(host, "[tas] Unknown config key '%s'. Supported: auto_skip_cg [on|off], join_block [on|off], ff_mt_1x [off|auto|on], ff_mt_vfx_lines [on|off], auto_rec_max_resets [1..500]", argv[1]);
+        if (StrIEq(argv[1], "rewind_enabled")) {
+            if (argc < 3) {
+                ChatPrintfSafe(host, "[tas] Config rewind_enabled = %s", eng.GetRewindConfig().enabled ? "ON" : "OFF");
+                return true;
+            }
+            std::uint8_t v = 0xFFU;
+            if (StrIEq(argv[2], "on") || StrIEq(argv[2], "1") || StrIEq(argv[2], "true")) v = 1U;
+            else if (StrIEq(argv[2], "off") || StrIEq(argv[2], "0") || StrIEq(argv[2], "false")) v = 0U;
+            if (v == 0xFFU) {
+                ChatPrintfSafe(host, "[tas] Invalid value '%s' for rewind_enabled (expected on|off).", argv[2]);
+                return true;
+            }
+            const bool ok = eng.SetRewindConfig(0U, 0U, v, 0xFFU);
+            ChatPrintfSafe(host, "[tas] Config rewind_enabled = %s (%s).", v ? "ON" : "OFF", ok ? "saved to mhw_tas.ini" : "failed");
+            return true;
+        }
+        if (StrIEq(argv[1], "rewind_interval_f")) {
+            if (argc < 3) {
+                ChatPrintfSafe(host, "[tas] Config rewind_interval_f = %u", static_cast<unsigned>(eng.GetRewindConfig().keyframeIntervalF));
+                return true;
+            }
+            std::uint32_t v = 0U;
+            if (!ParseU32(argv[2], v) || v < tas::kRewindMinIntervalF || v > tas::kRewindMaxIntervalF) {
+                ChatPrintfSafe(host, "[tas] Invalid value '%s' for rewind_interval_f (expected %u..%u).",
+                               argv[2], static_cast<unsigned>(tas::kRewindMinIntervalF),
+                               static_cast<unsigned>(tas::kRewindMaxIntervalF));
+                return true;
+            }
+            const bool ok = eng.SetRewindConfig(0U, static_cast<std::uint16_t>(v), 0xFFU, 0xFFU);
+            ChatPrintfSafe(host, "[tas] Config rewind_interval_f = %u (%s).", v, ok ? "saved to mhw_tas.ini" : "failed");
+            return true;
+        }
+        if (StrIEq(argv[1], "rewind_budget_mb")) {
+            if (argc < 3) {
+                ChatPrintfSafe(host, "[tas] Config rewind_budget_mb = %u", static_cast<unsigned>(eng.GetRewindConfig().ramBudgetMb));
+                return true;
+            }
+            std::uint32_t v = 0U;
+            if (!ParseU32(argv[2], v) || v < tas::kRewindMinBudgetMb || v > tas::kRewindMaxBudgetMb) {
+                ChatPrintfSafe(host, "[tas] Invalid value '%s' for rewind_budget_mb (expected %u..%u).",
+                               argv[2], tas::kRewindMinBudgetMb, tas::kRewindMaxBudgetMb);
+                return true;
+            }
+            const bool ok = eng.SetRewindConfig(v, 0U, 0xFFU, 0xFFU);
+            ChatPrintfSafe(host, "[tas] Config rewind_budget_mb = %u (%s).", v, ok ? "saved to mhw_tas.ini" : "failed");
+            return true;
+        }
+        if (StrIEq(argv[1], "rewind_diag_scan")) {
+            if (argc < 3) {
+                ChatPrintfSafe(host, "[tas] Config rewind_diag_scan = %s", eng.GetRewindConfig().diagScan ? "ON" : "OFF");
+                return true;
+            }
+            std::uint8_t v = 0xFFU;
+            if (StrIEq(argv[2], "on") || StrIEq(argv[2], "1") || StrIEq(argv[2], "true")) v = 1U;
+            else if (StrIEq(argv[2], "off") || StrIEq(argv[2], "0") || StrIEq(argv[2], "false")) v = 0U;
+            if (v == 0xFFU) {
+                ChatPrintfSafe(host, "[tas] Invalid value '%s' for rewind_diag_scan (expected on|off).", argv[2]);
+                return true;
+            }
+            const bool ok = eng.SetRewindConfig(0U, 0U, 0xFFU, v);
+            ChatPrintfSafe(host, "[tas] Config rewind_diag_scan = %s (%s).", v ? "ON" : "OFF", ok ? "saved to mhw_tas.ini" : "failed");
+            return true;
+        }
+        ChatPrintfSafe(host, "[tas] Unknown config key '%s'. Supported: auto_skip_cg, join_block, ff_mt_1x, ff_mt_vfx_lines, auto_rec_max_resets, rewind_enabled, rewind_interval_f, rewind_budget_mb, rewind_diag_scan", argv[1]);
         return true;
     }
 

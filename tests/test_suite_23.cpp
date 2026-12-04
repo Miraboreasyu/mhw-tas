@@ -93,7 +93,9 @@ bool Test44_PartA() {
                "Test 44(A2): Clock rollback must safely force preview");
 
         // Exit boundaries: approachingStop, pendingAutoPause, !turboActive, isRestartOrLoad, isPaused
-        // MUST clear BOTH parity slots so even an in-flight parallel frame renders cleanly!
+        // MUST clear active_/ShouldSkipQueuedThisTick() and ONLY the NEW write parity slot while
+        // PRESERVING the previous tick's unconsumed skipForParity_[P] until ConsumeDispatchSkip drains it
+        // (so RenderingThread neutralizes Frame T-1's CPU-stripped draw list instead of leaking it to GPU!).
         for (int kind = 0; kind < 5; ++kind) {
             const std::uint64_t tBase = 60ULL + static_cast<std::uint64_t>(kind) * 20ULL;
             in = baseIn;
@@ -107,12 +109,19 @@ bool Test44_PartA() {
             if (kind == 3) in.isRestartOrLoad  = true;
             if (kind == 4) in.isPaused         = true;
             in.nowMs         = tBase + 5ULL;
-            in.drawBufParity = 1U;
-            ctrl.OnMainTick(in);
+            in.drawBufParity = 1U; // beginFrame will flip 1 -> 0; writeParity = 0, previous unconsumed = 1
+            const bool exitedNow = ctrl.OnMainTick(in);
+            const bool exitedAgain = ctrl.OnMainTick(in);
+            EXPECT(exitedNow && !exitedAgain,
+                   "Test 44(A2 exit %d): OnMainTick must return true strictly on the single active->inactive exit edge", kind);
             EXPECT(!ctrl.IsActive() && !ctrl.ShouldSkipQueuedThisTick() &&
-                   ctrl.PeekParitySlotForTest(0U) == 0U && ctrl.PeekParitySlotForTest(1U) == 0U &&
-                   !ctrl.ConsumeDispatchSkip(0U, true) && !ctrl.ConsumeDispatchSkip(1U, true),
-                   "Test 44(A2 exit %d): Exit boundary must clear BOTH parity slots", kind);
+                   ctrl.PeekParitySlotForTest(0U) == 0U && ctrl.PeekParitySlotForTest(1U) == 1U,
+                   "Test 44(A2 exit %d): Exit boundary must clear new write slot (0) while preserving unconsumed slot (1)", kind);
+            // RenderingThread consumes previous parity slot (curParity=0 -> readParity=1) -> neutralizes Frame T-1!
+            EXPECT(ctrl.ConsumeDispatchSkip(/*curParity=*/0U, /*parallel=*/true) &&
+                   !ctrl.ConsumeDispatchSkip(/*curParity=*/1U, /*parallel=*/true) &&
+                   ctrl.PeekParitySlotForTest(0U) == 0U && ctrl.PeekParitySlotForTest(1U) == 0U,
+                   "Test 44(A2 exit %d): ConsumeDispatchSkip must neutralize preserved slot 1 and render slot 0", kind);
             // Re-entry after exit MUST start fresh with a preview frame (sets lastPreviewMs = tBase + 10)
             in = baseIn;
             in.nowMs         = tBase + 10ULL;
@@ -189,6 +198,110 @@ bool Test44_PartA() {
             pCtrl.OnMainTick(bin); // Skip writes slot 0 = 1, slot 1 stays 0
             EXPECT(pCtrl.PeekParitySlotForTest(0U) == 1U && pCtrl.PeekParitySlotForTest(1U) == 0U,
                    "Test 44(A3 busy): busy=1 must write curParity (0) without clobbering curParity^1 (1)");
+
+            // A3b. Regression: DX11 parallel `skip(T-1) -> approachingStop(T) -> Dispatch(P)` with deferParityCommit=true
+            //      (Rewind catch-up / Turbo exit glare root-cause regression)
+            {
+                tas::RenderSkipController dCtrl{};
+                std::uint32_t hwP = 0U;
+                auto tickIn = baseIn;
+                tickIn.deferParityCommit = true;
+                tickIn.previewIntervalMs = 500U;
+
+                // T-2: initial preview into parity 1
+                tickIn.nowMs = 1000ULL;
+                tickIn.drawBufParity = hwP;
+                dCtrl.OnMainTick(tickIn);
+                EXPECT(dCtrl.IsActive() && !dCtrl.ShouldSkipQueuedThisTick(), "Test 44(A3b T-2): preview expected");
+                hwP ^= 1U; // beginFrame 0 -> 1
+                dCtrl.CommitWriteParity(hwP); // slot[1] = 0
+                EXPECT(!dCtrl.ConsumeDispatchSkip(hwP, true), "Test 44(A3b T-2): pre-skip slot 0 must pass");
+
+                // T-1: skip into parity 0 (CPU frontend hooks strip parity 0!)
+                tickIn.nowMs = 1016ULL;
+                tickIn.drawBufParity = hwP;
+                dCtrl.OnMainTick(tickIn);
+                EXPECT(dCtrl.IsActive() && dCtrl.ShouldSkipQueuedThisTick(), "Test 44(A3b T-1): skip expected");
+                hwP ^= 1U; // beginFrame 1 -> 0
+                dCtrl.CommitWriteParity(hwP); // slot[0] = 1
+                EXPECT(!dCtrl.ConsumeDispatchSkip(hwP, true), "Test 44(A3b T-1): T-2 preview in slot 1 must render");
+                EXPECT(dCtrl.PeekParitySlotForTest(0U) == 1U, "Test 44(A3b T-1): slot 0 must remain armed");
+
+                // T: approachingStop = true -> must NOT wipe slot[0]!
+                tickIn.nowMs = 1032ULL;
+                tickIn.drawBufParity = hwP;
+                tickIn.approachingStop = true;
+                dCtrl.OnMainTick(tickIn);
+                EXPECT(!dCtrl.IsActive() && !dCtrl.ShouldSkipQueuedThisTick() &&
+                       dCtrl.PeekParitySlotForTest(0U) == 1U,
+                       "Test 44(A3b T): approachingStop must preserve unconsumed slot 0");
+                hwP ^= 1U; // beginFrame 0 -> 1
+                dCtrl.CommitWriteParity(hwP); // slot[1] = 0 (full 3D frame T)
+                // RenderingThread consumes readParity = 0 (Frame T-1) -> MUST neutralize!
+                EXPECT(dCtrl.ConsumeDispatchSkip(hwP, true),
+                       "Test 44(A3b T): RenderingThread MUST neutralize T-1's stripped slot 0");
+
+                // T+1: paused -> RenderingThread renders full 3D Frame T in slot 1!
+                tickIn.nowMs = 1048ULL;
+                tickIn.drawBufParity = hwP;
+                tickIn.isPaused = true;
+                dCtrl.OnMainTick(tickIn);
+                hwP ^= 1U; // beginFrame 1 -> 0
+                dCtrl.CommitWriteParity(hwP); // slot[0] = 0
+                EXPECT(!dCtrl.ConsumeDispatchSkip(hwP, true),
+                       "Test 44(A3b T+1): RenderingThread must render full 3D Frame T in slot 1");
+            }
+
+            // A3c. Regression: Post-restore `RequestPostRestoreRenderFrame()` guarantees Frame KF
+            //      renders unskipped on GPU even when RewindTo immediately enters Turbo catch-up (`ff_mode=skip`)!
+            {
+                tas::RenderSkipController rCtrl{};
+                std::uint32_t hwP = 0U;
+                auto tickIn = baseIn;
+                tickIn.deferParityCommit = true;
+                tickIn.previewIntervalMs = 500U;
+
+                // Prime controller with a recent preview at t=2000ms (hasLastPreview_ == true)
+                tickIn.nowMs = 2000ULL;
+                rCtrl.OnMainTick(tickIn);
+                hwP ^= 1U;
+                rCtrl.CommitWriteParity(hwP);
+                (void)rCtrl.ConsumeDispatchSkip(hwP, true);
+
+                // Next tick skips at t=2010ms (arms skip slot)
+                tickIn.nowMs = 2010ULL;
+                rCtrl.OnMainTick(tickIn);
+                EXPECT(rCtrl.ShouldSkipQueuedThisTick(), "Test 44(A3c): expected skip before restore");
+                hwP ^= 1U;
+                rCtrl.CommitWriteParity(hwP);
+
+                // Rewind restore fires at t=2016ms (inside 500ms preview window) and immediately enters Turbo catch-up!
+                rCtrl.RequestPostRestoreRenderFrame();
+                EXPECT(!rCtrl.ShouldSkipQueuedThisTick() &&
+                       rCtrl.PeekParitySlotForTest(0U) == 0U && rCtrl.PeekParitySlotForTest(1U) == 0U,
+                       "Test 44(A3c): RequestPostRestoreRenderFrame must clear pending skips");
+
+                // Frame KF (mFrameCounter == old + 1): MUST NOT skip so GPU executes 5 temporal resets!
+                tickIn.nowMs = 2016ULL;
+                rCtrl.OnMainTick(tickIn);
+                EXPECT(rCtrl.IsActive() && !rCtrl.ShouldSkipQueuedThisTick(),
+                       "Test 44(A3c KF): First frame post-restore MUST render unskipped even in Turbo catch-up");
+                hwP ^= 1U;
+                rCtrl.CommitWriteParity(hwP);
+                EXPECT(rCtrl.PeekParitySlotForTest(hwP) == 0U,
+                       "Test 44(A3c KF): Frame KF parity slot must be 0 (non-skipped)");
+
+                // Frame KF+1 (t=2020ms): normal Turbo RenderSkip resumes!
+                tickIn.nowMs = 2020ULL;
+                rCtrl.OnMainTick(tickIn);
+                EXPECT(rCtrl.IsActive() && rCtrl.ShouldSkipQueuedThisTick(),
+                       "Test 44(A3c KF+1): Normal Turbo skipping must resume on Frame KF+1");
+                hwP ^= 1U;
+                rCtrl.CommitWriteParity(hwP);
+                // RenderingThread runs Frame KF (readParity = hwP ^ 1) -> MUST render unskipped!
+                EXPECT(!rCtrl.ConsumeDispatchSkip(hwP, true),
+                       "Test 44(A3c KF dispatch): GPU must execute Frame KF unskipped");
+            }
         }
 
         // A4. Pure `NeutralizeDrawEntriesDx12` Unit Tests (barriers, no-barriers, 0x8FFFFFFF, sMhGUI,
@@ -321,6 +434,29 @@ bool Test44_PartA() {
             // Safety cap test
             const auto capSt = tas::NeutralizeDrawEntriesDx12(entries, 23U, validPtr, &keepCs, /*maxEntries=*/4U);
             EXPECT(capSt.visited == 4U && capSt.hitSafetyCap, "Test 44(A4): maxEntries safety cap not enforced");
+
+            // A4b. Pillar 2 Invariant 1 (#427): `drawPass == 0` is SACRED across ALL opcodes 0x00..0x17
+            //      (PrecomputeEnvironmentBRDF, uSpecularProbe, mTextureStream, SnowShoveler, Hermite LUTs, etc.),
+            //      AND persistent `dp != 0` compute keys (`WaterWaveComputeHeightMap` dp=2/5 + DX12 `cpUpdateBufferFromMesh` dp=2)
+            //      are preserved!
+            for (std::uint32_t op = 0x00U; op <= 0x17U; ++op) {
+                EXPECT(!tas::ShouldNeutralizeDrawOp(kPass0Key, op, &keepCs),
+                       "Test 44(A4b): drawPass==0 MUST preserve opcode 0x%02X unconditionally!", op);
+            }
+            tas::PreserveComputeKeySet fullCs = keepCs;
+            fullCs.Add(tas::kSortKeyWaterWaveDx12);
+            fullCs.Add(tas::kSortKeyWaterWaveDx11);
+            fullCs.Add(tas::kSortKeyCpUpdateBufFromMeshDx12);
+            EXPECT(fullCs.count == 7U, "Test 44(A4b): expected 7 keys in full PreserveComputeKeySet, got %u", fullCs.count);
+            for (std::uint32_t key : { tas::kSortKeyWaterWaveDx12, tas::kSortKeyWaterWaveDx11, tas::kSortKeyCpUpdateBufFromMeshDx12 }) {
+                EXPECT(!tas::ShouldNeutralizeDrawOp(key, 0x06U, &fullCs) &&
+                       !tas::ShouldNeutralizeDrawOp(key, 0x07U, &fullCs) &&
+                       !tas::ShouldNeutralizeDrawOp(key, 0x09U, &fullCs),
+                       "Test 44(A4b): persistent dp!=0 compute sortKey 0x%08X must be preserved!", key);
+                // Graphics draw op on dp != 0 with same sortKey is still neutralized
+                EXPECT(tas::ShouldNeutralizeDrawOp(key, 0x01U, &fullCs),
+                       "Test 44(A4b): non-compute DrawIndexed on dp!=0 key 0x%08X must still neutralize!", key);
+            }
         }
 
         // A5. Pure `NeutralizeDrawEntriesDx11` Unit Tests (nested op 0x12 sub-lists, unified nPrim key preservation, depth & cycle guards)

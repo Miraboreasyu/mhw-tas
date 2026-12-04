@@ -19,7 +19,7 @@ bool TasEngine::SnapshotLiveRngProfile(TasRngProfile& outProfile) const noexcept
     try {
         // Two-pass probe of optional `mhw.thk` v1 service (NEVER holds stateMx_!)
         {
-            MhwRngServiceGuard<MhwThkServiceApi> thk(host_, kMhwThkServiceName, kMhwThkApiVersion);
+            MhwRngServiceGuard<MhwThkServiceApi> thk(host_, kMhwThkServiceName, kMhwThkApiVersion, kMhwThkServiceApiV1Size);
             if (thk && thk->GetConfigSnapshot) {
                 char presetName[128]{};
                 char presetSha[80]{};
@@ -75,7 +75,7 @@ bool TasEngine::SnapshotLiveRngProfile(TasRngProfile& outProfile) const noexcept
 
         // Probe optional `mhw.crit` v1 service (NEVER holds stateMx_!)
         {
-            MhwRngServiceGuard<MhwCritServiceApi> crit(host_, kMhwCritServiceName, kMhwCritApiVersion);
+            MhwRngServiceGuard<MhwCritServiceApi> crit(host_, kMhwCritServiceName, kMhwCritApiVersion, kMhwCritServiceApiV1Size);
             if (crit && crit->GetConfigSnapshot) {
                 char critMode[256]{};
                 char critRate[64]{};
@@ -262,7 +262,7 @@ bool TasEngine::ApplyRngMetaToLivePluginsOnMainThread(const TasTapeMeta& meta,
     if (applyThk) {
         bool appliedViaThkSvc = false;
         if (host_ && !shuttingDown_.load(std::memory_order_acquire)) {
-            MhwRngServiceGuard<MhwThkServiceApi> thk(host_, kMhwThkServiceName, kMhwThkApiVersion);
+            MhwRngServiceGuard<MhwThkServiceApi> thk(host_, kMhwThkServiceName, kMhwThkApiVersion, kMhwThkServiceApiV1Size);
             if (thk && thk->ApplyConfig) {
                 appliedViaThkSvc = true;
                 std::string cmdsJoined;
@@ -328,7 +328,7 @@ bool TasEngine::ApplyRngMetaToLivePluginsOnMainThread(const TasTapeMeta& meta,
     if (applyCrit) {
         bool appliedViaCritSvc = false;
         if (host_ && !shuttingDown_.load(std::memory_order_acquire)) {
-            MhwRngServiceGuard<MhwCritServiceApi> crit(host_, kMhwCritServiceName, kMhwCritApiVersion);
+            MhwRngServiceGuard<MhwCritServiceApi> crit(host_, kMhwCritServiceName, kMhwCritApiVersion, kMhwCritServiceApiV1Size);
             if (crit && crit->ApplyConfig) {
                 appliedViaCritSvc = true;
                 const char* modeStr = meta.rngCritMode.empty() ? "vanilla" : meta.rngCritMode.c_str();
@@ -538,7 +538,7 @@ void TasEngine::RestoreUserRngProfileIfSaved() noexcept {
             host_->SetMasterSeed(saved.masterSeed, /*resetEpoch=*/true);
         }
         if (saved.hasThk) {
-            MhwRngServiceGuard<MhwThkServiceApi> thk(host_, kMhwThkServiceName, kMhwThkApiVersion);
+            MhwRngServiceGuard<MhwThkServiceApi> thk(host_, kMhwThkServiceName, kMhwThkApiVersion, kMhwThkServiceApiV1Size);
             if (thk && thk->ApplyConfig) {
                 const char* bodyPtr = saved.thkPresetBody.empty() ? nullptr : saved.thkPresetBody.c_str();
                 const char* cmdsPtr = saved.thkCustomCmdsJoined.empty() ? nullptr : saved.thkCustomCmdsJoined.c_str();
@@ -552,7 +552,7 @@ void TasEngine::RestoreUserRngProfileIfSaved() noexcept {
             }
         }
         if (saved.hasCrit) {
-            MhwRngServiceGuard<MhwCritServiceApi> crit(host_, kMhwCritServiceName, kMhwCritApiVersion);
+            MhwRngServiceGuard<MhwCritServiceApi> crit(host_, kMhwCritServiceName, kMhwCritApiVersion, kMhwCritServiceApiV1Size);
             if (crit && crit->ApplyConfig) {
                 const char* modeStr = saved.critMode.empty() ? "vanilla" : saved.critMode.c_str();
                 const char* rateStr = saved.critRate.empty() ? "auto" : saved.critRate.c_str();
@@ -707,7 +707,7 @@ void TasEngine::RestoreAllEngineOverrides(std::uintptr_t mhMain) noexcept {
     wwiseQ1MaxUsed_.store(0U, std::memory_order_release);
     wwiseWaitTicks_.store(0ULL, std::memory_order_release);
     wwiseWakeCount_.store(0ULL, std::memory_order_release);
-    renderSkipCtrl_.Reset();
+    renderSkipCtrl_.ResetPreserveParity();
     renderSkipActive_.store(false, std::memory_order_release);
     lastNetMoveMs_ = 0ULL;
     ffMtCtrl_.Deactivate();
@@ -745,6 +745,7 @@ void TasEngine::RestoreAllEngineOverrides(std::uintptr_t mhMain) noexcept {
     ffTargetFrame_.store(0U, std::memory_order_release);
     postRestartTurbo_        = false;
     postRestartHasFfTarget_  = false;
+    postRestartSpliceAfter_  = false;
     postRestartFfTargetFrame_= 0xFFFFFFFFU;
     verify10TrialUsedTurbo_  = false;
     restartInProgress_.store(false, std::memory_order_release);

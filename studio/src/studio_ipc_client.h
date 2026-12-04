@@ -61,6 +61,26 @@ public:
     static std::uint8_t FfMtEffThreads(const tas::TasShmBody& shm) noexcept {
         return tas::UnpackShmFfMtEffThreads(shm.ffMtPacked);
     }
+    static bool IsRewindReady(const tas::TasShmBody& shm) noexcept {
+        return (shm.flags & tas::kShmFlagRewindReady) != 0U;
+    }
+    static bool IsRewindCatchup(const tas::TasShmBody& shm) noexcept {
+        return (shm.flags & tas::kShmFlagRewindCatchup) != 0U;
+    }
+    static bool HasRewindLegacyWarn(const tas::TasShmBody& shm) noexcept {
+        return (shm.flags & tas::kShmFlagRewindWarnLegacy) != 0U;
+    }
+    static bool HasRewindGreenzone(const tas::TasShmBody& shm) noexcept {
+        return IsRewindReady(shm) &&
+               shm.rewind.ringOldestFrame != tas::kTasRewindSlotEmpty &&
+               shm.rewind.ringNewestFrame != tas::kTasRewindSlotEmpty &&
+               shm.rewind.ringOldestFrame <= shm.rewind.ringNewestFrame;
+    }
+    static bool IsFrameInGreenzone(const tas::TasShmBody& shm, std::uint32_t frame) noexcept {
+        return HasRewindGreenzone(shm) &&
+               frame >= shm.rewind.ringOldestFrame &&
+               frame <= shm.rewind.ringNewestFrame;
+    }
 
     // Non-blocking lock-free Seqlock SHM read (call every UI frame).
     // Returns true on a fresh consistent snapshot; returns false on transient contention
@@ -118,6 +138,20 @@ public:
     bool GetBetterInqSets(std::vector<tas::TasIpcBiqSetEntry>& outSets);
     bool SetTapeBiqMeta(const tas::TasIpcSetTapeBiqReq& req, std::string* outMsg = nullptr);
     bool ApplyTapeRng(const char* tapeNameOrNull = nullptr, std::string* outMsg = nullptr);
+    bool RewindTo(std::uint32_t targetFrame,
+                  bool spliceAfter,
+                  bool allowRerunFallback = true,
+                  std::string* outMsg = nullptr);
+    bool SaveStateSlot(std::uint32_t slot,
+                       const char* labelOrNull = nullptr,
+                       std::string* outMsg = nullptr);
+    bool LoadStateSlot(std::uint32_t slot, std::string* outMsg = nullptr);
+    bool RewindClear(std::string* outMsg = nullptr);
+    bool RewindSetConfig(std::uint32_t budgetMb,
+                         std::uint16_t intervalF,
+                         std::uint8_t enabled,
+                         std::uint8_t diagScan,
+                         std::string* outMsg = nullptr);
 
 private:
     bool EnsurePipeOpen();

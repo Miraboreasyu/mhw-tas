@@ -13,7 +13,7 @@ void __fastcall Complete_Tas(const char* /*subcmd*/,
     if (argc <= 0) {
         static constexpr const char* kTop[] = {
             "status", "record", "autorec", "takeover", "stop", "abort", "play", "ff", "ffmode", "ffmt", "slow", "fps", "pause", "resume",
-            "step", "stepuntil", "rerun", "marker", "restart", "verify", "verify10", "rebaseline",
+            "step", "stepuntil", "rerun", "rewind", "state", "marker", "restart", "verify", "verify10", "rebaseline",
 #if TAS_DEV_TOOLS
             "sweetspot", "joinblock", "config", "probe", "latch", "save", "load", "prof", "help"
 #else
@@ -83,12 +83,22 @@ void __fastcall Complete_Tas(const char* /*subcmd*/,
             addCand("on", sinkCtx);
             addCand("off", sinkCtx);
             addCand("status", sinkCtx);
+        } else if (StrIEq(argv[0], "rewind") || StrIEq(argv[0], "rew")) {
+            static constexpr const char* kRew[] = { "status", "-60", "-180", "clear", "budget", "interval", "on", "off", "diag" };
+            for (const char* c : kRew) addCand(c, sinkCtx);
+        } else if (StrIEq(argv[0], "state") || StrIEq(argv[0], "slot")) {
+            static constexpr const char* kSt[] = { "list", "save", "load" };
+            for (const char* c : kSt) addCand(c, sinkCtx);
         } else if (StrIEq(argv[0], "config") || StrIEq(argv[0], "cfg")) {
             addCand("auto_skip_cg", sinkCtx);
             addCand("join_block", sinkCtx);
             addCand("ff_mt_1x", sinkCtx);
             addCand("ff_mt_vfx_lines", sinkCtx);
             addCand("auto_rec_max_resets", sinkCtx);
+            addCand("rewind_enabled", sinkCtx);
+            addCand("rewind_interval_f", sinkCtx);
+            addCand("rewind_budget_mb", sinkCtx);
+            addCand("rewind_diag_scan", sinkCtx);
         } else if (StrIEq(argv[0], "record") || StrIEq(argv[0], "play")) {
             addCand("-r", sinkCtx);
         }
@@ -157,7 +167,8 @@ void __fastcall Complete_Tas(const char* /*subcmd*/,
         }
         if (StrIEq(argv[1], "auto_skip_cg") || StrIEq(argv[1], "autoskipcg") || StrIEq(argv[1], "skipcg") ||
             StrIEq(argv[1], "join_block") || StrIEq(argv[1], "joinblock") || StrIEq(argv[1], "blockjoin") ||
-            StrIEq(argv[1], "ff_mt_vfx_lines") || StrIEq(argv[1], "mt_vfx_lines") || StrIEq(argv[1], "ffmt_vfx")) {
+            StrIEq(argv[1], "ff_mt_vfx_lines") || StrIEq(argv[1], "mt_vfx_lines") || StrIEq(argv[1], "ffmt_vfx") ||
+            StrIEq(argv[1], "rewind_enabled") || StrIEq(argv[1], "rewind_diag_scan")) {
             addCand("on", sinkCtx);
             addCand("off", sinkCtx);
             return;

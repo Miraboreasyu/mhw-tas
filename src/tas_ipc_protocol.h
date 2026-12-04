@@ -23,9 +23,22 @@ namespace tas {
 // ============================================================================
 
 constexpr std::uint32_t kTasShmMagic    = 0x5341544DU; // 'MTAS'
-constexpr std::uint32_t kTasShmVersion  = 2U;
+constexpr std::uint32_t kTasShmVersion  = 3U;
 constexpr std::size_t   kTasShmSize     = 65536U;      // Exactly 64 KB
 constexpr std::size_t   kTasShmFpRingSz = 256U;        // 256 * 64B = 16 KB
+constexpr std::size_t   kTasRewindSlotCount = 5U;
+constexpr std::uint32_t kTasRewindSlotEmpty = 0xFFFFFFFFU;
+
+enum class TasRewindStatus : std::uint8_t {
+    Disabled        = 0,
+    NoBootDll       = 1,
+    Dx12Unsupported = 2,
+    Ready           = 3,
+    Capturing       = 4,
+    Restoring       = 5,
+    CatchingUp      = 6,
+    Failed          = 7
+};
 
 enum class TasFfMode : std::uint8_t {
     Render     = 0, // Turbo Tier-1: full frame rendering (VSync/FPS limit unlocked)
@@ -60,8 +73,32 @@ enum TasShmFlags : std::uint32_t {
     kShmFlagHasUnsavedEdits    = 1U << 19,
     kShmFlagFfMtActive         = 1U << 20,
     kShmFlagFfMtAutoLatched    = 1U << 21,
-    kShmFlagFfMtTripped        = 1U << 22
+    kShmFlagFfMtTripped        = 1U << 22,
+    kShmFlagRewindReady        = 1U << 23,
+    kShmFlagRewindCatchup      = 1U << 24,
+    kShmFlagRewindWarnLegacy   = 1U << 25
 };
+
+struct alignas(8) TasShmRewindInfo {
+    std::uint8_t  status;                             // TasRewindStatus
+    std::uint8_t  bootPresent;                        // 1 if mhw_tas_boot.dll loaded & active
+    std::uint8_t  isD3D12;                            // 1 if D3D12 renderer detected (rerun-only)
+    std::uint8_t  keyframeCount;                      // Active keyframes in ring (clamped to 255)
+    std::uint32_t ringOldestFrame;                    // kTasRewindSlotEmpty if ring empty
+    std::uint32_t ringNewestFrame;                    // kTasRewindSlotEmpty if ring empty
+    std::uint32_t keyframeIntervalF;                  // Keyframe capture interval in frames
+    std::uint32_t budgetMb;                           // Configured RAM budget in MB
+    std::uint32_t usedMb;                             // Current approximate RAM usage in MB
+    std::uint32_t lastRestoreMs;                      // Last rewind/slot restore latency in ms
+    std::uint32_t failCount;                          // Monotonic failure/diagnostic log count
+    std::uint32_t slotFrames[kTasRewindSlotCount];    // Frame stored in slot 0..4 (kTasRewindSlotEmpty = empty)
+    std::uint8_t  enabled;                            // 1 if rewind subsystem enabled in config
+    std::uint8_t  diagScan;                           // 1 if post-restore dangling-pointer scan enabled
+    std::uint8_t  pad[2];                             // Explicit padding (0)
+    char          lastFailLog[64];                    // Basename of most recent rewind_failure_*.log
+};
+static_assert(std::is_trivially_copyable_v<TasShmRewindInfo>, "TasShmRewindInfo must be POD");
+static_assert(sizeof(TasShmRewindInfo) == 120, "TasShmRewindInfo must be 120 bytes");
 
 // Pure POD mirror of `TasLatchState` with explicit layout (no `bool` ABI drift)
 struct alignas(8) TasShmLatchPod {
@@ -151,6 +188,7 @@ struct alignas(8) TasShmBody {
     TasTelemetrySnapshot telemetry;
     TasFingerprintDiff   firstDivergence;
     TasDesyncFingerprint fpRing[kTasShmFpRingSz]; // 16,384 bytes
+    TasShmRewindInfo     rewind;                  // SHM v3 tail (120 bytes)
 };
 static_assert(std::is_trivially_copyable_v<TasShmBody>, "TasShmBody must be POD");
 static_assert(sizeof(TasShmBody) <= (kTasShmSize - 64U), "TasShmBody must fit in 64KB - 64B header");
@@ -253,6 +291,13 @@ enum class TasIpcOp : std::uint16_t {
     GetBetterInqSets = 72,
     SetTapeBiqMeta   = 73,
     ApplyTapeRng     = 74,
+
+    // Rewind & Savestate Slots
+    RewindTo         = 80,
+    SaveStateSlot    = 81,
+    LoadStateSlot    = 82,
+    RewindClear      = 83,
+    RewindSetConfig  = 84,
 
     // Response envelope opcode (reply to any request)
     Response        = 0x8000U
@@ -433,6 +478,28 @@ struct TasIpcTextReq {
     char text[256];
 };
 static_assert(sizeof(TasIpcTextReq) == 256, "TasIpcTextReq must be 256 bytes");
+
+struct TasIpcRewindToReq {
+    std::uint32_t targetFrame;
+    std::uint8_t  spliceAfter;        // 1 = auto-TakeOverRecord(startPaused=true) after reaching targetFrame
+    std::uint8_t  allowRerunFallback; // 1 = fall back to RerunTo if DX12/no-boot/out-of-window
+    std::uint8_t  pad[2];
+};
+static_assert(sizeof(TasIpcRewindToReq) == 8, "TasIpcRewindToReq must be 8 bytes");
+
+struct TasIpcStateSlotReq {
+    std::uint32_t slot;               // 0..4 (kTasRewindSlotCount - 1)
+    char          label[32];          // Optional user label (SaveStateSlot)
+};
+static_assert(sizeof(TasIpcStateSlotReq) == 36, "TasIpcStateSlotReq must be 36 bytes");
+
+struct TasIpcRewindCfgReq {
+    std::uint32_t budgetMb;           // 0 = keep current, else clamped [256, 4096]
+    std::uint16_t intervalF;          // 0 = keep current, else clamped [15, 600]
+    std::uint8_t  enabled;            // 0 = disable, 1 = enable, 0xFF = keep current
+    std::uint8_t  diagScan;           // 0 = disable, 1 = enable, 0xFF = keep current
+};
+static_assert(sizeof(TasIpcRewindCfgReq) == 8, "TasIpcRewindCfgReq must be 8 bytes");
 #pragma pack(pop)
 
 } // namespace tas

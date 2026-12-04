@@ -344,6 +344,8 @@ void TasEngine::CheckExternalBetterInqRestartDuringRecord(std::uintptr_t mhMain)
         recSawInQuest_ = false;
         recSawClear_   = false;
         recSawFail_    = false;
+        CancelRewindTransientOnMainThread();
+        rewind_.ClearAll("ext_biq_mp_abort");
         RestoreAllEngineOverrides(mhMain);
         mode_.store(static_cast<std::uint8_t>(EngineMode::Idle), std::memory_order_release);
         shmDirty_.store(true, std::memory_order_release);
@@ -429,6 +431,8 @@ void TasEngine::CheckExternalBetterInqRestartDuringRecord(std::uintptr_t mhMain)
     ffTargetFrame_.store(0U, std::memory_order_release);
     slowFactor_.store(1U, std::memory_order_release);
     slowCadenceTick_ = 0ULL;
+    CancelRewindTransientOnMainThread();
+    rewind_.ClearAll("ext_biq_restart");
     ApplyTurboState(mhMain, false);
     ApplyPauseRegisters(mhMain, false, 0);
     EnsureSingleThreadEnabled(mhMain);
@@ -532,6 +536,8 @@ void TasEngine::StepRecordingLifecycleOnMainThread(std::uintptr_t mhMain) noexce
         restartExternalBiq_     = false;
         prevRecBiqRestartStage_ = -1;
         hasActiveInjectFrame_.store(false, std::memory_order_release);
+        CancelRewindTransientOnMainThread();
+        rewind_.ClearAll("rec_mp_stop");
         RestoreAllEngineOverrides(mhMain);
         mode_.store(static_cast<std::uint8_t>(EngineMode::Idle), std::memory_order_release);
         shmDirty_.store(true, std::memory_order_release);
@@ -608,6 +614,8 @@ void TasEngine::StepRecordingLifecycleOnMainThread(std::uintptr_t mhMain) noexce
 
     if (autoRecActive_) {
         FlushActiveAutoRecOnMainThread("leave", /*saveFrames=*/true);
+        CancelRewindTransientOnMainThread();
+        rewind_.ClearAll("autorec_leave");
         RestoreAllEngineOverrides(mhMain);
         mode_.store(static_cast<std::uint8_t>(EngineMode::Idle), std::memory_order_release);
         // Reset edge tracker cleanly so returning to Hub does not re-trigger until next quest depart
@@ -664,6 +672,8 @@ void TasEngine::StepRecordingLifecycleOnMainThread(std::uintptr_t mhMain) noexce
     restartExternalBiq_     = false;
     prevRecBiqRestartStage_ = -1;
     hasActiveInjectFrame_.store(false, std::memory_order_release);
+    CancelRewindTransientOnMainThread();
+    rewind_.ClearAll("rec_leave");
     RestoreAllEngineOverrides(mhMain);
     mode_.store(static_cast<std::uint8_t>(EngineMode::Idle), std::memory_order_release);
     shmDirty_.store(true, std::memory_order_release);

@@ -12,7 +12,14 @@ void TasEngine::AdvanceVerify10Trial(std::uintptr_t mhMain) noexcept {
                                            ? (renderSkipCtrl_.SkippedFrameCount() - verify10TrialSkipBase_)
                                            : 0ULL;
     ApplyTurboState(mhMain, false);
-    renderSkipCtrl_.OnMainTick(RenderSkipTickInput{});
+    {
+        RenderSkipTickInput offIn{};
+        offIn.deferParityCommit = true;
+        const bool exitedActive = renderSkipCtrl_.OnMainTick(offIn);
+        if (exitedActive && exeBase_ != 0U && exeEnd_ > exeBase_ + 0x051C5000U) {
+            ArmGpuTemporalHistoryResetsSEH(exeBase_);
+        }
+    }
     renderSkipActive_.store(false, std::memory_order_release);
 
     const std::uint64_t rawElapsedMs = (verify10TrialStartMs_ > 0ULL && endMs >= verify10TrialStartMs_)
@@ -485,7 +492,8 @@ void TasEngine::OnMainUpdateTiming(std::uintptr_t mhMain) noexcept {
         shmDirty_.store(true, std::memory_order_release);
     }
 
-    // 2. Drain any pending main-thread CLI commands
+    // 2. Drain any queued off-main-thread Rewind ops & pending main-thread CLI commands (S6)
+    rewind_.DrainPendingMainThreadOps();
     ProcessPendingActionOnMainThread(mhMain);
 
     isMultiplayerQuestLive_.store(IsMultiplayerQuestLive(), std::memory_order_release);
@@ -522,21 +530,33 @@ void TasEngine::OnMainUpdateTiming(std::uintptr_t mhMain) noexcept {
         const std::uint32_t curF = curFrame_.load(std::memory_order_acquire);
         paused_.store(true, std::memory_order_release);
         const bool wasRec = (prevMode == EngineMode::Recording);
+        const bool wasCatchup = rewindCatchupActive_;
+        const bool wantSplice = rewindSpliceAfter_;
+        rewindCatchupActive_  = false;
+        rewindSpliceAfter_    = false;
+        rewind_.SetCatchupActive(false);
+
         pausedFromRecording_.store(wasRec, std::memory_order_release);
         pausedFromPlaying_.store(!wasRec && curF < frames_.size(), std::memory_order_release);
         hasFfTarget_.store(false, std::memory_order_release);
         mode_.store(static_cast<std::uint8_t>(EngineMode::Paused), std::memory_order_release);
         shmDirty_.store(true, std::memory_order_release);
-        LogWwiseHealthOnMainThread("auto-pause");
-        if (host_ && host_->ChatPrintfAsync) {
-            if (!refFingerprints_.empty() && !hasFirstDivergence_.load(std::memory_order_acquire)) {
-                host_->ChatPrintfAsync(
-                    "[tas] Auto-paused at Frame %u (0-frame overshoot, 0 desyncs vs %zu refFPs; type '$rng tas stop' or '$rng tas resume' to unfreeze).",
-                    curF, refFingerprints_.size());
-            } else {
-                host_->ChatPrintfAsync(
-                    "[tas] Auto-paused at Frame %u (0-frame overshoot; type '$rng tas stop' or '$rng tas resume' to unfreeze).",
-                    curF);
+        if (wantSplice) {
+            (void)ExecuteTakeOverSpliceOnMainThread(mhMain, /*startPaused=*/true, 0U);
+        } else {
+            LogWwiseHealthOnMainThread(wasCatchup ? "rewind-catchup" : "auto-pause");
+            if (host_ && host_->ChatPrintfAsync) {
+                if (wasCatchup) {
+                    host_->ChatPrintfAsync("[tas] Rewound to Frame %u (paused).", curF);
+                } else if (!refFingerprints_.empty() && !hasFirstDivergence_.load(std::memory_order_acquire)) {
+                    host_->ChatPrintfAsync(
+                        "[tas] Auto-paused at Frame %u (0-frame overshoot, 0 desyncs vs %zu refFPs; type '$rng tas stop' or '$rng tas resume' to unfreeze).",
+                        curF, refFingerprints_.size());
+                } else {
+                    host_->ChatPrintfAsync(
+                        "[tas] Auto-paused at Frame %u (0-frame overshoot; type '$rng tas stop' or '$rng tas resume' to unfreeze).",
+                        curF);
+                }
             }
         }
     }
@@ -686,11 +706,15 @@ void TasEngine::OnMainUpdateTiming(std::uintptr_t mhMain) noexcept {
                 const std::uint32_t nextF = curF + 1U;
                 curFrame_.store(nextF, std::memory_order_release);
 
-                if (nextF >= frames_.size() ||
-                    (hasFfTarget_.load(std::memory_order_acquire) &&
-                     nextF >= ffTargetFrame_.load(std::memory_order_acquire))) {
+                const bool hasTgt = hasFfTarget_.load(std::memory_order_acquire);
+                const std::uint32_t ffTgt = hasTgt ? ffTargetFrame_.load(std::memory_order_acquire) : 0U;
+                if (nextF >= frames_.size() || (hasTgt && nextF >= ffTgt)) {
                     pendingAutoPause_ = true;
                     approachingStop   = true;
+                } else if (nextF + 2U >= frames_.size() || (hasTgt && nextF + 2U >= ffTgt)) {
+                    // Un-skip the final 2-3 frames of Turbo catch-up so both DX11 render parity buffers
+                    // and TAA history/velocity buffers hold consecutive frames before Auto-Pause!
+                    approachingStop = true;
                 }
             } else {
                 pendingAutoPause_ = true;
@@ -782,6 +806,12 @@ void TasEngine::OnMainUpdateTiming(std::uintptr_t mhMain) noexcept {
         }
     }
     UpdateRenderSkipForTick(activeSim, curMode, approachingStop);
+    if (activeSim && exeBase_ != 0U) {
+        // R1 (P1): Consume pending one-shot TAA3 reset strictly on the first active (non-paused)
+        // tick before `sUnit::moveLine` so `sRender::endFrameAndPresent @ 0x142298345` cannot wipe
+        // `sMhRender + 0x1FC` across paused frames before `uTemporalAAFilter3::move @ 0x142597A78` runs.
+        (void)ConsumeActiveTaa3ResetSEH(exeBase_);
+    }
     UpdateFfMtForTick(mhMain, activeSim, curMode, approachingStop, &completedAutoSample);
     if (ffMtCtrl_.NeedsAutoSample() &&
         activeSim &&
@@ -806,6 +836,345 @@ void TasEngine::OnMainUpdateTiming(std::uintptr_t mhMain) noexcept {
     if (ffMtCtrl_.ConsumeTripDiagLogPending(pendingTripDiag) && host_ && host_->Log) {
         const std::string resolved = FormatFfMtTripDiag(pendingTripDiag, /*resolveNonExeModules=*/true);
         host_->Log(selfId_, "[tas] FF-MT tripwire stack (resolved): %s", resolved.c_str());
+    }
+}
+
+// ============================================================================
+//  Direct In-Process Rewind Playback State Capture / Restore & Hook #27
+// ============================================================================
+
+void TasEngine::CaptureRewindPlaybackState(TasRewindPlaybackState& out) const noexcept {
+    std::memset(&out, 0, sizeof(out));
+    out.magic      = kRewindPlaybackMagic;
+    out.structSize = sizeof(TasRewindPlaybackState);
+
+    out.curFrame        = curFrame_.load(std::memory_order_acquire);
+    out.lastActiveFrame = lastActiveFrame_;
+    out.recFpCount      = static_cast<std::uint32_t>(recFingerprints_.size());
+    out.recSnapsCount   = static_cast<std::uint32_t>(recSnaps_.size());
+
+    out.virtualSimFrames     = virtualSimFrames_;
+    out.virtualBaseMs        = virtualBaseMs_;
+    out.virtualBaseWallFrame = virtualBaseWallFrame_;
+    out.virtualClockAnchored = virtualClockAnchored_ ? 1U : 0U;
+
+    out.lastTickWasActiveSim = lastTickWasActiveSim_ ? 1U : 0U;
+    out.lastTickWasRecording = lastTickWasRecording_ ? 1U : 0U;
+    out.lastTickWasPlaying   = lastTickWasPlaying_ ? 1U : 0U;
+    out.lastTickWasLatchStep = lastTickWasLatchStep_ ? 1U : 0U;
+    out.inActiveSimTick      = inActiveSimTick_.load(std::memory_order_acquire) ? 1U : 0U;
+    out.hasActiveInjectFrame = hasActiveInjectFrame_.load(std::memory_order_acquire) ? 1U : 0U;
+    out.hasPrevPlaySnap      = hasPrevPlaySnap_ ? 1U : 0U;
+    out.hasFirstDivergence   = hasFirstDivergence_.load(std::memory_order_acquire) ? 1U : 0U;
+    out.latchReleasePending  = latchReleasePending_.load(std::memory_order_acquire) ? 1U : 0U;
+    out.pausedFromRecording  = pausedFromRecording_.load(std::memory_order_acquire) ? 1U : 0U;
+    out.pausedFromPlaying    = pausedFromPlaying_.load(std::memory_order_acquire) ? 1U : 0U;
+
+    out.latchPrevPadOn    = latchPrevPadOn_;
+    out.latchPrevHotbarOn = latchPrevHotbarOn_;
+    out.splicedRecording  = splicedRecording_ ? 1U : 0U;
+
+    out.simTickCounter      = simTickCounter_.load(std::memory_order_acquire);
+    out.slowCadenceTick     = slowCadenceTick_;
+    out.lastPadTick         = lastPadTick_;
+    out.lastKbTick          = lastKbTick_;
+    out.lastMouseTick       = lastMouseTick_;
+    out.lastCmdTick         = lastCmdTick_;
+    out.lastCamTick         = lastCamTick_;
+    out.lastMainCmdCtrlTick = lastMainCmdCtrlTick_.load(std::memory_order_acquire);
+
+    std::memcpy(out.padHoldSec, padHoldSec_, sizeof(padHoldSec_));
+    std::memcpy(out.kbmHoldSec, kbmHoldSec_, sizeof(kbmHoldSec_));
+    {
+        std::lock_guard<std::mutex> lk(sweetspotMx_);
+        out.sweetspotStats = sweetspotStats_;
+    }
+
+    out.activeInjectFrame = activeInjectFrame_;
+    out.recTickFrame      = recTickFrame_;
+    out.prevPlayFp        = prevPlayFp_;
+    out.prevPlaySnap      = prevPlaySnap_;
+    out.firstDivergence   = firstDivergence_;
+}
+
+void TasEngine::RestoreRewindPlaybackState(const TasRewindPlaybackState& st) noexcept {
+    if (st.magic != kRewindPlaybackMagic || st.structSize != sizeof(TasRewindPlaybackState)) {
+        return;
+    }
+
+    curFrame_.store(st.curFrame, std::memory_order_release);
+    lastActiveFrame_ = st.lastActiveFrame;
+    if (recFingerprints_.size() > st.recFpCount) {
+        recFingerprints_.resize(st.recFpCount);
+    }
+    recFpCount_.store(static_cast<std::uint32_t>(recFingerprints_.size()), std::memory_order_release);
+    if (recSnaps_.size() > st.recSnapsCount) {
+        recSnaps_.resize(st.recSnapsCount);
+    }
+
+    virtualSimFrames_     = st.virtualSimFrames;
+    virtualBaseMs_        = st.virtualBaseMs;
+    virtualBaseWallFrame_ = st.virtualBaseWallFrame;
+    virtualClockAnchored_ = (st.virtualClockAnchored != 0U);
+
+    lastTickWasActiveSim_ = (st.lastTickWasActiveSim != 0U);
+    lastTickWasRecording_ = (st.lastTickWasRecording != 0U);
+    lastTickWasPlaying_   = (st.lastTickWasPlaying != 0U);
+    lastTickWasLatchStep_ = (st.lastTickWasLatchStep != 0U);
+    inActiveSimTick_.store(st.inActiveSimTick != 0U, std::memory_order_release);
+    hasActiveInjectFrame_.store(st.hasActiveInjectFrame != 0U, std::memory_order_release);
+    hasPrevPlaySnap_      = (st.hasPrevPlaySnap != 0U);
+    hasFirstDivergence_.store(st.hasFirstDivergence != 0U, std::memory_order_release);
+    latchReleasePending_.store(st.latchReleasePending != 0U, std::memory_order_release);
+    pausedFromRecording_.store(st.pausedFromRecording != 0U, std::memory_order_release);
+    pausedFromPlaying_.store(st.pausedFromPlaying != 0U, std::memory_order_release);
+
+    latchPrevPadOn_    = st.latchPrevPadOn;
+    latchPrevHotbarOn_ = st.latchPrevHotbarOn;
+    splicedRecording_  = (st.splicedRecording != 0U);
+
+    simTickCounter_.store(st.simTickCounter, std::memory_order_release);
+    slowCadenceTick_     = st.slowCadenceTick;
+    lastPadTick_         = st.lastPadTick;
+    lastKbTick_          = st.lastKbTick;
+    lastMouseTick_       = st.lastMouseTick;
+    lastCmdTick_         = st.lastCmdTick;
+    lastCamTick_         = st.lastCamTick;
+    lastMainCmdCtrlTick_.store(st.lastMainCmdCtrlTick, std::memory_order_release);
+
+    std::memcpy(padHoldSec_, st.padHoldSec, sizeof(padHoldSec_));
+    std::memcpy(kbmHoldSec_, st.kbmHoldSec, sizeof(kbmHoldSec_));
+    {
+        std::lock_guard<std::mutex> lk(sweetspotMx_);
+        sweetspotStats_ = st.sweetspotStats;
+    }
+
+    activeInjectFrame_ = st.activeInjectFrame;
+    recTickFrame_      = st.recTickFrame;
+    prevPlayFp_        = st.prevPlayFp;
+    prevPlaySnap_      = st.prevPlaySnap;
+    firstDivergence_   = st.firstDivergence;
+    shmDirty_.store(true, std::memory_order_release);
+}
+
+void __fastcall TasEngine::Hook_SMhMainMove(std::uintptr_t mhMain) {
+    TasEngine& self = Instance();
+    AtomicDetour& d = self.hooks_[addr::kHookSMhMainMove];
+    AtomicDetour::ScopedCall callGuard(d);
+    const auto orig = d.Original<SMhMainMoveFn>();
+    if (!orig) return;
+
+    if (!d.IsShuttingDown() &&
+        !self.shuttingDown_.load(std::memory_order_acquire) &&
+        self.initialized_.load(std::memory_order_acquire)) {
+        self.OnSMhMainMovePre(mhMain);
+    }
+    orig(mhMain);
+}
+
+void TasEngine::OnSMhMainMovePre(std::uintptr_t mhMain) noexcept {
+    mhMainMoveTicks_.fetch_add(1ULL, std::memory_order_acq_rel);
+    cachedMhMain_.store(mhMain, std::memory_order_release);
+
+    // Pillar D (S6): Drain queued IPC/CLI/Present-thread rewind config/edit/clear requests
+    // strictly on the Game Simulation Main Thread (applies within 1 frame even while Paused!).
+    rewind_.DrainPendingMainThreadOps();
+
+    // Finalize the simulation frame that just finished BEFORE capturing/restoring any
+    // keyframe or savestate so post-F{k-1} / pre-F{k} RAM is always tagged cleanly as F{k}
+    // with `curFrame_ == frames_.size() == recFingerprints_.size() == k` (idempotent in
+    // `OnMainUpdateTiming` via `if (!lastTickWasActiveSim_) return;`).
+    CheckExternalBetterInqRestartDuringRecord(mhMain);
+    FinalizePreviousActiveSimTick();
+
+    const std::uint32_t mainTid = static_cast<std::uint32_t>(::GetCurrentThreadId());
+    const std::uint32_t curF    = curFrame_.load(std::memory_order_acquire);
+
+    // 1. Handle any pending RewindTo / SaveStateSlot / LoadStateSlot at 0%-started frame boundary
+    if (pendingRewindOp_ != PendingRewindOp::None) {
+        const PendingRewindOp op  = pendingRewindOp_;
+        const std::uint32_t tgtF  = pendingRewindTargetFrame_;
+        const std::uint32_t kfF   = pendingRewindKfFrame_;
+        const std::uint32_t slot  = pendingRewindSlotIdx_;
+        const bool wantSplice     = pendingRewindSplice_;
+        char labelBuf[32]{};
+        std::memcpy(labelBuf, pendingRewindLabel_, sizeof(labelBuf));
+        const bool wasUnfrozen    = rewindUnfrozeForBoundary_;
+
+        pendingRewindOp_          = PendingRewindOp::None;
+        rewindUnfrozeForBoundary_ = false;
+
+        std::string curTape;
+        {
+            std::lock_guard<std::mutex> lk(stateMx_);
+            curTape = tapeName_;
+        }
+
+        if (op == PendingRewindOp::SaveSlot) {
+            TasRewindPlaybackState pb{};
+            CaptureRewindPlaybackState(pb);
+            std::string err;
+            const bool ok = rewind_.ExecuteSaveSlot(mhMain, mainTid, slot, curF, labelBuf, pb, &err);
+            if (wasUnfrozen) {
+                ApplyPauseRegisters(mhMain, true, 0);
+            }
+            if (host_ && host_->ChatPrintfAsync) {
+                if (ok) {
+                    host_->ChatPrintfAsync("[tas] Saved State Slot %u @ F%u.", slot + 1U, curF);
+                } else {
+                    host_->ChatPrintfAsync("[tas] Save State Slot %u failed: %s", slot + 1U, err.c_str());
+                }
+            }
+            PublishShmOnMainThread(nullptr, nullptr, /*forcePublish=*/true);
+            return;
+        }
+
+        TasRewindPlaybackState restoredPb{};
+        std::uint32_t restoredFrame = kfF;
+        std::string err;
+        bool ok = false;
+        bool memRestored = false;
+        if (op == PendingRewindOp::RewindTo) {
+            ok = rewind_.ExecuteRestoreToKeyframe(mhMain, mainTid, curF, tgtF, kfF,
+                                                  curTape.c_str(), restoredPb, &err, &memRestored);
+            restoredFrame = kfF;
+        } else if (op == PendingRewindOp::LoadSlot) {
+            ok = rewind_.ExecuteLoadSlot(mhMain, mainTid, curF, slot,
+                                         curTape.c_str(), restoredPb, restoredFrame, &err, &memRestored);
+        }
+
+        if (!ok) {
+            if (memRestored) {
+                // Live sim RAM was already overwritten to T0, but Phase 8 external RNG sync failed!
+                // Pause safely, sync playback cursor & request 1 clean render frame so live RAM
+                // and TasEngine never split-brain!
+                RestoreRewindPlaybackState(restoredPb);
+                lastTickWasActiveSim_ = false;
+                lastTickWasRecording_ = false;
+                lastTickWasPlaying_   = false;
+                lastTickWasLatchStep_ = false;
+                renderSkipCtrl_.RequestPostRestoreRenderFrame();
+                CancelCondStepInternal();
+                CancelRewindTransientOnMainThread();
+                ffMtCtrl_.ResetAutoTransient();
+                ffMtAutoTiming_.Clear();
+                hasFfTarget_.store(false, std::memory_order_release);
+                pendingAutoPause_ = false;
+                ApplyTurboState(mhMain, false);
+                ApplyPauseRegisters(mhMain, true, 0);
+                paused_.store(true, std::memory_order_release);
+                const std::uint32_t curFNow = curFrame_.load(std::memory_order_acquire);
+                const bool wasRecPaused =
+                    (restoredPb.pausedFromRecording != 0U) && (curFNow >= frames_.size());
+                pausedFromRecording_.store(wasRecPaused, std::memory_order_release);
+                pausedFromPlaying_.store(!wasRecPaused && curFNow < frames_.size(),
+                                         std::memory_order_release);
+                mode_.store(static_cast<std::uint8_t>(EngineMode::Paused), std::memory_order_release);
+                if (host_ && host_->Log) {
+                    host_->Log(selfId_,
+                               "[tas] FATAL DESYNC: Rewind/LoadState RAM restored to F%u but external RNG sync failed (%s) -> paused safely.",
+                               curFNow, err.empty() ? "unknown error" : err.c_str());
+                }
+            } else if (wasUnfrozen) {
+                ApplyPauseRegisters(mhMain, true, 0);
+            }
+            if (host_ && host_->ChatPrintfAsync) {
+                host_->ChatPrintfAsync("[tas] Rewind/LoadState failed%s: %s",
+                                       memRestored ? " (RAM restored, paused for safety)" : "",
+                                       err.empty() ? "unknown error" : err.c_str());
+            }
+            PublishShmOnMainThread(nullptr, nullptr, /*forcePublish=*/true);
+            return;
+        }
+
+        // Restore TasEngine playback/recording cursor, virtual clock, timers, fingerprints.
+        // Unconditionally clear prior-tick finalize flags so no stale recording/playing
+        // finalize can ever fire against post-restore RAM or a truncated tape!
+        RestoreRewindPlaybackState(restoredPb);
+        lastTickWasActiveSim_ = false;
+        lastTickWasRecording_ = false;
+        lastTickWasPlaying_   = false;
+        lastTickWasLatchStep_ = false;
+        renderSkipCtrl_.RequestPostRestoreRenderFrame();
+        CancelCondStepInternal();
+        ffMtCtrl_.ResetAutoTransient();
+        ffMtAutoTiming_.Clear();
+
+        const std::uint32_t rawTarget   = (op == PendingRewindOp::LoadSlot) ? restoredFrame : tgtF;
+        const std::uint32_t finalTarget = (op == PendingRewindOp::RewindTo && rawTarget > frames_.size())
+                                              ? frames_.size()
+                                              : rawTarget;
+        if (restoredFrame >= finalTarget || (op == PendingRewindOp::LoadSlot && restoredFrame > frames_.size())) {
+            // Exact keyframe or Slot Load -> immediate auto-pause (and optional splice).
+            // Must populate pausedFromPlaying_ / pausedFromRecording_ (matching catch-up auto-pause)
+            // so subsequent +1F/+10F StepFrames replays recorded tape inputs instead of stepping un-replayed!
+            const std::uint32_t curFNow = curFrame_.load(std::memory_order_acquire);
+            const bool wasRecPaused =
+                (restoredPb.pausedFromRecording != 0U) && (curFNow >= frames_.size());
+            rewindCatchupActive_ = false;
+            rewindSpliceAfter_   = false;
+            rewind_.SetCatchupActive(false);
+            hasFfTarget_.store(false, std::memory_order_release);
+            pendingAutoPause_ = false;
+            ApplyTurboState(mhMain, false);
+            ApplyPauseRegisters(mhMain, true, 0);
+            paused_.store(true, std::memory_order_release);
+            pausedFromRecording_.store(wasRecPaused && !wantSplice, std::memory_order_release);
+            pausedFromPlaying_.store(!wasRecPaused && !wantSplice && curFNow < frames_.size(),
+                                     std::memory_order_release);
+            mode_.store(static_cast<std::uint8_t>(EngineMode::Paused), std::memory_order_release);
+            if (wantSplice) {
+                if (!ExecuteTakeOverSpliceOnMainThread(mhMain, /*startPaused=*/true, 0U)) {
+                    // Splice rejected -> restore consistent paused origin flags!
+                    pausedFromRecording_.store(wasRecPaused, std::memory_order_release);
+                    pausedFromPlaying_.store(!wasRecPaused && curFNow < frames_.size(),
+                                             std::memory_order_release);
+                }
+            } else if (host_ && host_->ChatPrintfAsync) {
+                host_->ChatPrintfAsync("[tas] %s @ F%u (%ums, paused).",
+                                       (op == PendingRewindOp::LoadSlot) ? "Loaded State Slot" : "Rewound",
+                                       curFNow, rewind_.LastRestoreMs());
+            }
+        } else {
+            // Restore -> Short Turbo Tier-2 Catch-up -> Auto-Pause (+ optional splice)
+            rewindCatchupActive_ = true;
+            rewindSpliceAfter_   = wantSplice;
+            rewind_.SetCatchupActive(true);
+            paused_.store(false, std::memory_order_release);
+            pausedFromRecording_.store(false, std::memory_order_release);
+            pausedFromPlaying_.store(false, std::memory_order_release);
+            pendingAutoPause_ = false;
+            hasFfTarget_.store(true, std::memory_order_release);
+            ffTargetFrame_.store(finalTarget, std::memory_order_release);
+            mode_.store(static_cast<std::uint8_t>(EngineMode::Playing), std::memory_order_release);
+            ApplyPauseRegisters(mhMain, false, 0);
+            ApplyTurboState(mhMain, true);
+        }
+
+        PublishShmOnMainThread(nullptr, nullptr, /*forcePublish=*/true);
+        return;
+    }
+
+    // 2. Periodic incremental keyframe capture during active Recording / Playing
+    const EngineMode curMode = static_cast<EngineMode>(mode_.load(std::memory_order_acquire));
+    if ((curMode == EngineMode::Recording || curMode == EngineMode::Playing) &&
+        !paused_.load(std::memory_order_acquire) &&
+        !verify10Active_.load(std::memory_order_acquire) &&
+        GetRestartStage() == RestartStage::None) {
+        if (rewindCatchupActive_) {
+            rewind_.NotifyCatchupFrame(curF);
+        } else {
+            TasRewindPlaybackState pb{};
+            CaptureRewindPlaybackState(pb);
+            std::string curTape;
+            {
+                std::lock_guard<std::mutex> lk(stateMx_);
+                curTape = tapeName_;
+            }
+            rewind_.OnActiveFramePre(mhMain, mainTid, curF,
+                                     turboActive_.load(std::memory_order_acquire),
+                                     curTape.c_str(), pb);
+        }
     }
 }
 

@@ -66,12 +66,56 @@ void __fastcall TasEngine::Hook_DispatchRenderWorkers(std::uintptr_t sMhRender) 
 
 // ---- Hooks #9..#14: Deterministic Scope-MT Fast-Forward Wrappers ----
 
+namespace {
+struct ScopedRewindSideArena {
+    const TasRewindEngine& rw;
+    explicit ScopedRewindSideArena(const TasRewindEngine& r) noexcept : rw(r) { rw.EnterSideArena(); }
+    ~ScopedRewindSideArena() noexcept { rw.LeaveSideArena(); }
+};
+
+// Pillar 2 Invariant 1 (#427): NEVER skip CPU frontend mesh/CB/emitter hooks when `cDraw`
+// is recording `drawPass == 0` (PrecomputeEnvironmentBRDF, uSpecularProbe 6-face cubemap,
+// mTextureStream, SnowShoveler, Effect_RenderTerget, etc.). Fails safe (returns true -> pass through)
+// on invalid pointer or SEH fault. Verified against `cDraw::setDrawPass @ 0x1423CDF70`:
+// `(*(const uint32_t*)(cDraw + 0x154) & 0x1F) == drawPass`.
+bool IsDrawPassZeroSEH(std::uintptr_t cDraw) noexcept {
+    if (!IsUserPtr(cDraw)) return true;
+    __try {
+        return ((*reinterpret_cast<const volatile std::uint32_t*>(cDraw + 0x154U)) & 0x1FU) == 0U;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return true;
+    }
+}
+
+// `cEffectEmitter::drawSubA/B` (`0x14262DFE0`/`0x14262E8B0`) calls `0x1426321C0` internally,
+// which switches `cDraw` into `drawPass == 0` (`Effect_RenderTerget`) whenever
+// `((*(const uint32_t*)(emitter + 0x240) >> 27) & 0xF) == 5U`! Check BOTH `cDraw + 0x154`
+// AND `emitter + 0x240` so `Effect_RenderTerget` bakes are never skipped!
+bool IsEffEmitterDrawPassZeroSEH(std::uintptr_t cDraw, std::uintptr_t emitter) noexcept {
+    if (IsDrawPassZeroSEH(cDraw)) return true;
+    if (!IsUserPtr(emitter)) return true;
+    __try {
+        const std::uint32_t flags = *reinterpret_cast<const volatile std::uint32_t*>(emitter + 0x240U);
+        return ((flags >> 27U) & 0xFU) == 5U;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return true;
+    }
+}
+} // namespace
+
 void __fastcall TasEngine::Hook_SMhRenderMove(std::uintptr_t sMhRender) {
     TasEngine& self = Instance();
     AtomicDetour& d = self.hooks_[addr::kHookSMhRenderMove];
     AtomicDetour::ScopedCall callGuard(d);
     const auto orig = d.Original<SMhRenderMoveFn>();
     if (!orig) return;
+
+    // Do NOT wrap `sMhRender::move` in `ScopedRewindSideArena`: `sMhRender::move` invokes
+    // `sMhGUI::draw -> cGUIObjEffect -> uMhEffect::move`, which constructs/destroys sim
+    // `nEffect::EmitterInstance` (Slot 0x1A), `nPrim::Material` (Slot 0x0C), `Slot 0x01`
+    // objects, and `cResource`/`nDraw` refcounts that MUST remain tracked for rewind.
+    // `sMhRender`'s own command buffers, `cD3DRender`, and `RenderingThread` are already
+    // segregated into Slot 0x21 by `mhw_tas_boot.dll` boot hooks.
 
     std::atomic<std::uintptr_t>* profSlot = nullptr;
 #if TAS_DEV_TOOLS
@@ -83,9 +127,13 @@ void __fastcall TasEngine::Hook_SMhRenderMove(std::uintptr_t sMhRender) {
 
     std::uint32_t curParity = 0U;
     if (!d.IsShuttingDown() &&
-        !self.shuttingDown_.load(std::memory_order_acquire) &&
-        ReadRenderDrawBufParitySEH(sMhRender, curParity)) {
-        self.renderSkipCtrl_.CommitWriteParity(curParity);
+        !self.shuttingDown_.load(std::memory_order_acquire)) {
+        if (ReadRenderDrawBufParitySEH(sMhRender, curParity)) {
+            self.renderSkipCtrl_.CommitWriteParity(curParity);
+        }
+        // R1: Re-apply `sScene+0xB43C` (SSLR) & `sScene+0xE970` (HistReset) plus verify
+        // `cRenderScene+0x6BC` strictly AFTER `sScene::move @ 0x14227D905/0C` and BEFORE `sCamera::draw`.
+        ConsumePostSceneTemporalHistoryResetsSEH(self.exeBase_);
     }
 
     const bool onMain =
@@ -274,11 +322,13 @@ void __fastcall TasEngine::Hook_BaseModelDrawModel(std::uintptr_t model,
     AtomicDetour::ScopedCall callGuard(d);
 
     // Single atomic load fast-path: strictly skips mesh cDraw recording ONLY on non-preview
-    // ff_mode=skip frames while preserving 0x142231AC0 cull, vft+0x150/0x142236DF0 bone ring,
+    // ff_mode=skip frames (and NEVER on `drawPass == 0` persistent bakes such as `uSpecularProbe`)
+    // while preserving 0x142231AC0 cull, vft+0x150/0x142236DF0 bone ring,
     // 0x1422290F0 cUnit+0x54 stamp, sCamera RNG, nPrim, and preview frames.
     if (self.renderSkipCtrl_.ShouldSkipQueuedThisTick() &&
         !d.IsShuttingDown() &&
-        !self.shuttingDown_.load(std::memory_order_acquire)) {
+        !self.shuttingDown_.load(std::memory_order_acquire) &&
+        !IsDrawPassZeroSEH(cDraw)) {
         self.renderSkipCtrl_.NoteDrawModelSkipped();
         return;
     }
@@ -373,6 +423,7 @@ void __fastcall TasEngine::Hook_NetworkMove(std::uintptr_t sNet) {
 
     const auto orig = d.Original<NetworkMoveFn>();
     if (orig) {
+        ScopedRewindSideArena sideArenaGuard(self.rewind_);
         orig(sNet);
     }
 }
@@ -389,7 +440,8 @@ void __fastcall TasEngine::Hook_BaseModelMatCb(std::uintptr_t model,
     AtomicDetour::ScopedCall callGuard(d);
     if (self.renderSkipCtrl_.ShouldSkipQueuedThisTick() &&
         !d.IsShuttingDown() &&
-        !self.shuttingDown_.load(std::memory_order_acquire)) {
+        !self.shuttingDown_.load(std::memory_order_acquire) &&
+        !IsDrawPassZeroSEH(cDraw)) {
         self.renderSkipCtrl_.NoteMatCbSkipped();
         return;
     }
@@ -406,7 +458,8 @@ void __fastcall TasEngine::Hook_SpeedTreeMatCb(std::uintptr_t tree,
     AtomicDetour::ScopedCall callGuard(d);
     if (self.renderSkipCtrl_.ShouldSkipQueuedThisTick() &&
         !d.IsShuttingDown() &&
-        !self.shuttingDown_.load(std::memory_order_acquire)) {
+        !self.shuttingDown_.load(std::memory_order_acquire) &&
+        !IsDrawPassZeroSEH(cDraw)) {
         self.renderSkipCtrl_.NoteMatCbSkipped();
         return;
     }
@@ -423,7 +476,8 @@ void __fastcall TasEngine::Hook_EffEmitterDrawA(std::uintptr_t cDraw,
     AtomicDetour::ScopedCall callGuard(d);
     if (self.renderSkipCtrl_.ShouldSkipQueuedThisTick() &&
         !d.IsShuttingDown() &&
-        !self.shuttingDown_.load(std::memory_order_acquire)) {
+        !self.shuttingDown_.load(std::memory_order_acquire) &&
+        !IsEffEmitterDrawPassZeroSEH(cDraw, emitter)) {
         self.renderSkipCtrl_.NoteEffDrawSkipped();
         return;
     }
@@ -440,7 +494,8 @@ void __fastcall TasEngine::Hook_EffEmitterDrawB(std::uintptr_t cDraw,
     AtomicDetour::ScopedCall callGuard(d);
     if (self.renderSkipCtrl_.ShouldSkipQueuedThisTick() &&
         !d.IsShuttingDown() &&
-        !self.shuttingDown_.load(std::memory_order_acquire)) {
+        !self.shuttingDown_.load(std::memory_order_acquire) &&
+        !IsEffEmitterDrawPassZeroSEH(cDraw, emitter)) {
         self.renderSkipCtrl_.NoteEffDrawSkipped();
         return;
     }
@@ -457,12 +512,31 @@ void __fastcall TasEngine::Hook_InstancingLightCb(std::uintptr_t model,
     AtomicDetour::ScopedCall callGuard(d);
     if (self.renderSkipCtrl_.ShouldSkipQueuedThisTick() &&
         !d.IsShuttingDown() &&
-        !self.shuttingDown_.load(std::memory_order_acquire)) {
+        !self.shuttingDown_.load(std::memory_order_acquire) &&
+        !IsDrawPassZeroSEH(cDraw)) {
         self.renderSkipCtrl_.NoteInstDrawSkipped();
         return;
     }
     const auto orig = d.Original<Draw3ArgSkipFn>();
     if (orig) orig(model, cDraw, drawCtx);
+}
+
+// ---- Hook #30: sMhRender::updateDynamicResolution (`0x14229ED30`) — Freeze DynRes during RenderSkip (#480) ----
+void __fastcall TasEngine::Hook_SMhRenderUpdateDynRes(std::uintptr_t sMhRender) {
+    TasEngine& self = Instance();
+    AtomicDetour& d = self.hooks_[addr::kHookSMhRenderUpdateDynRes];
+    AtomicDetour::ScopedCall callGuard(d);
+    const auto orig = d.Original<SMhRenderUpdateDynResFn>();
+    if (!orig) return;
+
+    if (!d.IsShuttingDown() &&
+        !self.shuttingDown_.load(std::memory_order_acquire) &&
+        (self.renderSkipCtrl_.IsActive() || self.renderSkipCtrl_.ShouldSkipQueuedThisTick())) {
+        // Freeze dynamic resolution scale during active RenderSkip (both skipped and preview ticks)
+        // so neither vanilla ImageQuality=Variable nor mhw_dynres.dll thrashes scale on 0.1ms skips.
+        return;
+    }
+    orig(sMhRender);
 }
 
 double TasEngine::GetWwiseWaitMs() const noexcept {

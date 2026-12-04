@@ -138,6 +138,40 @@ void __fastcall TasEngine::Hook_CameraMove(std::uintptr_t camUnit) {
 #endif
 }
 
+void __fastcall TasEngine::Hook_SMhCameraMove(std::uintptr_t sMhCam) {
+    TasEngine& self = Instance();
+    AtomicDetour& d = self.hooks_[addr::kHookSMhCameraMove];
+    AtomicDetour::ScopedCall callGuard(d);
+    const auto orig = d.Original<SMhCameraMoveFn>();
+    if (!orig) return;
+    if (d.IsShuttingDown() ||
+        self.shuttingDown_.load(std::memory_order_acquire) ||
+        !self.initialized_.load(std::memory_order_acquire)) {
+        orig(sMhCam);
+        return;
+    }
+    self.OnSMhCameraMove(sMhCam);
+}
+
+void TasEngine::OnSMhCameraMove(std::uintptr_t sMhCam) noexcept {
+    const auto orig = hooks_[addr::kHookSMhCameraMove].Original<SMhCameraMoveFn>();
+    if (!orig) return;
+    const auto curMode = static_cast<EngineMode>(mode_.load(std::memory_order_acquire));
+    if (curMode != EngineMode::Idle && !inActiveSimTick_.load(std::memory_order_acquire)) {
+        // Freeze cCameraShakeManager, cEaseValue, cCameraHandNoise, mShakeMatrix,
+        // mShakeSuppressCountdown, MtRandom::sInstance, and sMhPad::requestVib on
+        // paused / post-rewind / post-LoadSlot / slow-mo idle ticks. Base sCamera::move
+        // is already pause-aware and refreshes Viewport matrices from frozen uMhCamera
+        // + frozen mShakeMatrix with zero sim/RNG/pad side effects.
+        if (sCameraMoveVerified_ && exeBase_ != 0U && exeBase_ + addr::kRvaSCameraMove + 16U <= exeEnd_) {
+            const auto baseMove = reinterpret_cast<SMhCameraMoveFn>(exeBase_ + addr::kRvaSCameraMove);
+            baseMove(sMhCam);
+            return;
+        }
+    }
+    orig(sMhCam);
+}
+
 void __fastcall TasEngine::Hook_SMhMouseMove(std::uintptr_t sMhMouse) {
     TasEngine& self = Instance();
     AtomicDetour& d = self.hooks_[addr::kHookMouseMove];
@@ -218,8 +252,15 @@ bool ReadPreserveComputeKeysSEH(std::uintptr_t exeBase,
                                 std::uintptr_t exeEnd,
                                 PreserveComputeKeySet& outKeys) noexcept {
     outKeys.Clear();
-    constexpr std::uint32_t kIndices[kMaxPreserveComputeKeys] = {
+    // Always include verified persistent `drawPass != 0` compute keys (`WaterWaveComputeHeightMap`
+    // @ 0x1423F4820 and DX12 async `cpUpdateBufferFromMesh` @ 0x140660EA0 / 0x1406614C0) (#427).
+    outKeys.Add(kSortKeyWaterWaveDx12);
+    outKeys.Add(kSortKeyWaterWaveDx11);
+    outKeys.Add(kSortKeyCpUpdateBufFromMeshDx12);
+
+    constexpr std::uint32_t kIndices[5] = {
         addr::kDrawPassIdxPrimPostMove,
+        addr::kDrawPassIdxPrimShapeMesh,
         addr::kDrawPassIdxNPrimUpdate,
         addr::kDrawPassIdxNPrimReflPass,
         addr::kDrawPassIdxNPrimLightPass
@@ -236,6 +277,9 @@ bool ReadPreserveComputeKeysSEH(std::uintptr_t exeBase,
         return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         outKeys.Clear();
+        outKeys.Add(kSortKeyWaterWaveDx12);
+        outKeys.Add(kSortKeyWaterWaveDx11);
+        outKeys.Add(kSortKeyCpUpdateBufFromMeshDx12);
         return false;
     }
 }

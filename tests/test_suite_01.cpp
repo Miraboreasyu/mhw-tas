@@ -4,7 +4,7 @@
 #include "test_common.h"
 
 bool Test_HookProloguesAgainstTextBin() {
-    static_assert(tas::addr::kHookCount == 27U, "Expected 27 verified hooks (incl. FF-MT & P2-A)");
+    static_assert(tas::addr::kHookCount == 31U, "Expected 31 verified hooks (incl. FF-MT, P2-A, Rewind, sMhCamera::move & updateDynamicResolution)");
     static_assert(sizeof(tas::TasFrame) == 280U, "TasFrame expected size 280 bytes");
     static_assert(tas::addr::kHookDispatchRenderWorkers == 8U &&
                   tas::addr::kRvaDispatchRenderWorkers == 0x0229CD20U,
@@ -132,12 +132,13 @@ bool Test_HookProloguesAgainstTextBin() {
             const std::uint8_t* proto;
             std::size_t         len;
         };
-        const QueueHelperCheck kQueueHelpers[5] = {
+        const QueueHelperCheck kQueueHelpers[6] = {
             { "cUnit::genericSetup",      tas::addr::kRvaUnitGenericSetup,      tas::addr::kUnitGenericSetupProto,      sizeof(tas::addr::kUnitGenericSetupProto) },
             { "sUnit::onUnitKill",        tas::addr::kRvaUnitOnKill,            tas::addr::kUnitOnKillProto,            sizeof(tas::addr::kUnitOnKillProto) },
             { "MtArray<void*>::remove",   tas::addr::kRvaMtArrayRemovePtr,      tas::addr::kMtArrayRemovePtrProto,      sizeof(tas::addr::kMtArrayRemovePtrProto) },
             { "MtArray<void*>::reserve",  tas::addr::kRvaMtArrayGrowPtr,        tas::addr::kMtArrayGrowPtrProto,        sizeof(tas::addr::kMtArrayGrowPtrProto) },
-            { "cWwiseUpdateThread::wake", tas::addr::kRvaWwiseUpdateThreadWake, tas::addr::kWwiseUpdateThreadWakeProto, sizeof(tas::addr::kWwiseUpdateThreadWakeProto) }
+            { "cWwiseUpdateThread::wake", tas::addr::kRvaWwiseUpdateThreadWake, tas::addr::kWwiseUpdateThreadWakeProto, sizeof(tas::addr::kWwiseUpdateThreadWakeProto) },
+            { "sCamera::move",            tas::addr::kRvaSCameraMove,           tas::addr::kSCameraMoveProto,           sizeof(tas::addr::kSCameraMoveProto) }
         };
         for (const auto& qh : kQueueHelpers) {
             const long qOff = static_cast<long>(qh.rva - kTextSectionRva);

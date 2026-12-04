@@ -267,8 +267,8 @@ bool Test_Phase3_Wave2_FastBypassAndNonPreviewRenderSkips() {
     host.PopThreadFastBypass      = &Mock_PopThreadFastBypass60;
 
     EXPECT(eng.Init(&host, 60U), "Test 60: Init (v3.7) failed");
-    EXPECT(eng.GetStatusSnapshot().installedHookMask == 0x07FFFFFFU && eng.HasHostThreadFastBypass(),
-           "Test 60: expected 27-hook mask 0x07FFFFFF and HasHostThreadFastBypass()==true");
+    EXPECT(eng.GetStatusSnapshot().installedHookMask == 0x7FFFFFFFU && eng.HasHostThreadFastBypass(),
+           "Test 60: expected 31-hook mask 0x7FFFFFFF and HasHostThreadFastBypass()==true");
     eng.SetUnitMoveLineTargetsForTest(&Mock_ExecuteJob60, &Mock_UnitGenericMove60);
 
     const auto callMain       = reinterpret_cast<void(__fastcall*)(std::uintptr_t)>(exeBase + tas::addr::kRvaMainUpdateTiming);
@@ -311,21 +311,47 @@ bool Test_Phase3_Wave2_FastBypassAndNonPreviewRenderSkips() {
            eng.GetMatCbSkippedCount() == 0ULL && eng.GetEffDrawSkippedCount() == 0ULL && eng.GetInstDrawSkippedCount() == 0ULL,
            "Test 60(B1): preview frame must passthrough all 5 hooks #21..#25 with exact args & 0 skips");
 
-    // ---- PART B2: Non-Preview frame -> ALL 5 hooks (#21..#25) MUST skip without calling orig & increment counters! ----
+    // ---- PART B2: Non-Preview frame -> ALL 5 hooks (#21..#25) MUST skip on drawPass!=0,
+    //               and MUST passthrough on drawPass==0 (and emitter mode==5 Effect_RenderTerget)! ----
     callMain(g_t60.fakeMain); // Frame 2 (<500ms): NON-PREVIEW frame!
     EXPECT(eng.IsRenderSkipQueuedThisTick(), "Test 60(B2): Frame 2 must be non-preview");
-    callBaseMatCb(0xB101ULL, 0xB102ULL, 0xB103ULL);
-    callStMatCb(0xB201ULL, 0xB202ULL, 0xB203ULL);
-    callEffA(0xB301ULL, 0xB302ULL, 0xB303ULL);
-    callEffB(0xB401ULL, 0xB402ULL, 0xB403ULL);
-    callInstLight(0xB501ULL, 0xB502ULL, 0xB503ULL);
+    alignas(16) std::uint8_t fakeCDrawScene[0x200]{};
+    alignas(16) std::uint8_t fakeCDrawPass0[0x200]{};
+    alignas(16) std::uint8_t fakeEmitterScene[0x300]{};
+    alignas(16) std::uint8_t fakeEmitterPass0[0x300]{};
+    *reinterpret_cast<std::uint32_t*>(fakeCDrawScene + 0x154U)   = 0x02U;             // drawPass = 2
+    *reinterpret_cast<std::uint32_t*>(fakeCDrawPass0 + 0x154U)   = 0x00U;             // drawPass = 0 (sacred)
+    *reinterpret_cast<std::uint32_t*>(fakeEmitterScene + 0x240U) = (0x01U << 27U);    // mode 1 -> drawPass = 5
+    *reinterpret_cast<std::uint32_t*>(fakeEmitterPass0 + 0x240U) = (0x05U << 27U);    // mode 5 -> drawPass = 0 (Effect_RenderTerget)
+    const auto cDrawScenePtr = reinterpret_cast<std::uintptr_t>(fakeCDrawScene);
+    const auto cDrawPass0Ptr = reinterpret_cast<std::uintptr_t>(fakeCDrawPass0);
+    const auto emScenePtr    = reinterpret_cast<std::uintptr_t>(fakeEmitterScene);
+    const auto emPass0Ptr    = reinterpret_cast<std::uintptr_t>(fakeEmitterPass0);
+
+    // 1. drawPass != 0 -> MUST skip all 5 hooks!
+    callBaseMatCb(0xB101ULL, cDrawScenePtr, 0xB103ULL);
+    callStMatCb(0xB201ULL, cDrawScenePtr, 0xB203ULL);
+    callEffA(cDrawScenePtr, 0xB302ULL, emScenePtr);
+    callEffB(cDrawScenePtr, 0xB402ULL, emScenePtr);
+    callInstLight(0xB501ULL, cDrawScenePtr, 0xB503ULL);
     EXPECT(g_t60.baseModelMatCb.calls == 1U && g_t60.speedTreeMatCb.calls == 1U &&
            g_t60.effDrawA.calls == 1U && g_t60.effDrawB.calls == 1U && g_t60.instLightCb.calls == 1U &&
            eng.GetMatCbSkippedCount() == 2ULL && eng.GetEffDrawSkippedCount() == 2ULL && eng.GetInstDrawSkippedCount() == 1ULL,
-           "Test 60(B2): non-preview frame must skip all 5 hooks #21..#25 (matCb=%llu eff=%llu inst=%llu)",
+           "Test 60(B2): non-preview drawPass!=0 must skip all 5 hooks #21..#25 (matCb=%llu eff=%llu inst=%llu)",
            static_cast<unsigned long long>(eng.GetMatCbSkippedCount()),
            static_cast<unsigned long long>(eng.GetEffDrawSkippedCount()),
            static_cast<unsigned long long>(eng.GetInstDrawSkippedCount()));
+
+    // 2. drawPass == 0 (and emitter mode == 5) -> MUST passthrough all 5 hooks without incrementing skip counts!
+    callBaseMatCb(0xC101ULL, cDrawPass0Ptr, 0xC103ULL);
+    callStMatCb(0xC201ULL, cDrawPass0Ptr, 0xC203ULL);
+    callEffA(cDrawScenePtr, 0xC302ULL, emPass0Ptr);
+    callEffB(cDrawPass0Ptr, 0xC402ULL, emScenePtr);
+    callInstLight(0xC501ULL, cDrawPass0Ptr, 0xC503ULL);
+    EXPECT(g_t60.baseModelMatCb.calls == 2U && g_t60.speedTreeMatCb.calls == 2U &&
+           g_t60.effDrawA.calls == 2U && g_t60.effDrawB.calls == 2U && g_t60.instLightCb.calls == 2U &&
+           eng.GetMatCbSkippedCount() == 2ULL && eng.GetEffDrawSkippedCount() == 2ULL && eng.GetInstDrawSkippedCount() == 1ULL,
+           "Test 60(B2b): non-preview drawPass==0 / Effect_RenderTerget MUST passthrough all 5 hooks #21..#25");
 
     // ---- PART A1: Hook #15 `InvokeGuiObjEffectDrawSEH` Push/PopThreadFastBypass ----
     // (1) Outside any FF-MT scope -> NO Push/Pop!

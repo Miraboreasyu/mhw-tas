@@ -435,6 +435,12 @@ void TasStudioApp::RenderPianoRollPanel() {
         const std::uint32_t playhead = hasLive ? shm_.curFrame : 0xFFFFFFFFU;
         const bool hasDiv = hasLive && ((shm_.flags & tas::kShmFlagHasDivergence) != 0U);
         const std::uint32_t divFrame = hasDiv ? shm_.firstDivergence.frame : 0xFFFFFFFFU;
+        const bool hasGreenzone = hasLive && StudioIpcClient::HasRewindGreenzone(shm_);
+        const std::uint32_t gzOld = hasGreenzone ? shm_.rewind.ringOldestFrame : 0U;
+        const std::uint32_t gzNew = hasGreenzone ? shm_.rewind.ringNewestFrame : 0U;
+        const std::uint32_t gzKfInt = (hasGreenzone && shm_.rewind.keyframeIntervalF > 0U)
+            ? shm_.rewind.keyframeIntervalF
+            : 60U;
 
         // Auto-scroll to requested frame or live playhead
         const float rowH = ImGui::GetTextLineHeightWithSpacing() + 4.0f;
@@ -461,11 +467,13 @@ void TasStudioApp::RenderPianoRollPanel() {
                 ImGui::TableNextRow(ImGuiTableRowFlags_None, rowH);
                 ImGui::PushID(row);
 
-                // Row highlight priority: Desync > Playhead > Selection > Marker
-                const bool isPlayhead = (idx == playhead);
-                const bool isDesync   = (idx == divFrame);
-                const bool isSelected = (row >= selStart_ && row <= selEnd_);
-                const char* markerLbl = nullptr;
+                // Row highlight priority: Desync > Playhead > Selection > Marker > Greenzone
+                const bool isPlayhead  = (idx == playhead);
+                const bool isDesync    = (idx == divFrame);
+                const bool isSelected  = (row >= selStart_ && row <= selEnd_);
+                const bool inGreenzone = hasGreenzone && (idx >= gzOld && idx <= gzNew);
+                const bool isKeyframe  = inGreenzone && ((idx % gzKfInt) == 0U);
+                const char* markerLbl  = nullptr;
                 for (const auto& mk : markers_) {
                     if (mk.frame == idx) {
                         markerLbl = mk.name.c_str();
@@ -481,6 +489,10 @@ void TasStudioApp::RenderPianoRollPanel() {
                     ImGui::TableSetBgColor(ImGuiTableBgTarget_RowBg1, IM_COL32(70, 95, 130, 110));
                 } else if (markerLbl) {
                     ImGui::TableSetBgColor(ImGuiTableBgTarget_RowBg1, IM_COL32(120, 95, 25, 90));
+                } else if (isKeyframe) {
+                    ImGui::TableSetBgColor(ImGuiTableBgTarget_RowBg1, IM_COL32(28, 126, 72, 86));
+                } else if (inGreenzone) {
+                    ImGui::TableSetBgColor(ImGuiTableBgTarget_RowBg1, IM_COL32(20, 92, 54, 54));
                 }
 
                 // Col 0: Frame # + click to select (Shift-click extends range)
@@ -501,8 +513,47 @@ void TasStudioApp::RenderPianoRollPanel() {
                     }
                     markerFrameInput_ = row;
                 }
-                if (markerLbl && ImGui::IsItemHovered()) {
-                    ImGui::SetTooltip("Marker: %s @ F%u", markerLbl, idx);
+                if (ImGui::BeginPopupContextItem("##FrameCtx")) {
+                    ImGui::TextDisabled("Frame F%u%s", idx, isKeyframe ? " [Keyframe]" : (inGreenzone ? " [Greenzone]" : ""));
+                    ImGui::Separator();
+                    ImGui::BeginDisabled(!hasLive);
+                    if (ImGui::MenuItem("Rewind to F")) {
+                        std::string msg;
+                        const bool ok = ipc_.RewindTo(idx, /*spliceAfter=*/false, /*allowRerunFallback=*/true, &msg);
+                        SetStatusBanner(ok ? msg : ipc_.LastError(), !ok);
+                    }
+                    if (ImGui::MenuItem("Rewind & Splice")) {
+                        std::string msg;
+                        const bool ok = ipc_.RewindTo(idx, /*spliceAfter=*/true, /*allowRerunFallback=*/true, &msg);
+                        SetStatusBanner(ok ? msg : ipc_.LastError(), !ok);
+                    }
+                    ImGui::Separator();
+                    if (ImGui::BeginMenu("Save State Slot")) {
+                        for (std::uint32_t s = 0U; s < tas::kTasRewindSlotCount; ++s) {
+                            const std::uint32_t sf = hasLive ? shm_.rewind.slotFrames[s] : tas::kTasRewindSlotEmpty;
+                            char slbl[40]{};
+                            if (sf != tas::kTasRewindSlotEmpty) {
+                                std::snprintf(slbl, sizeof(slbl), "Slot %u (was F%u)", static_cast<unsigned>(s + 1U), sf);
+                            } else {
+                                std::snprintf(slbl, sizeof(slbl), "Slot %u (empty)", static_cast<unsigned>(s + 1U));
+                            }
+                            if (ImGui::MenuItem(slbl)) {
+                                TriggerSaveLoadSlot(s, true);
+                            }
+                        }
+                        ImGui::EndMenu();
+                    }
+                    ImGui::EndDisabled();
+                    ImGui::EndPopup();
+                }
+                if ((markerLbl || isKeyframe) && ImGui::IsItemHovered()) {
+                    if (markerLbl && isKeyframe) {
+                        ImGui::SetTooltip("Marker: %s @ F%u [Rewind Keyframe]\nRight-click to Rewind / Splice", markerLbl, idx);
+                    } else if (markerLbl) {
+                        ImGui::SetTooltip("Marker: %s @ F%u\nRight-click to Rewind / Splice", markerLbl, idx);
+                    } else {
+                        ImGui::SetTooltip("F%u [Rewind Keyframe — instant restore]\nRight-click to Rewind / Splice", idx);
+                    }
                 }
 
                 // Cols 1..10: Clickable gamepad buttons (Y B A X LB RB LT RT L3 R3)

@@ -748,6 +748,19 @@ void TasStudioApp::PollConnectionAndShm() {
             RefreshBetterInqSets(/*forceAutoMatch=*/!biqUserPicked_);
         }
 
+        const std::uint32_t curFailCnt = shm_.rewind.failCount;
+        if (!rewindFailCountInitialized_) {
+            lastSeenRewindFailCount_    = curFailCnt;
+            rewindFailCountInitialized_ = true;
+        } else if (curFailCnt > lastSeenRewindFailCount_) {
+            lastSeenRewindFailCount_ = curFailCnt;
+            char logBuf[65]{};
+            std::memcpy(logBuf, shm_.rewind.lastFailLog, sizeof(shm_.rewind.lastFailLog));
+            rewindFailToastLog_  = (logBuf[0] != '\0') ? std::string(logBuf) : std::string("rewind_failure.log");
+            showRewindFailToast_ = true;
+            SetStatusBanner("Rewind failure log written: " + rewindFailToastLog_, true);
+        }
+
         const std::string curTapeBiqName(shm_.tapeBiqSetName);
         const std::string curTapeName(shm_.tapeName);
         if (shm_.tapeBiqSetId != lastTapeBiqSigId_ ||
@@ -770,10 +783,12 @@ void TasStudioApp::PollConnectionAndShm() {
         if (hasShm_ && ((shm_.flags & (tas::kShmFlagHasUnsavedEdits | tas::kShmFlagHasUnsavedRec)) != 0U)) {
             offlineDirty_ = true;
         }
-        hasShm_                 = false;
-        biqSetsLoadedOnce_      = false;
-        lastAutoRecActive_      = false;
-        lastLiveBiqActiveSetId_ = -999;
+        hasShm_                     = false;
+        biqSetsLoadedOnce_          = false;
+        lastAutoRecActive_          = false;
+        lastLiveBiqActiveSetId_     = -999;
+        rewindFailCountInitialized_ = false;
+        lastSeenRewindFailCount_    = 0U;
         lastTapeBiqSigTapeName_.clear();
         SetStatusBanner(ipc_.LastError(), true);
     }
@@ -935,6 +950,60 @@ void TasStudioApp::SyncFramesFromRemote(bool clearUndo,
 }
 
 
+void TasStudioApp::TriggerRewindRelative(std::uint32_t deltaFrames) {
+    if (!ipc_.IsConnected() || !hasShm_) return;
+    const std::uint32_t curF    = shm_.curFrame;
+    const std::uint32_t oldestF = shm_.rewind.ringOldestFrame;
+    const bool          hasGz   = (oldestF != tas::kTasRewindSlotEmpty && shm_.rewind.keyframeCount > 0U);
+    if (!hasGz) {
+        SetStatusBanner("No rewind keyframes available yet", true);
+        return;
+    }
+    if (curF <= oldestF) {
+        char buf[96]{};
+        std::snprintf(buf, sizeof(buf), "Already at oldest rewind keyframe (F%u)", oldestF);
+        SetStatusBanner(buf, false);
+        return;
+    }
+    std::uint32_t tgtF = (curF > deltaFrames) ? (curF - deltaFrames) : 0U;
+    bool clamped = false;
+    if (tgtF < oldestF) {
+        tgtF    = oldestF;
+        clamped = true;
+    }
+    const bool spliceAfter = (shm_.mode == 1U) || ((shm_.flags & tas::kShmFlagPausedFromRec) != 0U);
+    std::string msg;
+    const bool ok = ipc_.RewindTo(tgtF, spliceAfter, /*allowRerunFallback=*/false, &msg);
+    if (ok) {
+        char buf[96]{};
+        std::snprintf(buf, sizeof(buf), "Rewind -%uF -> F%u%s%s",
+                      deltaFrames, tgtF,
+                      clamped ? " [clamped to oldest]" : "",
+                      msg.empty() ? "" : (" (" + msg + ")").c_str());
+        SetStatusBanner(buf, false);
+    } else {
+        SetStatusBanner(ipc_.LastError(), true);
+    }
+}
+
+void TasStudioApp::TriggerSaveLoadSlot(std::uint32_t slot, bool isSave) {
+    if (!ipc_.IsConnected() || slot >= tas::kTasRewindSlotCount) return;
+    std::string msg;
+    const bool ok = isSave
+        ? ipc_.SaveStateSlot(slot, nullptr, &msg)
+        : ipc_.LoadStateSlot(slot, &msg);
+    if (ok) {
+        char buf[96]{};
+        std::snprintf(buf, sizeof(buf), "%s Slot %u%s",
+                      isSave ? "Saved" : "Loaded",
+                      static_cast<unsigned>(slot + 1U),
+                      msg.empty() ? "" : (" (" + msg + ")").c_str());
+        SetStatusBanner(buf, false);
+    } else {
+        SetStatusBanner(ipc_.LastError(), true);
+    }
+}
+
 void TasStudioApp::HandleHotkeys() {
     const ImGuiIO& io = ImGui::GetIO();
     if (io.WantTextInput) return;
@@ -982,6 +1051,17 @@ void TasStudioApp::HandleHotkeys() {
         std::string msg;
         const bool ok = ipc_.StepFrames(10U, &msg);
         SetStatusBanner(ok ? "+10F" : ipc_.LastError(), !ok);
+    } else if (ImGui::IsKeyPressed(ImGuiKey_Backspace, true)) {
+        const std::uint32_t delta = io.KeyCtrl ? 60U : (io.KeyShift ? 10U : 1U);
+        TriggerRewindRelative(delta);
+    } else {
+        for (std::uint32_t slot = 0U; slot < tas::kTasRewindSlotCount; ++slot) {
+            const ImGuiKey key = static_cast<ImGuiKey>(ImGuiKey_F5 + static_cast<int>(slot));
+            if (ImGui::IsKeyPressed(key, false)) {
+                TriggerSaveLoadSlot(slot, io.KeyShift);
+                break;
+            }
+        }
     }
 }
 
@@ -1026,7 +1106,8 @@ void TasStudioApp::TickAndRender() {
     ImGui::SetNextWindowSize(ImVec2(vp->WorkSize.x, toolbarHeight));
     const ImGuiWindowFlags topFlags =
         ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove |
-        ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoDocking;
+        ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoDocking |
+        ImGuiWindowFlags_NoNavInputs | ImGuiWindowFlags_NoNavFocus;
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(padX, padY));
     if (ImGui::Begin("##TopToolbar", nullptr, topFlags)) {
         RenderMenuAndToolbar();
@@ -1073,7 +1154,7 @@ void TasStudioApp::TickAndRender() {
             ? ImVec4(1.0f, 0.40f, 0.40f, 1.0f)
             : ImVec4(0.75f, 0.92f, 0.78f, 1.0f);
         ImGui::TextColored(col, "%s", statusMsg_.c_str());
-        const char* hotkeyHint = "Hotkeys: Space=Pause/Resume | F/G/H=+1/+5/+10F | Ctrl+Z/Y/S";
+        const char* hotkeyHint = "Hotkeys: Space=Pause | F/G/H=+1/+5/+10F | Bksp=Rewind | F5-F9=States | Ctrl+Z/Y/S";
         const float hintW      = ImGui::CalcTextSize(hotkeyHint).x;
         const float winW       = ImGui::GetWindowWidth();
         const float hintX      = winW - hintW - padX;

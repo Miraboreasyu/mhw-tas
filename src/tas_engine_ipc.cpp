@@ -119,6 +119,11 @@ void TasEngine::PublishShmOnMainThread(const TasTelemetrySnapshot* optFreshSnap,
         if (autoRecEnabled_.load(std::memory_order_acquire))        flags |= kShmFlagAutoRecEnabled;
         if (autoRecActiveAtomic_.load(std::memory_order_acquire))   flags |= kShmFlagAutoRecActive;
 
+        rewind_.FillShmInfo(shmScratch_.rewind, flags);
+        if (rewindCatchupActive_) {
+            flags |= kShmFlagRewindCatchup;
+        }
+
         shmScratch_.pid                   = static_cast<std::uint32_t>(::GetCurrentProcessId());
         shmScratch_.flags                 = flags;
         shmScratch_.exeBase               = static_cast<std::uint64_t>(exeBase_);
@@ -164,7 +169,7 @@ void TasEngine::PublishShmOnMainThread(const TasTelemetrySnapshot* optFreshSnap,
             hasCachedLiveThk_  = false;
             hasCachedLiveCrit_ = false;
             {
-                MhwRngServiceGuard<MhwThkServiceApi> thk(host_, kMhwThkServiceName, kMhwThkApiVersion);
+                MhwRngServiceGuard<MhwThkServiceApi> thk(host_, kMhwThkServiceName, kMhwThkApiVersion, kMhwThkServiceApiV1Size);
                 if (thk && thk->GetConfigSnapshot) {
                     char presetBuf[128]{};
                     (void)thk->GetConfigSnapshot(presetBuf, sizeof(presetBuf),
@@ -175,7 +180,7 @@ void TasEngine::PublishShmOnMainThread(const TasTelemetrySnapshot* optFreshSnap,
                 }
             }
             {
-                MhwRngServiceGuard<MhwCritServiceApi> crit(host_, kMhwCritServiceName, kMhwCritApiVersion);
+                MhwRngServiceGuard<MhwCritServiceApi> crit(host_, kMhwCritServiceName, kMhwCritApiVersion, kMhwCritServiceApiV1Size);
                 if (crit && crit->GetConfigSnapshot) {
                     char modeBuf[128]{};
                     char rateBuf[32]{};
@@ -261,6 +266,112 @@ void TasEngine::PublishShmOnMainThread(const TasTelemetrySnapshot* optFreshSnap,
 void TasEngine::DispatchIpcRpcStatic(TasIpcRpcInvocation& inv, void* userCtx) noexcept {
     auto* self = static_cast<TasEngine*>(userCtx);
     if (self) self->DispatchIpcRpcOnMainThread(inv);
+}
+
+namespace {
+bool SampleThreadRipAndStackSEH(std::uint32_t  tid,
+                                std::uintptr_t exeBase,
+                                std::uintptr_t exeEnd,
+                                std::uintptr_t& outRip,
+                                std::uintptr_t& outRsp,
+                                std::uint32_t   outStackRvas[4],
+                                std::uint32_t&  outStackCnt) noexcept {
+    outRip      = 0U;
+    outRsp      = 0U;
+    outStackCnt = 0U;
+    if (tid == 0U || tid == static_cast<std::uint32_t>(::GetCurrentThreadId())) return false;
+    HANDLE hThr = ::OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT, FALSE, tid);
+    if (!hThr) return false;
+    bool ok = false;
+    if (::SuspendThread(hThr) != static_cast<DWORD>(-1)) {
+        CONTEXT ctx{};
+        ctx.ContextFlags = CONTEXT_CONTROL;
+        if (::GetThreadContext(hThr, &ctx) != FALSE) {
+            outRip = static_cast<std::uintptr_t>(ctx.Rip);
+            outRsp = static_cast<std::uintptr_t>(ctx.Rsp);
+            ok = true;
+            __try {
+                const auto* sp = reinterpret_cast<const std::uintptr_t*>(outRsp);
+                for (std::size_t i = 0U; i < 64U && outStackCnt < 4U; ++i) {
+                    const std::uintptr_t cand = sp[i];
+                    if (exeBase != 0U && cand >= exeBase && cand < exeEnd) {
+                        outStackRvas[outStackCnt++] = static_cast<std::uint32_t>(cand - exeBase);
+                    }
+                }
+            } __except (EXCEPTION_EXECUTE_HANDLER) {
+            }
+        }
+        ::ResumeThread(hThr);
+    }
+    ::CloseHandle(hThr);
+    return ok;
+}
+} // namespace
+
+void TasEngine::OnIpcRpcTimeoutStatic(TasIpcOp op, std::uint32_t timeoutMs, void* userCtx) noexcept {
+    auto* self = static_cast<TasEngine*>(userCtx);
+    if (self) self->OnIpcRpcTimeoutFromPipeThread(op, timeoutMs);
+}
+
+void TasEngine::OnIpcRpcTimeoutFromPipeThread(TasIpcOp op, std::uint32_t timeoutMs) noexcept {
+    if (!host_ || !host_->Log) return;
+    const std::uint32_t mainTid = ffMtMainTid_.load(std::memory_order_acquire);
+    std::uintptr_t rip = 0U, rsp = 0U;
+    std::uint32_t rvas[4]{};
+    std::uint32_t rvaCnt = 0U;
+    const bool sampled = SampleThreadRipAndStackSEH(mainTid, exeBase_, exeEnd_, rip, rsp, rvas, rvaCnt);
+    char stackBuf[96]{};
+    if (rvaCnt > 0U) {
+        std::size_t pos = 0U;
+        for (std::uint32_t i = 0U; i < rvaCnt && pos + 16U < sizeof(stackBuf); ++i) {
+            pos += static_cast<std::size_t>(std::snprintf(
+                stackBuf + pos, sizeof(stackBuf) - pos, "%s+0x%08X", (i > 0U) ? " " : "", rvas[i]));
+        }
+    } else {
+        std::snprintf(stackBuf, sizeof(stackBuf), "none");
+    }
+    char modBuf[80]{};
+    if (sampled && rip != 0U) {
+        if (exeBase_ != 0U && rip >= exeBase_ && rip < exeEnd_) {
+            std::snprintf(modBuf, sizeof(modBuf), "exe+0x%X", static_cast<unsigned>(rip - exeBase_));
+        } else {
+            HMODULE hMod = nullptr;
+            char pathBuf[MAX_PATH]{};
+            if (::GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                                     GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                                     reinterpret_cast<LPCSTR>(rip), &hMod) && hMod &&
+                ::GetModuleFileNameA(hMod, pathBuf, MAX_PATH) > 0U) {
+                const char* base = pathBuf;
+                for (const char* p = pathBuf; *p; ++p) {
+                    if (*p == '\\' || *p == '/') base = p + 1;
+                }
+                const auto modOff = static_cast<unsigned long long>(
+                    rip - reinterpret_cast<std::uintptr_t>(hMod));
+                std::snprintf(modBuf, sizeof(modBuf), "%s+0x%llX", base, modOff);
+            } else {
+                std::snprintf(modBuf, sizeof(modBuf), "unknown");
+            }
+        }
+    } else {
+        std::snprintf(modBuf, sizeof(modBuf), "unsampled");
+    }
+    host_->Log(selfId_,
+               "[tas] WARNING: IPC RPC op=%u timed out after %ums | mainTid=%u ticks(h0=%llu h27=%llu) stall=%u mode=%u paused=%u F=%u pendRw=%u rwSt=%u | rip=0x%llX(%s) rsp=0x%llX stack=[%s]",
+               static_cast<unsigned>(op),
+               static_cast<unsigned>(timeoutMs),
+               static_cast<unsigned>(mainTid),
+               static_cast<unsigned long long>(mainTimingTicks_.load(std::memory_order_acquire)),
+               static_cast<unsigned long long>(mhMainMoveTicks_.load(std::memory_order_acquire)),
+               static_cast<unsigned>(watchdogStallTicks_.load(std::memory_order_acquire)),
+               static_cast<unsigned>(mode_.load(std::memory_order_acquire)),
+               paused_.load(std::memory_order_acquire) ? 1U : 0U,
+               static_cast<unsigned>(curFrame_.load(std::memory_order_acquire)),
+               static_cast<unsigned>(pendingRewindOp_),
+               static_cast<unsigned>(rewind_.Status()),
+               static_cast<unsigned long long>(rip),
+               modBuf,
+               static_cast<unsigned long long>(rsp),
+               stackBuf);
 }
 
 void TasEngine::DispatchIpcRpcOnMainThread(TasIpcRpcInvocation& inv) noexcept {
@@ -816,6 +927,69 @@ void TasEngine::DispatchIpcRpcOnMainThread(TasIpcRpcInvocation& inv) noexcept {
             const bool ok = ApplyTapeRngDirectOnMainThread(req.text, &summary, &err);
             setResp(ok ? TasIpcStatus::Ok : TasIpcStatus::BusyOrInvalid,
                     ok ? summary.c_str() : err.c_str());
+            break;
+        }
+        case TasIpcOp::RewindTo: {
+            TasIpcRewindToReq req{};
+            if (!readPod(&req, sizeof(req))) { setResp(TasIpcStatus::BadRequest, "bad RewindTo payload"); break; }
+            std::string msg;
+            const bool ok = RewindTo(req.targetFrame,
+                                     req.spliceAfter != 0U,
+                                     req.allowRerunFallback != 0U,
+                                     &msg);
+            setResp(ok ? TasIpcStatus::Ok : TasIpcStatus::BusyOrInvalid,
+                    msg.empty() ? (ok ? "rewind queued" : "rewind rejected") : msg.c_str());
+            break;
+        }
+        case TasIpcOp::SaveStateSlot: {
+            TasIpcStateSlotReq req{};
+            if (!readPod(&req, sizeof(req))) { setResp(TasIpcStatus::BadRequest, "bad SaveStateSlot payload"); break; }
+            req.label[sizeof(req.label) - 1U] = '\0';
+            std::string msg;
+            const bool ok = SaveStateSlot(req.slot, req.label[0] ? req.label : nullptr, &msg);
+            setResp(ok ? TasIpcStatus::Ok : TasIpcStatus::BusyOrInvalid,
+                    msg.empty() ? (ok ? "savestate queued" : "savestate failed") : msg.c_str());
+            break;
+        }
+        case TasIpcOp::LoadStateSlot: {
+            TasIpcStateSlotReq req{};
+            if (!readPod(&req, sizeof(req))) { setResp(TasIpcStatus::BadRequest, "bad LoadStateSlot payload"); break; }
+            std::string msg;
+            const bool ok = LoadStateSlot(req.slot, &msg);
+            setResp(ok ? TasIpcStatus::Ok : TasIpcStatus::BusyOrInvalid,
+                    msg.empty() ? (ok ? "loadstate queued" : "loadstate failed") : msg.c_str());
+            break;
+        }
+        case TasIpcOp::RewindClear: {
+            bool clearSlots = false;
+            if (!inv.reqPayload.empty()) {
+                clearSlots = (inv.reqPayload[0] != 0U);
+            }
+            const bool ok = ClearRewindRing(clearSlots);
+            if (ok) {
+                PublishShmOnMainThread(nullptr, nullptr, /*forcePublish=*/true);
+            }
+            setResp(ok ? TasIpcStatus::Ok : TasIpcStatus::NotInitialized,
+                    ok ? "rewind clear queued" : "rewind clear failed");
+            break;
+        }
+        case TasIpcOp::RewindSetConfig: {
+            TasIpcRewindCfgReq req{};
+            if (!readPod(&req, sizeof(req))) { setResp(TasIpcStatus::BadRequest, "bad RewindSetConfig payload"); break; }
+            std::string err;
+            const bool ok = SetRewindConfig(req.budgetMb, req.intervalF, req.enabled, req.diagScan, &err);
+            if (ok) {
+                PublishShmOnMainThread(nullptr, nullptr, /*forcePublish=*/true);
+            }
+            const TasRewindConfig rwCfg = rewind_.GetConfig();
+            char okBuf[112]{};
+            std::snprintf(okBuf, sizeof(okBuf), "rewind=%s budget=%uMB interval=%uF diag=%s",
+                          rwCfg.enabled ? "on" : "off",
+                          static_cast<unsigned>(rwCfg.ramBudgetMb),
+                          static_cast<unsigned>(rwCfg.keyframeIntervalF),
+                          rwCfg.diagScan ? "on" : "off");
+            setResp(ok ? TasIpcStatus::Ok : TasIpcStatus::BadRequest,
+                    ok ? okBuf : (err.empty() ? "rewind config failed" : err.c_str()));
             break;
         }
         default:

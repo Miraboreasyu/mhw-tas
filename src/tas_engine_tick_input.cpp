@@ -377,8 +377,13 @@ void TasEngine::UpdateRenderSkipForTick(bool activeSim,
     in.drawBufParity = drawBufParity;
     in.renderingBusy = renderingBusy;
 
-    renderSkipCtrl_.OnMainTick(in);
+    const bool exitedActive = renderSkipCtrl_.OnMainTick(in);
     renderSkipActive_.store(renderSkipCtrl_.IsActive(), std::memory_order_release);
+    if (exitedActive && exeBase_ != 0U && exeEnd_ > exeBase_ + 0x051C5000U) {
+        // Pillar 2 Invariant 3 (#427): Reset GPU temporal history once on Turbo skip -> 1x/Pause exit
+        // so stale gLuminanceBuffer / GI / SSLR / sVolumeRenderer history never causes glare spikes.
+        ArmGpuTemporalHistoryResetsSEH(exeBase_);
+    }
 }
 
 bool TasEngine::SyncFfMtTripwireObserverOnMainThread(bool wantRegistered) noexcept {

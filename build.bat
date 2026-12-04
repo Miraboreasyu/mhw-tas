@@ -98,6 +98,7 @@ cl.exe /nologo /std:c++17 /O2 /GL /GR- /MP ^
     /I "%SRCDIR%" ^
     "%SRCDIR%\*.cpp" ^
     "%SRCDIR%\dev\tas_profiler_report.cpp" ^
+    "%SRCDIR%\state_runtime\*.cpp" ^
     /Fe:"%OUTDIR%\rng_tas.dll" ^
     /Fo:"%OBJDIR%\\" ^
     /LD ^
@@ -107,6 +108,11 @@ if errorlevel 1 exit /b 1
 
 echo [OK] Built "%OUTDIR%\rng_tas.dll" (%BUILD_LABEL%)
 
+if exist "%ROOT%boot\build_boot.bat" (
+    call "%ROOT%boot\build_boot.bat"
+    if errorlevel 1 exit /b 1
+)
+
 if "%DO_DEPLOY%"=="1" (
     if not exist "%GAME_PLUG_DIR%" mkdir "%GAME_PLUG_DIR%"
     copy /y "%OUTDIR%\rng_tas.dll" "%GAME_PLUG_DIR%\rng_tas.dll" >nul
@@ -115,6 +121,15 @@ if "%DO_DEPLOY%"=="1" (
         exit /b 1
     )
     echo [OK] Deployed to "%GAME_PLUG_DIR%\rng_tas.dll" ^(type `$rng reload tas` in game^)
+    if exist "%OUTDIR%\mhw_tas_boot.dll" (
+        if not exist "%MHW_GAME_DIR%\nativePC\plugins" mkdir "%MHW_GAME_DIR%\nativePC\plugins"
+        copy /y "%OUTDIR%\mhw_tas_boot.dll" "%MHW_GAME_DIR%\nativePC\plugins\mhw_tas_boot.dll" >nul
+        if errorlevel 1 (
+            echo ERROR: Failed copying to "%MHW_GAME_DIR%\nativePC\plugins\mhw_tas_boot.dll"
+            exit /b 1
+        )
+        echo [OK] Deployed to "%MHW_GAME_DIR%\nativePC\plugins\mhw_tas_boot.dll"
+    )
 )
 
 exit /b 0

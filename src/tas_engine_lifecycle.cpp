@@ -20,6 +20,7 @@ bool TasEngine::Init(const MhwRngHostApi* host, MhwRngPluginId selfId) noexcept 
     exeEnd_                  = host->exeEnd;
     unitQueueHelpersVerified_= VerifyUnitQueueHelpersSEH(exeBase_, exeEnd_);
     wwiseWakeVerified_       = VerifyWwiseWakeHelperSEH(exeBase_, exeEnd_);
+    sCameraMoveVerified_     = VerifySCameraMoveHelperSEH(exeBase_, exeEnd_);
     shuttingDown_.store(false, std::memory_order_release);
 
     // Reset ALL per-session runtime state cleanly (hot-reload / in-process re-Init safe, P1-3)
@@ -60,6 +61,7 @@ bool TasEngine::Init(const MhwRngHostApi* host, MhwRngPluginId selfId) noexcept 
 #endif
 
     mainTimingTicks_.store(0ULL, std::memory_order_release);
+    mhMainMoveTicks_.store(0ULL, std::memory_order_release);
     simTickCounter_.store(0ULL, std::memory_order_release);
     lastMainCmdCtrlTick_.store(0ULL, std::memory_order_release);
     worldLeaveEvents_.store(0U, std::memory_order_release);
@@ -69,6 +71,19 @@ bool TasEngine::Init(const MhwRngHostApi* host, MhwRngPluginId selfId) noexcept 
     cachedActiveCam_.store(0U, std::memory_order_release);
     watchdogStallTicks_.store(0U, std::memory_order_release);
     hook0RechainCount_.store(0U, std::memory_order_release);
+    watchdogMoveStallTicks_.store(0U, std::memory_order_release);
+    hook27RechainCount_.store(0U, std::memory_order_release);
+    watchdogLastMoveTicks_         = 0ULL;
+    watchdogHook27RechainAttempts_ = 0U;
+    pendingRewindOp_               = PendingRewindOp::None;
+    pendingRewindTargetFrame_      = 0U;
+    pendingRewindKfFrame_          = kTasRewindSlotEmpty;
+    pendingRewindSlotIdx_          = 0U;
+    pendingRewindSplice_           = false;
+    pendingRewindLabel_[0]         = '\0';
+    rewindCatchupActive_           = false;
+    rewindSpliceAfter_             = false;
+    rewindUnfrozeForBoundary_      = false;
 
     {
         std::lock_guard<std::mutex> lk(stateMx_);
@@ -189,6 +204,7 @@ bool TasEngine::Init(const MhwRngHostApi* host, MhwRngPluginId selfId) noexcept 
     prevCmdAllowed_                = false;
     postRestartTurbo_              = false;
     postRestartHasFfTarget_        = false;
+    postRestartSpliceAfter_        = false;
     postRestartFfTargetFrame_      = 0xFFFFFFFFU;
     restartRequestedBiqSetId_      = kBiqSetAuto;
     restartResolvedBiqSetId_       = kBiqSetSkip;
@@ -276,6 +292,8 @@ bool TasEngine::Init(const MhwRngHostApi* host, MhwRngPluginId selfId) noexcept 
     }
     MakeDirectoryRecursiveA(tasDir_);
     LoadConfigIni();
+    // Initialize production DX11 Rewind Engine (zero hard dependency on mhw_tas_boot.dll; non-fatal if absent or DX12)
+    rewind_.Init(exeBase_, exeEnd_, host_, selfId_, tasDir_.c_str());
 #if TAS_DEV_TOOLS
     LoadAutoVerifyJobIni();
 #endif
@@ -356,7 +374,7 @@ bool TasEngine::Init(const MhwRngHostApi* host, MhwRngPluginId selfId) noexcept 
     patchP1AlreadyPatched_.store(false, std::memory_order_release);
     patchP1AttemptedOnMain_ = false;
 
-    // Install all 27 verified hooks atomically; rollback cleanly on any failure
+    // Install all 31 verified hooks atomically; rollback cleanly on any failure
     const void* hookFns[addr::kHookCount] = {
         reinterpret_cast<const void*>(&TasEngine::Hook_MainUpdateTiming),
         reinterpret_cast<const void*>(&TasEngine::Hook_UnitSortMoveLine),
@@ -384,7 +402,11 @@ bool TasEngine::Init(const MhwRngHostApi* host, MhwRngPluginId selfId) noexcept 
         reinterpret_cast<const void*>(&TasEngine::Hook_EffEmitterDrawB),
         reinterpret_cast<const void*>(&TasEngine::Hook_InstancingLightCb),
         reinterpret_cast<const void*>(&TasEngine::Hook_SMhWwiseManagerMove),
-        reinterpret_cast<const void*>(&TasEngine::Hook_WwiseQueue1Push)
+        reinterpret_cast<const void*>(&TasEngine::Hook_WwiseQueue1Push),
+        reinterpret_cast<const void*>(&TasEngine::Hook_SMhMainMove),
+        reinterpret_cast<const void*>(&TasEngine::Hook_WwiseQueue1Drain),
+        reinterpret_cast<const void*>(&TasEngine::Hook_SMhCameraMove),
+        reinterpret_cast<const void*>(&TasEngine::Hook_SMhRenderUpdateDynRes)
     };
 
     // Pre-reserve ONE 128KB (32 x isolated 4KB W^X pages) arena inside the common +/-2GB
@@ -421,6 +443,7 @@ bool TasEngine::Init(const MhwRngHostApi* host, MhwRngPluginId selfId) noexcept 
             for (std::size_t j = i; j > 1U; --j) {
                 hooks_[j - 1U].Uninstall(500U);
             }
+            rewind_.Shutdown();
             installedHookMask_.store(0U, std::memory_order_release);
 #if TAS_DEV_TOOLS
             prof_.l2Ready.store(false, std::memory_order_release);
@@ -463,6 +486,7 @@ bool TasEngine::Init(const MhwRngHostApi* host, MhwRngPluginId selfId) noexcept 
 
     // Start Phase-1A Dual-Channel IPC (64KB Seqlock SHM + Named Pipe RPC; non-fatal if unavailable)
     const std::uint32_t curPid = static_cast<std::uint32_t>(::GetCurrentProcessId());
+    ipcServer_.SetTimeoutDiagCallback(&TasEngine::OnIpcRpcTimeoutStatic, this);
     if (ipcServer_.Start(curPid, &TasEngine::DispatchIpcRpcStatic, this)) {
         if (host_->Log) {
             host_->Log(selfId_, "[tas] IPC server started (SHM=%s, Pipe=%s)",
@@ -495,6 +519,7 @@ bool TasEngine::Init(const MhwRngHostApi* host, MhwRngPluginId selfId) noexcept 
             }
             ipcServer_.JoinAndCleanup(false);
             betterInq_.Shutdown();
+            rewind_.Shutdown();
             installedHookMask_.store(0U, std::memory_order_release);
 #if TAS_DEV_TOOLS
             prof_.l2Ready.store(false, std::memory_order_release);
@@ -576,6 +601,13 @@ void TasEngine::Shutdown() noexcept {
         }
     }
 
+    // 0a. Shut down Rewind Engine BEFORE unhooking (disarms quarantine, releases epochs, removes VEH/IAT cleanly)
+    pendingRewindOp_          = PendingRewindOp::None;
+    rewindCatchupActive_      = false;
+    rewindSpliceAfter_        = false;
+    rewindUnfrozeForBoundary_ = false;
+    rewind_.Shutdown();
+
     // 0b. Unregister MIRA RNG condition hook & on-demand FF-MT global observer cleanly before unloading
     if (objColRngHookHandle_ != kMhwRngInvalidHandle) {
         if (host_ &&
@@ -596,6 +628,9 @@ void TasEngine::Shutdown() noexcept {
         bool clean = false;
         if (idx == addr::kHookMainUpdateTiming) {
             std::lock_guard<std::mutex> lk(hook0Mx_);
+            clean = hooks_[idx].Uninstall(500U);
+        } else if (idx == addr::kHookSMhMainMove) {
+            std::lock_guard<std::mutex> lk(hook27Mx_);
             clean = hooks_[idx].Uninstall(500U);
         } else {
             clean = hooks_[idx].Uninstall(500U);
@@ -752,8 +787,26 @@ void TasEngine::OnWorldEvent(const MhwRngCustomEvent* ev) noexcept {
     if (std::strcmp(ev->topic, kMhwWorldEvQuestLeave) == 0 ||
         std::strcmp(ev->topic, kMhwWorldEvTitleReturn) == 0) {
         worldLeaveEvents_.fetch_add(1U, std::memory_order_release);
+        rewind_.OnWorldTransition();
     } else if (std::strcmp(ev->topic, kMhwWorldEvQuestEnter) == 0) {
+        // Ignore rewind-induced `questElapsedTicks` backwards jumps within the exact same
+        // quest/stage/player (`mhw_world` treats `prev.questElapsedTicks > curr + 60` as a
+        // quest restart, which would otherwise wipe the rewind ring & savestate slots on
+        // every rollback > 60 frames!).
+        if (ev->payload && ev->payloadSize >= sizeof(MhwWorldEventPayload)) {
+            const auto* wp = static_cast<const MhwWorldEventPayload*>(ev->payload);
+            const bool sameQuestInPlace =
+                (wp->prev.inQuest != 0U) && (wp->curr.inQuest != 0U) &&
+                (wp->prev.questId == wp->curr.questId) && (wp->curr.questId != 0U) &&
+                (wp->prev.stageId == wp->curr.stageId) &&
+                (wp->prev.localPlayerPtr != 0ULL) &&
+                (wp->prev.localPlayerPtr == wp->curr.localPlayerPtr);
+            if (sameQuestInPlace) {
+                return;
+            }
+        }
         worldEnterEvents_.fetch_add(1U, std::memory_order_release);
+        rewind_.OnWorldTransition();
     }
 }
 
@@ -774,6 +827,54 @@ void TasEngine::OnHostMainThreadTick(std::uint64_t /*tickSeq*/) noexcept {
     }
 
     const std::uint64_t curTicks = mainTimingTicks_.load(std::memory_order_acquire);
+
+    // Parallel Hook #27 (`sMhMain::move @ 0x141AF2B60`) cpuopt.dll MinHook watchdog:
+    // If Hook #0 is advancing normally while Hook #27 stalled & its E9 patch was overwritten, auto-rechain!
+    {
+        const std::uint64_t curMoveTicks = mhMainMoveTicks_.load(std::memory_order_acquire);
+        if (curMoveTicks != watchdogLastMoveTicks_) {
+            watchdogLastMoveTicks_ = curMoveTicks;
+            watchdogMoveStallTicks_.store(0U, std::memory_order_release);
+        } else if (curTicks > watchdogLastMainTicks_ && watchdogHook27RechainAttempts_ < 4U) {
+            const std::uint32_t mStall = watchdogMoveStallTicks_.fetch_add(1U, std::memory_order_acq_rel) + 1U;
+            if (mStall >= 30U) {
+                watchdogMoveStallTicks_.store(0U, std::memory_order_release);
+                AtomicDetour& h27 = hooks_[addr::kHookSMhMainMove];
+                bool intact27 = true;
+                {
+                    std::lock_guard<std::mutex> lk(hook27Mx_);
+                    intact27 = h27.MatchesInstalledPatchAtSite();
+                }
+                if (!intact27) {
+                    ++watchdogHook27RechainAttempts_;
+                    const HookSpec& spec27 = addr::kHookSpecs[addr::kHookSMhMainMove];
+                    const std::uintptr_t site27 = exeBase_ + spec27.rva;
+                    char err27[256]{};
+                    bool ok27 = false;
+                    {
+                        std::lock_guard<std::mutex> lk(hook27Mx_);
+                        (void)h27.Uninstall(50U);
+                        ok27 = h27.Install(site27, spec27.prologue, spec27.patchLen,
+                                           reinterpret_cast<const void*>(&TasEngine::Hook_SMhMainMove),
+                                           err27, sizeof(err27), /*allowChain=*/true);
+                    }
+                    if (ok27) {
+                        installedHookMask_.fetch_or(1U << addr::kHookSMhMainMove, std::memory_order_release);
+                        hook27RechainCount_.fetch_add(1U, std::memory_order_release);
+                        if (host_ && host_->Log) {
+                            host_->Log(selfId_,
+                                       "[tas] Watchdog: Hook #27 (sMhMain::move) auto-rechained (attempt=%u/4).",
+                                       watchdogHook27RechainAttempts_);
+                        }
+                    } else if (host_ && host_->Log) {
+                        host_->Log(selfId_,
+                                   "[tas] Watchdog: Hook #27 (sMhMain::move) auto-rechain FAILED: %s", err27);
+                    }
+                }
+            }
+        }
+    }
+
     if (curTicks != watchdogLastMainTicks_) {
         watchdogLastMainTicks_ = curTicks;
         watchdogStallTicks_.store(0U, std::memory_order_release);

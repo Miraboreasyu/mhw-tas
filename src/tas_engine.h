@@ -3,6 +3,7 @@
 // MHW:I 15.23 Standalone TAS Engine
 // ============================================================================
 #include "tas_engine_types.h"
+#include "tas_rewind_engine.h"
 #include "dev/tas_engine_dev_state.h"
 
 namespace tas {
@@ -45,6 +46,29 @@ public:
                  std::uint32_t questId = 0U,
                  std::int32_t biqSetId = kBiqSetAuto);
     bool TakeOverRecord(bool startPaused = false, std::uint32_t slowFactor = 0U);
+
+    // Production DX11 Rewind & Savestate Slot API (`RewindTo` falls back to `RerunTo` when enabled)
+    bool RewindTo(std::uint32_t targetFrame,
+                  bool spliceAfter = false,
+                  bool allowRerunFallback = true,
+                  std::string* outMsg = nullptr);
+    bool SaveStateSlot(std::uint32_t slotIdx,
+                       const char* label = nullptr,
+                       std::string* outMsg = nullptr);
+    bool LoadStateSlot(std::uint32_t slotIdx,
+                       std::string* outMsg = nullptr);
+    bool ClearRewindRing(bool clearSlots = false);
+    bool SetRewindConfig(std::uint32_t budgetMb,
+                         std::uint16_t intervalF,
+                         std::uint8_t enabledOpt,
+                         std::uint8_t diagScanOpt,
+                         std::string* outErr = nullptr);
+    TasRewindConfig GetRewindConfig() const noexcept { return rewind_.GetConfig(); }
+    void GetRewindShmInfo(TasShmRewindInfo& outInfo, std::uint32_t& ioFlags) const noexcept {
+        rewind_.FillShmInfo(outInfo, ioFlags);
+    }
+    std::uint64_t GetMainMoveTicks() const noexcept { return mhMainMoveTicks_.load(std::memory_order_acquire); }
+    std::uint32_t GetHook27RechainCount() const noexcept { return hook27RechainCount_.load(std::memory_order_acquire); }
 
     // Better-IN-Q Loadout query & tape metadata binding
     bool GetBetterInqSetsSnapshot(std::vector<TasIpcBiqSetEntry>& outSets) noexcept;
@@ -281,6 +305,19 @@ public:
         testApplyLobbyTypeFn_ = fn;
     }
     void SetWwiseWakeFnForTest(WwiseWakeFn fn) noexcept { testWwiseWakeFn_ = fn; }
+    void ArmRewindCatchupForTest(std::uintptr_t mhMain, std::uint32_t ffTargetFrame) noexcept {
+        rewindCatchupActive_ = true;
+        rewind_.SetCatchupActive(true);
+        ffTargetFrame_.store(ffTargetFrame, std::memory_order_release);
+        hasFfTarget_.store(true, std::memory_order_release);
+        ApplyTurboState(mhMain, true);
+    }
+    bool IsRewindCatchupActiveForTest() const noexcept {
+        return rewindCatchupActive_ || rewind_.IsCatchupActive();
+    }
+    bool HasFfTargetForTest() const noexcept {
+        return hasFfTarget_.load(std::memory_order_acquire);
+    }
 #endif // TAS_UNIT_TESTS_ENABLED
 
     using AutoRecWatchdogTrigger = tas::AutoRecWatchdogTrigger;
@@ -313,7 +350,7 @@ private:
     TasEngine(const TasEngine&) = delete;
     TasEngine& operator=(const TasEngine&) = delete;
 
-    // 27 Static Hook Trampolines + MIRA RNG Condition Hook & Global Observer
+    // 30 Static Hook Trampolines + MIRA RNG Condition Hook & Global Observer
     static void __fastcall Hook_MainUpdateTiming(std::uintptr_t mhMain);
     static void __fastcall Hook_UnitSortMoveLine(std::uintptr_t moveLine,
                                                  std::uintptr_t outJobArray,
@@ -362,17 +399,27 @@ private:
                                                   std::uintptr_t drawCtx);
     static void __fastcall Hook_SMhWwiseManagerMove(std::uintptr_t sMhWwiseMgr);
     static std::uint8_t __fastcall Hook_WwiseQueue1Push(std::uintptr_t queue, std::uintptr_t req);
+    static void __fastcall Hook_SMhMainMove(std::uintptr_t mhMain);
+    static void __fastcall Hook_WwiseQueue1Drain(std::uintptr_t queue);
+    static void __fastcall Hook_SMhCameraMove(std::uintptr_t sMhCam);
+    static void __fastcall Hook_SMhRenderUpdateDynRes(std::uintptr_t sMhRender);
     static void __fastcall OnObjColTieBreakRngPre(const MhwRngDrawContext* ctx,
                                                   MhwRngHookDecision* ioDecision,
                                                   void* userData);
     static void __fastcall OnGlobalRngObserver(const MhwRngDrawContext* ctx, void* userData);
 
     // Internal main-thread hook bodies
+    void OnSMhMainMovePre(std::uintptr_t mhMain) noexcept;
     void OnMainUpdateTiming(std::uintptr_t mhMain) noexcept;
+    void CaptureRewindPlaybackState(TasRewindPlaybackState& out) const noexcept;
+    void RestoreRewindPlaybackState(const TasRewindPlaybackState& st) noexcept;
+    void CancelRewindTransientOnMainThread() noexcept;
+    bool ExecuteTakeOverSpliceOnMainThread(std::uintptr_t mhMain, bool startPaused, std::uint32_t reqSlow) noexcept;
     void OnSMhPadMove(std::uintptr_t sMhPad) noexcept;
     void OnSMhKeyboardMove(std::uintptr_t sMhKb) noexcept;
     void OnPlCmdCtrlUpdate(std::uintptr_t cmdCtrl) noexcept;
     void OnCameraMove(std::uintptr_t camUnit) noexcept;
+    void OnSMhCameraMove(std::uintptr_t sMhCam) noexcept;
     void OnSMhMouseMove(std::uintptr_t sMhMouse) noexcept;
     void UpdateRenderSkipForTick(bool activeSim,
                                  EngineMode curMode,
@@ -491,6 +538,8 @@ private:
 
     // IPC server helpers (called on main sim thread)
     static void DispatchIpcRpcStatic(TasIpcRpcInvocation& inv, void* userCtx) noexcept;
+    static void OnIpcRpcTimeoutStatic(TasIpcOp op, std::uint32_t timeoutMs, void* userCtx) noexcept;
+    void OnIpcRpcTimeoutFromPipeThread(TasIpcOp op, std::uint32_t timeoutMs) noexcept;
     void DispatchIpcRpcOnMainThread(TasIpcRpcInvocation& inv) noexcept;
     void PublishShmOnMainThread(const TasTelemetrySnapshot* optFreshSnap,
                                 const TasDesyncFingerprint* optNewFp,
@@ -522,9 +571,11 @@ private:
     std::atomic<bool> shuttingDown_{ false };
 
     mutable std::mutex hook0Mx_; // Strictly leaf mutex serializing Watchdog/Shutdown hooks_[0] vs GetHook0Health
+    mutable std::mutex hook27Mx_; // Strictly leaf mutex serializing Watchdog/Shutdown hooks_[27] (sMhMain::move)
     AtomicDetour hooks_[addr::kHookCount];
     std::atomic<std::uint32_t> installedHookMask_{ 0U };
     BetterInqClient betterInq_;
+    TasRewindEngine rewind_;
 
     // Hot-path lock-free flags & Hook #0 liveness watchdog counters
     std::atomic<std::uint8_t> mode_{ static_cast<std::uint8_t>(EngineMode::Idle) };
@@ -575,6 +626,7 @@ private:
     std::atomic<std::uintptr_t> cachedMainCmdCtrl_{ 0U };
     std::atomic<std::uintptr_t> cachedActiveCam_{ 0U };
     std::atomic<std::uint64_t> mainTimingTicks_{ 0ULL };
+    std::atomic<std::uint64_t> mhMainMoveTicks_{ 0ULL };
     std::atomic<std::uint64_t> simTickCounter_{ 0ULL };
     std::atomic<std::uint64_t> lastMainCmdCtrlTick_{ 0ULL };
     std::atomic<std::uint32_t> worldLeaveEvents_{ 0U };
@@ -582,6 +634,8 @@ private:
     std::atomic<std::uint32_t> watchdogInFlight_{ 0U };
     std::atomic<std::uint32_t> watchdogStallTicks_{ 0U };
     std::atomic<std::uint32_t> hook0RechainCount_{ 0U };
+    std::atomic<std::uint32_t> watchdogMoveStallTicks_{ 0U };
+    std::atomic<std::uint32_t> hook27RechainCount_{ 0U };
 
     // Sim-thread owned runtime state (only mutated on main sim thread or under stateMx_ when idle)
     mutable std::mutex stateMx_;
@@ -630,6 +684,7 @@ private:
     std::uint64_t virtualBaseMs_ = 0ULL;
     std::uint64_t virtualSimFrames_ = 0ULL;
     std::uint64_t watchdogLastMainTicks_ = 0ULL;
+    std::uint64_t watchdogLastMoveTicks_ = 0ULL;
     std::uint64_t lastPadTick_ = 0ULL;
     std::uint64_t lastKbTick_ = 0ULL;
     std::uint64_t lastMouseTick_ = 0ULL;
@@ -657,6 +712,7 @@ private:
     float kbmHoldSec_[addr::kKbActionHoldCount]{};
 
     std::uint32_t watchdogRechainAttempts_ = 0U;
+    std::uint32_t watchdogHook27RechainAttempts_ = 0U;
     std::uint32_t postRestartFfTargetFrame_ = 0xFFFFFFFFU;
     std::uint32_t lastActiveFrame_ = 0U;
     std::uint32_t waitingControlPlTicks_ = 0U;
@@ -701,6 +757,7 @@ private:
 
     bool postRestartTurbo_ = false;
     bool postRestartHasFfTarget_= false;
+    bool postRestartSpliceAfter_= false;
     bool verify10TrialUsedTurbo_= false;
     TasFfMode verify10TrialFfMode_ = TasFfMode::RenderSkip;
     std::uint64_t verify10TrialSkipBase_ = 0ULL;
@@ -727,6 +784,7 @@ private:
     WwiseWakeFn testWwiseWakeFn_ = nullptr;
 #endif
     bool wwiseWakeVerified_ = false;
+    bool sCameraMoveVerified_ = false;
     std::vector<UnitJobItem> l15PureJobs_; // main thread only (reusable Line 15 MT batch)
     std::vector<std::uintptr_t> l15SerialUnits_; // main thread only (reusable Line 15 serial tail)
     std::vector<std::uintptr_t> l15QueueDeferred_; // main thread only (reusable MoveLine queue-drain buffer)
@@ -795,6 +853,23 @@ private:
     bool verify10RequireRefFp_ = false;
     bool warnedNativeChatOpen_ = false;
     bool splicedRecording_ = false;
+
+    // Pending main-thread Rewind / Savestate Slot request executed at next `sMhMain::move` PRE-`orig`
+    enum class PendingRewindOp : std::uint8_t {
+        None       = 0,
+        RewindTo   = 1,
+        SaveSlot   = 2,
+        LoadSlot   = 3
+    };
+    PendingRewindOp pendingRewindOp_          = PendingRewindOp::None;
+    std::uint32_t   pendingRewindTargetFrame_ = 0U;
+    std::uint32_t   pendingRewindKfFrame_     = kTasRewindSlotEmpty;
+    std::uint32_t   pendingRewindSlotIdx_     = 0U;
+    bool            pendingRewindSplice_      = false;
+    char            pendingRewindLabel_[32]{};
+    bool            rewindCatchupActive_      = false;
+    bool            rewindSpliceAfter_        = false;
+    bool            rewindUnfrozeForBoundary_ = false;
 
     // Auto-Record & Unified Quest-Completion Auto-Save state (main-thread owned; lastAutoSavedTape_ under stateMx_)
     bool autoRecActive_ = false;

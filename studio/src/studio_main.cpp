@@ -235,7 +235,8 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
     IMGUI_CHECKVERSION();
     ImGui::CreateContext();
     ImGuiIO& io = ImGui::GetIO();
-    io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
+    // Keep ImGuiConfigFlags_NavEnableKeyboard disabled: Studio handles Space/F/G/H/Backspace/F5..F9
+    // directly in HandleHotkeys(), so Dear ImGui NavActivate must never dual-trigger toolbar buttons.
     io.ConfigFlags |= ImGuiConfigFlags_DockingEnable;
     if (smokeTest) {
         io.IniFilename = nullptr; // Never pollute workspace with imgui.ini during smoke test

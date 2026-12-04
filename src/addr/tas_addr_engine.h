@@ -35,6 +35,7 @@ constexpr std::uint32_t kRvaIsD3D12Flag                = 0x051CC080U; // uint8_t
 // Static 3-dword-stride `.rdata` drawPass/subKey table for persistent GPU particle compute keys
 constexpr std::uint32_t kRvaDrawPassKeyTable           = 0x0354CB70U; // uint32_t[] in .rdata
 constexpr std::uint32_t kDrawPassIdxPrimPostMove       = 0x0015U;
+constexpr std::uint32_t kDrawPassIdxPrimShapeMesh      = 0x005DU; // PrimitiveGpuShapeMesh::CSMargeVertexFromSkinMesh (dp=0x02, subKey=0x01 -> 0x10000001)
 constexpr std::uint32_t kDrawPassIdxNPrimUpdate        = 0x0060U;
 constexpr std::uint32_t kDrawPassIdxNPrimReflPass      = 0x009FU;
 constexpr std::uint32_t kDrawPassIdxNPrimLightPass     = 0x00C3U;

@@ -126,6 +126,8 @@ void TasEngine::LoadConfigIni() noexcept {
     ffMtCtrl_.SetConfig1xMode(TasFfMt1xMode::Auto);
     ffMtCtrl_.SetRequestedThreads(kFfMtThreadsAuto);
     ffMtCtrl_.SetVfxLinesEnabled(true); // Default ON: deterministic Line 19/34 VFX split-pass MT (toggle via ff_mt_vfx_lines=0)
+    TasRewindConfig rwCfg{};
+    rewind_.SetConfig(rwCfg);
     try {
         const std::string cfgPath = tasDir_ + "\\mhw_tas.ini";
         std::string content;
@@ -206,11 +208,26 @@ void TasEngine::LoadConfigIni() noexcept {
                 }
             } else if (StrIEqAscii(key, "ff_mt_vfx_lines")) {
                 ffMtCtrl_.SetVfxLinesEnabled(ParseIniBoolVal(val, true));
+            } else if (StrIEqAscii(key, "rewind_enabled")) {
+                rwCfg.enabled = ParseIniBoolVal(val, true);
+            } else if (StrIEqAscii(key, "rewind_interval_f")) {
+                std::uint32_t parsed = 0U;
+                if (ParseIniDecU32(val, parsed) && parsed >= 1U) {
+                    rwCfg.keyframeIntervalF = ClampRewindIntervalF(parsed);
+                }
+            } else if (StrIEqAscii(key, "rewind_budget_mb")) {
+                std::uint32_t parsed = 0U;
+                if (ParseIniDecU32(val, parsed) && parsed >= 1U) {
+                    rwCfg.ramBudgetMb = ClampRewindBudgetMb(parsed);
+                }
+            } else if (StrIEqAscii(key, "rewind_diag_scan")) {
+                rwCfg.diagScan = ParseIniBoolVal(val, false);
             }
         }
+        rewind_.SetConfig(rwCfg);
         if (host_ && host_->Log) {
             host_->Log(selfId_,
-                       "[tas] Loaded %s (auto_skip_cg=%d, join_block=%d, auto_rec=%d, auto_rec_max_resets=%u, target_fps=%.1f, ff_mode=%s, ff_preview_ms=%u, ff_mt_mode=%s, ff_mt_1x=%s, ff_mt_threads=%u, ff_mt_vfx_lines=%d)",
+                       "[tas] Loaded %s (auto_skip_cg=%d, join_block=%d, auto_rec=%d, auto_rec_max_resets=%u, target_fps=%.1f, ff_mode=%s, ff_preview_ms=%u, ff_mt_mode=%s, ff_mt_1x=%s, ff_mt_threads=%u, ff_mt_vfx_lines=%d, rewind=%d/%uMB/%uF/diag=%d)",
                        cfgPath.c_str(),
                        autoSkipCg_.load(std::memory_order_acquire) ? 1 : 0,
                        joinBlockEnabled_.load(std::memory_order_acquire) ? 1 : 0,
@@ -222,7 +239,11 @@ void TasEngine::LoadConfigIni() noexcept {
                        FfMtModeName(GetFfMtMode()),
                        FfMt1xModeName(GetFfMt1xMode()),
                        static_cast<unsigned>(GetFfMtRequestedThreads()),
-                       GetFfMtVfxLinesEnabled() ? 1 : 0);
+                       GetFfMtVfxLinesEnabled() ? 1 : 0,
+                       rwCfg.enabled ? 1 : 0,
+                       static_cast<unsigned>(rwCfg.ramBudgetMb),
+                       static_cast<unsigned>(rwCfg.keyframeIntervalF),
+                       rwCfg.diagScan ? 1 : 0);
         }
     } catch (...) {
     }
@@ -234,7 +255,8 @@ bool TasEngine::SaveConfigIni() const noexcept {
         if (tasDir_.empty()) return false;
         MakeDirectoryRecursiveA(tasDir_);
         const std::string cfgPath = tasDir_ + "\\mhw_tas.ini";
-        char buf[640]{};
+        const TasRewindConfig rwCfg = rewind_.GetConfig();
+        char buf[1024]{};
         std::snprintf(buf, sizeof(buf),
                       "# MHW:I 15.23 rng_tas persistent config\n"
                       "[tas]\n"
@@ -248,7 +270,11 @@ bool TasEngine::SaveConfigIni() const noexcept {
                       "ff_mt_mode = %s\n"
                       "ff_mt_1x = %s\n"
                       "ff_mt_threads = %u\n"
-                      "ff_mt_vfx_lines = %d\n",
+                      "ff_mt_vfx_lines = %d\n"
+                      "rewind_enabled = %d\n"
+                      "rewind_interval_f = %u\n"
+                      "rewind_budget_mb = %u\n"
+                      "rewind_diag_scan = %d\n",
                       autoSkipCg_.load(std::memory_order_acquire) ? 1 : 0,
                       joinBlockEnabled_.load(std::memory_order_acquire) ? 1 : 0,
                       autoRecEnabled_.load(std::memory_order_acquire) ? 1 : 0,
@@ -259,7 +285,11 @@ bool TasEngine::SaveConfigIni() const noexcept {
                       FfMtModeName(GetFfMtMode()),
                       FfMt1xModeName(GetFfMt1xMode()),
                       static_cast<unsigned>(GetFfMtRequestedThreads()),
-                      GetFfMtVfxLinesEnabled() ? 1 : 0);
+                      GetFfMtVfxLinesEnabled() ? 1 : 0,
+                      rwCfg.enabled ? 1 : 0,
+                      static_cast<unsigned>(rwCfg.keyframeIntervalF),
+                      static_cast<unsigned>(rwCfg.ramBudgetMb),
+                      rwCfg.diagScan ? 1 : 0);
         return WriteTextFileAtomic(cfgPath, buf);
     } catch (...) {
         return false;

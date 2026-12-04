@@ -111,6 +111,8 @@ bool Test_Phase2A_Arena32NonPreviewSkipsAndInstancingV50Mt() {
         EXPECT(arenaBase != 0U, "Test 55(1): ReserveHookArena failed");
 
         g_arena32Calls.store(0U, std::memory_order_release);
+        std::uintptr_t targetArenaBase = arenaBase;
+        std::size_t    spillIdx        = kCount20;
         for (std::size_t i = 0U; i < kCount20; ++i) {
             char err[128]{};
             const std::uintptr_t site = lo + i * 32U;
@@ -119,9 +121,41 @@ bool Test_Phase2A_Arena32NonPreviewSkipsAndInstancingV50Mt() {
                                                err, sizeof(err)),
                    "Test 55(1): detour %zu install failed: %s", i, err);
             const std::uintptr_t relay = g_arena32Detours[i].RelayAddr();
-            EXPECT(relay >= arenaBase && relay < arenaBase + 0x20000U,
+            if (spillIdx == kCount20 && !(relay >= targetArenaBase && relay < targetArenaBase + 0x20000U)) {
+                // Prior test suites may have left < 20 fresh uncommitted pages in `arenaBase`;
+                // the first detour that spills opens a brand-new 128KB (32-page) arena whose
+                // base is `relay` (page 0 of the new arena), and all remaining detours fit there.
+                spillIdx        = i;
+                targetArenaBase = relay;
+            }
+            EXPECT(relay >= targetArenaBase && relay < targetArenaBase + 0x20000U,
                    "Test 55(1): detour %zu relay 0x%llX outside single 128KB arena 0x%llX",
-                   i, static_cast<unsigned long long>(relay), static_cast<unsigned long long>(arenaBase));
+                   i, static_cast<unsigned long long>(relay), static_cast<unsigned long long>(targetArenaBase));
+        }
+        // If detours [0..spillIdx) drained the tail of a partially-used arena from earlier tests,
+        // uninstall and re-install ONLY those [0..spillIdx) detours while [spillIdx..kCount20) stay
+        // live in `targetArenaBase`: since `arenaBase` now has 0 fresh pages and `targetArenaBase`
+        // has `32 - (20 - spillIdx) = 12 + spillIdx >= spillIdx` fresh pages, ALL 20 simultaneous
+        // detours must now reside inside the single 128KB arena `targetArenaBase`!
+        if (spillIdx > 0U && spillIdx < kCount20) {
+            for (std::size_t i = 0U; i < spillIdx; ++i) {
+                EXPECT(g_arena32Detours[i].Uninstall(500U), "Test 55(1): tail detour %zu uninstall failed", i);
+            }
+            for (std::size_t i = 0U; i < spillIdx; ++i) {
+                char err[128]{};
+                const std::uintptr_t site = lo + i * 32U;
+                EXPECT(g_arena32Detours[i].Install(site, kFnBytes, 5U,
+                                                   reinterpret_cast<const void*>(&Hook_Arena32_Slot),
+                                                   err, sizeof(err)),
+                       "Test 55(1): tail detour %zu reinstall failed: %s", i, err);
+                const std::uintptr_t relay = g_arena32Detours[i].RelayAddr();
+                EXPECT(relay >= targetArenaBase && relay < targetArenaBase + 0x20000U,
+                       "Test 55(1): reinstalled detour %zu relay 0x%llX outside single 128KB arena 0x%llX",
+                       i, static_cast<unsigned long long>(relay), static_cast<unsigned long long>(targetArenaBase));
+            }
+        }
+        for (std::size_t i = 0U; i < kCount20; ++i) {
+            const std::uintptr_t site = lo + i * 32U;
             const auto fn = reinterpret_cast<std::int32_t(__fastcall*)(std::int32_t)>(site);
             EXPECT(fn(static_cast<std::int32_t>(i)) == static_cast<std::int32_t>(i) + 1000,
                    "Test 55(1): hooked fn %zu mismatch", i);
@@ -328,8 +362,8 @@ bool Test_Phase2A_Arena32NonPreviewSkipsAndInstancingV50Mt() {
         host.UnregisterGlobalObserver = &Mock_UnregisterGlobalObserver52;
 
         EXPECT(eng.Init(&host, 55U), "Test 55(3): TasEngine::Init failed");
-        EXPECT(eng.GetStatusSnapshot().installedHookMask == 0x07FFFFFFU,
-               "Test 55(3): expected 19-hook mask 0x1FFFFF, got 0x%X", eng.GetStatusSnapshot().installedHookMask);
+        EXPECT(eng.GetStatusSnapshot().installedHookMask == 0x7FFFFFFFU,
+               "Test 55(3): expected 31-hook mask 0x7FFFFFFF, got 0x%X", eng.GetStatusSnapshot().installedHookMask);
 
         const auto callMain      = reinterpret_cast<void(__fastcall*)(std::uintptr_t)>(exeBase + tas::addr::kRvaMainUpdateTiming);
         const auto callShadow1   = reinterpret_cast<std::uint8_t(__fastcall*)(std::uintptr_t, std::uintptr_t, std::uintptr_t)>(exeBase + tas::addr::kRvaUmbraShadowCull);
@@ -397,7 +431,16 @@ bool Test_Phase2A_Arena32NonPreviewSkipsAndInstancingV50Mt() {
         EXPECT(eng.IsRenderSkipActive() && eng.IsRenderSkipQueuedThisTick(),
                "Test 55(3): second FF frame must be NON-PREVIEW (skipQueued==true)");
 
-        // On NON-PREVIEW frame: Hooks #10, #16, #17 ALL skip cleanly (including drawModel from worker threads)!
+        // On NON-PREVIEW frame: Hooks #10, #16, #17 ALL skip cleanly (including drawModel from worker threads)
+        // when `cDraw` is in a main scene pass (`drawPass != 0`), while `drawPass == 0` (`uSpecularProbe` etc.)
+        // MUST pass through untouched!
+        alignas(16) std::uint8_t fakeCDrawScene[0x200]{};
+        alignas(16) std::uint8_t fakeCDrawPass0[0x200]{};
+        *reinterpret_cast<std::uint32_t*>(fakeCDrawScene + 0x154U) = 0x02U; // drawPass = 2 (main scene)
+        *reinterpret_cast<std::uint32_t*>(fakeCDrawPass0 + 0x154U) = 0x00U; // drawPass = 0 (sacred persistent bake)
+        const auto cDrawScenePtr = reinterpret_cast<std::uintptr_t>(fakeCDrawScene);
+        const auto cDrawPass0Ptr = reinterpret_cast<std::uintptr_t>(fakeCDrawPass0);
+
         const std::uint32_t sh1Np = g_t55.shadow1Calls;
         const std::uint32_t sh2Np = g_t55.shadow2Calls;
         const std::uint32_t dmNp  = g_t55.drawModelCalls;
@@ -405,27 +448,34 @@ bool Test_Phase2A_Arena32NonPreviewSkipsAndInstancingV50Mt() {
                "Test 55(3): Non-preview shadowCull must skip & return 0");
         EXPECT(callShadow2(g_t55.fakeUmbra, 0U, 0U) == 0U && g_t55.shadow2Calls == sh2Np,
                "Test 55(3): Non-preview shadowCull2 must skip & return 0");
-        callDrawModel(1U, 2U, 3U, 4U, 5U);
-        std::thread dmW1([&]() { callDrawModel(1U, 2U, 3U, 4U, 5U); });
-        std::thread dmW2([&]() { callDrawModel(1U, 2U, 3U, 4U, 5U); });
+        // Pillar 2 Invariant 1: drawPass == 0 MUST pass through even on non-preview skip tick!
+        callDrawModel(1U, cDrawPass0Ptr, 3U, 4U, 0x55AAU);
+        EXPECT(g_t55.drawModelCalls == dmNp + 1U && g_t55.drawModelArgs[4] == 0x55AAU &&
+               eng.GetDrawModelSkippedCount() == 0ULL,
+               "Test 55(3): Non-preview drawPass==0 drawModel must NOT skip (calls=%u skip=%llu)",
+               g_t55.drawModelCalls, static_cast<unsigned long long>(eng.GetDrawModelSkippedCount()));
+        callDrawModel(1U, cDrawScenePtr, 3U, 4U, 5U);
+        std::thread dmW1([&]() { callDrawModel(1U, cDrawScenePtr, 3U, 4U, 5U); });
+        std::thread dmW2([&]() { callDrawModel(1U, cDrawScenePtr, 3U, 4U, 5U); });
         dmW1.join();
         dmW2.join();
-        EXPECT(g_t55.drawModelCalls == dmNp &&
+        EXPECT(g_t55.drawModelCalls == dmNp + 1U &&
                eng.GetShadowCullSkippedCount() == 2ULL &&
                eng.GetDrawModelSkippedCount() == 3ULL,
                "Test 55(3): Non-preview skips expected sh=2, dm=3 (got sh=%llu dm=%llu)",
                static_cast<unsigned long long>(eng.GetShadowCullSkippedCount()),
                static_cast<unsigned long long>(eng.GetDrawModelSkippedCount()));
 
-        // Switch to ff_mode=render mid-FF -> immediately disables non-preview skips!
+        // Switch to ff_mode=render mid-FF -> takes effect cleanly on next OnMainTick (without wiping in-flight parity slot)!
         EXPECT(eng.SetFfMode(tas::TasFfMode::Render), "Test 55(3): switch ff_mode=render");
-        EXPECT(!eng.IsRenderSkipQueuedThisTick(), "Test 55(3): ff_mode=render must clear skipQueued immediately");
+        callMain(g_t55.fakeMain);
+        EXPECT(!eng.IsRenderSkipQueuedThisTick(), "Test 55(3): ff_mode=render must clear skipQueued on next tick");
         EXPECT(callShadow1(g_t55.fakeUmbra, 0U, 0U) == 0x5AU && g_t55.obsShadow1Active == 1U,
                "Test 55(3): ff_mode=render Tier1a shadowCull must run serial");
         EXPECT(callShadow2(g_t55.fakeUmbra, 0U, 0U) == 0x6BU && g_t55.obsShadow2Active == 4U,
                "Test 55(3): ff_mode=render shadowCull2 must run 4T MT");
-        callDrawModel(0x1U, 0x2U, 0x3U, 0x4U, 0x777U);
-        EXPECT(g_t55.drawModelCalls == dmNp + 1U && g_t55.drawModelArgs[4] == 0x777U &&
+        callDrawModel(0x1U, cDrawScenePtr, 0x3U, 0x4U, 0x777U);
+        EXPECT(g_t55.drawModelCalls == dmNp + 2U && g_t55.drawModelArgs[4] == 0x777U &&
                eng.GetShadowCullSkippedCount() == 2ULL && eng.GetDrawModelSkippedCount() == 3ULL,
                "Test 55(3): ff_mode=render must forward drawModel and leave skip counts unchanged");
 
@@ -485,7 +535,7 @@ bool Test_Phase2A_Arena32NonPreviewSkipsAndInstancingV50Mt() {
 bool Test56_Part1() {
     // 1. Pure unit tests: Line 15 & Line 10 purity predicate, IsDefaultMhModelCbPure, [B2] v50, [E] Class profile, L2 sMhNetwork
     {
-        static_assert(tas::addr::kHookCount == 27U, "Expected 21 hooks after Stage P2-A Pass 2");
+        static_assert(tas::addr::kHookCount == 31U, "Expected 31 hooks including Rewind, sMhCamera::move & updateDynamicResolution");
         static_assert(tas::kFfMtScopeCount == 10U, "Expected 10 FF-MT scopes (UnitV50 removed in v1.0.0)");
         static_assert(tas::FfMtScopeBit(tas::kFfMtScopeMoveLine15) == 0x40U, "MoveL15 bit must be 0x40");
         static_assert(tas::FfMtScopeBit(tas::kFfMtScopeMoveLine10) == 0x80U, "MoveL10 bit must be 0x80");

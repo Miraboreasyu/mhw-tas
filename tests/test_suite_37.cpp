@@ -476,8 +476,8 @@ bool Test_Phase2A_Pass2_NetworkThrottle_Line15SplitMt_ExtendedProfiler() {
         const std::uint32_t obsRegBase56   = g_t52.obsRegCount;
         const std::uint32_t obsUnregBase56 = g_t52.obsUnregCount;
         EXPECT(eng.Init(&host, 56U), "Test 56(2): TasEngine::Init failed");
-        EXPECT(eng.GetStatusSnapshot().installedHookMask == 0x07FFFFFFU,
-               "Test 56(2): expected 21-hook mask 0x1FFFFF, got 0x%X", eng.GetStatusSnapshot().installedHookMask);
+        EXPECT(eng.GetStatusSnapshot().installedHookMask == 0x7FFFFFFFU,
+               "Test 56(2): expected 31-hook mask 0x7FFFFFFF, got 0x%X", eng.GetStatusSnapshot().installedHookMask);
         EXPECT(g_t52.obsRegCount == obsRegBase56 && !eng.IsFfMtObserverRegistered(),
                "Test 56(2): Init() must NOT register GlobalObserver");
         eng.SetUnitMoveLineTargetsForTest(&Mock_ExecuteJob_56, &Mock_UnitGenericMove_56);

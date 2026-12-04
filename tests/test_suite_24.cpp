@@ -136,10 +136,10 @@ bool Test_TurboTier2RenderSkip_StateMachineHooksIpcAndIni() {
 
         // Live per-frame mock command buffers (re-seeded before every dispatch)
         struct alignas(16) LiveCmd { std::uint8_t b[0x60]{}; };
-        LiveCmd liveDx12Cmds[7]{};
-        tas::DrawCmdEntry liveDx12List[7]{};
-        LiveCmd liveDx11Cmds[4]{};
-        tas::DrawCmdEntry liveDx11List[2][4]{};
+        LiveCmd liveDx12Cmds[10]{};
+        tas::DrawCmdEntry liveDx12List[10]{};
+        LiveCmd liveDx11Cmds[6]{};
+        tas::DrawCmdEntry liveDx11List[2][6]{};
         constexpr std::uintptr_t kLiveFakeBar = 0x0000000055551000ULL;
 
         auto resetLiveCmds = [&]() {
@@ -161,6 +161,12 @@ bool Test_TurboTier2RenderSkip_StateMachineHooksIpcAndIni() {
             *reinterpret_cast<std::uint32_t*>(liveDx12Cmds[5].b) = 0x06U;
             // 6: System_CopyToBackBuffer (0x00, 0x8FFFFFFF) -> MUST preserve!
             *reinterpret_cast<std::uint32_t*>(liveDx12Cmds[6].b) = 0x00U;
+            // 7: drawPass == 0 one-shot Draw (0x00, PrecomputeEnvironmentBRDF / uSpecularProbe) -> MUST preserve!
+            *reinterpret_cast<std::uint32_t*>(liveDx12Cmds[7].b) = 0x00U;
+            // 8: drawPass == 0 ClearRT (0x08, mTextureStream) -> MUST preserve!
+            *reinterpret_cast<std::uint32_t*>(liveDx12Cmds[8].b) = 0x08U;
+            // 9: DX12 cpUpdateBufferFromMesh compute (0x06, dp=2, subKey=0x64) -> MUST preserve!
+            *reinterpret_cast<std::uint32_t*>(liveDx12Cmds[9].b) = 0x06U;
 
             liveDx12List[0] = { (0x02U << 27U) | 1U, 0U, &liveDx12Cmds[0] };
             liveDx12List[1] = { (0x02U << 27U) | 2U, 0U, &liveDx12Cmds[1] };
@@ -169,26 +175,33 @@ bool Test_TurboTier2RenderSkip_StateMachineHooksIpcAndIni() {
             liveDx12List[4] = { kLiveNPrimUpdKey,    0U, &liveDx12Cmds[4] };
             liveDx12List[5] = { kLivePostFxCsKey,    0U, &liveDx12Cmds[5] };
             liveDx12List[6] = { tas::kDrawCopyToBackBufferSortKey, 0U, &liveDx12Cmds[6] };
+            liveDx12List[7] = { (0x00U << 27U) | 7U, 0U, &liveDx12Cmds[7] };
+            liveDx12List[8] = { (0x00U << 27U) | 8U, 0U, &liveDx12Cmds[8] };
+            liveDx12List[9] = { tas::kSortKeyCpUpdateBufFromMeshDx12, 0U, &liveDx12Cmds[9] };
 
             *reinterpret_cast<std::uintptr_t*>(mhRenderPtr + tas::addr::kOffRenderDx12FlatEntries) =
                 reinterpret_cast<std::uintptr_t>(liveDx12List);
-            *reinterpret_cast<std::uint32_t*>(mhRenderPtr + tas::addr::kOffRenderDx12FlatCount) = 7U;
+            *reinterpret_cast<std::uint32_t*>(mhRenderPtr + tas::addr::kOffRenderDx12FlatCount) = 10U;
 
             std::memset(liveDx11Cmds, 0, sizeof(liveDx11Cmds));
             *reinterpret_cast<std::uint32_t*>(liveDx11Cmds[0].b) = 0x01U; // 3D draw -> neutralize
             *reinterpret_cast<std::uint32_t*>(liveDx11Cmds[1].b) = 0x06U; // nPrim_post1 compute -> preserve!
             *reinterpret_cast<std::uint32_t*>(liveDx11Cmds[2].b) = 0x06U; // Post-FX compute -> neutralize!
             *reinterpret_cast<std::uint32_t*>(liveDx11Cmds[3].b) = 0x00U; // CopyToBackBuffer -> preserve!
+            *reinterpret_cast<std::uint32_t*>(liveDx11Cmds[4].b) = 0x0AU; // drawPass==0 Blit -> preserve!
+            *reinterpret_cast<std::uint32_t*>(liveDx11Cmds[5].b) = 0x06U; // WaterWaveComputeHeightMap (dp=5) -> preserve!
             for (int p = 0; p < 2; ++p) {
                 liveDx11List[p][0] = { (0x02U << 27U) | 1U, 0U, &liveDx11Cmds[0] };
                 liveDx11List[p][1] = { kLiveNPrimReflKey,   0U, &liveDx11Cmds[1] };
                 liveDx11List[p][2] = { kLivePostFxCsKey,    0U, &liveDx11Cmds[2] };
                 liveDx11List[p][3] = { tas::kDrawCopyToBackBufferSortKey, 0U, &liveDx11Cmds[3] };
+                liveDx11List[p][4] = { (0x00U << 27U) | 9U, 0U, &liveDx11Cmds[4] };
+                liveDx11List[p][5] = { tas::kSortKeyWaterWaveDx11, 0U, &liveDx11Cmds[5] };
                 *reinterpret_cast<std::uintptr_t*>(mhRenderPtr + tas::addr::kOffRenderDrawEntries +
                                                    static_cast<std::size_t>(p) * sizeof(std::uintptr_t)) =
                     reinterpret_cast<std::uintptr_t>(liveDx11List[p]);
                 *reinterpret_cast<std::uint32_t*>(mhRenderPtr + tas::addr::kOffRenderDrawEntryCount +
-                                                  static_cast<std::size_t>(p) * sizeof(std::uint32_t)) = 4U;
+                                                  static_cast<std::size_t>(p) * sizeof(std::uint32_t)) = 6U;
             }
         };
         resetLiveCmds();
@@ -249,9 +262,9 @@ bool Test_TurboTier2RenderSkip_StateMachineHooksIpcAndIni() {
             }
         } cleanup44{ eng, iniPath, tapePath, fpPath, fakeExe };
 
-        EXPECT(eng.Init(&host, 1U), "Test 44(B1): Init failed on 16 hooks");
-        EXPECT(eng.GetStatusSnapshot().installedHookMask == 0x07FFFFFFU,
-               "Test 44(B1): Expected installedHookMask 0x1FFFFF, got 0x%X", eng.GetStatusSnapshot().installedHookMask);
+        EXPECT(eng.Init(&host, 1U), "Test 44(B1): Init failed on 30 hooks");
+        EXPECT(eng.GetStatusSnapshot().installedHookMask == 0x7FFFFFFFU,
+               "Test 44(B1): Expected installedHookMask 0x7FFFFFFF, got 0x%X", eng.GetStatusSnapshot().installedHookMask);
         EXPECT(eng.GetFfMode() == tas::TasFfMode::RenderSkip && eng.GetFfPreviewMs() == 100U && !eng.IsRenderSkipActive(),
                "Test 44(B1): Default ffMode should be RenderSkip/100ms/inactive");
 
@@ -373,7 +386,10 @@ bool Test_TurboTier2RenderSkip_StateMachineHooksIpcAndIni() {
                    (*reinterpret_cast<const std::uint32_t*>(liveDx12Cmds[3].b) & tas::kDrawOpMask) == tas::kDrawOpBarrierSync &&
                    (*reinterpret_cast<const std::uint32_t*>(liveDx12Cmds[4].b) & tas::kDrawOpMask) == 0x06U &&
                    (*reinterpret_cast<const std::uint32_t*>(liveDx12Cmds[5].b) & tas::kDrawOpMask) == tas::kDrawOpNop &&
-                   (*reinterpret_cast<const std::uint32_t*>(liveDx12Cmds[6].b) & tas::kDrawOpMask) == 0x00U,
+                   (*reinterpret_cast<const std::uint32_t*>(liveDx12Cmds[6].b) & tas::kDrawOpMask) == 0x00U &&
+                   (*reinterpret_cast<const std::uint32_t*>(liveDx12Cmds[7].b) & tas::kDrawOpMask) == 0x00U &&
+                   (*reinterpret_cast<const std::uint32_t*>(liveDx12Cmds[8].b) & tas::kDrawOpMask) == 0x08U &&
+                   (*reinterpret_cast<const std::uint32_t*>(liveDx12Cmds[9].b) & tas::kDrawOpMask) == 0x06U,
                    "Test 44(B4 DX12 f=%d): Neutralization check failed (op0..6=0x%X,0x%X,0x%X,0x%X,0x%X,0x%X,0x%X)",
                    f,
                    (*reinterpret_cast<const std::uint32_t*>(liveDx12Cmds[0].b) & tas::kDrawOpMask),
@@ -398,32 +414,51 @@ bool Test_TurboTier2RenderSkip_StateMachineHooksIpcAndIni() {
         EXPECT((*reinterpret_cast<const std::uint32_t*>(liveDx11Cmds[0].b) & tas::kDrawOpMask) == tas::kDrawOpNop &&
                (*reinterpret_cast<const std::uint32_t*>(liveDx11Cmds[1].b) & tas::kDrawOpMask) == 0x06U &&
                (*reinterpret_cast<const std::uint32_t*>(liveDx11Cmds[2].b) & tas::kDrawOpMask) == tas::kDrawOpNop &&
-               (*reinterpret_cast<const std::uint32_t*>(liveDx11Cmds[3].b) & tas::kDrawOpMask) == 0x00U,
-               "Test 44(B4b DX11): DX11 draw & post-FX compute must neutralize while preserving nPrim compute & 0x8FFFFFFF");
+               (*reinterpret_cast<const std::uint32_t*>(liveDx11Cmds[3].b) & tas::kDrawOpMask) == 0x00U &&
+               (*reinterpret_cast<const std::uint32_t*>(liveDx11Cmds[4].b) & tas::kDrawOpMask) == 0x0AU &&
+               (*reinterpret_cast<const std::uint32_t*>(liveDx11Cmds[5].b) & tas::kDrawOpMask) == 0x06U,
+               "Test 44(B4b DX11): DX11 draw & post-FX compute must neutralize while preserving nPrim, dp==0 Blit, WaterWave & 0x8FFFFFFF");
 
         // Restore DX12 parallel sentinel for remaining checks
         *reinterpret_cast<std::uint8_t*>(exeBase + tas::addr::kRvaIsD3D12Flag)         = 1U;
         *reinterpret_cast<std::uint8_t*>(mhRenderPtr + tas::addr::kOffRenderParallel)  = 1U;
 
-        // Live toggle `ff_mode` -> `Render` mid-burst must immediately clear pending skips & pass through!
+        // Live toggle `ff_mode` -> `Render` mid-burst while a parallel skip is in flight:
+        //   - Queue one parallel skip frame (T-1) into writeParity P
+        //   - Toggle SetFfMode(Render): MUST NOT wipe P so RenderingThread still neutralizes T-1's stripped draw list!
+        //   - Next frame (T): Main Thread records full 3D into P^1, RenderingThread neutralizes T-1 (kDrawOpNop)
+        //   - Following frame (T+1): RenderingThread renders full 3D frame T (0x01U)!
+        runFrame(); // Queues parallel skip into current write parity P
+        EXPECT(eng.IsRenderSkipActive() && eng.IsRenderSkipQueuedThisTick(),
+               "Test 44(B4 Render pre): Expected parallel skip queued before SetFfMode(Render)");
         EXPECT(eng.SetFfMode(tas::TasFfMode::Render, 0U, nullptr), "Test 44(B4): SetFfMode(Render) failed");
-        runFrame();
+        runFrame(); // RenderingThread drains & neutralizes T-1's stripped draw list; Main Thread records full 3D T
+        EXPECT(!eng.IsRenderSkipActive() && !eng.IsRenderSkipQueuedThisTick() &&
+               (*reinterpret_cast<const std::uint32_t*>(liveDx12Cmds[0].b) & tas::kDrawOpMask) == tas::kDrawOpNop,
+               "Test 44(B4 Render T): In-flight stripped frame T-1 MUST still be neutralized on mode switch");
+        runFrame(); // RenderingThread renders full 3D frame T
         EXPECT(!eng.IsRenderSkipActive() &&
                (*reinterpret_cast<const std::uint32_t*>(liveDx12Cmds[0].b) & tas::kDrawOpMask) == 0x01U,
-               "Test 44(B4 Render): Switching to Render mode must immediately stop neutralizing");
+               "Test 44(B4 Render T+1): First non-skipped frame after Render switch must render full 3D");
 
-        // Switch back to RenderSkip + Pause mid-burst -> Pause MUST immediately clear BOTH parity slots!
+        // Switch back to RenderSkip + Pause mid-burst -> Pause MUST preserve T-1's in-flight parity slot
+        // so RenderingThread neutralizes T-1 cleanly, then renders the full 3D paused frame on the next dispatch!
         EXPECT(eng.SetFfMode(tas::TasFfMode::RenderSkip, 500U, nullptr), "Test 44(B4): SetFfMode(RenderSkip) failed");
         runFrame(); // Preview queued
-        runFrame(); // Skip queued
-        EXPECT(eng.IsRenderSkipActive(), "Test 44(B4 re-skip): Expected active skip after re-enabling RenderSkip");
+        runFrame(); // Skip queued into P_b
+        EXPECT(eng.IsRenderSkipActive() && eng.IsRenderSkipQueuedThisTick(),
+               "Test 44(B4 re-skip): Expected active skip after re-enabling RenderSkip");
         EXPECT(eng.Pause(), "Test 44(B4): Pause failed");
-        runFrame();
+        runFrame(); // Main Thread writes full 3D paused frame into P_a; RenderingThread neutralizes stripped P_b!
+        EXPECT(!eng.IsRenderSkipActive() && !eng.IsRenderSkipQueuedThisTick() &&
+               (*reinterpret_cast<const std::uint32_t*>(liveDx12Cmds[0].b) & tas::kDrawOpMask) == tas::kDrawOpNop,
+               "Test 44(B4 Pause T): RenderingThread MUST neutralize in-flight stripped frame on Pause");
+        runFrame(); // RenderingThread renders full 3D paused frame P_a!
         EXPECT(!eng.IsRenderSkipActive() &&
                (*reinterpret_cast<const std::uint32_t*>(liveDx12Cmds[0].b) & tas::kDrawOpMask) == 0x01U,
-               "Test 44(B4 Pause): Pause must immediately disable skip and render full 3D frame");
+               "Test 44(B4 Pause T+1): Paused frame must render full 3D cleanly");
 
-        // Resume + FF to end of 30-frame tape -> final frame (`approachingStop`) MUST clear both slots & render!
+        // Resume + FF to end of 30-frame tape -> approachingStop un-skips final frames while neutralizing T-1!
         EXPECT(eng.Resume(), "Test 44(B4): Resume failed");
         runFrame();
         EXPECT(eng.SetFastForward(false, 0xFFFFFFFFU), "Test 44(B4): Re-enable FF failed");

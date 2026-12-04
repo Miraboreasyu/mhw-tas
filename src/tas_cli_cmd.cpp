@@ -610,6 +610,187 @@ void __fastcall Cmd_Tas(int argc, const char* const* argv, const char* /*rawArgS
         return;
     }
 
+    if (StrIEq(sub, "rewind") || StrIEq(sub, "rew")) {
+        if (argc < 2 || StrIEq(argv[1], "status")) {
+            tas::TasShmRewindInfo rw{};
+            std::uint32_t rwFlags = 0U;
+            eng.GetRewindShmInfo(rw, rwFlags);
+            const tas::TasRewindConfig cfg = eng.GetRewindConfig();
+            ChatPrintfSafe(
+                host,
+                "[tas] Rewind=%s (cfg=%s, diag=%s) | KFs=%u [F%u..F%u] | RAM=%u/%uMB | int=%uF | fail=%u%s%s",
+                tas::RewindStatusName(static_cast<tas::TasRewindStatus>(rw.status)),
+                cfg.enabled ? "ON" : "OFF",
+                cfg.diagScan ? "ON" : "OFF",
+                static_cast<unsigned>(rw.keyframeCount),
+                (rw.ringOldestFrame == tas::kTasRewindSlotEmpty) ? 0U : rw.ringOldestFrame,
+                (rw.ringNewestFrame == tas::kTasRewindSlotEmpty) ? 0U : rw.ringNewestFrame,
+                static_cast<unsigned>(rw.usedMb),
+                static_cast<unsigned>(rw.budgetMb),
+                static_cast<unsigned>(rw.keyframeIntervalF),
+                static_cast<unsigned>(rw.failCount),
+                rw.lastFailLog[0] ? " lastFail=" : "",
+                rw.lastFailLog[0] ? rw.lastFailLog : "");
+            return;
+        }
+        if (StrIEq(argv[1], "clear")) {
+            const bool clearSlots = (argc >= 3 && (StrIEq(argv[2], "all") || StrIEq(argv[2], "slots")));
+            if (eng.ClearRewindRing(clearSlots)) {
+                ChatPrintfSafe(host, "[tas] Rewind ring clear queued%s.", clearSlots ? " (+ savestate slots)" : "");
+            } else {
+                ChatPrintSafe(host, "[tas] Rewind clear failed: TAS engine not initialized.");
+            }
+            return;
+        }
+        if (StrIEq(argv[1], "on") || StrIEq(argv[1], "off")) {
+            const std::uint8_t enVal = StrIEq(argv[1], "on") ? 1U : 0U;
+            std::string err;
+            if (eng.SetRewindConfig(0U, 0U, enVal, 0xFFU, &err)) {
+                ChatPrintfSafe(host, "[tas] Rewind -> %s (saved to mhw_tas.ini).", enVal ? "ON" : "OFF");
+            } else {
+                ChatPrintfSafe(host, "[tas] Rewind config failed: %s", err.c_str());
+            }
+            return;
+        }
+        if (StrIEq(argv[1], "diag")) {
+            if (argc < 3) {
+                ChatPrintfSafe(host, "[tas] Rewind diag scan = %s (usage: $rng tas rewind diag on|off)",
+                               eng.GetRewindConfig().diagScan ? "ON" : "OFF");
+                return;
+            }
+            std::uint8_t dVal = 0xFFU;
+            if (StrIEq(argv[2], "on") || StrIEq(argv[2], "1")) dVal = 1U;
+            else if (StrIEq(argv[2], "off") || StrIEq(argv[2], "0")) dVal = 0U;
+            if (dVal == 0xFFU) {
+                ChatPrintSafe(host, "[tas] Usage: $rng tas rewind diag <on|off>");
+                return;
+            }
+            std::string err;
+            if (eng.SetRewindConfig(0U, 0U, 0xFFU, dVal, &err)) {
+                ChatPrintfSafe(host, "[tas] Rewind diag scan -> %s (saved to mhw_tas.ini).", dVal ? "ON" : "OFF");
+            } else {
+                ChatPrintfSafe(host, "[tas] Rewind diag update failed: %s", err.c_str());
+            }
+            return;
+        }
+        if (StrIEq(argv[1], "budget")) {
+            std::uint32_t mb = 0U;
+            if (argc < 3 || !ParseU32(argv[2], mb) || mb < tas::kRewindMinBudgetMb || mb > tas::kRewindMaxBudgetMb) {
+                ChatPrintfSafe(host, "[tas] Usage: $rng tas rewind budget <%u..%u> (MB)",
+                               tas::kRewindMinBudgetMb, tas::kRewindMaxBudgetMb);
+                return;
+            }
+            std::string err;
+            if (eng.SetRewindConfig(mb, 0U, 0xFFU, 0xFFU, &err)) {
+                ChatPrintfSafe(host, "[tas] Rewind RAM budget -> %u MB (saved to mhw_tas.ini).", mb);
+            } else {
+                ChatPrintfSafe(host, "[tas] Rewind budget update failed: %s", err.c_str());
+            }
+            return;
+        }
+        if (StrIEq(argv[1], "interval")) {
+            std::uint32_t iv = 0U;
+            if (argc < 3 || !ParseU32(argv[2], iv) || iv < tas::kRewindMinIntervalF || iv > tas::kRewindMaxIntervalF) {
+                ChatPrintfSafe(host, "[tas] Usage: $rng tas rewind interval <%u..%u> (frames)",
+                               static_cast<unsigned>(tas::kRewindMinIntervalF),
+                               static_cast<unsigned>(tas::kRewindMaxIntervalF));
+                return;
+            }
+            std::string err;
+            if (eng.SetRewindConfig(0U, static_cast<std::uint16_t>(iv), 0xFFU, 0xFFU, &err)) {
+                ChatPrintfSafe(host, "[tas] Rewind keyframe interval -> %uF (saved to mhw_tas.ini).", iv);
+            } else {
+                ChatPrintfSafe(host, "[tas] Rewind interval update failed: %s", err.c_str());
+            }
+            return;
+        }
+
+        // Rewind to absolute frame `<N>` or relative `<-N>` (e.g. `-60`)
+        std::uint32_t targetFrame = 0U;
+        if (argv[1][0] == '-' && argv[1][1] != '\0') {
+            std::uint32_t delta = 0U;
+            if (!ParseU32(argv[1] + 1, delta)) {
+                ChatPrintfSafe(host, "[tas] Invalid relative rewind '%s'. Usage: $rng tas rewind <frame|-N|status|clear|budget|interval|on|off|diag>", argv[1]);
+                return;
+            }
+            const std::uint32_t curF = eng.CurrentFrame();
+            targetFrame = (curF > delta) ? (curF - delta) : 0U;
+        } else if (!ParseU32(argv[1], targetFrame)) {
+            ChatPrintfSafe(host, "[tas] Invalid rewind target '%s'. Usage: $rng tas rewind <frame|-N|status|clear|budget|interval|on|off|diag>", argv[1]);
+            return;
+        }
+
+        bool spliceAfter = false;
+        bool allowFallback = true;
+        for (int i = 2; i < argc; ++i) {
+            if (StrIEq(argv[i], "splice") || StrIEq(argv[i], "takeover") || StrIEq(argv[i], "rec")) {
+                spliceAfter = true;
+            } else if (StrIEq(argv[i], "nofallback") || StrIEq(argv[i], "--no-fallback") || StrIEq(argv[i], "strict")) {
+                allowFallback = false;
+            }
+        }
+        std::string msg;
+        if (eng.RewindTo(targetFrame, spliceAfter, allowFallback, &msg)) {
+            ChatPrintfSafe(host, "[tas] %s", msg.empty() ? "Rewind queued..." : msg.c_str());
+            WarnIfHook0Stalled(host, eng, "rewind");
+        } else {
+            ChatPrintfSafe(host, "[tas] Rewind failed: %s", msg.empty() ? "rejected" : msg.c_str());
+        }
+        return;
+    }
+
+    if (StrIEq(sub, "state") || StrIEq(sub, "slot")) {
+        if (argc < 2 || StrIEq(argv[1], "list") || StrIEq(argv[1], "status")) {
+            tas::TasShmRewindInfo rw{};
+            std::uint32_t rwFlags = 0U;
+            eng.GetRewindShmInfo(rw, rwFlags);
+            char line[256]{};
+            int off = std::snprintf(line, sizeof(line), "[tas] Savestate Slots:");
+            for (std::uint32_t i = 0U; i < tas::kTasRewindSlotCount && off > 0 && static_cast<std::size_t>(off) < sizeof(line); ++i) {
+                int wrote = 0;
+                if (rw.slotFrames[i] == tas::kTasRewindSlotEmpty) {
+                    wrote = std::snprintf(line + off, sizeof(line) - static_cast<std::size_t>(off), " [%u]=empty", i);
+                } else {
+                    wrote = std::snprintf(line + off, sizeof(line) - static_cast<std::size_t>(off), " [%u]=F%u", i, rw.slotFrames[i]);
+                }
+                if (wrote <= 0) break;
+                off += wrote;
+            }
+            ChatPrintSafe(host, line);
+            return;
+        }
+        const bool isSave = StrIEq(argv[1], "save") || StrIEq(argv[1], "s");
+        const bool isLoad = StrIEq(argv[1], "load") || StrIEq(argv[1], "l");
+        if ((!isSave && !isLoad) || argc < 3) {
+            ChatPrintSafe(host, "[tas] Usage: $rng tas state <save|load|list> <0..4> [label]");
+            return;
+        }
+        std::uint32_t slotIdx = 0U;
+        if (!ParseU32(argv[2], slotIdx) || slotIdx >= tas::kTasRewindSlotCount) {
+            ChatPrintfSafe(host, "[tas] Invalid savestate slot '%s' (expected 0..%u).",
+                           argv[2], static_cast<unsigned>(tas::kTasRewindSlotCount - 1U));
+            return;
+        }
+        std::string msg;
+        if (isSave) {
+            const char* label = (argc >= 4) ? argv[3] : nullptr;
+            if (eng.SaveStateSlot(slotIdx, label, &msg)) {
+                ChatPrintfSafe(host, "[tas] %s", msg.empty() ? "Savestate queued..." : msg.c_str());
+                WarnIfHook0Stalled(host, eng, "state");
+            } else {
+                ChatPrintfSafe(host, "[tas] SaveState failed: %s", msg.empty() ? "rejected" : msg.c_str());
+            }
+        } else {
+            if (eng.LoadStateSlot(slotIdx, &msg)) {
+                ChatPrintfSafe(host, "[tas] %s", msg.empty() ? "Loadstate queued..." : msg.c_str());
+                WarnIfHook0Stalled(host, eng, "state");
+            } else {
+                ChatPrintfSafe(host, "[tas] LoadState failed: %s", msg.empty() ? "rejected" : msg.c_str());
+            }
+        }
+        return;
+    }
+
 
     if (!HandleMiscConfigCmd(host, eng, sub, argc, argv)) {
         ChatPrintfSafe(host, "[tas] Unknown subcommand '%s'. Type `$rng tas help`.", sub);

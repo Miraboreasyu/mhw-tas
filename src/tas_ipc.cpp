@@ -442,6 +442,9 @@ bool TasIpcServer::SubmitRpcToMainThread(TasIpcRpcInvocation& inv, std::uint32_t
                 }
             }
         }
+        if (w == WAIT_TIMEOUT && timeoutDiagFn_) {
+            timeoutDiagFn_(savedOp, timeoutMs, timeoutDiagCtx_);
+        }
         req->aborted.store(true, std::memory_order_release);
         inv = TasIpcRpcInvocation{};
         inv.op    = savedOp;
@@ -495,7 +498,7 @@ bool TasIpcServer::ServeSingleClient(void* hPipeVoid) noexcept {
             inv.respHeader.status = static_cast<std::int32_t>(TasIpcStatus::Ok);
             std::snprintf(inv.respHeader.message, sizeof(inv.respHeader.message), "pong");
         } else {
-            (void)SubmitRpcToMainThread(inv, 5000U);
+            (void)SubmitRpcToMainThread(inv, 7500U);
         }
 
         const std::size_t totalRespBytes = sizeof(TasIpcRespHeader) + inv.respData.size();

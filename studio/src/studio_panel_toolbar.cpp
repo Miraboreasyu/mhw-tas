@@ -55,6 +55,13 @@ void TasStudioApp::RenderMenuAndToolbar() {
         ? (hasShm_ && ((shm_.flags & (tas::kShmFlagHasUnsavedRec | tas::kShmFlagHasUnsavedEdits)) != 0U))
         : offlineDirty_;
     const bool isRestarting     = conn && hasShm_ && (shm_.mode == 4U || shm_.mode == 5U);
+    const bool rewindReady      = conn && hasShm_ && StudioIpcClient::IsRewindReady(shm_);
+    const bool rewindCatchup    = conn && hasShm_ && StudioIpcClient::IsRewindCatchup(shm_);
+    const bool rewindLegacyWarn = conn && hasShm_ && StudioIpcClient::HasRewindLegacyWarn(shm_);
+    const bool hasGreenzone     = conn && hasShm_ && StudioIpcClient::HasRewindGreenzone(shm_);
+    const auto rewindStatus     = (conn && hasShm_)
+        ? static_cast<tas::TasRewindStatus>(shm_.rewind.status)
+        : tas::TasRewindStatus::NoBootDll;
 
     // Responsive group wrap helper: stays on the same line with optional `|` separator if enough
     // horizontal space remains; otherwise starts a new row so nothing clips past the right edge.
@@ -261,6 +268,90 @@ void TasStudioApp::RenderMenuAndToolbar() {
                                   ffMtAutoLatched ? " - auto-latched on overload" : "");
             }
         }
+        // Rewind Status Badge (`REWIND [30s / 412MB]` vs `DX12: RERUN ONLY` vs `REWIND:NO BOOT`)
+        {
+            ImGui::SameLine(0.0f, 6.0f * uiScale);
+            char rwLbl[48]{};
+            ImU32 bgCol = IM_COL32(62, 66, 74, 235);
+            ImU32 bdCol = IM_COL32(142, 148, 160, 220);
+            ImU32 txCol = IM_COL32(210, 214, 224, 255);
+            if (rewindCatchup) {
+                std::snprintf(rwLbl, sizeof(rwLbl), "REWIND...");
+                bgCol = IM_COL32(14, 92, 104, 245);
+                bdCol = IM_COL32(52, 238, 225, 255);
+                txCol = IM_COL32(210, 255, 252, 255);
+            } else if (rewindReady) {
+                const float winSec = hasGreenzone
+                    ? (static_cast<float>(shm_.rewind.ringNewestFrame - shm_.rewind.ringOldestFrame) / activeTargetFps)
+                    : 0.0f;
+                std::snprintf(rwLbl, sizeof(rwLbl), "REWIND [%.0fs / %uMB]",
+                              static_cast<double>(winSec),
+                              static_cast<unsigned>(shm_.rewind.usedMb));
+                bgCol = IM_COL32(18, 92, 54, 242);
+                bdCol = IM_COL32(66, 226, 138, 255);
+                txCol = IM_COL32(218, 255, 232, 255);
+            } else if (shm_.rewind.isD3D12 != 0U || rewindStatus == tas::TasRewindStatus::Dx12Unsupported) {
+                std::snprintf(rwLbl, sizeof(rwLbl), "DX12: RERUN ONLY");
+                bgCol = IM_COL32(66, 68, 76, 235);
+                bdCol = IM_COL32(146, 150, 162, 220);
+                txCol = IM_COL32(204, 208, 218, 255);
+            } else if (shm_.rewind.bootPresent == 0U || rewindStatus == tas::TasRewindStatus::NoBootDll) {
+                std::snprintf(rwLbl, sizeof(rwLbl), "REWIND:NO BOOT");
+                bgCol = IM_COL32(118, 76, 14, 240);
+                bdCol = IM_COL32(250, 192, 58, 255);
+                txCol = IM_COL32(255, 238, 178, 255);
+            } else if (rewindStatus == tas::TasRewindStatus::Failed) {
+                std::snprintf(rwLbl, sizeof(rwLbl), "REWIND:ERR (%u)", static_cast<unsigned>(shm_.rewind.failCount));
+                bgCol = IM_COL32(138, 28, 28, 245);
+                bdCol = IM_COL32(255, 110, 90, 255);
+                txCol = IM_COL32(255, 236, 232, 255);
+            } else {
+                std::snprintf(rwLbl, sizeof(rwLbl), "REWIND:OFF");
+            }
+            DrawStatusPill(rwLbl, bgCol, bdCol, txCol, uiScale);
+            if (ImGui::IsItemHovered()) {
+                if (rewindReady) {
+                    if (hasGreenzone) {
+                        ImGui::SetTooltip("DX11 In-Process Rewind READY\n"
+                                          "Greenzone: F%u..F%u (%u keyframes, every %uF)\n"
+                                          "RAM: %u / %u MB | Last Restore: %u ms | Failures: %u%s",
+                                          shm_.rewind.ringOldestFrame, shm_.rewind.ringNewestFrame,
+                                          static_cast<unsigned>(shm_.rewind.keyframeCount),
+                                          shm_.rewind.keyframeIntervalF,
+                                          shm_.rewind.usedMb, shm_.rewind.budgetMb,
+                                          shm_.rewind.lastRestoreMs, shm_.rewind.failCount,
+                                          rewindLegacyWarn ? "\nWARNING: Legacy v1 THK/Crit plugin active (update for exact rewind)" : "");
+                    } else {
+                        ImGui::SetTooltip("DX11 In-Process Rewind READY (ring empty; capturing during active quest Record/Play)\n"
+                                          "Budget: %u MB | Interval: %uF | Failures: %u",
+                                          shm_.rewind.budgetMb, shm_.rewind.keyframeIntervalF, shm_.rewind.failCount);
+                    }
+                } else if (shm_.rewind.isD3D12 != 0U || rewindStatus == tas::TasRewindStatus::Dx12Unsupported) {
+                    ImGui::SetTooltip("DirectX 12 active — instant rewind requires DirectX 11.\n"
+                                      "All rewind requests transparently fall back to RerunTo.");
+                } else if (shm_.rewind.bootPresent == 0U || rewindStatus == tas::TasRewindStatus::NoBootDll) {
+                    ImGui::SetTooltip("mhw_tas_boot.dll not loaded in nativePC\\plugins\\ (or loaded too late).\n"
+                                      "Install mhw_tas_boot.dll + SPL winmm.dll for instant DX11 rewind; RerunTo still works.");
+                } else {
+                    ImGui::SetTooltip("Rewind subsystem status=%u (enabled=%u, failures=%u)",
+                                      static_cast<unsigned>(shm_.rewind.status),
+                                      static_cast<unsigned>(shm_.rewind.enabled),
+                                      shm_.rewind.failCount);
+                }
+            }
+            if (rewindLegacyWarn) {
+                ImGui::SameLine(0.0f, 4.0f * uiScale);
+                DrawStatusPill("!RNG",
+                               IM_COL32(128, 72, 16, 240),
+                               IM_COL32(255, 190, 62, 255),
+                               IM_COL32(255, 240, 190, 255),
+                               uiScale);
+                if (ImGui::IsItemHovered()) {
+                    ImGui::SetTooltip("Non-vanilla legacy v1 rng_thk.dll / rng_crit.dll detected.\n"
+                                      "Update MIRA plugins to v2 (CaptureRuntimeBlob) for 0-ULP rewind with THK/Crit presets.");
+                }
+            }
+        }
         ImGui::SameLine();
         ImGui::Text("F %u / %u", shm_.curFrame, shm_.totalFrames);
         ImGui::SameLine();
@@ -418,18 +509,26 @@ void TasStudioApp::RenderMenuAndToolbar() {
     }
     ImGui::SameLine();
     if (dirty) ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.70f, 0.35f, 0.12f, 1.0f));
-    if (ImGui::SmallButton(dirty ? "Save*" : "Save")) {
-        if (conn) {
-            std::string msg;
-            const bool ok = ipc_.SaveTape(tapeNameBuf_, &msg);
-            if (ok) {
-                ScanLocalTapeList();
-                branchesDirty_ = true;
-                RefreshSelectedTapeRngHeader(/*force=*/true);
+    {
+        const float padX = ImGui::GetStyle().FramePadding.x;
+        const float saveBtnW = std::ceil(
+            std::max(ImGui::CalcTextSize("Save*").x, ImGui::CalcTextSize("Save").x) + padX * 2.0f);
+        ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(padX, 0.0f));
+        const bool saveClicked = ImGui::Button(dirty ? "Save*##SaveTape" : "Save##SaveTape", ImVec2(saveBtnW, 0.0f));
+        ImGui::PopStyleVar();
+        if (saveClicked) {
+            if (conn) {
+                std::string msg;
+                const bool ok = ipc_.SaveTape(tapeNameBuf_, &msg);
+                if (ok) {
+                    ScanLocalTapeList();
+                    branchesDirty_ = true;
+                    RefreshSelectedTapeRngHeader(/*force=*/true);
+                }
+                SetStatusBanner(ok ? ("Saved: " + msg) : ipc_.LastError(), !ok);
+            } else {
+                SaveOfflineTapeByName(tapeNameBuf_);
             }
-            SetStatusBanner(ok ? ("Saved: " + msg) : ipc_.LastError(), !ok);
-        } else {
-            SaveOfflineTapeByName(tapeNameBuf_);
         }
     }
     if (dirty) ImGui::PopStyleColor();
@@ -471,12 +570,44 @@ void TasStudioApp::RenderMenuAndToolbar() {
     ImGui::SameLine();
     ImGui::TextDisabled("v" TAS_STUDIO_VERSION_STR);
 
-    // ---- Row 2: Live Transport + Re-run To F[K+off] + Slow-Mo + FF ----
+    // Dismissible Rewind Failure-Log Alert Toast
+    if (showRewindFailToast_) {
+        ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.45f, 0.10f, 0.10f, 0.92f));
+        ImGui::PushStyleColor(ImGuiCol_Border,  ImVec4(0.95f, 0.35f, 0.30f, 1.0f));
+        const float toastH = ImGui::GetFrameHeight() + 8.0f * uiScale;
+        if (ImGui::BeginChild("##RewindFailToast", ImVec2(0.0f, toastH), true,
+                              ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse)) {
+            ImGui::AlignTextToFramePadding();
+            ImGui::TextColored(ImVec4(1.0f, 0.85f, 0.80f, 1.0f),
+                               "REWIND FAILURE LOG: %s", rewindFailToastLog_.c_str());
+            ImGui::SameLine();
+            if (ImGui::SmallButton("Open Logs##RwToast")) {
+                const std::string logsDir = JoinPath(tasDir_, "logs");
+                const std::wstring wDir = Utf8ToWide(logsDir.c_str());
+                if (!wDir.empty()) {
+                    ::ShellExecuteW(nullptr, L"open", wDir.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+                }
+            }
+            ImGui::SameLine();
+            if (ImGui::SmallButton("Dismiss##RwToast")) {
+                showRewindFailToast_ = false;
+            }
+        }
+        ImGui::EndChild();
+        ImGui::PopStyleColor(2);
+    }
+
+    // ---- Row 2: Live Transport + Rewind + Re-run To F[K+off] + Slow-Mo + FF ----
     ImGui::BeginDisabled(!conn);
-    if (ImGui::Button(paused ? "Resume" : "Pause")) {
-        std::string msg;
-        const bool ok = paused ? ipc_.Resume(&msg) : ipc_.Pause(&msg);
-        SetStatusBanner(ok ? msg : ipc_.LastError(), !ok);
+    {
+        const float pauseResumeW = std::ceil(
+            std::max(ImGui::CalcTextSize("Resume").x, ImGui::CalcTextSize("Pause").x) +
+            ImGui::GetStyle().FramePadding.x * 2.0f);
+        if (ImGui::Button(paused ? "Resume##PauseResume" : "Pause##PauseResume", ImVec2(pauseResumeW, 0.0f))) {
+            std::string msg;
+            const bool ok = paused ? ipc_.Resume(&msg) : ipc_.Pause(&msg);
+            SetStatusBanner(ok ? msg : ipc_.LastError(), !ok);
+        }
     }
     ImGui::SameLine();
     if (ImGui::Button("+1F")) {
@@ -495,6 +626,103 @@ void TasStudioApp::RenderMenuAndToolbar() {
         std::string msg;
         const bool ok = ipc_.StepFrames(10U, &msg);
         SetStatusBanner(ok ? "+10F" : ipc_.LastError(), !ok);
+    }
+    // Instant Rewind buttons (`-300F / -60F / -10F / -1F`) + Savestate Slots (`States`)
+    {
+        const bool canRewindBtn = conn && !isRestarting && rewindReady && hasGreenzone;
+        ImGui::SameLine();
+        ImGui::TextDisabled("|");
+        ImGui::BeginDisabled(!canRewindBtn);
+        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.14f, 0.46f, 0.36f, 1.0f));
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.18f, 0.58f, 0.46f, 1.0f));
+        static constexpr struct { std::uint32_t delta; const char* lbl; } kRwBtns[] = {
+            { 300U, "-300F" },
+            {  60U, "-60F"  },
+            {  10U, "-10F"  },
+            {   1U, "-1F"   }
+        };
+        for (const auto& b : kRwBtns) {
+            ImGui::SameLine();
+            if (ImGui::Button(b.lbl)) {
+                TriggerRewindRelative(b.delta);
+            }
+        }
+        ImGui::PopStyleColor(2);
+        ImGui::EndDisabled();
+        if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+            ImGui::SetTooltip("Instant DX11 Rewind (Hotkeys: Backspace=-1F, Shift+Bksp=-10F, Ctrl+Bksp=-60F)");
+        }
+
+        ImGui::SameLine();
+        ImGui::BeginDisabled(!conn || isRestarting || !rewindReady);
+        if (ImGui::Button("States##RwSlots")) {
+            ImGui::OpenPopup("##RewindStatesPopup");
+        }
+        ImGui::EndDisabled();
+        if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+            ImGui::SetTooltip("Save/Load 5 named Savestate Slots (Hotkeys: Shift+F5..F9 Save, F5..F9 Load) & Rewind Config");
+        }
+        if (ImGui::BeginPopup("##RewindStatesPopup")) {
+            ImGui::TextDisabled("Savestate Slots (F5..F9 Load | Shift+F5..F9 Save)");
+            ImGui::Separator();
+            for (std::uint32_t s = 0U; s < tas::kTasRewindSlotCount; ++s) {
+                const std::uint32_t sf = hasShm_ ? shm_.rewind.slotFrames[s] : tas::kTasRewindSlotEmpty;
+                const bool occupied = (sf != tas::kTasRewindSlotEmpty);
+                ImGui::PushID(static_cast<int>(s));
+                char saveLbl[24]{};
+                std::snprintf(saveLbl, sizeof(saveLbl), "Save S%u", static_cast<unsigned>(s + 1U));
+                if (ImGui::SmallButton(saveLbl)) {
+                    TriggerSaveLoadSlot(s, true);
+                    ImGui::CloseCurrentPopup();
+                }
+                ImGui::SameLine();
+                ImGui::BeginDisabled(!occupied);
+                char loadLbl[48]{};
+                if (occupied) {
+                    std::snprintf(loadLbl, sizeof(loadLbl), "Load S%u (F%u)##LoadSlot", static_cast<unsigned>(s + 1U), sf);
+                } else {
+                    std::snprintf(loadLbl, sizeof(loadLbl), "Load S%u (empty)##LoadSlot", static_cast<unsigned>(s + 1U));
+                }
+                if (ImGui::SmallButton(loadLbl)) {
+                    TriggerSaveLoadSlot(s, false);
+                    ImGui::CloseCurrentPopup();
+                }
+                ImGui::EndDisabled();
+                ImGui::PopID();
+            }
+            ImGui::Separator();
+            ImGui::TextDisabled("Ring Config (%u / %u MB, every %uF)",
+                                hasShm_ ? shm_.rewind.usedMb : 0U,
+                                hasShm_ ? shm_.rewind.budgetMb : 0U,
+                                hasShm_ ? shm_.rewind.keyframeIntervalF : 60U);
+            static constexpr std::uint32_t kBudgets[] = { 512U, 1024U, 2048U };
+            for (std::size_t bi = 0U; bi < 3U; ++bi) {
+                if (bi > 0U) ImGui::SameLine();
+                char bl[24]{};
+                std::snprintf(bl, sizeof(bl), "%uMB##RwB", static_cast<unsigned>(kBudgets[bi]));
+                const bool sel = hasShm_ && (shm_.rewind.budgetMb == kBudgets[bi]);
+                if (sel) ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.18f, 0.56f, 0.36f, 1.0f));
+                if (ImGui::SmallButton(bl)) {
+                    std::string msg;
+                    const bool ok = ipc_.RewindSetConfig(kBudgets[bi], 0U, 0xFFU, 0xFFU, &msg);
+                    SetStatusBanner(ok ? msg : ipc_.LastError(), !ok);
+                }
+                if (sel) ImGui::PopStyleColor();
+            }
+            bool diagOn = hasShm_ && (shm_.rewind.diagScan != 0U);
+            if (ImGui::Checkbox("Dangling-Ptr Diag Scan", &diagOn)) {
+                std::string msg;
+                const bool ok = ipc_.RewindSetConfig(0U, 0U, 0xFFU, diagOn ? 1U : 0U, &msg);
+                SetStatusBanner(ok ? msg : ipc_.LastError(), !ok);
+            }
+            if (ImGui::SmallButton("Clear Ring##RwClr")) {
+                std::string msg;
+                const bool ok = ipc_.RewindClear(&msg);
+                SetStatusBanner(ok ? msg : ipc_.LastError(), !ok);
+                ImGui::CloseCurrentPopup();
+            }
+            ImGui::EndPopup();
+        }
     }
     ImGui::SameLine();
     if (ImGui::Button("Stop")) {
@@ -694,30 +922,47 @@ void TasStudioApp::RenderMenuAndToolbar() {
 
     sameLineOrWrap(260.0f * uiScale);
 
-    // Primary Authoring Loop button: Modify F[K] -> Re-run to F[K+off]
+    // Primary Authoring Loop button: Modify F[K] -> Rewind (in Greenzone) or Re-run to F[K+off]
     const std::uint32_t rerunBase   = static_cast<std::uint32_t>(std::max(0, lastEditedFrame_));
     const std::uint32_t rerunTarget = rerunBase + static_cast<std::uint32_t>(std::max(0, rerunOffset_));
+    const bool canSmartRewind = rewindReady && hasGreenzone &&
+        (rerunBase >= shm_.rewind.ringOldestFrame) && (rerunBase <= shm_.curFrame);
     char rerunLbl[64]{};
-    std::snprintf(rerunLbl, sizeof(rerunLbl), "Re-run -> F%u", rerunTarget);
+    std::snprintf(rerunLbl, sizeof(rerunLbl),
+                  canSmartRewind ? "Rewind -> F%u##RerunTo" : "Re-run -> F%u##RerunTo",
+                  rerunTarget);
     ImGui::BeginDisabled(isRestarting);
-    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.16f, 0.48f, 0.78f, 1.0f));
+    ImGui::PushStyleColor(ImGuiCol_Button,
+                          canSmartRewind ? ImVec4(0.14f, 0.58f, 0.46f, 1.0f)
+                                         : ImVec4(0.16f, 0.48f, 0.78f, 1.0f));
     if (ImGui::Button(rerunLbl)) {
         std::string msg;
-        const bool sameLoadedTape = hasShm_ && (std::strcmp(tapeNameBuf_, shm_.tapeName) == 0);
-        const bool hasSelDiskMeta = hasCachedTapeRng_ && (cachedTapeRngName_ == tapeNameBuf_);
-        const std::uint32_t rerunQuestId = (sameLoadedTape && hasSelDiskMeta && cachedTapeRngMeta_.questId > 0U)
-            ? cachedTapeRngMeta_.questId
-            : 0U;
-        const std::int32_t rerunSetId = (biqUserPicked_ || sameLoadedTape) ? selectedBiqSetId_ : tas::kBiqSetAuto;
-        const bool ok = ipc_.RerunTo(rerunTarget, rerunTurbo_, rerunQuestId,
-                                     &msg, rerunSetId);
-        SetStatusBanner(ok ? msg : ipc_.LastError(), !ok);
+        if (canSmartRewind) {
+            const bool ok = ipc_.RewindTo(rerunTarget, /*spliceAfter=*/false,
+                                          /*allowRerunFallback=*/true, &msg);
+            SetStatusBanner(ok ? msg : ipc_.LastError(), !ok);
+        } else {
+            const bool sameLoadedTape = hasShm_ && (std::strcmp(tapeNameBuf_, shm_.tapeName) == 0);
+            const bool hasSelDiskMeta = hasCachedTapeRng_ && (cachedTapeRngName_ == tapeNameBuf_);
+            const std::uint32_t rerunQuestId = (sameLoadedTape && hasSelDiskMeta && cachedTapeRngMeta_.questId > 0U)
+                ? cachedTapeRngMeta_.questId
+                : 0U;
+            const std::int32_t rerunSetId = (biqUserPicked_ || sameLoadedTape) ? selectedBiqSetId_ : tas::kBiqSetAuto;
+            const bool ok = ipc_.RerunTo(rerunTarget, rerunTurbo_, rerunQuestId,
+                                         &msg, rerunSetId);
+            SetStatusBanner(ok ? msg : ipc_.LastError(), !ok);
+        }
     }
     ImGui::PopStyleColor();
     ImGui::EndDisabled();
     if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
-        ImGui::SetTooltip("Re-runs the in-memory edited tape from F0 and auto-pauses at F%u (K=%d + %dF) without overwriting disk .mtas",
-                          rerunTarget, lastEditedFrame_, rerunOffset_);
+        if (canSmartRewind) {
+            ImGui::SetTooltip("Instant DX11 Rewind to keyframe <= F%u + short Turbo catch-up -> auto-pause at F%u (Greenzone F%u..F%u)",
+                              rerunBase, rerunTarget, shm_.rewind.ringOldestFrame, shm_.rewind.ringNewestFrame);
+        } else {
+            ImGui::SetTooltip("Re-runs the in-memory edited tape from F0 and auto-pauses at F%u (K=%d + %dF) without overwriting disk .mtas",
+                              rerunTarget, lastEditedFrame_, rerunOffset_);
+        }
     }
     ImGui::SameLine();
     ImGui::SetNextItemWidth(54.0f * uiScale);
@@ -766,12 +1011,20 @@ void TasStudioApp::RenderMenuAndToolbar() {
                               renderSkipActive ? ImVec4(0.10f, 0.56f, 0.58f, 1.0f)
                                                : ImVec4(0.72f, 0.50f, 0.12f, 1.0f));
     }
-    if (ImGui::SmallButton(turbo ? "FF Off" : "FF To")) {
-        std::string msg;
-        const bool ok = turbo
-            ? ipc_.SetFastForward(false, false, 0U, nullptr, &msg)
-            : ipc_.SetFastForward(true, ffTargetInput_ > 0, static_cast<std::uint32_t>(ffTargetInput_), nullptr, &msg);
-        SetStatusBanner(ok ? msg : ipc_.LastError(), !ok);
+    {
+        const float padX = ImGui::GetStyle().FramePadding.x;
+        const float ffBtnW = std::ceil(
+            std::max(ImGui::CalcTextSize("FF Off").x, ImGui::CalcTextSize("FF To").x) + padX * 2.0f);
+        ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(padX, 0.0f));
+        const bool ffClicked = ImGui::Button(turbo ? "FF Off##FfToggle" : "FF To##FfToggle", ImVec2(ffBtnW, 0.0f));
+        ImGui::PopStyleVar();
+        if (ffClicked) {
+            std::string msg;
+            const bool ok = turbo
+                ? ipc_.SetFastForward(false, false, 0U, nullptr, &msg)
+                : ipc_.SetFastForward(true, ffTargetInput_ > 0, static_cast<std::uint32_t>(ffTargetInput_), nullptr, &msg);
+            SetStatusBanner(ok ? msg : ipc_.LastError(), !ok);
+        }
     }
     if (turbo) {
         ImGui::PopStyleColor();
@@ -890,8 +1143,10 @@ void TasStudioApp::RenderMenuAndToolbar() {
 
     // Compact Auto-Record Mode Toggle (fresh random seed per hunt/reset, auto-save to tas\auto\)
     {
-        const char* autoRecLbl = autoRecEnabled ? "AutoRec:ON" : "AutoRec";
-        const float autoRecW   = ImGui::CalcTextSize("AutoRec:ON").x + ImGui::GetStyle().FramePadding.x * 2.0f + 10.0f * uiScale;
+        const char* autoRecLbl = autoRecEnabled ? "AutoRec:ON##AutoRecToggle" : "AutoRec##AutoRecToggle";
+        const float padX       = ImGui::GetStyle().FramePadding.x;
+        const float autoRecBtnW = std::ceil(ImGui::CalcTextSize("AutoRec:ON").x + padX * 2.0f);
+        const float autoRecW   = autoRecBtnW + 10.0f * uiScale;
         sameLineOrWrap(autoRecW);
         bool pushedAutoRecColor = false;
         if (autoRecActive) {
@@ -907,7 +1162,10 @@ void TasStudioApp::RenderMenuAndToolbar() {
             ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.86f, 0.58f, 0.18f, 1.0f));
             pushedAutoRecColor = true;
         }
-        if (ImGui::SmallButton(autoRecLbl)) {
+        ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(padX, 0.0f));
+        const bool autoRecClicked = ImGui::Button(autoRecLbl, ImVec2(autoRecBtnW, 0.0f));
+        ImGui::PopStyleVar();
+        if (autoRecClicked) {
             std::string msg;
             const bool nextState = !autoRecEnabled;
             const bool ok = ipc_.SetAutoRec(nextState, &msg);

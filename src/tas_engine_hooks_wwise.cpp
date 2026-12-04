@@ -168,5 +168,19 @@ std::uint8_t __fastcall TasEngine::Hook_WwiseQueue1Push(std::uintptr_t queue, st
     return ok;
 }
 
+// ---- Hook #28: WwiseQueue1::drain (`0x142651620`) — Cooperative Rewind Pause Gate ----
+void __fastcall TasEngine::Hook_WwiseQueue1Drain(std::uintptr_t queue) {
+    TasEngine& self = Instance();
+    AtomicDetour& d = self.hooks_[addr::kHookWwiseQueue1Drain];
+    AtomicDetour::ScopedCall callGuard(d);
+    const auto orig = d.Original<WwiseQ1DrainFn>();
+    if (!orig) return;
+
+    if (!d.IsShuttingDown() && !self.shuttingDown_.load(std::memory_order_acquire)) {
+        self.rewind_.OnWwiseQ1DrainPre();
+    }
+    orig(queue);
+}
+
 
 } // namespace tas

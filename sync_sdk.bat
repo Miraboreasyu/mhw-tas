@@ -44,9 +44,13 @@ if "%BIQ_INC%"=="" (
 )
 
 if "%BIQ_INC%"=="" (
-    echo ERROR: Could not locate betterinq_api.h.
-    echo Pass explicitly: sync_sdk.bat ^<path-to-mhw-rng^> ^<path-to-Better-IN-Q^>
-    exit /b 1
+    if exist "%ROOT%include\betterinq_api.h" (
+        echo [OK] Keeping existing "%ROOT%include\betterinq_api.h"
+    ) else (
+        echo ERROR: Could not locate betterinq_api.h.
+        echo Pass explicitly: sync_sdk.bat ^<path-to-mhw-rng^> ^<path-to-Better-IN-Q^>
+        exit /b 1
+    )
 )
 
 if not exist "%ROOT%include" mkdir "%ROOT%include"
@@ -64,10 +68,12 @@ for %%F in (mhw_rng_api.h mhw_world_api.h mhw_1523_world.h mhw_rng_math.h mhw_th
     echo [OK] Synced "%MHW_INC%\%%F" -^> "%ROOT%include\%%F"
 )
 
-copy /y "%BIQ_INC%\betterinq_api.h" "%ROOT%include\betterinq_api.h" >nul
-if errorlevel 1 (
-    echo ERROR: Failed copying "%BIQ_INC%\betterinq_api.h"
-    exit /b 1
+if not "%BIQ_INC%"=="" (
+    copy /y "%BIQ_INC%\betterinq_api.h" "%ROOT%include\betterinq_api.h" >nul
+    if errorlevel 1 (
+        echo ERROR: Failed copying "%BIQ_INC%\betterinq_api.h"
+        exit /b 1
+    )
+    echo [OK] Synced "%BIQ_INC%\betterinq_api.h" -^> "%ROOT%include\betterinq_api.h"
 )
-echo [OK] Synced "%BIQ_INC%\betterinq_api.h" -^> "%ROOT%include\betterinq_api.h"
 exit /b 0

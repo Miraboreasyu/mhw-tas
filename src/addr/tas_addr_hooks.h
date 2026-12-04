@@ -12,7 +12,7 @@
 namespace tas::addr {
 
 // ============================================================================
-//  1. Verified 27-Hook Specifications (ALL 16B-aligned, ZERO RIP-rel bytes)
+//  1. Verified 31-Hook Specifications (ALL 16B-aligned, ZERO RIP-rel bytes)
 // ============================================================================
 enum HookIndex : std::size_t {
     kHookMainUpdateTiming      = 0,
@@ -42,7 +42,11 @@ enum HookIndex : std::size_t {
     kHookInstancingLightCb     = 24,
     kHookSMhWwiseManagerMove   = 25,
     kHookWwiseQueue1Push       = 26,
-    kHookCount                 = 27
+    kHookSMhMainMove           = 27,
+    kHookWwiseQueue1Drain      = 28,
+    kHookSMhCameraMove         = 29,
+    kHookSMhRenderUpdateDynRes = 30,
+    kHookCount                 = 31
 };
 
 constexpr std::uint32_t kRvaMainUpdateTiming      = 0x0225F9F0U; // sMain::updateTiming(sMain*)
@@ -72,6 +76,10 @@ constexpr std::uint32_t kRvaEffEmitterDrawB       = 0x0262E8B0U; // void cEffect
 constexpr std::uint32_t kRvaInstancingLightCb     = 0x02231130U; // void uBaseModel::uploadInstanceLightCb(...)
 constexpr std::uint32_t kRvaSMhWwiseManagerMove   = 0x01B20030U; // void sMhWwiseManager::move(sMhWwiseManager*)
 constexpr std::uint32_t kRvaWwiseQueue1Push       = 0x02650C50U; // uint8_t Queue1::push(Queue1*, cWwiseRequest*)
+constexpr std::uint32_t kRvaSMhMainMove           = 0x01AF2B60U; // void sMhMain::move(sMhMain*) — top-of-frame rewind boundary
+constexpr std::uint32_t kRvaWwiseQueue1Drain      = 0x02651620U; // void WwiseQueue1::drain(Queue1*) — rewind Wwise pause gate
+constexpr std::uint32_t kRvaSMhCameraMove         = 0x01AC42F0U; // void sMhCamera::move(sMhCamera*) — pause/idle shake & RNG gate
+constexpr std::uint32_t kRvaSMhRenderUpdateDynRes = 0x0229ED30U; // void sMhRender::updateDynamicResolution(sMhRender*) — freeze dynres during RenderSkip (#480)
 
 inline constexpr tas::HookSpec kHookSpecs[kHookCount] = {
     // 0: sMain::updateTiming (patchLen=5: mov [rsp+0x10], rbx)
@@ -262,6 +270,34 @@ inline constexpr tas::HookSpec kHookSpecs[kHookCount] = {
         kRvaWwiseQueue1Push,
         5U,
         { 0x48, 0x89, 0x5C, 0x24, 0x10, 0x57, 0x48, 0x83, 0xEC, 0x20, 0x8B, 0x41, 0x58, 0x48, 0x8B, 0xFA }
+    },
+    // 27: sMhMain::move (patchLen=9: push rbx; sub rsp, 0x80; 16B CAS, 0 RIP-rel)
+    {
+        "sMhMain::move",
+        kRvaSMhMainMove,
+        9U,
+        { 0x40, 0x53, 0x48, 0x81, 0xEC, 0x80, 0x00, 0x00, 0x00, 0x48, 0x8B, 0xD9, 0xE8, 0x5F, 0xC6, 0x76 }
+    },
+    // 28: WwiseQueue1::drain (patchLen=6: push rbx; sub rsp, 0x40; 8B CAS, 0 RIP-rel)
+    {
+        "WwiseQueue1::drain",
+        kRvaWwiseQueue1Drain,
+        6U,
+        { 0x40, 0x53, 0x48, 0x83, 0xEC, 0x40, 0x8B, 0x41, 0x2C, 0x48, 0x8B, 0xD9, 0x39, 0x41, 0x28, 0x0F }
+    },
+    // 29: sMhCamera::move (patchLen=7: mov rax, rsp; mov [rax+0x20], rbx; 16B-aligned, 0 RIP-rel)
+    {
+        "sMhCamera::move",
+        kRvaSMhCameraMove,
+        7U,
+        { 0x48, 0x8B, 0xC4, 0x48, 0x89, 0x58, 0x20, 0x55, 0x48, 0x8D, 0x68, 0xB8, 0x48, 0x81, 0xEC, 0x40 }
+    },
+    // 30: sMhRender::updateDynamicResolution (patchLen=6: push rbx; sub rsp, 0x20; 16B-aligned, 8B CAS, 0 RIP-rel)
+    {
+        "sMhRender::updateDynamicResolution",
+        kRvaSMhRenderUpdateDynRes,
+        6U,
+        { 0x40, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x80, 0xB9, 0xF4, 0xB3, 0x07, 0x00, 0x00, 0x48, 0x8B, 0xD9 }
     }
 };
 
@@ -289,6 +325,7 @@ constexpr std::uint32_t kRvaMtArrayRemovePtr           = 0x005A32C0U; // void Mt
 constexpr std::uint32_t kRvaMtArrayGrowPtr             = 0x00249B70U; // void MtArray<void*>::reserve(arr*, u32)
 constexpr std::uint32_t kRvaMainExecuteJob             = 0x0225E840U; // void sMain::executeJob(sMain*, u32, JobItem*, u32, uintptr_t)
 constexpr std::uint32_t kRvaWwiseUpdateThreadWake      = 0x026525D0U; // void cWwiseUpdateThread::wake(cWwiseUpdateThread*)
+constexpr std::uint32_t kRvaSCameraMove                = 0x0228EB60U; // void sCamera::move(sCamera*) — pause-aware base camera update
 
 inline constexpr std::uint8_t kUnitGenericSetupProto[12] = {
     0x40, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x8B, 0x05, 0x0B, 0xA8, 0xEF
@@ -304,6 +341,9 @@ inline constexpr std::uint8_t kMtArrayGrowPtrProto[12] = {
 };
 inline constexpr std::uint8_t kWwiseUpdateThreadWakeProto[12] = {
     0x48, 0x89, 0x5C, 0x24, 0x10, 0x57, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x8B
+};
+inline constexpr std::uint8_t kSCameraMoveProto[12] = {
+    0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x6C, 0x24, 0x10, 0x48, 0x89
 };
 
 constexpr std::uint32_t kRvaConstDegToRad              = 0x02F0FF30U; // float 0.017453292f (PI/180)

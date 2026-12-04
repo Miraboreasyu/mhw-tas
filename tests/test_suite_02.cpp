@@ -698,7 +698,7 @@ bool Test_TasEngineAutoSaveAndRngMode() {
     EXPECT(eng.Init(&fakeHost, 1U), "TasEngine::Init failed on 8 synthetic hooks");
 
     const auto stInit = eng.GetStatusSnapshot();
-    EXPECT(stInit.installedHookMask == 0x07FFFFFFU, "Expected 19 hooks mask 0x1FFFFF, got 0x%X", stInit.installedHookMask);
+    EXPECT(stInit.installedHookMask == 0x7FFFFFFFU, "Expected 31 hooks mask 0x7FFFFFFF, got 0x%X", stInit.installedHookMask);
     EXPECT(stInit.hasRngMode && stInit.rngMode == kMhwRngModeSelective, "Initial RNG mode should be SELECTIVE");
 
     using TickFn = void(__fastcall*)(std::uintptr_t);

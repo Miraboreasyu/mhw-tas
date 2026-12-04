@@ -327,8 +327,8 @@ bool Test_WwiseQueue1BackpressureAndSafetyFixes() {
     host.UnregisterGlobalObserver = &Mock_UnregisterGlobalObserver52;
 
     EXPECT(eng.Init(&host, 61U), "Test 61: Init failed");
-    EXPECT(eng.GetStatusSnapshot().installedHookMask == 0x07FFFFFFU && eng.IsWwiseWakeVerified(),
-           "Test 61: expected 27-hook mask 0x07FFFFFF and IsWwiseWakeVerified()==true");
+    EXPECT(eng.GetStatusSnapshot().installedHookMask == 0x7FFFFFFFU && eng.IsWwiseWakeVerified(),
+           "Test 61: expected 31-hook mask 0x7FFFFFFF and IsWwiseWakeVerified()==true");
     eng.SetUnitMoveLineTargetsForTest(&Mock_ExecuteJob61, &Mock_UnitGenericMove61);
     eng.SetWwiseWakeFnForTest(&Mock_WwiseWake61);
 

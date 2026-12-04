@@ -371,9 +371,9 @@ bool TasEngine::SetFfMode(TasFfMode mode, std::uint32_t previewMs, std::string* 
         return false;
     }
     ffMode_.store(static_cast<std::uint8_t>(mode), std::memory_order_release);
-    if (mode == TasFfMode::Render) {
-        renderSkipCtrl_.ClearPendingSkips();
-    }
+    // Do NOT call renderSkipCtrl_.ClearPendingSkips() when switching to TasFfMode::Render:
+    // OnMainTick naturally stops skipping on the next tick while RenderingThread safely
+    // drains and neutralizes any already-stripped in-flight parity slot.
     if (previewMs != 0U) {
         const std::uint16_t clamped = ClampFfPreviewMs(previewMs, GetFfPreviewMs());
         ffPreviewMs_.store(clamped, std::memory_order_release);
@@ -476,6 +476,7 @@ bool TasEngine::SetTargetFps(float fps, std::string* outErr) {
     const float clamped = SanitizeTargetFps(fps);
     configuredTargetFps_.store(clamped, std::memory_order_release);
     targetFps_.store(clamped, std::memory_order_release);
+    rewind_.EnqueueClearAll("set_target_fps");
     if (curM == EngineMode::Idle && frameCount_.load(std::memory_order_acquire) == 0U) {
         std::lock_guard<std::mutex> lk(stateMx_);
         tapeMeta_.fps = clamped;
@@ -797,6 +798,8 @@ TasStatusSnapshot TasEngine::GetStatusSnapshot() {
     if (s.biqConnected) {
         (void)betterInq_.GetStatus(s.biqStatus);
     }
+    s.rewindFlags = 0U;
+    rewind_.FillShmInfo(s.rewind, s.rewindFlags);
 
     if (exeBase_ && exeEnd_ > exeBase_) {
         std::uint16_t liveThkSeq  = 0U;

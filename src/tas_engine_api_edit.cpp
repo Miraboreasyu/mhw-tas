@@ -146,6 +146,185 @@ bool TasEngine::TakeOverRecord(bool startPaused, std::uint32_t slowFactor) {
     return true;
 }
 
+bool TasEngine::RewindTo(std::uint32_t targetFrame,
+                         bool spliceAfter,
+                         bool allowRerunFallback,
+                         std::string* outMsg) {
+    if (!IsInitialized()) {
+        if (outMsg) *outMsg = "TAS engine not initialized";
+        return false;
+    }
+    if (GetRestartStage() != RestartStage::None ||
+        verify10Active_.load(std::memory_order_acquire)) {
+        if (outMsg) *outMsg = "Cannot rewind while restarting or running verify";
+        return false;
+    }
+    if (IsAutoRecActive()) {
+        if (outMsg) *outMsg = "Cannot rewind during active Auto-Record";
+        return false;
+    }
+    if (IsMultiplayerQuestLive()) {
+        if (outMsg) *outMsg = "Cannot rewind in multiplayer quest (solo only)";
+        return false;
+    }
+    const std::uint32_t curF = curFrame_.load(std::memory_order_acquire);
+    const TasRewindPlanResult plan = rewind_.PlanRewindTo(targetFrame, curF, allowRerunFallback);
+    if (plan.action == TasRewindPlanAction::RejectUnavailable ||
+        plan.action == TasRewindPlanAction::RejectOutOfRange) {
+        if (outMsg) *outMsg = plan.reason;
+        return false;
+    }
+    if (plan.action == TasRewindPlanAction::FallbackRerunTo &&
+        frameCount_.load(std::memory_order_acquire) == 0U) {
+        if (outMsg) *outMsg = "Rewind unavailable and 0 frames in memory for RerunTo fallback";
+        return false;
+    }
+
+    PendingCmd cmd{};
+    cmd.kind     = PendingCmdKind::RewindTo;
+    cmd.argU32   = targetFrame;
+    cmd.argBool  = spliceAfter;
+    cmd.argBool2 = allowRerunFallback;
+    EnqueuePendingCmd(cmd);
+    if (outMsg) {
+        if (plan.action == TasRewindPlanAction::FallbackRerunTo) {
+            *outMsg = std::string("fallback to RerunTo (") + plan.reason + ")";
+        } else {
+            *outMsg = (plan.catchupFrames == 0U) ? "instant rewind queued" : "rewind + catch-up queued";
+        }
+    }
+    return true;
+}
+
+bool TasEngine::SaveStateSlot(std::uint32_t slotIdx,
+                              const char* label,
+                              std::string* outMsg) {
+    if (!IsInitialized()) {
+        if (outMsg) *outMsg = "TAS engine not initialized";
+        return false;
+    }
+    if (slotIdx >= kTasRewindSlotCount) {
+        if (outMsg) *outMsg = "Invalid savestate slot (expected 0..4)";
+        return false;
+    }
+    if (GetRestartStage() != RestartStage::None ||
+        verify10Active_.load(std::memory_order_acquire)) {
+        if (outMsg) *outMsg = "Cannot save savestate while restarting or running verify";
+        return false;
+    }
+    if (IsAutoRecActive()) {
+        if (outMsg) *outMsg = "Cannot save savestate during active Auto-Record";
+        return false;
+    }
+    if (IsMultiplayerQuestLive()) {
+        if (outMsg) *outMsg = "Cannot save savestate in multiplayer quest (solo only)";
+        return false;
+    }
+    if (static_cast<EngineMode>(mode_.load(std::memory_order_acquire)) == EngineMode::Idle) {
+        if (outMsg) *outMsg = "Cannot save savestate while IDLE (start recording or playback first)";
+        return false;
+    }
+    if (!rewind_.IsReady()) {
+        if (outMsg) *outMsg = rewind_.IsD3D12() ? "DX12 unsupported (rerun only)" : "mhw_tas_boot.dll required for savestates";
+        return false;
+    }
+    PendingCmd cmd{};
+    cmd.kind   = PendingCmdKind::SaveStateSlot;
+    cmd.argU32 = slotIdx;
+    if (label && label[0] != '\0') cmd.argStr = label;
+    EnqueuePendingCmd(cmd);
+    if (outMsg) *outMsg = "save slot queued";
+    return true;
+}
+
+bool TasEngine::LoadStateSlot(std::uint32_t slotIdx, std::string* outMsg) {
+    if (!IsInitialized()) {
+        if (outMsg) *outMsg = "TAS engine not initialized";
+        return false;
+    }
+    if (slotIdx >= kTasRewindSlotCount) {
+        if (outMsg) *outMsg = "Invalid savestate slot (expected 0..4)";
+        return false;
+    }
+    if (GetRestartStage() != RestartStage::None ||
+        verify10Active_.load(std::memory_order_acquire)) {
+        if (outMsg) *outMsg = "Cannot load savestate while restarting or running verify";
+        return false;
+    }
+    if (IsAutoRecActive()) {
+        if (outMsg) *outMsg = "Cannot load savestate during active Auto-Record";
+        return false;
+    }
+    if (IsMultiplayerQuestLive()) {
+        if (outMsg) *outMsg = "Cannot load savestate in multiplayer quest (solo only)";
+        return false;
+    }
+    if (static_cast<EngineMode>(mode_.load(std::memory_order_acquire)) == EngineMode::Idle) {
+        if (outMsg) *outMsg = "Cannot load savestate while IDLE (start recording or playback first)";
+        return false;
+    }
+    if (!rewind_.IsReady()) {
+        if (outMsg) *outMsg = rewind_.IsD3D12() ? "DX12 unsupported (rerun only)" : "mhw_tas_boot.dll required for savestates";
+        return false;
+    }
+    if (!rewind_.IsSlotValidSnapshot(slotIdx)) {
+        if (outMsg) *outMsg = "Savestate slot is empty";
+        return false;
+    }
+    const std::uint32_t slotF = rewind_.GetSlotFrameSnapshot(slotIdx);
+    if (slotF > frameCount_.load(std::memory_order_acquire)) {
+        if (outMsg) *outMsg = "Savestate slot frame exceeds current tape length";
+        return false;
+    }
+    PendingCmd cmd{};
+    cmd.kind   = PendingCmdKind::LoadStateSlot;
+    cmd.argU32 = slotIdx;
+    EnqueuePendingCmd(cmd);
+    if (outMsg) *outMsg = "load slot queued";
+    return true;
+}
+
+bool TasEngine::ClearRewindRing(bool clearSlots) {
+    if (!IsInitialized()) return false;
+    PendingCmd cmd{};
+    cmd.kind    = PendingCmdKind::RewindClear;
+    cmd.argBool = clearSlots;
+    EnqueuePendingCmd(cmd);
+    return true;
+}
+
+bool TasEngine::SetRewindConfig(std::uint32_t budgetMb,
+                                std::uint16_t intervalF,
+                                std::uint8_t enabledOpt,
+                                std::uint8_t diagScanOpt,
+                                std::string* outErr) {
+    if (!IsInitialized()) {
+        if (outErr) *outErr = "TAS engine not initialized";
+        return false;
+    }
+    if (budgetMb != 0U && (budgetMb < kRewindMinBudgetMb || budgetMb > kRewindMaxBudgetMb)) {
+        if (outErr) *outErr = "RAM budget must be 256..4096 MB";
+        return false;
+    }
+    if (intervalF != 0U && (intervalF < kRewindMinIntervalF || intervalF > kRewindMaxIntervalF)) {
+        if (outErr) *outErr = "Keyframe interval must be 15..600 frames";
+        return false;
+    }
+    (void)rewind_.EnqueueConfigFields(budgetMb, intervalF, enabledOpt, diagScanOpt);
+    (void)SaveConfigIni();
+    shmDirty_.store(true, std::memory_order_release);
+    if (host_ && host_->Log) {
+        const TasRewindConfig cfg = rewind_.GetConfig();
+        host_->Log(selfId_,
+                   "[tas] Rewind config updated: enabled=%d budget=%uMB interval=%uF diag=%d",
+                   cfg.enabled ? 1 : 0,
+                   static_cast<unsigned>(cfg.ramBudgetMb),
+                   static_cast<unsigned>(cfg.keyframeIntervalF),
+                   cfg.diagScan ? 1 : 0);
+    }
+    return true;
+}
+
 bool TasEngine::IsHotEditAllowedLocked(std::string* outErr) const {
     const EngineMode curM = static_cast<EngineMode>(mode_.load(std::memory_order_acquire));
     if ((curM != EngineMode::Idle && curM != EngineMode::Paused) ||
@@ -287,6 +466,7 @@ bool TasEngine::EditSetFramesRange(std::uint32_t startFrame,
         }
     }
     frameCount_.store(frames_.size(), std::memory_order_release);
+    rewind_.EnqueueTapeEdited(startFrame);
     hasUnsavedEdits_.store(true, std::memory_order_release);
     tapeEditGen_.fetch_add(1ULL, std::memory_order_release);
     shmDirty_.store(true, std::memory_order_release);
@@ -313,6 +493,7 @@ bool TasEngine::EditInsertFrames(std::uint32_t atFrame,
         }
     }
     frameCount_.store(frames_.size(), std::memory_order_release);
+    rewind_.EnqueueTapeEdited(atFrame);
     hasUnsavedEdits_.store(true, std::memory_order_release);
     tapeEditGen_.fetch_add(1ULL, std::memory_order_release);
     shmDirty_.store(true, std::memory_order_release);
@@ -351,6 +532,7 @@ bool TasEngine::EditDeleteFrames(std::uint32_t atFrame,
         curFrame_.store(afterSz, std::memory_order_release);
     }
     frameCount_.store(afterSz, std::memory_order_release);
+    rewind_.EnqueueTapeEdited(atFrame);
     hasUnsavedEdits_.store(true, std::memory_order_release);
     tapeEditGen_.fetch_add(1ULL, std::memory_order_release);
     shmDirty_.store(true, std::memory_order_release);
@@ -372,6 +554,7 @@ bool TasEngine::EditTruncateFrames(std::uint32_t newCount, std::string* outErr) 
         curFrame_.store(newCount, std::memory_order_release);
     }
     frameCount_.store(newCount, std::memory_order_release);
+    rewind_.EnqueueTapeEdited(newCount);
     hasUnsavedEdits_.store(true, std::memory_order_release);
     tapeEditGen_.fetch_add(1ULL, std::memory_order_release);
     shmDirty_.store(true, std::memory_order_release);

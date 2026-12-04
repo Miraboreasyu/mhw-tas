@@ -88,6 +88,10 @@ struct TasLatchState {
     std::uint64_t cmdButtons      = 0ULL;
 };
 
+#ifdef _MSC_VER
+#pragma warning(push)
+#pragma warning(disable: 4324) // structure padded due to alignas(8) in TasShmRewindInfo
+#endif
 struct TasStatusSnapshot {
     EngineMode           mode                 = EngineMode::Idle;
     bool                 paused               = false;
@@ -154,7 +158,12 @@ struct TasStatusSnapshot {
     SweetspotStats       sweetspotStats{};
     TasTelemetrySnapshot telemetry{};
     bool                 hasTelemetry         = false;
+    TasShmRewindInfo     rewind{};
+    std::uint32_t        rewindFlags          = 0U;
 };
+#ifdef _MSC_VER
+#pragma warning(pop)
+#endif
 
 struct TasRngProfile {
     bool            hasMasterSeed = false;
@@ -245,7 +254,12 @@ enum class TasPendingCmdKind : std::uint8_t {
     TakeOverRecord  = 16,
     AbortRecord     = 17,
     RebaselineFp    = 18,
-    SetAutoRec      = 19
+    SetAutoRec      = 19,
+    RewindTo        = 20,
+    SaveStateSlot   = 21,
+    LoadStateSlot   = 22,
+    RewindClear     = 23,
+    RewindSetConfig = 24
 };
 
 struct TasPendingCmd {

@@ -11,8 +11,8 @@
 #include <vector>
 
 bool Test_V100ReleaseHardeningRegressions() {
-    // 1. kHookCount == 27 and Hook #14 (sMhUnit.v50) removed
-    static_assert(tas::addr::kHookCount == 27U, "Expected 27 active hooks in v1.0.0");
+    // 1. kHookCount == 31 and Hook #14 (sMhUnit.v50) removed
+    static_assert(tas::addr::kHookCount == 31U, "Expected 31 active hooks");
     for (std::size_t i = 0U; i < tas::addr::kHookCount; ++i) {
         EXPECT(std::strcmp(tas::addr::kHookSpecs[i].name, "sMhUnit.v50") != 0,
                "Test 63(1): inert sMhUnit.v50 hook must not appear in kHookSpecs");

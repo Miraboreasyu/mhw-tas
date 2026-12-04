@@ -8,6 +8,14 @@ void TasEngine::EnqueuePendingCmd(const PendingCmd& cmd) {
     pendingCmds_.push_back(cmd);
 }
 
+void TasEngine::CancelRewindTransientOnMainThread() noexcept {
+    pendingRewindOp_          = PendingRewindOp::None;
+    rewindUnfrozeForBoundary_ = false;
+    rewindCatchupActive_      = false;
+    rewindSpliceAfter_        = false;
+    rewind_.SetCatchupActive(false);
+}
+
 void TasEngine::ProcessPendingActionOnMainThread(std::uintptr_t mhMain) noexcept {
     std::vector<PendingCmd> batch;
     {
@@ -58,6 +66,8 @@ void TasEngine::ProcessPendingActionOnMainThread(std::uintptr_t mhMain) noexcept
                 renderSkipCtrl_.WwiseSkippedCount() > 0ULL) {
                 LogWwiseHealthOnMainThread("stop");
             }
+            CancelRewindTransientOnMainThread();
+            rewind_.ClearAll("stop");
             RestoreAllEngineOverrides(mhMain);
             mode_.store(static_cast<std::uint8_t>(EngineMode::Idle), std::memory_order_release);
             if (host_ && host_->ChatPrintAsync) {
@@ -88,6 +98,8 @@ void TasEngine::ProcessPendingActionOnMainThread(std::uintptr_t mhMain) noexcept
             latchReleasePending_.store(false, std::memory_order_release);
             hasPrevPlaySnap_        = false;
             hasActiveInjectFrame_.store(false, std::memory_order_release);
+            CancelRewindTransientOnMainThread();
+            rewind_.ClearAll("abort_record");
             RestoreAllEngineOverrides(mhMain);
             mode_.store(static_cast<std::uint8_t>(EngineMode::Idle), std::memory_order_release);
 
@@ -145,6 +157,7 @@ void TasEngine::ProcessPendingActionOnMainThread(std::uintptr_t mhMain) noexcept
             }
             pendingAutoPause_ = false;
             hasFfTarget_.store(false, std::memory_order_release);
+            CancelRewindTransientOnMainThread();
             ApplyPauseRegisters(mhMain, true, 0);
             ffMtCtrl_.ResetAutoTransient();
             ffMtAutoTiming_.Clear();
@@ -154,6 +167,19 @@ void TasEngine::ProcessPendingActionOnMainThread(std::uintptr_t mhMain) noexcept
         case PendingCmdKind::Resume: {
             CancelCondStepInternal();
             const EngineMode curM = static_cast<EngineMode>(mode_.load(std::memory_order_acquire));
+            if (GetRestartStage() == RestartStage::None &&
+                (rewind_.IsCatchupActive() || rewindCatchupActive_ || pendingRewindOp_ != PendingRewindOp::None)) {
+                CancelRewindTransientOnMainThread();
+                ApplyTurboState(mhMain, false);
+                hasFfTarget_.store(false, std::memory_order_release);
+                pendingAutoPause_ = false;
+                ffMtCtrl_.ResetAutoTransient();
+                ffMtAutoTiming_.Clear();
+                shmDirty_.store(true, std::memory_order_release);
+                if (curM == EngineMode::Playing) {
+                    break;
+                }
+            }
             if (curM != EngineMode::Paused || GetRestartStage() != RestartStage::None) {
                 break;
             }
@@ -172,6 +198,8 @@ void TasEngine::ProcessPendingActionOnMainThread(std::uintptr_t mhMain) noexcept
                 pausedFromPlaying_.store(false, std::memory_order_release);
                 mode_.store(static_cast<std::uint8_t>(EngineMode::Playing), std::memory_order_release);
             } else {
+                CancelRewindTransientOnMainThread();
+                rewind_.ClearAll("resume_idle");
                 RestoreAllEngineOverrides(mhMain);
                 mode_.store(static_cast<std::uint8_t>(EngineMode::Idle), std::memory_order_release);
             }
@@ -193,14 +221,22 @@ void TasEngine::ProcessPendingActionOnMainThread(std::uintptr_t mhMain) noexcept
             EnsureSingleThreadEnabled(mhMain);
             SetKernelAutoReseedSuppressed(true);
             paused_.store(true, std::memory_order_release);
-            // If stepping directly from Recording/Playing/Idle, capture origin and transition to Paused (P1-1)
+            // If stepping directly from Recording/Playing/Idle, capture origin and transition to Paused (P1-1).
+            // If already Paused with a loaded tape ahead of curFrame_ and neither origin flag set (e.g. after
+            // exact-keyframe rewind or LoadSlot), infer pausedFromPlaying_ = true (matching Resume semantics).
             if (curM != EngineMode::Paused) {
                 pausedFromRecording_.store(curM == EngineMode::Recording, std::memory_order_release);
                 pausedFromPlaying_.store(curM == EngineMode::Playing, std::memory_order_release);
                 mode_.store(static_cast<std::uint8_t>(EngineMode::Paused), std::memory_order_release);
+            } else if (!pausedFromRecording_.load(std::memory_order_acquire) &&
+                       !pausedFromPlaying_.load(std::memory_order_acquire) &&
+                       !frames_.empty() &&
+                       curFrame_.load(std::memory_order_acquire) < frames_.size()) {
+                pausedFromPlaying_.store(true, std::memory_order_release);
             }
             pendingAutoPause_ = false;
             hasFfTarget_.store(false, std::memory_order_release);
+            CancelRewindTransientOnMainThread();
             ApplyPauseRegisters(mhMain, true, n);
             ffMtCtrl_.ResetAutoTransient();
             ffMtAutoTiming_.Clear();
@@ -286,6 +322,8 @@ void TasEngine::ProcessPendingActionOnMainThread(std::uintptr_t mhMain) noexcept
             warnedNativeChatOpen_ = false;
             ffMtCtrl_.ResetAutoSession();
             ffMtAutoTiming_.Clear();
+            CancelRewindTransientOnMainThread();
+            rewind_.ClearAll("start_rec");
             mode_.store(static_cast<std::uint8_t>(EngineMode::Recording), std::memory_order_release);
             if (host_ && host_->Log) {
                 host_->Log(selfId_, "[tas] Main-thread StartRec active (tape='%s', rng=%s)",
@@ -366,6 +404,8 @@ void TasEngine::ProcessPendingActionOnMainThread(std::uintptr_t mhMain) noexcept
             }
             ffMtCtrl_.ResetAutoSession();
             ffMtAutoTiming_.Clear();
+            CancelRewindTransientOnMainThread();
+            rewind_.ClearAll("start_play");
             mode_.store(static_cast<std::uint8_t>(EngineMode::Playing), std::memory_order_release);
             if (host_ && host_->Log) {
                 const std::string activeTape = copyTapeNameLocked();
@@ -536,6 +576,7 @@ void TasEngine::ProcessPendingActionOnMainThread(std::uintptr_t mhMain) noexcept
             BeginRestartSequence(effectiveQuestId, cmd.postAction, cmd.argI32);
             postRestartTurbo_         = wantPostTurbo;
             postRestartHasFfTarget_   = wantPostTarget;
+            postRestartSpliceAfter_   = false;
             postRestartFfTargetFrame_ = postFrame;
             hasFfTarget_.store(false, std::memory_order_release);
             ffTargetFrame_.store(0U, std::memory_order_release);
@@ -546,6 +587,8 @@ void TasEngine::ProcessPendingActionOnMainThread(std::uintptr_t mhMain) noexcept
             slowFactor_.store(1U, std::memory_order_release);
             slowCadenceTick_          = 0ULL;
             // MANDATORY PRECONDITION (#9 #5, #129): unfreeze sMain, disable Turbo & disarm input overrides BEFORE RequestRestart
+            CancelRewindTransientOnMainThread();
+            rewind_.ClearAll("restart");
             hasActiveInjectFrame_.store(false, std::memory_order_release);
             ApplyTurboState(mhMain, false);
             ApplyPauseRegisters(mhMain, false, 0);
@@ -644,6 +687,8 @@ void TasEngine::ProcessPendingActionOnMainThread(std::uintptr_t mhMain) noexcept
                     effectiveVerifyQid = qidNow;
                 }
             }
+            CancelRewindTransientOnMainThread();
+            rewind_.ClearAll("verify10");
             StartVerify10OnMainThread(mhMain, effectiveVerifyQid, cmd.argU32_2, cmd.verifyFf, cmd.argI32, cmd.argU32_3);
             break;
         }

@@ -27,7 +27,8 @@ struct TasIpcRpcInvocation {
     std::vector<std::uint8_t>  respData;
 };
 
-using TasIpcDispatchFn = void(*)(TasIpcRpcInvocation& inv, void* userCtx) noexcept;
+using TasIpcDispatchFn    = void(*)(TasIpcRpcInvocation& inv, void* userCtx) noexcept;
+using TasIpcTimeoutDiagFn = void(*)(TasIpcOp op, std::uint32_t timeoutMs, void* userCtx) noexcept;
 
 class TasIpcServer {
 public:
@@ -59,6 +60,10 @@ public:
     bool IsRunning() const noexcept { return running_.load(std::memory_order_acquire); }
     const std::string& ShmName() const noexcept { return shmName_; }
     const std::string& PipeName() const noexcept { return pipeName_; }
+    void SetTimeoutDiagCallback(TasIpcTimeoutDiagFn fn, void* ctx) noexcept {
+        timeoutDiagFn_  = fn;
+        timeoutDiagCtx_ = ctx;
+    }
 
     // Lock-free Seqlock write of 64 KB telemetry snapshot (`< 1 us` on main thread).
     void PublishShm(const TasShmBody& body) noexcept;
@@ -97,8 +102,10 @@ private:
 
     std::string       shmName_;
     std::string       pipeName_;
-    TasIpcDispatchFn  dispatchFn_  = nullptr;
-    void*             userCtx_     = nullptr;
+    TasIpcDispatchFn    dispatchFn_     = nullptr;
+    void*               userCtx_        = nullptr;
+    TasIpcTimeoutDiagFn timeoutDiagFn_  = nullptr;
+    void*               timeoutDiagCtx_ = nullptr;
 
     void*             shmHandle_   = nullptr; // HANDLE
     TasShmLayout*     shmView_     = nullptr;

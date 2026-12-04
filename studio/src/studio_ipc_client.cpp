@@ -33,12 +33,38 @@ inline ShmReadStatus ReadShmSeqlockReadOnly(const tas::TasShmLayout* shm,
             ::SwitchToThread();
             continue;
         }
-        if (shm->magic != tas::kTasShmMagic ||
-            shm->version != tas::kTasShmVersion ||
-            shm->bodySize != sizeof(tas::TasShmBody)) {
+        if (shm->magic != tas::kTasShmMagic) {
             return ShmReadStatus::Closed;
         }
-        std::memcpy(&outBody, &shm->body, sizeof(tas::TasShmBody));
+        const std::uint32_t ver = shm->version;
+        const std::uint32_t bsz = shm->bodySize;
+        constexpr std::size_t kV2BodySize = offsetof(tas::TasShmBody, rewind);
+        if (ver == 2U) {
+            if (bsz == 0U || bsz > kV2BodySize) {
+                return ShmReadStatus::Closed;
+            }
+        } else if (ver == tas::kTasShmVersion) {
+            if (bsz != sizeof(tas::TasShmBody)) {
+                return ShmReadStatus::Closed;
+            }
+        } else {
+            return ShmReadStatus::Closed;
+        }
+        const std::size_t copyBytes = (bsz < sizeof(tas::TasShmBody))
+            ? static_cast<std::size_t>(bsz)
+            : sizeof(tas::TasShmBody);
+        std::memcpy(&outBody, &shm->body, copyBytes);
+        if (copyBytes < sizeof(tas::TasShmBody)) {
+            std::memset(reinterpret_cast<std::uint8_t*>(&outBody) + copyBytes,
+                        0,
+                        sizeof(tas::TasShmBody) - copyBytes);
+            outBody.rewind.status          = static_cast<std::uint8_t>(tas::TasRewindStatus::NoBootDll);
+            outBody.rewind.ringOldestFrame = tas::kTasRewindSlotEmpty;
+            outBody.rewind.ringNewestFrame = tas::kTasRewindSlotEmpty;
+            for (std::size_t i = 0U; i < tas::kTasRewindSlotCount; ++i) {
+                outBody.rewind.slotFrames[i] = tas::kTasRewindSlotEmpty;
+            }
+        }
         std::atomic_thread_fence(std::memory_order_acquire);
         const std::uint64_t s2 = *seqPtr;
         if (s1 == s2) return ShmReadStatus::Ok;
@@ -788,6 +814,64 @@ bool StudioIpcClient::ApplyTapeRng(const char* tapeNameOrNull, std::string* outM
     if (tapeNameOrNull) std::snprintf(req.text, sizeof(req.text), "%s", tapeNameOrNull);
     tas::TasIpcRespHeader resp{};
     const bool ok = CallRpc(tas::TasIpcOp::ApplyTapeRng, &req, sizeof(req), resp);
+    if (outMsg) *outMsg = resp.message;
+    return ok;
+}
+
+bool StudioIpcClient::RewindTo(std::uint32_t targetFrame,
+                               bool spliceAfter,
+                               bool allowRerunFallback,
+                               std::string* outMsg) {
+    tas::TasIpcRewindToReq req{};
+    req.targetFrame        = targetFrame;
+    req.spliceAfter        = spliceAfter ? 1U : 0U;
+    req.allowRerunFallback = allowRerunFallback ? 1U : 0U;
+    tas::TasIpcRespHeader resp{};
+    const bool ok = CallRpc(tas::TasIpcOp::RewindTo, &req, sizeof(req), resp);
+    if (outMsg) *outMsg = resp.message;
+    return ok;
+}
+
+bool StudioIpcClient::SaveStateSlot(std::uint32_t slot,
+                                    const char* labelOrNull,
+                                    std::string* outMsg) {
+    tas::TasIpcStateSlotReq req{};
+    req.slot = slot;
+    if (labelOrNull) std::snprintf(req.label, sizeof(req.label), "%s", labelOrNull);
+    tas::TasIpcRespHeader resp{};
+    const bool ok = CallRpc(tas::TasIpcOp::SaveStateSlot, &req, sizeof(req), resp);
+    if (outMsg) *outMsg = resp.message;
+    return ok;
+}
+
+bool StudioIpcClient::LoadStateSlot(std::uint32_t slot, std::string* outMsg) {
+    tas::TasIpcStateSlotReq req{};
+    req.slot = slot;
+    tas::TasIpcRespHeader resp{};
+    const bool ok = CallRpc(tas::TasIpcOp::LoadStateSlot, &req, sizeof(req), resp);
+    if (outMsg) *outMsg = resp.message;
+    return ok;
+}
+
+bool StudioIpcClient::RewindClear(std::string* outMsg) {
+    tas::TasIpcRespHeader resp{};
+    const bool ok = CallRpc(tas::TasIpcOp::RewindClear, nullptr, 0U, resp);
+    if (outMsg) *outMsg = resp.message;
+    return ok;
+}
+
+bool StudioIpcClient::RewindSetConfig(std::uint32_t budgetMb,
+                                      std::uint16_t intervalF,
+                                      std::uint8_t enabled,
+                                      std::uint8_t diagScan,
+                                      std::string* outMsg) {
+    tas::TasIpcRewindCfgReq req{};
+    req.budgetMb  = budgetMb;
+    req.intervalF = intervalF;
+    req.enabled   = enabled;
+    req.diagScan  = diagScan;
+    tas::TasIpcRespHeader resp{};
+    const bool ok = CallRpc(tas::TasIpcOp::RewindSetConfig, &req, sizeof(req), resp);
     if (outMsg) *outMsg = resp.message;
     return ok;
 }

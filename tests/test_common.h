@@ -349,3 +349,4 @@ bool Test_WwiseQueue1BackpressureAndSafetyFixes();
 bool Test_Frame0AnimSlotOverFrameResetAndAnimDiag();
 bool Test_V100ReleaseHardeningRegressions();
 bool Test_1xScopedMtAutoAndSessionLifecycle();
+bool Test_RewindEngineCodecRingDiagIpcAndHooks();

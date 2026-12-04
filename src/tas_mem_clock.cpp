@@ -200,6 +200,20 @@ bool VerifyWwiseWakeHelperSEH(std::uintptr_t exeBase, std::uintptr_t exeEnd) noe
     }
 }
 
+bool VerifySCameraMoveHelperSEH(std::uintptr_t exeBase, std::uintptr_t exeEnd) noexcept {
+    if (exeBase == 0U || exeEnd <= exeBase) return false;
+    if (exeBase + addr::kRvaSCameraMove + sizeof(addr::kSCameraMoveProto) > exeEnd) {
+        return false;
+    }
+    __try {
+        return std::memcmp(reinterpret_cast<const void*>(exeBase + addr::kRvaSCameraMove),
+                           addr::kSCameraMoveProto,
+                           sizeof(addr::kSCameraMoveProto)) == 0;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
 bool ReadWwiseQueue1UsageSEH(std::uintptr_t queue, std::uint32_t& outUsed) noexcept {
     outUsed = 0U;
     if (!IsUserPtr(queue)) return false;

@@ -51,7 +51,7 @@ void __fastcall FakeConsumeContactsBody25(std::uintptr_t /*cpObjCol*/) {
 }
 
 bool Test_F7548SweetspotFixes_TurboScopeRngCondAndContactCanon() {
-    static_assert(tas::addr::kHookCount == 27U &&
+    static_assert(tas::addr::kHookCount == 31U &&
                   tas::addr::kHookObjColConsumeContacts == 7U &&
                   tas::addr::kRvaObjColConsumeContacts == 0x012DEF10U &&
                   tas::addr::kRvaObjColTieBreakRng == 0x012DF4E9U &&

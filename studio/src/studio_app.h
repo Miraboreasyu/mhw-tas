@@ -149,6 +149,8 @@ private:
     void PerformUndo();
     void PerformRedo();
     void SetStatusBanner(const std::string& msg, bool isErr = false);
+    void TriggerRewindRelative(std::uint32_t deltaFrames);
+    void TriggerSaveLoadSlot(std::uint32_t slot, bool isSave);
 
     std::uint32_t              startupPid_         = 0U;
     std::string                startupSuffix_;
@@ -305,6 +307,12 @@ private:
     std::uint32_t                       detectedMhwPid_     = 0U;
     std::uint64_t                       lastMhwProbeMs_     = 0ULL;
     std::uint64_t                       lastLaunchMhwMs_    = 0ULL;
+
+    // Rewind failure-log toast tracking
+    std::uint32_t                       lastSeenRewindFailCount_    = 0U;
+    bool                                rewindFailCountInitialized_ = false;
+    bool                                showRewindFailToast_        = false;
+    std::string                         rewindFailToastLog_;
 };
 
 } // namespace studio

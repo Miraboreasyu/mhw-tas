@@ -1,7 +1,7 @@
 @echo off
 :: ============================================================================
 :: Offline Verification & Unit Test Runner for `mods\mhw_tas`
-:: Verifies ALL 27 15.23 hook prologues against `text_1523.bin` (when MHW_TEXT_BIN
+:: Verifies ALL 29 15.23 hook prologues against `text_1523.bin` (when MHW_TEXT_BIN
 :: is set; skips binary check cleanly otherwise), POD sizes, PagedFrameBuffer,
 :: `.mtas` v1 round-trip, `.fp.bin` desync classification, `tas_hook`,
 :: BetterINQ client, `TasEngine`, FF-MT, Render-Skip, and v1.0.0 regressions.
@@ -84,9 +84,11 @@ cl.exe /nologo /std:c++17 /O2 /MP /W4 /WX- /EHsc /MT /utf-8 ^
     "%SRCDIR%\tas_ipc.cpp" ^
     "%SRCDIR%\tas_engine_*.cpp" ^
     "%SRCDIR%\tas_mem_*.cpp" ^
+    "%SRCDIR%\tas_rewind_*.cpp" ^
     "%SRCDIR%\tas_tape_*.cpp" ^
     "%SRCDIR%\tas_telemetry_*.cpp" ^
     "%SRCDIR%\dev\tas_profiler_report.cpp" ^
+    "%SRCDIR%\state_runtime\*.cpp" ^
     "%ROOT%studio\src\studio_ipc_client.cpp" ^
     /Fe:"%OUTDIR%\test_tas_offline.exe" ^
     /Fo:"%OBJ%\\" ^

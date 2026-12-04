@@ -79,6 +79,7 @@ using CameraMoveFn             = void(__fastcall*)(std::uintptr_t camUnit);
 using ObjColConsumeContactsFn  = void(__fastcall*)(std::uintptr_t cpObjCol);
 using DispatchRenderWorkersFn  = void(__fastcall*)(std::uintptr_t sMhRender);
 using SMhRenderMoveFn          = void(__fastcall*)(std::uintptr_t sMhRender);
+using SMhRenderUpdateDynResFn  = void(__fastcall*)(std::uintptr_t sMhRender);
 using UmbraShadowCullFn        = std::uint8_t(__fastcall*)(std::uintptr_t sUmbra,
                                                            std::uintptr_t camData,
                                                            std::uintptr_t shadowData);
@@ -212,8 +213,11 @@ extern thread_local std::uint32_t                   g_vfxUnitMoveDepth;
 extern std::atomic<TasEngine::UnitGenericMoveFn>    g_vfxActiveGenMoveFn;
 extern std::atomic<const MhwRngHostApi*>            g_vfxActiveHost;
 
-using Wwise1ArgFn   = void(__fastcall*)(std::uintptr_t);
-using WwiseQueue1Fn = std::uint8_t(__fastcall*)(std::uintptr_t, std::uintptr_t);
+using Wwise1ArgFn    = void(__fastcall*)(std::uintptr_t);
+using WwiseQueue1Fn  = std::uint8_t(__fastcall*)(std::uintptr_t, std::uintptr_t);
+using SMhMainMoveFn  = void(__fastcall*)(std::uintptr_t mhMain);
+using WwiseQ1DrainFn = void(__fastcall*)(std::uintptr_t queue);
+using SMhCameraMoveFn = void(__fastcall*)(std::uintptr_t sMhCam);
 
 #if TAS_DEV_TOOLS
 struct ProfCalleeCtx {
@@ -291,6 +295,7 @@ bool RestoreParallelContactsSEH(std::uintptr_t exeBase, std::uintptr_t mhMain, c
 bool ReadSteamSessionSlotSEH(std::uintptr_t exeBase, std::uintptr_t exeEnd, std::size_t slot, SteamSessionSlotInfo& out) noexcept;
 bool ApplySteamSessionLockSEH(std::uintptr_t exeBase, std::uintptr_t exeEnd, std::uintptr_t steamSession, std::uint8_t targetLocked, std::uint32_t curLobbyType, std::uint32_t targetLobbyType, TasEngine::SteamSessionApplyLobbyTypeFn testFnOrNull) noexcept;
 bool VerifyWwiseWakeHelperSEH(std::uintptr_t exeBase, std::uintptr_t exeEnd) noexcept;
+bool VerifySCameraMoveHelperSEH(std::uintptr_t exeBase, std::uintptr_t exeEnd) noexcept;
 bool ReadWwiseQueue1UsageSEH(std::uintptr_t queue, std::uint32_t& outUsed) noexcept;
 bool ReadWwiseReqOpcodeSEH(std::uintptr_t req, std::uint32_t& outOpcode) noexcept;
 bool InvokeWwiseWakeSEH(std::uintptr_t exeBase, std::uintptr_t exeEnd, TasEngine::WwiseWakeFn wakeFn) noexcept;

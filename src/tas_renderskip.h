@@ -22,18 +22,21 @@
 //        * Always preserves `System_CopyToBackBuffer` (`sortKey == 0x8FFFFFFF`),
 //          state/upload/copy/sync ops `0x0B..0x16` (incl. `op 0x16` itself), and
 //          persistent GPU particle/setup compute (`0x06/0x07/0x09` when
-//          `drawPass == 0` OR `sortKey` matches one of the 4 unique `nPrim_post1` /
-//          `sPrimitive_postMove` keys read from `.rdata` `RVA 0x0354CB70U` at
-//          indices `0x15`, `0x60`, `0x9F`, `0xC3` — unified across DX11 & DX12,
-//          completely independent of DX12 `+0xA2`/`+0xA4` async flags!).
+//          `drawPass == 0` OR `sortKey` matches one of the 5 unique `nPrim` /
+//          `sPrimitive_postMove` / `CSMargeVertexFromSkinMesh` keys read from
+//          `.rdata` `RVA 0x0354CB70U` at indices `0x15`, `0x5D`, `0x60`, `0x9F`,
+//          `0xC3` — unified across DX11 & DX12, completely independent of DX12
+//          `+0xA2`/`+0xA4` async flags!).
 //        * Neutralizes `sMhGUI` (`drawPass == 0x11 && sortKey != 0x8FFFFFFF`)
 //          so HDR target `+0x4A0` stays frozen with zero HUD alpha-overdraw flash!
 // ============================================================================
+#include "state_runtime/mhw_state_drawlist.h"
 #include "tas_ipc_protocol.h"
 
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <type_traits>
 
 namespace tas {
 
@@ -50,261 +53,47 @@ inline std::uint16_t ClampFfPreviewMs(std::uint32_t rawMs,
 }
 
 // ============================================================================
-//  Verified MHW:I 15.23 `cDraw` Command Entry & Opcode Constants
+//  Verified MHW:I 15.23 `cDraw` Command Entry & Neutralizer Re-Exports
+//  (Canonical pure implementation lives in `state_runtime/mhw_state_drawlist.h`)
 // ============================================================================
-constexpr std::uint32_t kDrawCopyToBackBufferSortKey = 0x8FFFFFFFU; // drawPass==0x11 && subKey==0x07FFFFFF (0x142297A22)
-constexpr std::uint32_t kDrawOpMask                  = 0x1FU;
-constexpr std::uint32_t kDrawOpBindCb                = 0x0BU; // SomeDrawStruct12::op_0x0B @ 0x14259E1E0 (barrier-only when +0x10==0)
-constexpr std::uint32_t kDrawOpNop                   = 0x11U; // Pure NOP on both DX11 (0x1422989D7) & DX12
-constexpr std::uint32_t kDrawOpSubList               = 0x12U; // DX11 nested sub-list: +0x18=DrawCmdEntry*, +0x20=uint32_t count
-constexpr std::uint32_t kDrawOpBarrierSync           = 0x16U; // DX12 sync/async barrier op (always preserved)
-constexpr std::uint32_t kDrawOpDlss                  = 0x17U; // DLSS / NGX pass
+using mhw_state::kDrawCopyToBackBufferSortKey;
+using mhw_state::kDrawOpMask;
+using mhw_state::kDrawOpBindCb;
+using mhw_state::kDrawOpUpdateResource;
+using mhw_state::kDrawOpCopySubresource;
+using mhw_state::kDrawOpNop;
+using mhw_state::kDrawOpSubList;
+using mhw_state::kDrawOpQuery;
+using mhw_state::kDrawOpBarrierSync;
+using mhw_state::kDrawOpDlss;
+using mhw_state::kDrawPassPostProcessCopy;
 
-constexpr std::size_t   kDrawCmdOffBarrierPtr        = 0x08U; // DX12 singly-linked Barrier* list (0x14259BA50)
-constexpr std::size_t   kDrawCmdOffOp0BCount         = 0x10U; // SomeDrawStruct12::op_0x0B loop count (0x14259E1E0)
-constexpr std::size_t   kDrawSubListOffEntries       = 0x18U; // op 0x12 sub-list entry array ptr (0x1422988E6 & 0x1423CA809)
-constexpr std::size_t   kDrawSubListOffCount         = 0x20U; // op 0x12 sub-list entry count (0x1422988F6 & 0x1423CA80D)
+using mhw_state::kDrawCmdOffBarrierPtr;
+using mhw_state::kDrawCmdOffOp0BCount;
+using mhw_state::kDrawSubListOffEntries;
+using mhw_state::kDrawSubListOffCount;
 
-constexpr std::uint32_t kDrawNeutralizeMaxEntries    = 524288U;
-constexpr std::uint32_t kDrawNeutralizeMaxSubDepth   = 16U;
-constexpr std::size_t   kMaxPreserveComputeKeys      = 4U;
+using mhw_state::kDrawNeutralizeMaxEntries;
+using mhw_state::kDrawNeutralizeMaxSubDepth;
+using mhw_state::kMaxPreserveComputeKeys;
 
-struct DrawCmdEntry {
-    std::uint32_t sortKey;
-    std::uint32_t pad;
-    void*         cmd;
-};
-static_assert(sizeof(DrawCmdEntry) == 16U, "DrawCmdEntry must match 16-byte MHW cDraw entry");
+using mhw_state::kSortKeyWaterWaveDx12;
+using mhw_state::kSortKeyWaterWaveDx11;
+using mhw_state::kSortKeyCpUpdateBufFromMeshDx12;
 
-// Small exact-match set of persistent GPU particle/setup compute sortKeys
-// (`sPrimitive_postMove` 0x15 + `nPrim_post1` 0x60 / 0x9F / 0xC3 from `.rdata` 0x0354CB70U).
-struct PreserveComputeKeySet {
-    std::uint32_t keys[kMaxPreserveComputeKeys]{};
-    std::uint32_t count = 0U;
+using mhw_state::DrawCmdEntry;
+using mhw_state::PreserveComputeKeySet;
+using mhw_state::DrawNeutralizeStats;
 
-    static constexpr std::uint32_t PackSortKey(std::uint32_t drawPass, std::uint32_t subKey) noexcept {
-        return ((drawPass & 0x1FU) << 27U) | (subKey & 0x07FFFFFFU);
-    }
-
-    void Clear() noexcept {
-        count = 0U;
-        for (std::size_t i = 0U; i < kMaxPreserveComputeKeys; ++i) {
-            keys[i] = 0U;
-        }
-    }
-
-    void Add(std::uint32_t sortKey) noexcept {
-        if (sortKey == kDrawCopyToBackBufferSortKey) return;
-        for (std::uint32_t i = 0U; i < count; ++i) {
-            if (keys[i] == sortKey) return;
-        }
-        if (count < kMaxPreserveComputeKeys) {
-            keys[count++] = sortKey;
-        }
-    }
-
-    bool Contains(std::uint32_t sortKey) const noexcept {
-        for (std::uint32_t i = 0U; i < count; ++i) {
-            if (keys[i] == sortKey) return true;
-        }
-        return false;
-    }
-};
-
-struct DrawNeutralizeStats {
-    std::uint32_t visited            = 0U;
-    std::uint32_t neutralizedToNop   = 0U; // rewritten to op 0x11
-    std::uint32_t neutralizedBarrier = 0U; // DX12 with-barrier -> op 0x0B + *(u32*)(cmd+0x10)=0
-    std::uint32_t preservedCopyToBb  = 0U; // sortKey == 0x8FFFFFFF
-    std::uint32_t preservedCompute   = 0U; // 0x06/0x07/0x09 kept (drawPass==0 or PreserveComputeKeySet)
-    std::uint32_t preservedOther     = 0U; // 0x0B..0x16 & other preserved ops
-    std::uint32_t subListsDescended  = 0U; // DX11 op 0x12 sub-lists traversed
-    std::uint32_t skippedInvalidPtr  = 0U; // rejected by ptrValidator
-    bool          hitSafetyCap       = false;
-};
-
-inline std::uint32_t ExtractDrawPass(std::uint32_t sortKey) noexcept {
-    return (sortKey >> 27U) & 0x1FU;
-}
-
-inline bool IsCopyToBackBufferEntry(std::uint32_t sortKey) noexcept {
-    return sortKey == kDrawCopyToBackBufferSortKey;
-}
-
-inline void RewriteDrawCmdOp(void* cmd, std::uint32_t newOp) noexcept {
-    auto* header = reinterpret_cast<std::uint32_t*>(cmd);
-    *header = (*header & ~kDrawOpMask) | (newOp & kDrawOpMask);
-}
-
-inline bool ShouldNeutralizeDrawOp(std::uint32_t sortKey,
-                                   std::uint32_t op,
-                                   const PreserveComputeKeySet* preserveComputeKeys = nullptr) noexcept {
-    if (IsCopyToBackBufferEntry(sortKey)) return false;
-    switch (op) {
-        case 0x00U: // Draw
-        case 0x01U: // DrawIndexed
-        case 0x02U: // DrawInstanced
-        case 0x03U: // DrawIndexedInstanced
-        case 0x04U: // DrawInstancedIndirect
-        case 0x05U: // DrawIndexedInstancedIndirect
-        case 0x08U: // ClearRenderTarget / ClearDepthStencil
-        case 0x0AU: // Blit / Resolve / CopyResourceRT
-        case 0x17U: // DLSS / NGX
-            return true;
-        case 0x06U: // Dispatch
-        case 0x07U: // DispatchIndirect
-        case 0x09U: // ClearUAV (coupled with 0x06/0x07 so ClearUAV never runs without its Dispatch)
-            if (ExtractDrawPass(sortKey) == 0U) return false;
-            if (preserveComputeKeys != nullptr && preserveComputeKeys->Contains(sortKey)) return false;
-            return true;
-        default:
-            // Preserve state/upload/copy/sync ops 0x0B..0x16 (incl. op 0x16) and any unknown > 0x17
-            return false;
-    }
-}
-
-template <typename PtrValidator>
-inline DrawNeutralizeStats NeutralizeDrawEntriesDx12(DrawCmdEntry* entries,
-                                                     std::uint32_t count,
-                                                     PtrValidator&& isValidPtr,
-                                                     const PreserveComputeKeySet* preserveComputeKeys = nullptr,
-                                                     std::uint32_t maxEntries = kDrawNeutralizeMaxEntries) noexcept {
-    DrawNeutralizeStats st{};
-    if (!entries || count == 0U) return st;
-    if (!isValidPtr(reinterpret_cast<std::uintptr_t>(entries))) {
-        ++st.skippedInvalidPtr;
-        return st;
-    }
-
-    std::uint32_t limit = count;
-    if (limit > maxEntries) {
-        limit = maxEntries;
-        st.hitSafetyCap = true;
-    }
-
-    for (std::uint32_t i = 0U; i < limit; ++i) {
-        ++st.visited;
-        void* const cmd = entries[i].cmd;
-        if (!cmd || !isValidPtr(reinterpret_cast<std::uintptr_t>(cmd))) {
-            ++st.skippedInvalidPtr;
-            continue;
-        }
-
-        const std::uint32_t sortKey = entries[i].sortKey;
-        const std::uint32_t op = (*reinterpret_cast<const std::uint32_t*>(cmd)) & kDrawOpMask;
-
-        if (IsCopyToBackBufferEntry(sortKey)) {
-            ++st.preservedCopyToBb;
-            continue;
-        }
-
-        if (!ShouldNeutralizeDrawOp(sortKey, op, preserveComputeKeys)) {
-            if (op == 0x06U || op == 0x07U || op == 0x09U) {
-                ++st.preservedCompute;
-            } else {
-                ++st.preservedOther;
-            }
-            continue;
-        }
-
-        auto* const raw = reinterpret_cast<std::uint8_t*>(cmd);
-        const std::uintptr_t barrierPtr = *reinterpret_cast<const std::uintptr_t*>(raw + kDrawCmdOffBarrierPtr);
-        if (barrierPtr != 0U) {
-            // Preserve DX12 resource barriers via SomeDrawStruct12::op_0x0B @ 0x14259E1E0:
-            // emits/flushes cmd+0x08 barrier list, then checks *(u32*)(cmd+0x10) == 0 and returns!
-            *reinterpret_cast<std::uint32_t*>(raw + kDrawCmdOffOp0BCount) = 0U;
-            RewriteDrawCmdOp(cmd, kDrawOpBindCb);
-            ++st.neutralizedBarrier;
-        } else {
-            RewriteDrawCmdOp(cmd, kDrawOpNop);
-            ++st.neutralizedToNop;
-        }
-    }
-    return st;
-}
-
-template <typename PtrValidator>
-inline DrawNeutralizeStats NeutralizeDrawEntriesDx11(DrawCmdEntry* rootEntries,
-                                                     std::uint32_t rootCount,
-                                                     PtrValidator&& isValidPtr,
-                                                     const PreserveComputeKeySet* preserveComputeKeys = nullptr,
-                                                     std::uint32_t maxVisited = kDrawNeutralizeMaxEntries) noexcept {
-    DrawNeutralizeStats st{};
-    if (!rootEntries || rootCount == 0U) return st;
-    if (!isValidPtr(reinterpret_cast<std::uintptr_t>(rootEntries))) {
-        ++st.skippedInvalidPtr;
-        return st;
-    }
-
-    struct StackFrame {
-        DrawCmdEntry* entries;
-        std::uint32_t index;
-        std::uint32_t count;
-    };
-    StackFrame stack[kDrawNeutralizeMaxSubDepth]{};
-    std::uint32_t sp = 1U;
-    stack[0] = StackFrame{ rootEntries, 0U, rootCount };
-
-    while (sp > 0U) {
-        StackFrame& top = stack[sp - 1U];
-        if (top.index >= top.count) {
-            --sp;
-            continue;
-        }
-        if (st.visited >= maxVisited) {
-            st.hitSafetyCap = true;
-            break;
-        }
-
-        const DrawCmdEntry entry = top.entries[top.index++];
-        ++st.visited;
-
-        void* const cmd = entry.cmd;
-        if (!cmd || !isValidPtr(reinterpret_cast<std::uintptr_t>(cmd))) {
-            ++st.skippedInvalidPtr;
-            continue;
-        }
-
-        const std::uint32_t sortKey = entry.sortKey;
-        const std::uint32_t op = (*reinterpret_cast<const std::uint32_t*>(cmd)) & kDrawOpMask;
-
-        if (op == kDrawOpSubList) {
-            auto* const raw = reinterpret_cast<const std::uint8_t*>(cmd);
-            auto* const subEntries = *reinterpret_cast<DrawCmdEntry* const*>(raw + kDrawSubListOffEntries);
-            const std::uint32_t subCount = *reinterpret_cast<const std::uint32_t*>(raw + kDrawSubListOffCount);
-            ++st.preservedOther;
-            if (subCount > 0U && subEntries != nullptr) {
-                if (!isValidPtr(reinterpret_cast<std::uintptr_t>(subEntries))) {
-                    ++st.skippedInvalidPtr;
-                } else if (sp >= kDrawNeutralizeMaxSubDepth) {
-                    st.hitSafetyCap = true;
-                } else {
-                    stack[sp++] = StackFrame{ subEntries, 0U, subCount };
-                    ++st.subListsDescended;
-                }
-            }
-            continue;
-        }
-
-        if (IsCopyToBackBufferEntry(sortKey)) {
-            ++st.preservedCopyToBb;
-            continue;
-        }
-
-        if (!ShouldNeutralizeDrawOp(sortKey, op, preserveComputeKeys)) {
-            if (op == 0x06U || op == 0x07U || op == 0x09U) {
-                ++st.preservedCompute;
-            } else {
-                ++st.preservedOther;
-            }
-            continue;
-        }
-
-        RewriteDrawCmdOp(cmd, kDrawOpNop);
-        ++st.neutralizedToNop;
-    }
-    return st;
-}
+using mhw_state::ExtractDrawPass;
+using mhw_state::IsCopyToBackBufferEntry;
+using mhw_state::RewriteDrawCmdOp;
+using mhw_state::ShouldNeutralizeDrawOp;
+using mhw_state::NeutralizeDrawEntriesDx12;
+using mhw_state::NeutralizeDrawEntriesDx11;
+using mhw_state::ValidateDx11UploadCmdForRewind;
+using mhw_state::NeutralizeStaleDrawEntriesDx11ForRewindGuarded;
+using mhw_state::NeutralizeStaleDrawEntriesDx11ForRewind;
 
 // ============================================================================
 //  Parity-Safe Main-Thread -> RenderingThread Handoff Controller
@@ -381,13 +170,21 @@ inline bool ComputeMonotonicStartQpcTick(std::int64_t  nowTick,
 class RenderSkipController {
 public:
     void Reset() noexcept {
-        active_             = false;
-        skipQueuedThisTick_.store(false, std::memory_order_release);
-        hasLastPreview_     = false;
-        lastPreviewMs_      = 0ULL;
-        previewFrameCount_  = 0ULL;
+        ResetPreserveParity();
         skipForParity_[0].store(0U, std::memory_order_release);
         skipForParity_[1].store(0U, std::memory_order_release);
+    }
+
+    // Resets active state, preview timer, and counters while preserving any in-flight
+    // `skipForParity_[0..1]` flags so RenderingThread still neutralizes a previously
+    // CPU-stripped frame on `Stop()` / `RestoreAllEngineOverrides()`.
+    void ResetPreserveParity() noexcept {
+        active_.store(false, std::memory_order_release);
+        skipQueuedThisTick_.store(false, std::memory_order_release);
+        hasLastPreview_     = false;
+        forceRenderFrames_  = 0U;
+        lastPreviewMs_      = 0ULL;
+        previewFrameCount_  = 0ULL;
         skippedFrameCount_.store(0ULL, std::memory_order_release);
         shadowCullSkipped_.store(0ULL, std::memory_order_release);
         drawModelSkipped_.store(0ULL, std::memory_order_release);
@@ -404,6 +201,21 @@ public:
         skipForParity_[1].store(0U, std::memory_order_release);
     }
 
+    void ResetPreviewTimer() noexcept {
+        hasLastPreview_ = false;
+        lastPreviewMs_  = 0ULL;
+    }
+
+    // Called after a rewind/savestate restore (where NeutralizeStaleDx11DrawListSEH already
+    // neutralized curParity and GPU drained). Guarantees Frame KF (mFrameCounter == old + 1)
+    // renders unskipped on GPU so all 5 native temporal history resets execute before any
+    // Turbo catch-up skipping resumes.
+    void RequestPostRestoreRenderFrame() noexcept {
+        ClearPendingSkips();
+        ResetPreviewTimer();
+        forceRenderFrames_ = 1U;
+    }
+
     void ResetCounters() noexcept {
         skippedFrameCount_.store(0ULL, std::memory_order_release);
         shadowCullSkipped_.store(0ULL, std::memory_order_release);
@@ -416,7 +228,7 @@ public:
         previewFrameCount_ = 0ULL;
     }
 
-    bool IsActive() const noexcept { return active_; }
+    bool IsActive() const noexcept { return active_.load(std::memory_order_acquire); }
     bool ShouldSkipQueuedThisTick() const noexcept { return skipQueuedThisTick_.load(std::memory_order_acquire); }
     std::uint64_t SkippedFrameCount() const noexcept { return skippedFrameCount_.load(std::memory_order_acquire); }
     std::uint64_t PreviewFrameCount() const noexcept { return previewFrameCount_; }
@@ -469,20 +281,40 @@ public:
     }
 
     // Called once per frame on Main Thread in `OnMainUpdateTiming` (before `sRender::beginFrame`).
-    void OnMainTick(const RenderSkipTickInput& in) noexcept {
+    // Returns true on the single active -> inactive exit edge (after at least one frame was skipped
+    // or while active skipping transitioned back to normal rendering / pause), so the caller can
+    // fire `ArmGpuTemporalHistoryResetsSEH` once and prevent post-Turbo glare/SSLR/GI spikes (#427).
+    bool OnMainTick(const RenderSkipTickInput& in) noexcept {
+        const bool wasActive = active_.load(std::memory_order_relaxed);
         const bool wantSkip = EvaluateWantRenderSkip(in);
         if (!wantSkip || in.pendingAutoPause || in.approachingStop) {
-            active_         = false;
+            active_.store(false, std::memory_order_release);
             hasLastPreview_ = false;
             lastPreviewMs_  = 0ULL;
+            if (forceRenderFrames_ > 0U) {
+                --forceRenderFrames_;
+            }
             skipQueuedThisTick_.store(false, std::memory_order_release);
-            ClearPendingSkips();
-            return;
+            // NEVER call ClearPendingSkips() here! Under DX11/DX12 parallel rendering,
+            // RenderingThread still has Frame T-1's CPU-stripped draw list pending in the
+            // previous parity slot P; wiping both slots leaks that stripped draw list raw
+            // to the GPU (empty depth/shadow maps -> full-screen HDR bloom/glare & poisoned
+            // gLuminanceBuffer). Clear ONLY the NEW write parity slot when not deferring.
+            if (!in.deferParityCommit) {
+                const std::uint32_t writeParity = ComputeTargetWriteParity(in.drawBufParity, in.renderingBusy);
+                skipForParity_[writeParity].store(0U, std::memory_order_release);
+            }
+            return wasActive;
         }
 
-        active_ = true;
+        active_.store(true, std::memory_order_release);
         const std::uint16_t iv = ClampFfPreviewMs(in.previewIntervalMs);
-        const bool previewDue  = !hasLastPreview_ ||
+        const bool forcedRender = (forceRenderFrames_ > 0U);
+        if (forcedRender) {
+            --forceRenderFrames_;
+        }
+        const bool previewDue  = forcedRender ||
+                                 !hasLastPreview_ ||
                                  (in.nowMs < lastPreviewMs_) ||
                                  ((in.nowMs - lastPreviewMs_) >= static_cast<std::uint64_t>(iv));
         if (previewDue) {
@@ -497,6 +329,7 @@ public:
             const std::uint32_t writeParity = ComputeTargetWriteParity(in.drawBufParity, in.renderingBusy);
             skipForParity_[writeParity].store(previewDue ? 0U : 1U, std::memory_order_release);
         }
+        return false;
     }
 
     // Called on Main Thread at entry of Hook #9 (`sMhRender::move`) AFTER `sRender::beginFrame` has already
@@ -519,10 +352,11 @@ public:
     }
 
 private:
-    bool                       active_             = false;
+    std::atomic<bool>          active_{ false };
     bool                       hasLastPreview_     = false;
+    std::uint8_t               forceRenderFrames_  = 0U;
     std::atomic<bool>          skipQueuedThisTick_{ false };
-    std::uint8_t               padReadWrite_[61]{}; // Separates read-mostly skipQueuedThisTick_ from hot atomic counters (0 C4324)
+    std::uint8_t               padReadWrite_[60]{}; // Separates read-mostly skipQueuedThisTick_ from hot atomic counters (0 C4324)
     std::uint64_t              lastPreviewMs_      = 0ULL;
     std::uint64_t              previewFrameCount_  = 0ULL;
     std::atomic<std::uint8_t>  skipForParity_[2]{ { 0U }, { 0U } };

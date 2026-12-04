@@ -280,9 +280,11 @@ void TasEngine::ExecuteFrame0SyncBarrier(std::uintptr_t mhMain) noexcept {
             ApplyTapeInitialUiState();
             const bool engageTurbo = postRestartTurbo_;
             const bool hasTgt      = postRestartHasFfTarget_;
+            const bool wantSplice  = postRestartSpliceAfter_;
             const std::uint32_t tgtFrame = postRestartFfTargetFrame_;
             postRestartTurbo_         = false;
             postRestartHasFfTarget_   = false;
+            postRestartSpliceAfter_   = false;
             postRestartFfTargetFrame_ = 0xFFFFFFFFU;
             if (hasTgt && tgtFrame == 0U) {
                 // Frame-0 marker target reached immediately at Frame 0 (P2-1)
@@ -293,14 +295,18 @@ void TasEngine::ExecuteFrame0SyncBarrier(std::uintptr_t mhMain) noexcept {
                 hasFfTarget_.store(false, std::memory_order_release);
                 ffTargetFrame_.store(0U, std::memory_order_release);
                 mode_.store(static_cast<std::uint8_t>(EngineMode::Paused), std::memory_order_release);
-                if (host_ && host_->Log) {
-                    host_->Log(selfId_,
-                               "[tas] Frame-0 Sync Barrier latched -> auto-paused at F0 marker target ('%s', %uF, Q%u)",
-                               activeTape.c_str(), frames_.size(), restartQuestId_);
-                }
-                if (host_ && host_->ChatPrintfAsync) {
-                    host_->ChatPrintfAsync("[tas] Frame-0 latched -> auto-paused at Frame 0 ('%s', %uF).",
-                                           activeTape.c_str(), frames_.size());
+                if (wantSplice) {
+                    (void)ExecuteTakeOverSpliceOnMainThread(mhMain, /*startPaused=*/true, 0U);
+                } else {
+                    if (host_ && host_->Log) {
+                        host_->Log(selfId_,
+                                   "[tas] Frame-0 Sync Barrier latched -> auto-paused at F0 marker target ('%s', %uF, Q%u)",
+                                   activeTape.c_str(), frames_.size(), restartQuestId_);
+                    }
+                    if (host_ && host_->ChatPrintfAsync) {
+                        host_->ChatPrintfAsync("[tas] Frame-0 latched -> auto-paused at Frame 0 ('%s', %uF).",
+                                               activeTape.c_str(), frames_.size());
+                    }
                 }
                 break;
             }
@@ -308,6 +314,7 @@ void TasEngine::ExecuteFrame0SyncBarrier(std::uintptr_t mhMain) noexcept {
             paused_.store(false, std::memory_order_release);
             hasFfTarget_.store(hasTgt, std::memory_order_release);
             ffTargetFrame_.store(hasTgt ? tgtFrame : 0U, std::memory_order_release);
+            rewindSpliceAfter_ = (hasTgt && wantSplice);
             // Engage Turbo Tier-1 ONLY AFTER Frame-0 latches (#129)
             ffMtCtrl_.ResetAutoSession();
             ffMtAutoTiming_.Clear();
@@ -423,6 +430,7 @@ void TasEngine::StartVerify10OnMainThread(std::uintptr_t mhMain,
     verify10TrialStartMs_     = 0ULL;
     postRestartTurbo_         = false;
     postRestartHasFfTarget_   = false;
+    postRestartSpliceAfter_   = false;
     postRestartFfTargetFrame_ = 0xFFFFFFFFU;
     paused_.store(false, std::memory_order_release);
     pausedFromRecording_.store(false, std::memory_order_release);
