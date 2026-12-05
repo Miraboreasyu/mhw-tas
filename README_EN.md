@@ -1,75 +1,76 @@
-# mhw-tas v1.0.0 (`rng_tas.dll` & `mhw_tas_studio.exe`)
+# mhw-tas v1.1.0 (`mhw_tas_boot.dll` + `rng_tas.dll` & `mhw_tas_studio.exe`)
 
-> [中文 README](README.md) | [中文使用手册](docs/USER_MANUAL.md) | [English User Manual](docs/USER_MANUAL_EN.md) | [Determinism Notes](docs/DETERMINISM_NOTES.md)
+> **[Getting Started Guide (Read First)](docs/GETTING_STARTED_EN.md)** | **[中文快速上手指南](docs/GETTING_STARTED.md)** | [中文 README](README.md) | [English User Manual](docs/USER_MANUAL_EN.md) | [中文使用手册](docs/USER_MANUAL.md) | [Determinism Notes](docs/DETERMINISM_NOTES.md)
 
-Deterministic Tool-Assisted Speedrun (TAS) runtime plugin and standalone Dear ImGui frame-table editor for **Monster Hunter: World — Iceborne** (Steam 15.23, Build `15539686`), built on top of the MIRA (`mhw_rng`) plugin ecosystem.
+Deterministic Tool-Assisted Speedrun (TAS) runtime engine and standalone Dear ImGui frame-table editor for **Monster Hunter: World — Iceborne** (Steam 15.23, Build `15539686`), built on the MIRA ([`mhw-rng`](https://github.com/Miraboreasyu/mhw-rng)) microkernel with first-class integration for [`mhw-overlay`](https://github.com/Miraboreasyu/mhw-overlay), [`mhw-dynres`](https://github.com/Miraboreasyu/mhw-dynres), and [`Better-IN-Q`](https://github.com/Miraboreasyu/Better-IN-Q).
 
----
-
-## Highlights in v1.0.0
-
-- **27 Byte-Verified Engine Hooks + 1 MIRA RNG Pre-Hook + Patch P1**:
-  - Locks fixed simulation delta across selectable `30..240` FPS (`60`, `90`, `120`, `144`, `165`, `240`) with phase-aligned virtual clock registers (`mWallFrame`/`mWallMs`), eliminating real-time QPC drift.
-  - Full multi-device input capture & replay: XInput/DirectInput gamepad (`cPad[0/1/Merged]` + hold timers), full 102-action KBM + 64-bit UI bitmaps, `F1..F4`/`1..8` hotbar slots, `cPlayerCommandController` 46-bit commands/sticks, mouse buttons/wheel, and zero-parallax native `uMhCamera` pitch/yaw synchronization.
-  - **Turbo Tier-2 Render-Skip (`ffmode skip`) + Deterministic Scope-MT (`ffmt tier1a|tier1b`, plus 1x `ff_mt_1x = off|auto|on`)**: safely neutralizes heavy GPU draw/clear/blit and post-FX compute commands on non-preview Turbo frames in `sRender::dispatchRenderWorkers` (preserving `System_CopyToBackBuffer` previews and DX12 barriers), while raising worker threads strictly inside verified pure scopes. Defaults to **`ff_mt_1x = auto`** for 1x recording/playback—automatically latching one-way for the session with an in-game chat notice when CPU overload threatens real-time pacing—while keeping `verify` 1x trials strictly 1T serial for cross-verification.
-  - **Wwise Queue1 Backpressure**: filters stateless spatial audio telemetry (`op 4/5/6/17`) on non-preview fast-forward frames to prevent audio queue saturation at high speedup factors.
-  - **Symmetric Frame-0 Sync Barrier (`f0_anchor = "ctrl"`)**: clears camera wall-probe rings, auto-framing springs, 50-frame `dt` rings, shoulder-lead IIR, easing lerp anchors, stale `cpAnimationLayer` slots, and lazy weapon collision `cNode`s at the first controllable quest frame.
-  - **AutoRec & Solo Join-Block**: optional `autorec on` rolls fresh seeds and records consecutive attempts into `tas/auto/` with bounded pruning; `joinblock` temporarily locks hosted quest/lobby sessions during active solo TAS runs.
-  - **Self-Contained `.mtas` v1 Format & `.fp.bin` Desync Diagnostics**: stores `[meta]`, `[betterinq]`, `[rng]` (`master_seed`, embedded `[thk_preset_body]`, `crit_mode`/`rate`, `sweetspot_mode`), `[markers]`, and lossless RLE `[inputs]`; `verify` compares 64-byte per-frame fingerprints across 2–100 consecutive restarts with 6-class first-divergence diagnosis.
-  - **Standalone TAS Studio (`mhw_tas_studio.exe`)**: connects live via 64 KB Seqlock shared memory and overlapped Named Pipe RPC (or edits `.mtas` files offline), providing a virtualized 22-column Piano Roll (with separate clickable action buttons, `DU/DR/DD/DL`, `ST/BK`, clickable `Hotbar`, `KBM/Mouse` popup editor, and `Marker` columns), Undo/Redo, Step Latch, `CAM(N-1)->Act(N)` head auto-aim & shortest-arc ramps, 11-predicate `stepuntil`, branch comparison, and one-click in-memory Rerun-to-Cursor.
-- **Clean Release Binary**: developer diagnostics (`prof`, `probe`, `autoverify.ini`) and test seams are compiled out in Release builds; Release `rng_tas.dll` imports `KERNEL32.dll` only.
+> **New to `mhw-tas`? Start with the [Getting Started Guide](docs/GETTING_STARTED_EN.md)** for the full multi-mod stack matrix (including how & why to pair **`mhw-dynres`**), exact installation tree, DX11 settings, first-launch log checklist, and 5-minute workflows.
 
 ---
 
-## Prerequisites
+## What's New in v1.1.0
 
-1. **Game Version**: *Monster Hunter: World — Iceborne* Steam 15.23 (Build `15539686`).
-2. **MIRA (`mhw_rng.dll`) & Companion Plugins**:
-   - Install core `mhw_rng.dll` and `BetterINQ.dll` under `<GameDir>\nativePC\plugins\`.
-   - Install MIRA sub-plugins (`rng_tas.dll`, and optional `rng_thk.dll` / `rng_crit.dll`) under `<GameDir>\nativePC\plugins\mhw_rng\`.
-   - If using SharpPluginLoader (`winmm.dll`), use the patched `winmm.dll` that fixes `ResizeBuffers` `WndProc` hook-chaining loops on resolution/title transitions.
-3. **Better-IN-Q API Whitelist** (required for `-r` / `restart` / `verify` / `rerun` automated quest restarts):
-   - Add the following to `<GameDir>\nativePC\plugins\BetterINQ\BetterINQ.ini`:
-     ```ini
-     [Api]
-     Enabled=1
-     Whitelist=tas.*.dll,rng_tas.dll
-     ```
+### Headline v1.1.0 Additions
+- **DX11 Path P1 0-ULP Real-Time Rewind & 5 Savestate Slots (`mhw_tas_boot.dll` + `src/state_runtime/`)**:
+  - New pre-`MtMain` boot segregation DLL **`mhw_tas_boot.dll`** (81 byte-verified hook prologues, 16-byte atomic CAS safe, zero collision with `rng_tas.dll`, imports `KERNEL32.dll` only) isolating heap slots (`Slot 0x21/0x22`) and epoch refcounts before engine allocator init.
+  - Full **0-ULP frame-accurate Rewind** (`-1F` / `-10F` / `-60F` / `-300F` / arbitrary frame / marker / first-desync jump) and **`S1..S5` Savestates** under DX11; gracefully falls back to `DX12:RERUN` mode under DX12 (recording, playback, Turbo FF, Studio, and Rerun-to-Frame remain fully functional).
+  - Configurable checkpoint RAM budget (`512 / 1024 / 2048 MB`), keyframe interval (`30 / 60 / 120 F`), and opt-in dangling-pointer diagnostic scan (`rewind_diag_scan`).
+- **Studio-Parity In-Game 6-Sub-View Overlay Drawer + 4 HUD Widgets + 12 Global Hotkeys ([`mhw-overlay`](https://github.com/Miraboreasyu/mhw-overlay) ABI v1)**:
+  - **6 Sub-Views**: `Play` (Transport, `S1..S5`, Smart Jump, Slow-Mo, `Tape` dropdown picker, Better-IN-Q loadout binding), `Step` (all 11 `stepuntil` predicates + full Pause Input Latch), `Frames` (Mini Piano-Roll, quick frame editor, Undo/Redo, Markers), `RNG` (live seed/THK/Crit/GS Sweetspot, MIRA CLI, FP/Desync, Branches & Rolling Backups), `Info` (full player/GS & monster part telemetry built for **Pinned Read-Only** monitoring), and `Config` (FPS, AutoRec, AutoSkip, JoinBlock, FF, MT, Rewind, HUD toggles, Hotkeys).
+  - **4 Individually Hideable Combat HUD Layers**: `Frame & Rewind` (default ON), `Monster HP & Gauge` (default ON), `Monster Action` (opt-in), and `Input Viewer` (opt-in), with `ScrollLock` Clean Screenshot support.
+  - **12 Zero-Collision Global Hotkeys** (`F6` 1-tap Pause & Open directly into `TAS -> Play` / 2nd tap Resume & Close, `Pause`, `F7`, `F8`/`Shift+F8`, `PageDown`/`Shift+PageDown`/`PageUp`, `F5`/`Shift+F5`, `Alt+F6`, `Alt+F8`), toggleable in-game and customizable in `mhw_tas.ini` `[hotkeys]`.
+- **31 Byte-Verified Engine Hooks + 1 MIRA RNG Pre-Hook + Patch P1**:
+  - Adds `sMhMain::move`, `WwiseQueue1::drain`, `sMhCamera::move`, and `sMhRender::updateDynamicResolution` freeze hooks for rock-solid rewind boundaries and 0-ULP coexistence with [`mhw-dynres`](https://github.com/Miraboreasyu/mhw-dynres).
+- **Expanded Offline Verification**: **67/67 offline unit, IPC, rewind & overlay UI regression suites PASS**, plus 81/81 boot hook + 31/31 TAS hook byte-level prologue verification.
+
+### Core Foundation (from v1.0.0)
+- Deterministic `30..240` FPS (`60`, `90`, `120`, `144`, `165`, `240`) virtual clock and full multi-device input capture & replay (gamepad, 102-action KBM + UI bitmaps, hotbars, mouse wheel, zero-parallax `uMhCamera` pitch/yaw sync).
+- **Turbo Tier-2 Render-Skip (`ffmode skip`) + Deterministic Scope-MT (`ffmt tier1a|tier1b`, `ff_mt_1x = auto`)** and **Wwise Queue1 backpressure**.
+- **Symmetric Frame-0 Sync Barrier**, `AutoRec` rolling capture, solo `joinblock`, self-contained `.mtas` v1 format, and `.fp.bin` 6-class first-divergence diagnostics.
+- **Standalone TAS Studio (`mhw_tas_studio.exe`)**: 64 KB Seqlock SHM + overlapped Named Pipe RPC live attach (plus offline `.mtas` editing), 22-column virtualized Piano Roll, Undo/Redo, `CAM(N-1)->Act(N)` head auto-aim & shortest-arc ramps, branch comparison, and Rerun-to-Cursor.
+- **Clean Release Binaries**: both `mhw_tas_boot.dll` and `rng_tas.dll` import `KERNEL32.dll` only; developer diagnostics are compiled out in Release builds.
 
 ---
 
-## Installation
+## Prerequisites (Summary)
 
-Extract the two v1.0.0 release archives:
+> See the **[Getting Started Guide](docs/GETTING_STARTED_EN.md)** for the full mod matrix, [`mhw-dynres`](https://github.com/Miraboreasyu/mhw-dynres) setup, exact directory tree, and troubleshooting.
 
-1. **`mhw-tas-plugin-v1.0.0.zip`**
-   - Contains `nativePC/plugins/mhw_rng/rng_tas.dll` only.
-   - Extract directly into your MHW game folder `<GameDir>\` so the DLL lands at `<GameDir>\nativePC\plugins\mhw_rng\rng_tas.dll`.
-2. **`mhw-tas-studio-v1.0.0.zip`**
+1. **Game Version**: *Monster Hunter: World — Iceborne* Steam 15.23 (Build `15539686`). **DirectX 11 (`DirectX12Enable=Off`) strongly recommended** for full Path P1 0-ULP rewind & `S1..S5` savestates.
+2. **Required Stack**: Stracker's Loader (`dinput8.dll`), `!CRCBypass.dll`, and [`mhw-rng`](https://github.com/Miraboreasyu/mhw-rng) (`mhw_rng.dll` + patched SharpPluginLoader `winmm.dll` at game root).
+3. **Strongly Recommended Companions**:
+   - [`mhw-overlay`](https://github.com/Miraboreasyu/mhw-overlay) (in-game 6-sub-view TAS drawer, 4 combat HUDs, and 12 global hotkeys)
+   - [`mhw-dynres`](https://github.com/Miraboreasyu/mhw-dynres) (GPU-timestamp dynamic resolution scaling for locked live target FPS — 100% 0-ULP determinism safe and auto-yields `F10` to `mhw-overlay`)
+   - [`Better-IN-Q`](https://github.com/Miraboreasyu/Better-IN-Q) (`[Api] Enabled=1` and `Whitelist=tas.*.dll,rng_tas.dll` in `BetterINQ\BetterINQ.ini`)
+   - Optional: [`MHW-Hitbox-Frame-Inspector`](https://github.com/Miraboreasyu/MHW-Hitbox-Frame-Inspector) (3D hitboxes & `.sbc` terrain overlay)
+
+---
+
+## Installing v1.1.0 Release Archives
+
+Download the two clean archives from [Releases](https://github.com/Miraboreasyu/mhw-tas/releases):
+
+1. **`mhw-tas-plugin-v1.1.0.zip`**
+   - Contains **only** the two game-loaded DLLs:
+     - `nativePC/plugins/mhw_tas_boot.dll` (pre-`MtMain` boot segregation DLL)
+     - `nativePC/plugins/mhw_rng/rng_tas.dll` (MIRA TAS runtime sub-plugin)
+   - Extract directly into `<GameDir>\`.
+2. **`mhw-tas-studio-v1.1.0.zip`**
    - Contains `mhw_tas_studio.exe` only.
-   - Extract to any folder and run it directly (optionally pass `--tape path\to\tape.mtas` or `--pid <pid>`).
-
-> See [English User Manual](docs/USER_MANUAL_EN.md) for the complete walkthrough, CLI command reference, `.mtas` specification, and troubleshooting guide.
+   - Extract to any folder and launch directly (optionally pass `--tape path\to\tape.mtas` or `--pid <pid>`).
 
 ---
 
 ## Quick Start
 
-1. Launch MHW and prepare a solo quest.
-2. Open the MIRA console (`~`):
-   - Restart cleanly into Frame 0 and begin recording:
-     ```text
-     $rng tas record -r my_tape
-     ```
-   - Stop and save (`nativePC\plugins\mhw_rng\tas\my_tape.mtas` + `.fp.bin`):
-     ```text
-     $rng tas stop
-     ```
-   - Verify multi-trial determinism under Turbo fast-forward:
-     ```text
-     $rng tas verify 2 my_tape --ff-all
-     ```
-3. Run `mhw_tas_studio.exe` to auto-attach to `MonsterHunterWorld.exe` for visual frame editing, conditional stepping, camera ramping, branch comparison, and in-memory reruns.
+- **In-Game (with `mhw-overlay`)**: Press **`F6`** to pause & jump straight into `TAS -> Play` (press `F6` again to resume & close), pick a tape in the `Tape` dropdown, click `Rec -r` / `Play -r`, rewind with `F8`, save/load `S1` with `Shift+F5`/`F5`, or press **`F10`** for the unified `Overlay` / `DynRes` drawer.
+- **MIRA Console (`~`)**:
+  ```text
+  $rng tas record -r my_tape
+  $rng tas stop
+  $rng tas verify 2 my_tape --ff-all
+  ```
+- **Desktop Editor**: Launch `mhw_tas_studio.exe` to auto-attach to `MonsterHunterWorld.exe` for deep Piano-Roll editing and branch comparison.
 
 ---
 
@@ -78,23 +79,26 @@ Extract the two v1.0.0 release archives:
 Requires MSVC x64 Build Tools (`vcvars64.bat`, C++17).
 
 ```bat
-:: 1. (Optional) Sync the 7 C ABI SDK headers into include\
+:: 1. (Optional) Sync pure-C ABI SDK headers into include\
 sync_sdk.bat
 
-:: 2. Build Release build\rng_tas.dll (TAS_DEV_TOOLS=0)
+:: 2. Build Release build\rng_tas.dll (TAS_DEV_TOOLS=0) and build\mhw_tas_boot.dll
 build.bat
 
-::    Or build the developer variant (enables prof/probe/autoverify.ini) & deploy
+::    Or build the developer variant & deploy
 build.bat --dev --deploy
 
 :: 3. Build standalone build\mhw_tas_studio.exe
 studio\build_studio.bat
 
-:: 4. Run all 64 offline unit & IPC verification suites
-::    (Set MHW_TEXT_BIN=path\to\text_1523.bin to also verify all 27 hook prologues byte-for-byte)
+:: 4. Verify all 81 boot hook prologues, zero collisions & KERNEL32.dll-only imports
+python boot\verify_boot_prologues.py
+
+:: 5. Run all 67 offline unit, IPC, rewind & overlay regression suites
+::    (Set MHW_TEXT_BIN=path\to\text_1523.bin to verify all 31 hook prologues byte-for-byte)
 run_tests.bat
 
-:: 5. Build and verify release archives under dist\
+:: 6. Build and verify clean v1.1.0 release archives under dist\
 python tools\package_release.py
 python tools\package_release.py --check
 ```

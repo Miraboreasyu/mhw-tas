@@ -614,6 +614,67 @@ void LogVmReleaseEvent(const TrackedChunk& c, std::uint32_t targetFrame, std::ui
     e.reason      = reason;
 }
 
+struct VmFreeEntry {
+    std::uintptr_t base;
+    std::size_t    size;
+};
+
+void ZombifyChunkLocked(std::uint32_t idx) noexcept {
+    TrackedChunk& c = g_chunks[idx];
+    c.accountingBytes     = 0U;
+    c.freeSubtractedBytes = 0U;
+    RemoveChunkDecommitsLocked(idx);
+    AdjustChunkStatsLocked(c, -1);
+    c.kind               = kInternalKindZombie;
+    c.flags             &= ~kBootRegionFlagWriteWatch;
+    c.birthFrame         = 0U;
+    c.birthCaptureSerial = 0ULL;
+    c.freeFrame          = kInvalidFrame;
+    c.zombieSeq          = ++g_zombieSeqGen;
+    AdjustChunkStatsLocked(c, +1);
+    SyncWatchedDenseLocked(idx);
+}
+
+void TrimZombieVmChunksLocked(std::size_t    maxBytes,
+                              std::uint32_t  maxCount,
+                              std::uint32_t  targetFrame,
+                              std::uint32_t  reason,
+                              VmFreeEntry*   outToFree,
+                              std::uint32_t& ioToFreeCnt,
+                              std::uint32_t  toFreeCap) noexcept {
+    while ((g_zombieVmBytes > maxBytes || g_zombieCount.load(std::memory_order_relaxed) > maxCount) &&
+           ioToFreeCnt < toFreeCap) {
+        std::uint32_t oldestNonUnitIdx = kMaxTrackedChunks;
+        std::uint64_t oldestNonUnitSeq = UINT64_MAX;
+        std::uint32_t oldestAnyIdx     = kMaxTrackedChunks;
+        std::uint64_t oldestAnySeq     = UINT64_MAX;
+        for (std::uint32_t i = 0U; i < g_chunkHighWater; ++i) {
+            const TrackedChunk& c = g_chunks[i];
+            if (!c.inUse || c.kind != kInternalKindZombie) continue;
+            if (c.zombieSeq < oldestAnySeq) {
+                oldestAnySeq = c.zombieSeq;
+                oldestAnyIdx = i;
+            }
+            if ((maxBytes > 0U || maxCount > 0U) && !IsSplCachedUnitSlot(c.slotId) && c.zombieSeq < oldestNonUnitSeq) {
+                oldestNonUnitSeq = c.zombieSeq;
+                oldestNonUnitIdx = i;
+            }
+        }
+        const std::uint32_t victimIdx = ((maxBytes > 0U || maxCount > 0U) && oldestNonUnitIdx < kMaxTrackedChunks)
+                                            ? oldestNonUnitIdx
+                                            : oldestAnyIdx;
+        if (victimIdx >= kMaxTrackedChunks) {
+            g_zombieVmBytes = 0U;
+            g_zombieCount.store(0U, std::memory_order_relaxed);
+            break;
+        }
+        TrackedChunk& victim = g_chunks[victimIdx];
+        LogVmReleaseEvent(victim, targetFrame, reason);
+        outToFree[ioToFreeCnt++] = VmFreeEntry{ victim.base, victim.size };
+        RemoveChunkLocked(victimIdx);
+    }
+}
+
 // Detour objects for Mechanism 2
 BootDetour g_hkSetDefaultAppAlloc;
 BootDetour g_hkAllocMtHeader;
@@ -943,9 +1004,14 @@ bool PrepareChunkDecommit(std::uintptr_t ptr, std::size_t alignedSize, std::uint
 //     by any snapshot -> remove from `g_chunks` and let real `VirtualFree(MEM_RELEASE)` run immediately
 //     with ZERO quarantine (eliminates ~99% of `Slot 0x05 Temp` table & VA churn)!
 bool PrepareChunkRelease(std::uintptr_t base, std::size_t alignedSize, bool& outSubtractAccounting) noexcept {
-    bool quarantined      = false;
-    bool changed          = false;
-    outSubtractAccounting = false;
+    bool          quarantined = false;
+    bool          changed     = false;
+    bool          trimZombies = false;
+    std::uint32_t trimFrame   = 0U;
+    VmFreeEntry   toFree[128]{};
+    std::uint32_t toFreeCnt   = 0U;
+    outSubtractAccounting     = false;
+
     ::AcquireSRWLockExclusive(&g_chunkLock);
     const std::uint32_t idx = FindChunkByBaseLocked(base);
     if (idx != kInvalidChunkIdx) {
@@ -965,6 +1031,20 @@ bool PrepareChunkRelease(std::uintptr_t base, std::size_t alignedSize, bool& out
                 changed               = true;
             }
             quarantined = true;
+        } else if (c.kind == kBootRegionSimChunk && IsSplCachedUnitSlot(c.slotId) && c.size <= kMaxZombieSlabBytes) {
+            // Crash C defensive shield (21004.dmp / 19512.dmp):
+            // Route SPL-cached unit slabs (`Slot 0x0C, 0x1C..0x20`) through the bounded 256MB / 1024-slab
+            // FIFO Zombie pool on DirectRelease (`rsn=2`) and EphemeralDirectRelease (`rsn=6`) too!
+            // Committed memory stays readable (never PAGE_NOACCESS) so external SPL/.NET plugins
+            // caching raw unit pointers (e.g. WorldTuningTool uLight* in Slot 0x0C across BetterINQ
+            // `reset only`) never fault on MEM_FREE, while oldest zombies evict FIFO under the strict cap.
+            outSubtractAccounting = (c.freeFrame == kInvalidFrame);
+            ZombifyChunkLocked(idx);
+            TrimZombieVmChunksLocked(kMaxZombieSlabBytes, kMaxZombieSlabCount, curFrame, 5U, toFree, toFreeCnt, 128U);
+            trimZombies = (toFreeCnt == 128U);
+            trimFrame   = curFrame;
+            quarantined = true;
+            changed     = true;
         } else {
             // Reason 6 = EphemeralDirectRelease (never observed by any KF/Slot), 2 = DirectRelease
             const std::uint32_t reason = (armed && c.kind == kBootRegionSimChunk) ? 6U : 2U;
@@ -974,6 +1054,21 @@ bool PrepareChunkRelease(std::uintptr_t base, std::size_t alignedSize, bool& out
         }
     }
     ::ReleaseSRWLockExclusive(&g_chunkLock);
+
+    for (std::uint32_t i = 0U; i < toFreeCnt; ++i) {
+        ::VirtualFree(reinterpret_cast<LPVOID>(toFree[i].base), 0U, MEM_RELEASE);
+    }
+    while (trimZombies) {
+        toFreeCnt = 0U;
+        ::AcquireSRWLockExclusive(&g_chunkLock);
+        TrimZombieVmChunksLocked(kMaxZombieSlabBytes, kMaxZombieSlabCount, trimFrame, 5U, toFree, toFreeCnt, 128U);
+        trimZombies = (toFreeCnt == 128U);
+        ::ReleaseSRWLockExclusive(&g_chunkLock);
+        for (std::uint32_t i = 0U; i < toFreeCnt; ++i) {
+            ::VirtualFree(reinterpret_cast<LPVOID>(toFree[i].base), 0U, MEM_RELEASE);
+        }
+    }
+
     if (changed) {
         g_chunkGeneration.fetch_add(1U, std::memory_order_release);
     }
@@ -2284,51 +2379,6 @@ void SetBootDiagCallback(MhwTasBootDiagFn fn, void* ctx) noexcept {
     ::ReleaseSRWLockExclusive(&g_diagLock);
 }
 
-struct VmFreeEntry {
-    std::uintptr_t base;
-    std::size_t    size;
-};
-
-void TrimZombieVmChunksLocked(std::size_t    maxBytes,
-                              std::uint32_t  maxCount,
-                              std::uint32_t  targetFrame,
-                              std::uint32_t  reason,
-                              VmFreeEntry*   outToFree,
-                              std::uint32_t& ioToFreeCnt,
-                              std::uint32_t  toFreeCap) noexcept {
-    while ((g_zombieVmBytes > maxBytes || g_zombieCount.load(std::memory_order_relaxed) > maxCount) &&
-           ioToFreeCnt < toFreeCap) {
-        std::uint32_t oldestNonUnitIdx = kMaxTrackedChunks;
-        std::uint64_t oldestNonUnitSeq = UINT64_MAX;
-        std::uint32_t oldestAnyIdx     = kMaxTrackedChunks;
-        std::uint64_t oldestAnySeq     = UINT64_MAX;
-        for (std::uint32_t i = 0U; i < g_chunkHighWater; ++i) {
-            const TrackedChunk& c = g_chunks[i];
-            if (!c.inUse || c.kind != kInternalKindZombie) continue;
-            if (c.zombieSeq < oldestAnySeq) {
-                oldestAnySeq = c.zombieSeq;
-                oldestAnyIdx = i;
-            }
-            if ((maxBytes > 0U || maxCount > 0U) && !IsSplCachedUnitSlot(c.slotId) && c.zombieSeq < oldestNonUnitSeq) {
-                oldestNonUnitSeq = c.zombieSeq;
-                oldestNonUnitIdx = i;
-            }
-        }
-        const std::uint32_t victimIdx = ((maxBytes > 0U || maxCount > 0U) && oldestNonUnitIdx < kMaxTrackedChunks)
-                                            ? oldestNonUnitIdx
-                                            : oldestAnyIdx;
-        if (victimIdx >= kMaxTrackedChunks) {
-            g_zombieVmBytes = 0U;
-            g_zombieCount.store(0U, std::memory_order_relaxed);
-            break;
-        }
-        TrackedChunk& victim = g_chunks[victimIdx];
-        LogVmReleaseEvent(victim, targetFrame, reason);
-        outToFree[ioToFreeCnt++] = VmFreeEntry{ victim.base, victim.size };
-        RemoveChunkLocked(victimIdx);
-    }
-}
-
 void RollbackVmChunksToEpoch(std::uint32_t targetFrame) noexcept {
     bool          anyChanged = false;
     std::uint32_t totalFreed = 0U;
@@ -2349,23 +2399,14 @@ void RollbackVmChunksToEpoch(std::uint32_t targetFrame) noexcept {
             if (!c.inUse || c.kind != kBootRegionSimChunk) continue;
 
             if (c.birthFrame != 0U && c.birthFrame > targetFrame) {
-                if (IsSplCachedUnitSlot(c.slotId)) {
+                if (IsSplCachedUnitSlot(c.slotId) && c.size <= kMaxZombieSlabBytes) {
                     // Retain post-target SPL-cached unit slabs (0x0C, 0x1C..0x20) in a bounded FIFO
                     // zombie pool so external SPL/.NET hooks that cached a unit pointer never fault
                     // on MEM_FREE (`#319`/`#321`). Conserve excluded sVmTotalBytes / sAllocatorStats!
                     if (c.accountingBytes > 0U) {
                         SubtractMtVmAccounting(c.accountingBytes, c.regId);
-                        c.accountingBytes = 0U;
                     }
-                    c.freeSubtractedBytes = 0U;
-                    RemoveChunkDecommitsLocked(i);
-                    AdjustChunkStatsLocked(c, -1);
-                    c.kind      = kInternalKindZombie;
-                    c.flags    &= ~kBootRegionFlagWriteWatch;
-                    c.freeFrame = kInvalidFrame;
-                    c.zombieSeq = ++g_zombieSeqGen;
-                    AdjustChunkStatsLocked(c, +1);
-                    SyncWatchedDenseLocked(i);
+                    ZombifyChunkLocked(i);
                     anyChanged = true;
                 } else {
                     // Transient non-unit slabs (e.g. Slot 0x05 Temp, Slot 0x1A Effect) are released
@@ -2437,6 +2478,7 @@ void RollbackVmChunksToEpoch(std::uint32_t targetFrame) noexcept {
 
 std::uint32_t EvictVmChunksBefore(std::uint32_t oldestFrame) noexcept {
     std::uint32_t totalFreed = 0U;
+    bool          anyChanged = false;
     for (;;) {
         VmFreeEntry    toFree[1024]{};
         std::uint32_t  toFreeCnt = 0U;
@@ -2447,7 +2489,10 @@ std::uint32_t EvictVmChunksBefore(std::uint32_t oldestFrame) noexcept {
             if (!c.inUse || c.kind != kBootRegionSimChunk) continue;
 
             if (c.freeFrame != kInvalidFrame && c.freeFrame <= oldestFrame) {
-                if (toFreeCnt < 1024U) {
+                if (IsSplCachedUnitSlot(c.slotId) && c.size <= kMaxZombieSlabBytes) {
+                    ZombifyChunkLocked(i);
+                    anyChanged = true;
+                } else if (toFreeCnt < 1024U) {
                     LogVmReleaseEvent(c, oldestFrame, 3U);
                     toFree[toFreeCnt++] = VmFreeEntry{ c.base, c.size };
                     RemoveChunkLocked(i);
@@ -2472,6 +2517,7 @@ std::uint32_t EvictVmChunksBefore(std::uint32_t oldestFrame) noexcept {
             }
             g_decommitCount = writeIdx;
         }
+        TrimZombieVmChunksLocked(kMaxZombieSlabBytes, kMaxZombieSlabCount, oldestFrame, 5U, toFree, toFreeCnt, 1024U);
         ::ReleaseSRWLockExclusive(&g_chunkLock);
 
         for (std::uint32_t i = 0U; i < toFreeCnt; ++i) {
@@ -2480,7 +2526,7 @@ std::uint32_t EvictVmChunksBefore(std::uint32_t oldestFrame) noexcept {
         totalFreed += toFreeCnt;
         if (toFreeCnt < 1024U) break;
     }
-    if (totalFreed > 0U) {
+    if (anyChanged || totalFreed > 0U) {
         g_chunkGeneration.fetch_add(1U, std::memory_order_release);
     }
     return totalFreed;
@@ -2488,6 +2534,7 @@ std::uint32_t EvictVmChunksBefore(std::uint32_t oldestFrame) noexcept {
 
 void ClearAllQuarantinedVmChunks() noexcept {
     std::uint32_t totalFreed = 0U;
+    bool          anyChanged = false;
     for (;;) {
         VmFreeEntry    toFree[1024]{};
         std::uint32_t  toFreeCnt = 0U;
@@ -2497,7 +2544,10 @@ void ClearAllQuarantinedVmChunks() noexcept {
             TrackedChunk& c = g_chunks[i];
             if (!c.inUse || c.kind != kBootRegionSimChunk) continue;
             if (c.freeFrame != kInvalidFrame) {
-                if (toFreeCnt < 1024U) {
+                if (IsSplCachedUnitSlot(c.slotId) && c.size <= kMaxZombieSlabBytes) {
+                    ZombifyChunkLocked(i);
+                    anyChanged = true;
+                } else if (toFreeCnt < 1024U) {
                     LogVmReleaseEvent(c, 0U, 4U);
                     toFree[toFreeCnt++] = VmFreeEntry{ c.base, c.size };
                     RemoveChunkLocked(i);
@@ -2525,7 +2575,7 @@ void ClearAllQuarantinedVmChunks() noexcept {
         totalFreed += toFreeCnt;
         if (toFreeCnt < 1024U) break;
     }
-    if (totalFreed > 0U) {
+    if (anyChanged || totalFreed > 0U) {
         g_chunkGeneration.fetch_add(1U, std::memory_order_release);
     }
 }

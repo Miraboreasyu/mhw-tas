@@ -4,11 +4,11 @@
 // ============================================================================
 
 #ifndef TAS_PLUGIN_VERSION_STR
-#define TAS_PLUGIN_VERSION_STR "1.0.0"
+#define TAS_PLUGIN_VERSION_STR "1.1.0"
 #endif
 
 #ifndef TAS_STUDIO_VERSION_STR
-#define TAS_STUDIO_VERSION_STR "1.0.0"
+#define TAS_STUDIO_VERSION_STR "1.1.0"
 #endif
 
 // Developer diagnostics & CI automation (`prof`, `probe`, `autoverify.ini`)

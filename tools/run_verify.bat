@@ -169,7 +169,7 @@ if not "!QUEST_ID:~9!"=="" (
 )
 :quest_id_ok
 
-if "!MHW_GAME_DIR!"=="" set "MHW_GAME_DIR=C:\Program Files (x86)\Steam\steamapps\common\Monster Hunter World"
+if "!MHW_GAME_DIR!"=="" set "MHW_GAME_DIR=%ProgramFiles(x86)%\Steam\steamapps\common\Monster Hunter World"
 set "PLUGIN_DLL=!MHW_GAME_DIR!\nativePC\plugins\mhw_rng\rng_tas.dll"
 set "TAS_DIR=!MHW_GAME_DIR!\nativePC\plugins\mhw_rng\tas"
 set "TAPE_FILE=!TAS_DIR!\!TAPE!.mtas"

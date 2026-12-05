@@ -3,6 +3,7 @@
 // MHW:I 15.23 Standalone TAS Engine
 // ============================================================================
 #include "tas_engine_types.h"
+#include "tas_overlay_ui.h"
 #include "tas_rewind_engine.h"
 #include "dev/tas_engine_dev_state.h"
 
@@ -193,6 +194,13 @@ public:
     void ClearLatch();
     TasLatchState GetLatchState() const;
 
+    // Thread-safe UI Command Enqueue & Unified 2D Overlay Integration (`mhw_overlay.dll`)
+    void EnqueueUiCmd(const TasPendingCmd& cmd) noexcept;
+    TasOverlayUi& OverlayUi() noexcept { return overlayUi_; }
+    const TasOverlayUi& OverlayUi() const noexcept { return overlayUi_; }
+    TasHotkeyConfig GetHotkeyConfig() const noexcept;
+    bool SetHotkeyConfig(const TasHotkeyConfig& cfg, bool persistIni = true) noexcept;
+
     // Diagnostics & Hook #0 Heartbeat
     std::uint64_t GetMainTimingTicks() const noexcept { return mainTimingTicks_.load(std::memory_order_acquire); }
     std::uint32_t GetHook0RechainCount() const noexcept { return hook0RechainCount_.load(std::memory_order_acquire); }
@@ -318,6 +326,25 @@ public:
     bool HasFfTargetForTest() const noexcept {
         return hasFfTarget_.load(std::memory_order_acquire);
     }
+    std::vector<TasPendingCmd> DrainPendingCmdsForTest() noexcept;
+    void PublishOverlaySnapshotForTest(const TasShmBody& shm,
+                                       const TasPadChannel& livePad0,
+                                       bool splicedRecording = false,
+                                       const TasOverlayExtraStatePod* optExtra = nullptr) noexcept {
+        if (optExtra) {
+            overlayUi_.PublishSnapshot(shm, livePad0, splicedRecording, optExtra);
+        } else {
+            TasOverlayExtraStatePod ex{};
+            ex.hotkeys = GetHotkeyConfig();
+            overlayUi_.PublishSnapshot(shm, livePad0, splicedRecording, &ex);
+        }
+    }
+    void PublishOverlayStudioSnapshotForTest(TasOverlayStudioSnap&& snap) noexcept {
+        overlayUi_.PublishStudioSnapshot(std::move(snap));
+    }
+    void SetTasDirectoryForTest(const std::string& dir) { tasDir_ = dir; }
+    void LoadConfigIniForTest() noexcept { LoadConfigIni(); }
+    bool SaveConfigIniForTest() const noexcept { return SaveConfigIni(); }
 #endif // TAS_UNIT_TESTS_ENABLED
 
     using AutoRecWatchdogTrigger = tas::AutoRecWatchdogTrigger;
@@ -527,6 +554,11 @@ private:
     bool ShouldUseTurboForVerifyTrial(std::uint32_t trialZeroBased) const noexcept;
     bool CheckCanEnableFastForward(EngineMode curM, bool asyncChat) const noexcept;
     bool ShouldBlockLiveInputDuringRestart(EngineMode curMode) const noexcept;
+    bool IsAutoSkipCgEffective() const noexcept;
+    bool PollPreFrame0SkippableCgOnMainThread(std::uint64_t tick,
+                                              char& outCgPath,
+                                              std::uint32_t& outQuestId,
+                                              bool& outInQuest) noexcept;
     void CheckAndWarnNativeChatOpenOnMainThread() noexcept;
     std::string BuildTapeBasePath(const char* nameOrNull) const;
 
@@ -544,6 +576,14 @@ private:
     void PublishShmOnMainThread(const TasTelemetrySnapshot* optFreshSnap,
                                 const TasDesyncFingerprint* optNewFp,
                                 bool forcePublish) noexcept;
+    TasOverlayExtraStatePod BuildOverlayExtraStatePodOnMainThread() noexcept;
+    void PublishOverlayStudioSnapOnMainThread(bool forcePublish) noexcept;
+    void RefreshOverlayTapeAndBackupListsOnMainThread() noexcept;
+    void RefreshOverlayBiqSetsOnMainThread() noexcept;
+    void ClearEditUndoStacksOnMainThread() noexcept;
+    void PushEditUndoOnMainThread(TasEditUndoEntry&& entry) noexcept;
+    bool PerformUndoOnMainThread() noexcept;
+    bool PerformRedoOnMainThread() noexcept;
     void CancelCondStepInternal() noexcept;
     void EvaluateCondStepAfterTick(const TasTelemetrySnapshot& curSnap, EngineMode curMode) noexcept;
     bool IsHotEditAllowedLocked(std::string* outErr) const;
@@ -698,6 +738,7 @@ private:
     std::uint64_t restartNextRetryMs_ = 0ULL;
     std::uint64_t verify10TrialStartMs_ = 0ULL;
     std::uint64_t lastAutoSkipPulseTick_ = 0ULL;
+    std::uint64_t lastSkippableCgPollTick_ = 0ULL;
     std::uint64_t lastNetMoveMs_ = 0ULL; // main-thread Hook #19 online-lobby 10Hz throttle clock
 #if TAS_DEV_TOOLS
     std::uint64_t autoVerifyReadySinceMs_= 0ULL;
@@ -742,6 +783,7 @@ private:
     std::uint32_t verify10RefFpTotalFrames_ = 0U;
     std::uint32_t verify10RefFpFirstDiffFrame_ = 0U;
     std::uint32_t lastAutoSkipLogQuest_ = 0U;
+    std::uint32_t lastSkippableCgQuestId_ = 0U;
 #if TAS_DEV_TOOLS
     std::uint32_t autoVerifyWarmupQuestId_ = 0U;
     std::uint32_t autoVerifyWarmupTrials_ = 2U;
@@ -749,6 +791,7 @@ private:
     std::uint16_t latchPrevHotbarOn_ = 0U;
     std::uint8_t savedFixedFrameRate_ = 0U;
     char lastAutoSkipLogPath_ = 0;
+    char lastSkippableCgPath_ = 0;
     VerifyFfMode verify10FfMode_ = VerifyFfMode::Off;
 #if TAS_DEV_TOOLS
     VerifyFfMode autoVerifyWarmupFfMode_= VerifyFfMode::Compare;
@@ -813,6 +856,9 @@ private:
     bool lastTickWasRecording_ = false;
     bool lastTickWasPlaying_ = false;
     bool lastTickWasLatchStep_ = false;
+    bool lastSkippableCgInQuest_ = false;
+    bool lastSkippableCgActive_ = false;
+    bool kbRestartSuppressSet_ = false;
     bool tasOwnsPause_ = false;
     bool hasSavedThreadNum_ = false;
     bool hasSavedActiveThreadNum_ = false;
@@ -910,6 +956,20 @@ private:
     std::string condStepLastReason_;
 
     TasIpcServer ipcServer_;
+    TasOverlayUi overlayUi_;
+    mutable std::mutex hotkeyMx_;
+    TasHotkeyConfig hotkeyCfg_ = MakeDefaultHotkeyConfig();
+    std::vector<TasEditUndoEntry> uiUndoStack_;
+    std::vector<TasEditUndoEntry> uiRedoStack_;
+    std::vector<TasOverlayTapeRow> cachedOverlayTapes_;
+    std::vector<TasOverlayBackupRow> cachedOverlayBackups_;
+    std::vector<TasIpcBiqSetEntry> cachedOverlayBiqSets_;
+    bool overlayTapeListLoaded_ = false;
+    bool overlayBiqSetsLoaded_ = false;
+    std::uint64_t overlayStudioLastPublishMs_ = 0ULL;
+    std::uint64_t overlayStudioLastEditGen_ = 0ULL;
+    std::uint32_t overlayStudioLastCenter_ = 0xFFFFFFFFU;
+    TasPadChannel lastLivePad0_{};
     TasShmBody shmScratch_{};
     TasTelemetrySnapshot lastPublishedSnap_{};
     bool hasLastPublishedSnap_ = false;

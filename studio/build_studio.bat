@@ -30,8 +30,8 @@ set "VSDIR="
 if exist "%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" (
     for /f "usebackq tokens=*" %%I in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "VSDIR=%%I"
 )
-if "%VSDIR%"=="" if exist "C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvars64.bat" (
-    set "VSDIR=C:\Program Files\Microsoft Visual Studio\2022\Community"
+if "%VSDIR%"=="" if exist "%ProgramFiles%\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvars64.bat" (
+    set "VSDIR=%ProgramFiles%\Microsoft Visual Studio\2022\Community"
 )
 if "%VSDIR%"=="" (
     echo ERROR: MSVC x64 toolchain not found.

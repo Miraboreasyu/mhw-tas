@@ -40,6 +40,36 @@ bool TasEngine::SetJoinBlockEnabled(bool enable) {
     return SaveConfigIni();
 }
 
+TasHotkeyConfig TasEngine::GetHotkeyConfig() const noexcept {
+    std::lock_guard<std::mutex> lk(hotkeyMx_);
+    return hotkeyCfg_;
+}
+
+bool TasEngine::SetHotkeyConfig(const TasHotkeyConfig& cfg, bool persistIni) noexcept {
+    TasHotkeyConfig sanitized = cfg;
+    sanitized.rewindStepF  = ClampHotkeyRewindStepF(sanitized.rewindStepF);
+    sanitized.rewindSmallF = ClampHotkeyRewindSmallF(sanitized.rewindSmallF);
+    for (std::size_t i = 0U; i < kTasHotkeyCount; ++i) {
+        sanitized.bindings[i].vkCode    &= 0xFFU;
+        sanitized.bindings[i].modifiers &= (kMhwOverlayModCtrl | kMhwOverlayModShift | kMhwOverlayModAlt);
+        if (sanitized.bindings[i].vkCode == 0U) {
+            sanitized.bindings[i].enabled = 0U;
+        } else {
+            sanitized.bindings[i].enabled = (sanitized.bindings[i].enabled != 0U) ? 1U : 0U;
+        }
+    }
+    {
+        std::lock_guard<std::mutex> lk(hotkeyMx_);
+        hotkeyCfg_ = sanitized;
+    }
+    overlayUi_.SyncHotkeysToOverlay(sanitized);
+    shmDirty_.store(true, std::memory_order_release);
+    if (persistIni) {
+        return SaveConfigIni();
+    }
+    return true;
+}
+
 bool TasEngine::SetAutoRec(bool enable, std::string* outMsg) {
     if (!IsInitialized()) {
         if (outMsg) *outMsg = "TAS engine not initialized";
@@ -128,6 +158,11 @@ void TasEngine::LoadConfigIni() noexcept {
     ffMtCtrl_.SetVfxLinesEnabled(true); // Default ON: deterministic Line 19/34 VFX split-pass MT (toggle via ff_mt_vfx_lines=0)
     TasRewindConfig rwCfg{};
     rewind_.SetConfig(rwCfg);
+    TasHotkeyConfig hkCfg = MakeDefaultHotkeyConfig();
+    {
+        std::lock_guard<std::mutex> hlk(hotkeyMx_);
+        hotkeyCfg_ = hkCfg;
+    }
     try {
         const std::string cfgPath = tasDir_ + "\\mhw_tas.ini";
         std::string content;
@@ -222,9 +257,45 @@ void TasEngine::LoadConfigIni() noexcept {
                 }
             } else if (StrIEqAscii(key, "rewind_diag_scan")) {
                 rwCfg.diagScan = ParseIniBoolVal(val, false);
+            } else if (StrIEqAscii(key, "hotkey_rewind_step_f")) {
+                std::uint32_t parsed = 0U;
+                if (ParseIniDecU32(val, parsed) && parsed >= 1U) {
+                    hkCfg.rewindStepF = ClampHotkeyRewindStepF(parsed);
+                }
+            } else if (StrIEqAscii(key, "hotkey_rewind_small_f")) {
+                std::uint32_t parsed = 0U;
+                if (ParseIniDecU32(val, parsed) && parsed >= 1U) {
+                    hkCfg.rewindSmallF = ClampHotkeyRewindSmallF(parsed);
+                }
+            } else {
+                for (std::size_t i = 0U; i < kTasHotkeyCount; ++i) {
+                    const TasHotkeySpec& sp = GetTasHotkeySpec(i);
+                    if (StrIEqAscii(key, sp.iniKey)) {
+                        std::uint32_t parsedVk = 0U;
+                        std::uint32_t parsedMods = 0U;
+                        bool parsedEn = false;
+                        if (ParseHotkeyString(val.c_str(), parsedVk, parsedMods, parsedEn)) {
+                            if (parsedEn) {
+                                hkCfg.bindings[i].vkCode    = parsedVk;
+                                hkCfg.bindings[i].modifiers = parsedMods;
+                                hkCfg.bindings[i].enabled   = 1U;
+                            } else {
+                                hkCfg.bindings[i].vkCode    = sp.defaultVk;
+                                hkCfg.bindings[i].modifiers = sp.defaultMods;
+                                hkCfg.bindings[i].enabled   = 0U;
+                            }
+                        }
+                        break;
+                    }
+                }
             }
         }
         rewind_.SetConfig(rwCfg);
+        {
+            std::lock_guard<std::mutex> hlk(hotkeyMx_);
+            hotkeyCfg_ = hkCfg;
+        }
+        overlayUi_.SyncHotkeysToOverlay(hkCfg);
         if (host_ && host_->Log) {
             host_->Log(selfId_,
                        "[tas] Loaded %s (auto_skip_cg=%d, join_block=%d, auto_rec=%d, auto_rec_max_resets=%u, target_fps=%.1f, ff_mode=%s, ff_preview_ms=%u, ff_mt_mode=%s, ff_mt_1x=%s, ff_mt_threads=%u, ff_mt_vfx_lines=%d, rewind=%d/%uMB/%uF/diag=%d)",
@@ -256,8 +327,13 @@ bool TasEngine::SaveConfigIni() const noexcept {
         MakeDirectoryRecursiveA(tasDir_);
         const std::string cfgPath = tasDir_ + "\\mhw_tas.ini";
         const TasRewindConfig rwCfg = rewind_.GetConfig();
-        char buf[1024]{};
-        std::snprintf(buf, sizeof(buf),
+        TasHotkeyConfig hkCfg{};
+        {
+            std::lock_guard<std::mutex> hlk(hotkeyMx_);
+            hkCfg = hotkeyCfg_;
+        }
+        char buf[2560]{};
+        int off = std::snprintf(buf, sizeof(buf),
                       "# MHW:I 15.23 rng_tas persistent config\n"
                       "[tas]\n"
                       "auto_skip_cg = %d\n"
@@ -274,7 +350,8 @@ bool TasEngine::SaveConfigIni() const noexcept {
                       "rewind_enabled = %d\n"
                       "rewind_interval_f = %u\n"
                       "rewind_budget_mb = %u\n"
-                      "rewind_diag_scan = %d\n",
+                      "rewind_diag_scan = %d\n"
+                      "\n[hotkeys]\n",
                       autoSkipCg_.load(std::memory_order_acquire) ? 1 : 0,
                       joinBlockEnabled_.load(std::memory_order_acquire) ? 1 : 0,
                       autoRecEnabled_.load(std::memory_order_acquire) ? 1 : 0,
@@ -290,6 +367,25 @@ bool TasEngine::SaveConfigIni() const noexcept {
                       static_cast<unsigned>(rwCfg.keyframeIntervalF),
                       static_cast<unsigned>(rwCfg.ramBudgetMb),
                       rwCfg.diagScan ? 1 : 0);
+        if (off < 0) off = 0;
+        for (std::size_t i = 0U; i < kTasHotkeyCount && static_cast<std::size_t>(off) < sizeof(buf); ++i) {
+            const TasHotkeySpec& sp = GetTasHotkeySpec(i);
+            char keyStr[64]{};
+            FormatHotkeyString(hkCfg.bindings[i].vkCode,
+                               hkCfg.bindings[i].modifiers,
+                               hkCfg.bindings[i].enabled != 0U,
+                               keyStr, sizeof(keyStr));
+            const int n = std::snprintf(buf + off, sizeof(buf) - static_cast<std::size_t>(off),
+                                        "%s = %s\n", sp.iniKey, keyStr);
+            if (n > 0) off += n;
+        }
+        if (static_cast<std::size_t>(off) < sizeof(buf)) {
+            (void)std::snprintf(buf + off, sizeof(buf) - static_cast<std::size_t>(off),
+                                "hotkey_rewind_step_f = %u\n"
+                                "hotkey_rewind_small_f = %u\n",
+                                static_cast<unsigned>(ClampHotkeyRewindStepF(hkCfg.rewindStepF)),
+                                static_cast<unsigned>(ClampHotkeyRewindSmallF(hkCfg.rewindSmallF)));
+        }
         return WriteTextFileAtomic(cfgPath, buf);
     } catch (...) {
         return false;

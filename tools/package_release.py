@@ -1,4 +1,4 @@
-"""Package & verify clean v1.0.0 release archives for MHW TAS."""
+"""Package & verify clean release archives for MHW TAS."""
 
 import argparse
 import hashlib
@@ -12,11 +12,14 @@ import zipfile
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 MACROS_H = os.path.join(REPO_ROOT, "src", "tas_config_macros.h")
 STUDIO_MAIN_CPP = os.path.join(REPO_ROOT, "studio", "src", "studio_main.cpp")
+BOOT_DLL = os.path.join(REPO_ROOT, "build", "mhw_tas_boot.dll")
 PLUGIN_DLL = os.path.join(REPO_ROOT, "build", "rng_tas.dll")
 STUDIO_EXE = os.path.join(REPO_ROOT, "build", "mhw_tas_studio.exe")
 DIST_DIR = os.path.join(REPO_ROOT, "dist")
 
+BOOT_ZIP_ENTRY = "nativePC/plugins/mhw_tas_boot.dll"
 PLUGIN_ZIP_ENTRY = "nativePC/plugins/mhw_rng/rng_tas.dll"
+PLUGIN_ZIP_ENTRIES = [BOOT_ZIP_ENTRY, PLUGIN_ZIP_ENTRY]
 STUDIO_ZIP_ENTRY = "mhw_tas_studio.exe"
 
 DEV_NEEDLES = (
@@ -103,6 +106,15 @@ def sha256_hex(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest().upper()
 
 
+def check_boot_bytes(data: bytes):
+    imports, exports = parse_pe_imports_and_exports(data)
+    if [x.upper() for x in imports] != ["KERNEL32.DLL"]:
+        raise RuntimeError(f"mhw_tas_boot.dll must import ONLY KERNEL32.dll (got {imports})")
+    if "MhwTasBoot_GetApi" not in exports:
+        raise RuntimeError(f"mhw_tas_boot.dll missing required PE export 'MhwTasBoot_GetApi' (got {exports})")
+    return imports
+
+
 def check_plugin_bytes(data: bytes, ver: str):
     imports, exports = parse_pe_imports_and_exports(data)
     if [x.upper() for x in imports] != ["KERNEL32.DLL"]:
@@ -135,10 +147,16 @@ def check_studio_bytes(data: bytes, ver: str):
 
 def build_packages(ver: str):
     os.makedirs(DIST_DIR, exist_ok=True)
+    if not os.path.isfile(BOOT_DLL):
+        raise RuntimeError(f"Missing Boot DLL: {BOOT_DLL} (run build.bat first)")
     if not os.path.isfile(PLUGIN_DLL):
         raise RuntimeError(f"Missing Release binary: {PLUGIN_DLL} (run build.bat first)")
     if not os.path.isfile(STUDIO_EXE):
         raise RuntimeError(f"Missing Studio binary: {STUDIO_EXE} (run studio\\build_studio.bat first)")
+
+    with open(BOOT_DLL, "rb") as f:
+        boot_bytes = f.read()
+    check_boot_bytes(boot_bytes)
 
     with open(PLUGIN_DLL, "rb") as f:
         dll_bytes = f.read()
@@ -153,16 +171,23 @@ def build_packages(ver: str):
 
     fixed_dt = (2026, 1, 1, 0, 0, 0)
 
-    def write_single_zip(zip_path: str, entry_name: str, payload: bytes):
+    def write_zip(zip_path: str, entries):
         with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
-            zi = zipfile.ZipInfo(entry_name, date_time=fixed_dt)
-            zi.create_system = 0
-            zi.external_attr = 0o100644 << 16
-            zi.compress_type = zipfile.ZIP_DEFLATED
-            zf.writestr(zi, payload, compress_type=zipfile.ZIP_DEFLATED, compresslevel=9)
+            for entry_name, payload in entries:
+                zi = zipfile.ZipInfo(entry_name, date_time=fixed_dt)
+                zi.create_system = 0
+                zi.external_attr = 0o100644 << 16
+                zi.compress_type = zipfile.ZIP_DEFLATED
+                zf.writestr(zi, payload, compress_type=zipfile.ZIP_DEFLATED, compresslevel=9)
 
-    write_single_zip(plugin_zip, PLUGIN_ZIP_ENTRY, dll_bytes)
-    write_single_zip(studio_zip, STUDIO_ZIP_ENTRY, exe_bytes)
+    write_zip(
+        plugin_zip,
+        [
+            (BOOT_ZIP_ENTRY, boot_bytes),
+            (PLUGIN_ZIP_ENTRY, dll_bytes),
+        ],
+    )
+    write_zip(studio_zip, [(STUDIO_ZIP_ENTRY, exe_bytes)])
     print(f"[OK] Built {os.path.relpath(plugin_zip, REPO_ROOT)}")
     print(f"[OK] Built {os.path.relpath(studio_zip, REPO_ROOT)}")
     return plugin_zip, studio_zip
@@ -172,9 +197,9 @@ def verify_packages(ver: str):
     plugin_zip = os.path.join(DIST_DIR, f"mhw-tas-plugin-v{ver}.zip")
     studio_zip = os.path.join(DIST_DIR, f"mhw-tas-studio-v{ver}.zip")
 
-    for zp, expected_entry, kind in (
-        (plugin_zip, PLUGIN_ZIP_ENTRY, "plugin"),
-        (studio_zip, STUDIO_ZIP_ENTRY, "studio"),
+    for zp, expected_entries, kind in (
+        (plugin_zip, PLUGIN_ZIP_ENTRIES, "plugin"),
+        (studio_zip, [STUDIO_ZIP_ENTRY], "studio"),
     ):
         if not os.path.isfile(zp):
             raise RuntimeError(f"Missing archive: {zp}")
@@ -182,35 +207,39 @@ def verify_packages(ver: str):
             zip_bytes = f.read()
         with zipfile.ZipFile(zp, "r") as zf:
             names = zf.namelist()
-            if names != [expected_entry]:
+            if names != expected_entries:
                 raise RuntimeError(
-                    f"{os.path.basename(zp)} entries mismatch: expected {[expected_entry]}, got {names}"
+                    f"{os.path.basename(zp)} entries mismatch: expected {expected_entries}, got {names}"
                 )
-            info = zf.getinfo(expected_entry)
-            if info.compress_type != zipfile.ZIP_DEFLATED:
-                raise RuntimeError(
-                    f"{os.path.basename(zp)} entry {expected_entry!r} is not ZIP_DEFLATED (type={info.compress_type})"
+            print(
+                f"[CHECK OK] {os.path.basename(zp)}: zip={len(zip_bytes)} B (SHA256={sha256_hex(zip_bytes)})"
+            )
+            for entry_name in expected_entries:
+                info = zf.getinfo(entry_name)
+                if info.compress_type != zipfile.ZIP_DEFLATED:
+                    raise RuntimeError(
+                        f"{os.path.basename(zp)} entry {entry_name!r} is not ZIP_DEFLATED (type={info.compress_type})"
+                    )
+                if info.compress_size >= info.file_size:
+                    raise RuntimeError(
+                        f"{os.path.basename(zp)} entry {entry_name!r} not actually compressed "
+                        f"(compress_size={info.compress_size} >= file_size={info.file_size})"
+                    )
+                payload = zf.read(entry_name)
+                if kind == "plugin":
+                    if entry_name == BOOT_ZIP_ENTRY:
+                        imports = check_boot_bytes(payload)
+                    else:
+                        imports = check_plugin_bytes(payload, ver)
+                else:
+                    imports = check_studio_bytes(payload, ver)
+                print(
+                    f"           entry={entry_name} ({len(payload)} B -> {info.compress_size} B, SHA256={sha256_hex(payload)}, imports={imports})"
                 )
-            if info.compress_size >= info.file_size:
-                raise RuntimeError(
-                    f"{os.path.basename(zp)} entry {expected_entry!r} not actually compressed "
-                    f"(compress_size={info.compress_size} >= file_size={info.file_size})"
-                )
-            payload = zf.read(expected_entry)
-        if kind == "plugin":
-            imports = check_plugin_bytes(payload, ver)
-        else:
-            imports = check_studio_bytes(payload, ver)
-        print(
-            f"[CHECK OK] {os.path.basename(zp)}: zip={len(zip_bytes)} B (SHA256={sha256_hex(zip_bytes)})"
-        )
-        print(
-            f"           entry={expected_entry} ({len(payload)} B -> {info.compress_size} B, SHA256={sha256_hex(payload)}, imports={imports})"
-        )
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Package & verify MHW TAS v1.0.0 release zips.")
+    parser = argparse.ArgumentParser(description="Package & verify clean MHW TAS release zips.")
     parser.add_argument("--check", action="store_true", help="Verify dist/ archives only.")
     args = parser.parse_args()
 

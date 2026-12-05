@@ -14,7 +14,7 @@ set "INCDIR=%ROOT%include"
 set "OUTDIR=%ROOT%build"
 set "OBJ=%OUTDIR%\test_obj"
 
-for %%H in (mhw_rng_api.h mhw_world_api.h mhw_1523_world.h mhw_rng_math.h mhw_thk_api.h mhw_crit_api.h betterinq_api.h) do (
+for %%H in (mhw_rng_api.h mhw_world_api.h mhw_1523_world.h mhw_rng_math.h mhw_thk_api.h mhw_crit_api.h betterinq_api.h mhw_overlay_api.h) do (
     if not exist "%INCDIR%\%%H" goto :run_sync
 )
 goto :have_sdk
@@ -26,7 +26,7 @@ if exist "%ROOT%sync_sdk.bat" (
 )
 
 :have_sdk
-for %%H in (mhw_rng_api.h mhw_world_api.h mhw_1523_world.h mhw_rng_math.h mhw_thk_api.h mhw_crit_api.h betterinq_api.h) do (
+for %%H in (mhw_rng_api.h mhw_world_api.h mhw_1523_world.h mhw_rng_math.h mhw_thk_api.h mhw_crit_api.h betterinq_api.h mhw_overlay_api.h) do (
     if not exist "%INCDIR%\%%H" (
         echo ERROR: Missing "%INCDIR%\%%H". Run sync_sdk.bat first.
         exit /b 1
@@ -43,8 +43,8 @@ set "VSDIR="
 if exist "%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" (
     for /f "usebackq tokens=*" %%I in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "VSDIR=%%I"
 )
-if "%VSDIR%"=="" if exist "C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvars64.bat" (
-    set "VSDIR=C:\Program Files\Microsoft Visual Studio\2022\Community"
+if "%VSDIR%"=="" if exist "%ProgramFiles%\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvars64.bat" (
+    set "VSDIR=%ProgramFiles%\Microsoft Visual Studio\2022\Community"
 )
 if "%VSDIR%"=="" (
     echo ERROR: MSVC x64 toolchain not found.
@@ -82,6 +82,7 @@ cl.exe /nologo /std:c++17 /O2 /MP /W4 /WX- /EHsc /MT /utf-8 ^
     "%SRCDIR%\tas_betterinq.cpp" ^
     "%SRCDIR%\tas_hook.cpp" ^
     "%SRCDIR%\tas_ipc.cpp" ^
+    "%SRCDIR%\tas_overlay_*.cpp" ^
     "%SRCDIR%\tas_engine_*.cpp" ^
     "%SRCDIR%\tas_mem_*.cpp" ^
     "%SRCDIR%\tas_rewind_*.cpp" ^

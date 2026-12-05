@@ -62,10 +62,25 @@ constexpr std::size_t   kOffKbUiOn                     = 0x26C8U; // uint64_t
 constexpr std::size_t   kOffKbUiTrig                   = 0x26D0U; // uint64_t
 constexpr std::size_t   kOffKbUiRel                    = 0x26D8U; // uint64_t
 constexpr std::size_t   kOffKbUiRep                    = 0x26E0U; // uint64_t
+constexpr std::size_t   kOffKbUiAux                    = 0x26E8U; // uint64_t (zeroed by sMhKeyboard::move suppress)
+constexpr std::size_t   kOffKbCamTimer0                = 0x27A8U; // float (0.01f when suppressed)
+constexpr std::size_t   kOffKbCamTimer1                = 0x27ACU; // float (0.01f when suppressed)
 constexpr std::size_t   kOffKbCamYaw                   = 0x27B0U; // float
 constexpr std::size_t   kOffKbCamPitch                 = 0x27B4U; // float
+constexpr std::size_t   kOffKbCamYaw2                  = 0x27B8U; // float
+constexpr std::size_t   kOffKbCamPitch2                = 0x27BCU; // float
+constexpr std::size_t   kOffKbCamAux0                  = 0x27C0U; // uint64_t
+constexpr std::size_t   kOffKbCamAux1                  = 0x27C8U; // uint64_t
 constexpr std::size_t   kOffKbActiveDeviceFlag         = 0x2C20U; // uint8_t (0=pad, 1=kbm)
 constexpr std::size_t   kOffKbSuppressMask             = 0x2C24U; // uint32_t (bit 0 suppresses live KBM 1F)
+
+// sEventDemo cutscene-skip keyboard action IDs in `sMhKeyboard + 0x13E0/+0x13F0` (`0x140485d40`):
+// Path A (`0x141a85a21`): checks `0x1418bcdc0(0x15)` -> action 0x15 (Esc/Start)
+// Path B (`0x141a874f9`): checks `0x1418bcdc0(0x15)` OR `sMhKeyboard::isActionTrig(1)` -> action 0x15 or 1
+constexpr std::uint32_t kKbActionCgSkipBitA            = 0x15U;
+constexpr std::uint32_t kKbActionCgSkipBitBAlt         = 0x01U;
+constexpr std::uint32_t kKbActionCgSkipMaskA           = (1U << kKbActionCgSkipBitA);
+constexpr std::uint32_t kKbActionCgSkipMaskB           = (1U << kKbActionCgSkipBitA) | (1U << kKbActionCgSkipBitBAlt);
 
 // sMouse & sMhMouse
 constexpr std::size_t kOffSMouseDiscardDelta           = 0x00E0U; // uint8_t

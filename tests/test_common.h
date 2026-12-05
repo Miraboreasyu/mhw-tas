@@ -350,3 +350,5 @@ bool Test_Frame0AnimSlotOverFrameResetAndAnimDiag();
 bool Test_V100ReleaseHardeningRegressions();
 bool Test_1xScopedMtAutoAndSessionLifecycle();
 bool Test_RewindEngineCodecRingDiagIpcAndHooks();
+bool Test_OverlayUiIntegrationAndCommandDispatch();
+bool Test_ManualCgSkipWhenAutoSkipOff();

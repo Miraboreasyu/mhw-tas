@@ -612,6 +612,56 @@ void TasEngine::UpdateFfMtForTick(std::uintptr_t mhMain,
 //  Hooks 2, 3, 4, 5: Input & Camera Pipeline
 // ============================================================================
 
+bool TasEngine::IsAutoSkipCgEffective() const noexcept {
+    return autoSkipCg_.load(std::memory_order_acquire)
+#if TAS_DEV_TOOLS
+        || autoVerifyAutoSkipCgOverride_
+#endif
+        ;
+}
+
+bool TasEngine::PollPreFrame0SkippableCgOnMainThread(std::uint64_t tick,
+                                                     char& outCgPath,
+                                                     std::uint32_t& outQuestId,
+                                                     bool& outInQuest) noexcept {
+    if (tick != 0ULL && tick == lastSkippableCgPollTick_) {
+        outCgPath  = lastSkippableCgPath_;
+        outQuestId = lastSkippableCgQuestId_;
+        outInQuest = lastSkippableCgInQuest_;
+        return lastSkippableCgActive_;
+    }
+
+    bool           inQuest = false;
+    std::uint32_t  questId = 0U;
+    std::uintptr_t curPl   = 0U;
+    PollRestartWorldState(inQuest, questId, curPl);
+
+    char cgPath = 0;
+    bool skippable = false;
+    if (inQuest) {
+        const std::uintptr_t cmdCtrl = cachedMainCmdCtrl_.load(std::memory_order_acquire);
+        const bool cmdTickFresh = (cmdCtrl != 0U) &&
+                                  (tick - lastMainCmdCtrlTick_.load(std::memory_order_acquire) <= 2ULL);
+        const bool playerControllable =
+            (curPl != 0U) && cmdTickFresh && CheckPlayerControllableSEH(exeBase_, exeEnd_, curPl, cmdCtrl);
+        if (!playerControllable) {
+            skippable = CheckSkippableQuestCutsceneSEH(
+                exeBase_, exeEnd_, cachedMhMain_.load(std::memory_order_acquire), cgPath);
+        }
+    }
+
+    lastSkippableCgPollTick_ = tick;
+    lastSkippableCgQuestId_  = questId;
+    lastSkippableCgInQuest_  = inQuest;
+    lastSkippableCgActive_   = skippable;
+    lastSkippableCgPath_     = skippable ? cgPath : 0;
+
+    outCgPath  = lastSkippableCgPath_;
+    outQuestId = questId;
+    outInQuest = inQuest;
+    return skippable;
+}
+
 void TasEngine::OnSMhPadMove(std::uintptr_t sMhPad) noexcept {
     const auto orig = hooks_[addr::kHookPadMove].Original<SMhPadMoveFn>();
     if (!orig) return;
@@ -648,7 +698,15 @@ void TasEngine::OnSMhPadMove(std::uintptr_t sMhPad) noexcept {
         ClearUnfocusedPadLockoutSEH(sMhPad);
     }
 
-    if (!inActiveSimTick_.load(std::memory_order_acquire)) return;
+    if (!inActiveSimTick_.load(std::memory_order_acquire)) {
+        if (curMode == EngineMode::Idle) {
+            TasPadChannel liveCh[2]{};
+            if (CapturePadChannelsSEH(sMhPad, liveCh)) {
+                lastLivePad0_ = liveCh[0];
+            }
+        }
+        return;
+    }
     const std::uint64_t tick = simTickCounter_.load(std::memory_order_relaxed);
     if (tick == lastPadTick_) return;
     lastPadTick_ = tick;
@@ -656,72 +714,76 @@ void TasEngine::OnSMhPadMove(std::uintptr_t sMhPad) noexcept {
     if (hasActiveInjectFrame_.load(std::memory_order_acquire)) {
         InjectPadChannelsSEH(exeBase_, exeEnd_, sMhPad, activeInjectFrame_, padHoldSec_,
                              ComputeFixedDtSec(GetTargetFps()));
+        lastLivePad0_ = activeInjectFrame_.pad[0];
         return;
     }
 
     if (lastTickWasRecording_) {
         if (CapturePadChannelsSEH(sMhPad, recTickFrame_.pad)) {
             recTickFrame_.flags |= static_cast<std::uint8_t>(kTasFrameFlagHasPad0 | kTasFrameFlagHasPad1);
+            lastLivePad0_ = recTickFrame_.pad[0];
         }
         return;
     }
 
-    // Leak #1 (#144/#145): wipe live physical pad during pre-Frame-0 Play/FF/Verify restarts
+    if (curMode == EngineMode::Idle) {
+        TasPadChannel liveCh[2]{};
+        if (CapturePadChannelsSEH(sMhPad, liveCh)) {
+            lastLivePad0_ = liveCh[0];
+        }
+    }
+
+    const bool blockRestart  = ShouldBlockLiveInputDuringRestart(curMode);
+    const bool allowSkipMode = (curMode == EngineMode::Idle) ||
+                               (curMode == EngineMode::Restarting) ||
+                               (curMode == EngineMode::Verify10 && GetRestartStage() != RestartStage::None);
+    const bool allowAutoSkip = IsAutoSkipCgEffective();
+
+    char          cgPath      = 0;
+    std::uint32_t questId     = 0U;
+    bool          inQuest     = false;
+    bool          skippableCg = false;
+    if ((blockRestart && !allowAutoSkip) || (allowSkipMode && allowAutoSkip)) {
+        skippableCg = PollPreFrame0SkippableCgOnMainThread(tick, cgPath, questId, inQuest);
+    }
+
+    // Leak #1 (#144/#145): wipe live physical pad during pre-Frame-0 Play/Record/Pause/Verify restarts
     // STRICTLY BEFORE QoL 1 CG auto-skip so opening-CG pulse in cPad[1] is preserved!
-    if (ShouldBlockLiveInputDuringRestart(curMode)) {
-        ZeroAllPadChannelsSEH(sMhPad);
+    // When `auto_skip_cg == OFF` AND strictly inside a skippable opening quest CG (`skippableCg == true`),
+    // preserve ONLY live `actionSkipMask` (`on`/`trig`) in `cPad[1]` so the user can manually skip the CG
+    // while keeping all sticks/triggers/gameplay buttons zeroed (and re-blocking 100% the instant `skipReq != 0`
+    // or post-CG fade-in begins!).
+    if (blockRestart) {
+        if (!allowAutoSkip && skippableCg) {
+            ZeroAllPadChannelsPreservingCgSkipSEH(sMhPad);
+        } else {
+            ZeroAllPadChannelsSEH(sMhPad);
+        }
     }
 
     // QoL 1 (#137/#138): Auto-Skip Opening Quest Cutscenes (`sEventDemo` Path A / Path B)
     // Strictly pre-Frame-0 (`inQuest && !playerControllable`) and NEVER during active tape play/record/pause!
-    const bool allowSkipMode = (curMode == EngineMode::Idle) ||
-                               (curMode == EngineMode::Restarting) ||
-                               (curMode == EngineMode::Verify10 && GetRestartStage() != RestartStage::None);
-    const bool allowAutoSkip = autoSkipCg_.load(std::memory_order_acquire)
-#if TAS_DEV_TOOLS
-                            || autoVerifyAutoSkipCgOverride_
-#endif
-                            ;
     if (allowSkipMode && allowAutoSkip) {
-        bool           inQuest = false;
-        std::uint32_t  questId = 0U;
-        std::uintptr_t curPl   = 0U;
-        PollRestartWorldState(inQuest, questId, curPl);
-        if (!inQuest) {
+        if (!inQuest || !skippableCg) {
             lastAutoSkipLogPath_ = 0;
         } else {
-            const std::uintptr_t cmdCtrl = cachedMainCmdCtrl_.load(std::memory_order_acquire);
-            const bool cmdTickFresh = (cmdCtrl != 0U) &&
-                                      (tick - lastMainCmdCtrlTick_.load(std::memory_order_acquire) <= 2ULL);
-            const bool playerControllable =
-                (curPl != 0U) && cmdTickFresh && CheckPlayerControllableSEH(exeBase_, exeEnd_, curPl, cmdCtrl);
-            if (!playerControllable) {
-                char cgPath = 0;
-                if (CheckSkippableQuestCutsceneSEH(exeBase_, exeEnd_,
-                                                   cachedMhMain_.load(std::memory_order_acquire), cgPath)) {
-                    const bool cooldownOk = (lastAutoSkipPulseTick_ == 0ULL) ||
-                                            (tick < lastAutoSkipPulseTick_) ||
-                                            ((tick - lastAutoSkipPulseTick_) >= 10ULL);
-                    if (cooldownOk) {
-                        std::uint32_t skipMask = 0U;
-                        if (PulseCutsceneSkipButtonSEH(sMhPad, skipMask)) {
-                            lastAutoSkipPulseTick_ = tick;
-                            if (lastAutoSkipLogPath_ != cgPath || lastAutoSkipLogQuest_ != questId) {
-                                lastAutoSkipLogPath_  = cgPath;
-                                lastAutoSkipLogQuest_ = questId;
-                                if (host_ && host_->Log) {
-                                    host_->Log(selfId_,
-                                               "[tas] Auto-skipped opening quest CG (path=%c, mask=0x%X, Q%u)",
-                                               cgPath, skipMask, questId);
-                                }
-                            }
+            const bool cooldownOk = (lastAutoSkipPulseTick_ == 0ULL) ||
+                                    (tick < lastAutoSkipPulseTick_) ||
+                                    ((tick - lastAutoSkipPulseTick_) >= 10ULL);
+            if (cooldownOk) {
+                std::uint32_t skipMask = 0U;
+                if (PulseCutsceneSkipButtonSEH(sMhPad, skipMask)) {
+                    lastAutoSkipPulseTick_ = tick;
+                    if (lastAutoSkipLogPath_ != cgPath || lastAutoSkipLogQuest_ != questId) {
+                        lastAutoSkipLogPath_  = cgPath;
+                        lastAutoSkipLogQuest_ = questId;
+                        if (host_ && host_->Log) {
+                            host_->Log(selfId_,
+                                       "[tas] Auto-skipped opening quest CG (path=%c, mask=0x%X, Q%u)",
+                                       cgPath, skipMask, questId);
                         }
                     }
-                } else {
-                    lastAutoSkipLogPath_ = 0;
                 }
-            } else {
-                lastAutoSkipLogPath_ = 0;
             }
         }
     }
@@ -735,17 +797,45 @@ void TasEngine::OnSMhKeyboardMove(std::uintptr_t sMhKb) noexcept {
     const bool injecting  = activeTick && hasActiveInjectFrame_.load(std::memory_order_acquire);
     const EngineMode curMode = static_cast<EngineMode>(mode_.load(std::memory_order_acquire));
     const bool blockRestart  = activeTick && !injecting && ShouldBlockLiveInputDuringRestart(curMode);
+    const std::uint64_t tick = activeTick ? simTickCounter_.load(std::memory_order_relaxed) : 0ULL;
 
-    // PRE-orig during playback/latch OR pre-Frame-0 Play/Verify restarts (#17 §2.D, #144/#145):
+    bool allowManualKbCgSkip = false;
+    char manualCgPath        = 0;
+    if (blockRestart && !IsAutoSkipCgEffective()) {
+        std::uint32_t questId = 0U;
+        bool          inQuest = false;
+        allowManualKbCgSkip = PollPreFrame0SkippableCgOnMainThread(tick, manualCgPath, questId, inQuest);
+    }
+
+    std::uint8_t savedActiveDevice = 0U;
+    bool         hasSavedActiveDev = false;
+
+    // PRE-orig during playback/latch OR pre-Frame-0 Play/Record/Pause/Verify restarts (#17 §2.D, #144/#145):
     // suppress live physical keyboard cleanly (`sKeyboard::move` still runs for MIRA `~` console!).
-    if (injecting || blockRestart) {
+    // When `auto_skip_cg == OFF` AND strictly inside a skippable opening quest CG (`allowManualKbCgSkip == true`),
+    // let `orig(sMhKb)` decode live keybinds and then filter post-orig to ONLY `sEventDemo`'s skip action bits
+    // (`action 0x15` for Path A; `action 0x15 | 1` for Path B in `sMhKeyboard+0x13E0/+0x13F0`), keeping all
+    // movement/combat/UI/camera keys and `activeDevice` strictly suppressed!
+    if (injecting || (blockRestart && !allowManualKbCgSkip)) {
         SetKeyboardSuppressPreOrigSEH(sMhKb);
+        kbRestartSuppressSet_ = true;
+    } else {
+        if (kbRestartSuppressSet_) {
+            ClearKeyboardSuppressPreOrigSEH(sMhKb);
+            kbRestartSuppressSet_ = false;
+        }
+        if (allowManualKbCgSkip) {
+            hasSavedActiveDev = ReadKbActiveDevicePtrSEH(sMhKb, savedActiveDevice);
+        }
     }
 
     orig(sMhKb);
 
+    if (allowManualKbCgSkip) {
+        FilterKeyboardForManualCgSkipPostOrigSEH(sMhKb, manualCgPath, hasSavedActiveDev, savedActiveDevice);
+    }
+
     if (!activeTick) return;
-    const std::uint64_t tick = simTickCounter_.load(std::memory_order_relaxed);
     if (tick == lastKbTick_) return;
     lastKbTick_ = tick;
 

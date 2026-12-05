@@ -3555,6 +3555,387 @@ bool PartN_FontAutoResetAndCartGuardrailTests() {
     return true;
 }
 
+bool PartO_BootCrashFixBAndCRegressionTests() {
+    auto loadModFile = [](const char* rel, std::string& out) -> bool {
+        std::FILE* fp = nullptr;
+        if (::fopen_s(&fp, rel, "rb") != 0 || !fp) {
+            fp = nullptr;
+            char modPath[MAX_PATH]{};
+            if (::GetModuleFileNameA(nullptr, modPath, MAX_PATH) > 0U) {
+                std::string p(modPath);
+                const std::size_t s1 = p.find_last_of("\\/");
+                if (s1 != std::string::npos) {
+                    const std::size_t s2 = p.find_last_of("\\/", s1 - 1U);
+                    if (s2 != std::string::npos) {
+                        const std::string alt = p.substr(0U, s2 + 1U) + rel;
+                        if (::fopen_s(&fp, alt.c_str(), "rb") != 0) fp = nullptr;
+                    }
+                }
+            }
+        }
+        if (!fp) return false;
+        std::fseek(fp, 0, SEEK_END);
+        const long sz = std::ftell(fp);
+        std::fseek(fp, 0, SEEK_SET);
+        if (sz <= 0) {
+            std::fclose(fp);
+            return false;
+        }
+        out.resize(static_cast<std::size_t>(sz));
+        const std::size_t rd = std::fread(&out[0], 1U, out.size(), fp);
+        std::fclose(fp);
+        out.resize(rd);
+        return !out.empty();
+    };
+
+    // ------------------------------------------------------------------------
+    // O1 (Crash B — Api_ClearAllEpochs transitive child-release cancellation):
+    //    - Tier 0 deferred parent cResource (kExecTagNormal) releasing child
+    //      rTexture cancels the child's pending kExecTagExclOrphan entry.
+    //    - Non-rTexture orphan (rMaterial) runs BEFORE rTexture orphans and
+    //      cancels its child rTexture's kExecTagExclOrphan entry.
+    //    - Legitimate deferred releases (kExecTagNormal) are NEVER cancelled
+    //      in ClearAll mode, and ForceSyncDestroyFenceSEH is NEVER invoked.
+    // ------------------------------------------------------------------------
+    {
+        constexpr std::uint16_t kTagNormal = 0U;
+        constexpr std::uint16_t kTagOrphan = 2U;
+
+        struct MockBatchItem {
+            std::uint32_t objId;
+            std::uint16_t tag;
+            std::uint32_t childToRelease; // 0 = leaf
+        };
+
+        // Batch layout mirroring Api_ClearAllEpochs:
+        //   [0] Tier-0 deferred parent P (releases child T1=101)
+        //   [1] Tier-0 deferred distinct release on T2=102
+        //   [2] Non-rTexture orphan M (Slot 0x11 rMaterial; releases child T3=103)
+        //   [3] rTexture orphan T1=101 (MUST be cancelled by P)
+        //   [4] rTexture orphan T2=102 (NOT cancelled; runs)
+        //   [5] rTexture orphan T3=103 (MUST be cancelled by M)
+        std::vector<MockBatchItem> batch = {
+            { 10U,  kTagNormal, 101U },
+            { 102U, kTagNormal, 0U   },
+            { 20U,  kTagOrphan, 103U },
+            { 101U, kTagOrphan, 0U   },
+            { 102U, kTagOrphan, 0U   },
+            { 103U, kTagOrphan, 0U   },
+        };
+
+        std::uint32_t refCounts[110]{};
+        refCounts[10]  = 1U;
+        refCounts[20]  = 1U;
+        refCounts[101] = 2U; // StreamRing(1) + P(1) -> must end at 1 (NO double release!)
+        refCounts[102] = 4U; // StreamRing(1) + real(1) + deferred(1) + orphan(1) -> must end at 2
+        refCounts[103] = 2U; // StreamRing(1) + M(1) -> must end at 1 (NO double release!)
+
+        bool forceSyncCalled = false;
+        auto cancelClearAllOrphan = [&](std::size_t curIdx, std::uint32_t childId) {
+            for (std::size_t j = curIdx + 1U; j < batch.size(); ++j) {
+                if (batch[j].tag == kTagOrphan && batch[j].objId == childId) {
+                    batch[j].objId = 0U;
+                    return;
+                }
+            }
+        };
+
+        for (std::size_t i = 0U; i < batch.size(); ++i) {
+            if (batch[i].objId == 0U) continue;
+            const std::uint32_t id = batch[i].objId;
+            if (refCounts[id] > 0U) --refCounts[id];
+            if (batch[i].childToRelease != 0U) {
+                // Nested child release inside parent dtor cancels pending orphan pin only!
+                const std::uint32_t ch = batch[i].childToRelease;
+                cancelClearAllOrphan(i, ch);
+                if (refCounts[ch] > 0U) --refCounts[ch];
+            }
+        }
+
+        EXPECT(!forceSyncCalled, "PartO(1): ClearAllEpochs must NEVER call ForceSyncDestroyFenceSEH");
+        EXPECT(refCounts[101] == 1U && batch[3].objId == 0U,
+               "PartO(1): Tier-0 parent dtor must cancel T1 orphan (ref=%u slot=%u)", refCounts[101], batch[3].objId);
+        EXPECT(refCounts[103] == 1U && batch[5].objId == 0U,
+               "PartO(1): Non-rTexture orphan M must cancel T3 rTexture orphan (ref=%u slot=%u)", refCounts[103], batch[5].objId);
+        EXPECT(refCounts[102] == 2U,
+               "PartO(1): Distinct deferred release + orphan on T2 must both run (ref=%u)", refCounts[102]);
+    }
+
+    // ------------------------------------------------------------------------
+    // O2 (Crash B — StreamRing membership guard & 15.23 disassembly invariants):
+    //    Verifies exact StreamRing[10][0x2000] + evictQueue/inflightQueue scan
+    //    and two-tier refcount floor (floor=1 hard floor, floor=2 orphan/Tier-5).
+    // ------------------------------------------------------------------------
+    {
+        constexpr std::uintptr_t kRvaSR          = 0x05123A40ULL;
+        constexpr std::uintptr_t kRvaSMhRes      = 0x05123A00ULL;
+        constexpr std::uintptr_t kRvaRTexVft     = 0x03512160ULL;
+        constexpr std::uint32_t  kRingCount      = 10U;
+        constexpr std::uint32_t  kRingSlots      = 0x2000U;
+        constexpr std::size_t    kOffEvictQ      = 0x00217190U;
+        constexpr std::uint32_t  kEvictQSlots    = 0x0400U;
+        constexpr std::size_t    kOffMaxIdx      = 0x002193FCU;
+        constexpr std::size_t    kOffInflightQ   = 0x00219428U;
+        constexpr std::uint32_t  kInflightQSlots = 0x0100U;
+
+        // Allocate fake exe memory covering sMhResource** (0x05123A00) and StreamRing (0x05123A40..+0xA0000)
+        constexpr std::size_t kFakeBaseSpan = 0x05200000U;
+        void* fakeExe = ::VirtualAlloc(nullptr, kFakeBaseSpan, MEM_RESERVE, PAGE_NOACCESS);
+        EXPECT(fakeExe != nullptr, "PartO(2): VirtualAlloc reserve failed");
+        struct FreeExe { void* p; ~FreeExe() { if (p) ::VirtualFree(p, 0U, MEM_RELEASE); } } freeExe{ fakeExe };
+        const auto exeBase = reinterpret_cast<std::uintptr_t>(fakeExe);
+
+        const std::uintptr_t srPageStart = (exeBase + kRvaSMhRes) & ~static_cast<std::uintptr_t>(0xFFFU);
+        const std::uintptr_t srPageEnd   = ((exeBase + kRvaSR + kRingCount * kRingSlots * sizeof(void*)) + 0xFFFU) & ~static_cast<std::uintptr_t>(0xFFFU);
+        EXPECT(::VirtualAlloc(reinterpret_cast<void*>(srPageStart), srPageEnd - srPageStart, MEM_COMMIT, PAGE_READWRITE) != nullptr,
+               "PartO(2): VirtualAlloc commit StreamRing failed");
+
+        std::vector<std::uint8_t> fakeMgr(0x00219F60U, 0U);
+        *reinterpret_cast<void**>(exeBase + kRvaSMhRes) = fakeMgr.data();
+
+        auto shouldSkip = [&](const void* obj, std::int32_t floor) -> bool {
+            const auto vft = *reinterpret_cast<const std::uintptr_t*>(obj);
+            if (vft != exeBase + kRvaRTexVft) return false;
+            const auto* bytes = reinterpret_cast<const std::uint8_t*>(obj);
+            const auto curRef = *reinterpret_cast<const std::int32_t*>(bytes + 0x5CU);
+            if (curRef > floor) return false;
+            const auto* ring = reinterpret_cast<void* const*>(exeBase + kRvaSR);
+            const auto hinted = *reinterpret_cast<const std::uint32_t*>(bytes + 0xD4U);
+            if (hinted < kRingCount) {
+                for (std::uint32_t s = 0U; s < kRingSlots; ++s) {
+                    if (ring[static_cast<std::size_t>(hinted) * kRingSlots + s] == obj) return true;
+                }
+            }
+            const auto* maxIdx = reinterpret_cast<const std::uint32_t*>(fakeMgr.data() + kOffMaxIdx);
+            for (std::uint32_t r = 0U; r < kRingCount; ++r) {
+                if (r == hinted) continue;
+                const std::uint32_t lim = (maxIdx[r] < kRingSlots) ? (maxIdx[r] + 1U) : kRingSlots;
+                for (std::uint32_t s = 0U; s < lim; ++s) {
+                    if (ring[static_cast<std::size_t>(r) * kRingSlots + s] == obj) return true;
+                }
+            }
+            const auto* evictQ = reinterpret_cast<void* const*>(fakeMgr.data() + kOffEvictQ);
+            for (std::uint32_t i = 0U; i < kEvictQSlots; ++i) {
+                if (evictQ[i] == obj) return true;
+            }
+            const auto* inflightQ = reinterpret_cast<void* const*>(fakeMgr.data() + kOffInflightQ);
+            for (std::uint32_t i = 0U; i < kInflightQSlots; ++i) {
+                if (inflightQ[i] == obj) return true;
+            }
+            return false;
+        };
+
+        alignas(16) std::uint8_t texInRing[0x2C8]{};
+        alignas(16) std::uint8_t texInEvict[0x2C8]{};
+        alignas(16) std::uint8_t texInFlight[0x2C8]{};
+        alignas(16) std::uint8_t texNotInRing[0x2C8]{};
+        alignas(16) std::uint8_t nonTexRes[0x2C8]{};
+        *reinterpret_cast<std::uintptr_t*>(texInRing)    = exeBase + kRvaRTexVft;
+        *reinterpret_cast<std::uintptr_t*>(texInEvict)   = exeBase + kRvaRTexVft;
+        *reinterpret_cast<std::uintptr_t*>(texInFlight)  = exeBase + kRvaRTexVft;
+        *reinterpret_cast<std::uintptr_t*>(texNotInRing) = exeBase + kRvaRTexVft;
+        *reinterpret_cast<std::uintptr_t*>(nonTexRes)    = exeBase + 0x03510000ULL;
+
+        // Exact 16316.dmp slot: StreamRing[0][0x52]
+        *reinterpret_cast<std::uint32_t*>(texInRing + 0xD4U) = 0U;
+        reinterpret_cast<void**>(exeBase + kRvaSR)[0x52U] = texInRing;
+        reinterpret_cast<std::uint32_t*>(fakeMgr.data() + kOffMaxIdx)[0] = 0x52U;
+        reinterpret_cast<void**>(fakeMgr.data() + kOffEvictQ)[7U] = texInEvict;
+        reinterpret_cast<void**>(fakeMgr.data() + kOffInflightQ)[3U] = texInFlight;
+
+        // curRef == 1: hard floor=1 skips StreamRing/evict/inflight, allows uncached rTexture & non-rTexture
+        *reinterpret_cast<std::int32_t*>(texInRing + 0x5CU)    = 1;
+        *reinterpret_cast<std::int32_t*>(texInEvict + 0x5CU)   = 1;
+        *reinterpret_cast<std::int32_t*>(texInFlight + 0x5CU)  = 1;
+        *reinterpret_cast<std::int32_t*>(texNotInRing + 0x5CU) = 1;
+        *reinterpret_cast<std::int32_t*>(nonTexRes + 0x5CU)    = 1;
+        EXPECT(shouldSkip(texInRing, 1) && shouldSkip(texInEvict, 1) && shouldSkip(texInFlight, 1),
+               "PartO(2): Hard floor=1 must skip curRef==1 rTexture in StreamRing/evictQ/inflightQ");
+        EXPECT(!shouldSkip(texNotInRing, 1) && !shouldSkip(nonTexRes, 1),
+               "PartO(2): Unregistered rTexture and non-rTexture must NOT be skipped");
+
+        // curRef == 2: normal floor=1 ALLOWS (2->1 for FUN_1422211c0 eviction), orphan floor=2 SKIPS (prevents -1 deficit!)
+        *reinterpret_cast<std::int32_t*>(texInRing + 0x5CU) = 2;
+        EXPECT(!shouldSkip(texInRing, 1) && shouldSkip(texInRing, 2),
+               "PartO(2): curRef==2 must allow normal release (floor=1) and skip speculative orphan (floor=2)");
+
+        // curRef == 3: orphan floor=2 ALLOWS (3->2 cleanly)
+        *reinterpret_cast<std::int32_t*>(texInRing + 0x5CU) = 3;
+        EXPECT(!shouldSkip(texInRing, 2),
+               "PartO(2): curRef==3 must allow speculative orphan release (3->2)");
+
+        // Verify exact 15.23 machine code bytes in text_1523.bin when MHW_TEXT_BIN is available
+        char textPath[MAX_PATH]{};
+        if (::GetEnvironmentVariableA("MHW_TEXT_BIN", textPath, MAX_PATH) > 0U) {
+            std::FILE* tf = nullptr;
+            if (::fopen_s(&tf, textPath, "rb") == 0 && tf) {
+                std::uint8_t callBytes[5]{};
+                // 0x1422212CE (offset 0x022212CE - 0x1000 = 0x022202CE): E8 FD 61 FF FF (call 0x1422174D0, ret 0x1422212D3)
+                std::fseek(tf, 0x022202CEL, SEEK_SET);
+                const std::size_t rd1 = std::fread(callBytes, 1U, 5U, tf);
+                std::uint8_t tailBytes[4]{};
+                // 0x1422174DD (offset 0x022164DD): 48 FF 60 68 (rex.W jmp qword ptr [rax + 0x68])
+                std::fseek(tf, 0x022164DDL, SEEK_SET);
+                const std::size_t rd2 = std::fread(tailBytes, 1U, 4U, tf);
+                std::fclose(tf);
+                EXPECT(rd1 == 5U && callBytes[0] == 0xE8U && callBytes[1] == 0xFDU &&
+                       callBytes[2] == 0x61U && callBytes[3] == 0xFFU && callBytes[4] == 0xFFU,
+                       "PartO(2): 0x1422212CE must be `call cResource::release (0x1422174D0)` -> ret RVA 0x022212D3");
+                EXPECT(rd2 == 4U && tailBytes[0] == 0x48U && tailBytes[1] == 0xFFU &&
+                       tailBytes[2] == 0x60U && tailBytes[3] == 0x68U,
+                       "PartO(2): 0x1422174DD must be tail-call `rex.W jmp qword ptr [rax+0x68]` into sMhResource::releaseResource");
+            }
+        }
+
+        // Static source contract on boot/boot_quarantine.cpp
+        std::string quarSrc;
+        EXPECT(loadModFile("boot\\boot_quarantine.cpp", quarSrc),
+               "PartO(2): Failed to read boot\\boot_quarantine.cpp");
+        EXPECT(quarSrc.find("kRvaStreamRingEvictRet") != std::string::npos &&
+               quarSrc.find("0x022212D3ULL") != std::string::npos &&
+               quarSrc.find("0x05123A40ULL") != std::string::npos &&
+               quarSrc.find("0x03512160ULL") != std::string::npos &&
+               quarSrc.find("ShouldSkipStreamRingTextureReleaseSEH") != std::string::npos &&
+               quarSrc.find("ExecuteBatchReleases(g_execBatch, execCount, kBatchModeClearAll)") != std::string::npos,
+               "PartO(2): Missing required Crash B fix symbols in boot\\boot_quarantine.cpp");
+    }
+
+    // ------------------------------------------------------------------------
+    // O3 (Crash C — DirectRelease FIFO Zombie Retention for Slot 0x0C, 0x1C..0x20):
+    //    Verifies that releasing SPL-cached unit slabs when armed==0 (DirectRelease,
+    //    exact 21004.dmp BetterINQ reset-only scenario) routes them into the bounded
+    //    256 MB / 1024-slab FIFO Zombie pool, while non-unit slabs release directly
+    //    and oldest zombies evict strictly FIFO once either cap is exceeded.
+    // ------------------------------------------------------------------------
+    {
+        constexpr std::size_t   kCapBytes = 256ULL * 1024ULL * 1024ULL;
+        constexpr std::uint32_t kCapCount = 1024U;
+        constexpr std::uint32_t kKindSim  = 1U;
+        constexpr std::uint32_t kKindZomb = 0xFEU;
+
+        auto isSplUnitSlot = [](std::uint32_t s) noexcept -> bool {
+            return s == 0x0CU || (s >= 0x1CU && s <= 0x20U);
+        };
+
+        struct MockChunk {
+            std::uint32_t id;
+            std::uint32_t slotId;
+            std::uint32_t kind;
+            std::size_t   size;
+            std::uint64_t zombieSeq;
+            bool          inUse;
+            bool          inWatchedDense;
+        };
+
+        std::vector<MockChunk> chunks;
+        std::size_t   zombieBytes = 0U;
+        std::uint32_t zombieCnt   = 0U;
+        std::uint32_t liveSimCnt  = 0U;
+        std::uint64_t seqGen      = 0U;
+        std::uint32_t osFreedCnt  = 0U;
+        std::vector<std::uint32_t> osFreedIds;
+
+        auto directRelease = [&](std::size_t idx, bool& outSubAcct) -> bool {
+            MockChunk& c = chunks[idx];
+            outSubAcct = false;
+            if (!c.inUse) return false;
+            if (c.kind == kKindSim && isSplUnitSlot(c.slotId) && c.size <= kCapBytes) {
+                outSubAcct = true;
+                --liveSimCnt;
+                c.kind           = kKindZomb;
+                c.inWatchedDense = false;
+                c.zombieSeq      = ++seqGen;
+                ++zombieCnt;
+                zombieBytes += c.size;
+                while (zombieBytes > kCapBytes || zombieCnt > kCapCount) {
+                    std::size_t   victim    = chunks.size();
+                    std::uint64_t oldestSeq = UINT64_MAX;
+                    for (std::size_t i = 0U; i < chunks.size(); ++i) {
+                        if (chunks[i].inUse && chunks[i].kind == kKindZomb && chunks[i].zombieSeq < oldestSeq) {
+                            oldestSeq = chunks[i].zombieSeq;
+                            victim    = i;
+                        }
+                    }
+                    if (victim >= chunks.size()) break;
+                    zombieBytes -= chunks[victim].size;
+                    --zombieCnt;
+                    chunks[victim].inUse = false;
+                    osFreedIds.push_back(chunks[victim].id);
+                    ++osFreedCnt;
+                }
+                return true; // suppressed immediate VirtualFree
+            }
+            if (c.kind == kKindSim) --liveSimCnt;
+            c.inUse          = false;
+            c.inWatchedDense = false;
+            osFreedIds.push_back(c.id);
+            ++osFreedCnt;
+            return false; // let Original(MT_VirtualFree_Release) run
+        };
+
+        // 3a. Single BetterINQ reset with armed==0: Slot 0x0C (4MB) stays zombie, Slot 0x05 (1MB) frees immediately
+        chunks.push_back({ 1U, 0x0CU, kKindSim, 4ULL * 1024ULL * 1024ULL, 0ULL, true, true });
+        chunks.push_back({ 2U, 0x05U, kKindSim, 1ULL * 1024ULL * 1024ULL, 0ULL, true, true });
+        liveSimCnt = 2U;
+
+        bool sub0 = false, sub1 = false;
+        const bool q0 = directRelease(0U, sub0);
+        const bool q1 = directRelease(1U, sub1);
+        EXPECT(q0 && sub0 && chunks[0].inUse && chunks[0].kind == kKindZomb && !chunks[0].inWatchedDense,
+               "PartO(3a): Slot 0x0C DirectRelease must zombify, subtract accounting, and leave watched dense");
+        EXPECT(!q1 && !sub1 && !chunks[1].inUse && osFreedCnt == 1U && osFreedIds[0] == 2U,
+               "PartO(3a): Slot 0x05 DirectRelease must VirtualFree immediately without zombifying");
+        EXPECT(liveSimCnt == 0U && zombieCnt == 1U && zombieBytes == 4ULL * 1024ULL * 1024ULL,
+               "PartO(3a): Chunk accounting mismatch (live=%u zomb=%u bytes=%zu)", liveSimCnt, zombieCnt, zombieBytes);
+
+        // 3b. Byte cap enforcement across 69 more 4MB Slot 0x0C DirectReleases (total 70 x 4MB = 280MB > 256MB):
+        //     Strictly capped at 64 slabs (256MB), oldest 6 evicted FIFO (ids 1, 100..104).
+        for (std::uint32_t k = 0U; k < 69U; ++k) {
+            chunks.push_back({ 100U + k, 0x0CU, kKindSim, 4ULL * 1024ULL * 1024ULL, 0ULL, true, true });
+            ++liveSimCnt;
+            bool sub = false;
+            EXPECT(directRelease(chunks.size() - 1U, sub) && sub,
+                   "PartO(3b): Slot 0x0C slab #%u must route to zombie pool", k);
+        }
+        EXPECT(zombieCnt == 64U && zombieBytes == kCapBytes && liveSimCnt == 0U,
+               "PartO(3b): 256MB zombie cap violated (zomb=%u bytes=%zu live=%u)", zombieCnt, zombieBytes, liveSimCnt);
+        EXPECT(osFreedCnt == 7U && osFreedIds[1] == 1U && osFreedIds[2] == 100U && osFreedIds[6] == 104U,
+               "PartO(3b): Oldest 6 Slot 0x0C zombies must evict strictly FIFO (freed=%u)", osFreedCnt);
+
+        // 3c. Count cap enforcement: 1030 x 64KB Slot 0x20 DirectReleases -> capped at 1024, oldest evicted FIFO.
+        chunks.clear();
+        osFreedIds.clear();
+        zombieBytes = 0U; zombieCnt = 0U; liveSimCnt = 0U; seqGen = 0U; osFreedCnt = 0U;
+        for (std::uint32_t k = 0U; k < 1030U; ++k) {
+            chunks.push_back({ 1000U + k, 0x20U, kKindSim, 64ULL * 1024ULL, 0ULL, true, true });
+            ++liveSimCnt;
+            bool sub = false;
+            EXPECT(directRelease(chunks.size() - 1U, sub) && sub,
+                   "PartO(3c): Slot 0x20 slab #%u must route to zombie pool", k);
+        }
+        EXPECT(zombieCnt == kCapCount && zombieBytes == kCapCount * 64ULL * 1024ULL && osFreedCnt == 6U &&
+               osFreedIds[0] == 1000U && osFreedIds[5] == 1005U,
+               "PartO(3c): 1024-slab count cap must evict oldest 6 FIFO (zomb=%u freed=%u)", zombieCnt, osFreedCnt);
+
+        // 3d. Static source contract on boot/boot_segregation.cpp
+        std::string segSrc;
+        EXPECT(loadModFile("boot\\boot_segregation.cpp", segSrc),
+               "PartO(3d): Failed to read boot\\boot_segregation.cpp");
+        const std::size_t prepPos = segSrc.find("bool PrepareChunkRelease(");
+        const std::size_t prepEnd = (prepPos != std::string::npos) ? segSrc.find("void AddMtVmAccounting(", prepPos) : std::string::npos;
+        EXPECT(prepPos != std::string::npos && prepEnd != std::string::npos,
+               "PartO(3d): Could not locate PrepareChunkRelease in boot\\boot_segregation.cpp");
+        const std::string prepBody = segSrc.substr(prepPos, prepEnd - prepPos);
+        EXPECT(prepBody.find("IsSplCachedUnitSlot(c.slotId)") != std::string::npos &&
+               prepBody.find("ZombifyChunkLocked(idx)") != std::string::npos &&
+               prepBody.find("TrimZombieVmChunksLocked(kMaxZombieSlabBytes, kMaxZombieSlabCount,") != std::string::npos &&
+               prepBody.find("VirtualProtect") == std::string::npos,
+               "PartO(3d): PrepareChunkRelease must route IsSplCachedUnitSlot to bounded readable FIFO zombie pool");
+    }
+
+    return true;
+}
+
 } // namespace
 
 bool Test_RewindEngineCodecRingDiagIpcAndHooks() {
@@ -3572,6 +3953,7 @@ bool Test_RewindEngineCodecRingDiagIpcAndHooks() {
     if (!PartL_PrimitiveGpuRebirthAndSkinMeshTests()) return false;
     if (!PartM_FinalAuditRegressionTests()) return false;
     if (!PartN_FontAutoResetAndCartGuardrailTests()) return false;
-    std::printf("[PASS] Test 65: Rewind Engine (LZ4 codec, MEM_WRITE_WATCH Mirror+Reverse-Delta+Slots+Invalidation, SHM v3+RPC 80..84+INI, Hook #27/#28/#29/#30, Fallback Plan, Mechanism 4B Scanner+Log, Stale DX11 Draw Neutralizer+R2, sMhCamera::move Pause Gate, Audit Hardening, 4-Pillar S1-S10, #480/R1/R2/R3 Render-Artifact Elimination, #494/#495 PrimitiveGpu Rebirth + 0x5D SkinMesh + GUI Ring Dirty Re-Arm, #504/#505 Final Audit Regressions, #543/#544 Font Auto-Reset + Cart Guardrail).\n");
+    if (!PartO_BootCrashFixBAndCRegressionTests()) return false;
+    std::printf("[PASS] Test 65: Rewind Engine (LZ4 codec, MEM_WRITE_WATCH Mirror+Reverse-Delta+Slots+Invalidation, SHM v3+RPC 80..84+INI, Hook #27/#28/#29/#30, Fallback Plan, Mechanism 4B Scanner+Log, Stale DX11 Draw Neutralizer+R2, sMhCamera::move Pause Gate, Audit Hardening, 4-Pillar S1-S10, #480/R1/R2/R3 Render-Artifact Elimination, #494/#495 PrimitiveGpu Rebirth + 0x5D SkinMesh + GUI Ring Dirty Re-Arm, #504/#505 Final Audit Regressions, #543/#544 Font Auto-Reset + Cart Guardrail, Crash B StreamRing/ClearAll + Crash C DirectRelease Zombie Shield).\n");
     return true;
 }

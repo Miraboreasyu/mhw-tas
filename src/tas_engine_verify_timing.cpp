@@ -493,6 +493,7 @@ void TasEngine::OnMainUpdateTiming(std::uintptr_t mhMain) noexcept {
     }
 
     // 2. Drain any queued off-main-thread Rewind ops & pending main-thread CLI commands (S6)
+    overlayUi_.OnMainThreadTick();
     rewind_.DrainPendingMainThreadOps();
     ProcessPendingActionOnMainThread(mhMain);
 
@@ -940,6 +941,12 @@ void TasEngine::RestoreRewindPlaybackState(const TasRewindPlaybackState& st) noe
     lastMouseTick_       = st.lastMouseTick;
     lastCmdTick_         = st.lastCmdTick;
     lastCamTick_         = st.lastCamTick;
+    lastSkippableCgPollTick_ = 0ULL;
+    lastSkippableCgQuestId_  = 0U;
+    lastSkippableCgPath_     = 0;
+    lastSkippableCgInQuest_  = false;
+    lastSkippableCgActive_   = false;
+    kbRestartSuppressSet_    = false;
     lastMainCmdCtrlTick_.store(st.lastMainCmdCtrlTick, std::memory_order_release);
 
     std::memcpy(padHoldSec_, st.padHoldSec, sizeof(padHoldSec_));

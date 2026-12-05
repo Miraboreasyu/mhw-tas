@@ -272,11 +272,113 @@ void ZeroAllPadChannelsSEH(std::uintptr_t sMhPad) noexcept {
     }
 }
 
+void ZeroAllPadChannelsPreservingCgSkipSEH(std::uintptr_t sMhPad) noexcept {
+    if (!IsUserPtr(sMhPad)) return;
+    std::uint32_t liveSkipOn   = 0U;
+    std::uint32_t liveSkipTrig = 0U;
+    __try {
+        std::uint32_t mask = *reinterpret_cast<const std::uint32_t*>(sMhPad + addr::kOffSMhPadActionSkipMask);
+        if (mask == 0U) mask = kPadBitStart; // Fallback 0x10 if remap mask uninitialized
+        const std::uintptr_t uiPad = sMhPad + addr::kOffSMhPadUi;
+        liveSkipOn   = (*reinterpret_cast<const std::uint32_t*>(uiPad + addr::kOffCPadOn))   & mask;
+        liveSkipTrig = (*reinterpret_cast<const std::uint32_t*>(uiPad + addr::kOffCPadTrig)) & mask;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        liveSkipOn   = 0U;
+        liveSkipTrig = 0U;
+    }
+    ZeroAllPadChannelsSEH(sMhPad);
+    if ((liveSkipOn | liveSkipTrig) != 0U) {
+        __try {
+            const std::uintptr_t uiPad = sMhPad + addr::kOffSMhPadUi;
+            *reinterpret_cast<volatile std::uint32_t*>(uiPad + addr::kOffCPadOn)   = liveSkipOn;
+            *reinterpret_cast<volatile std::uint32_t*>(uiPad + addr::kOffCPadTrig) = liveSkipTrig;
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+        }
+    }
+}
+
 void SetKeyboardSuppressPreOrigSEH(std::uintptr_t sMhKb) noexcept {
     if (!IsUserPtr(sMhKb)) return;
     __try {
         auto* pMask = reinterpret_cast<volatile std::uint32_t*>(sMhKb + addr::kOffKbSuppressMask);
         *pMask = (*pMask) | 1U;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+}
+
+void ClearKeyboardSuppressPreOrigSEH(std::uintptr_t sMhKb) noexcept {
+    if (!IsUserPtr(sMhKb)) return;
+    __try {
+        auto* pMask = reinterpret_cast<volatile std::uint32_t*>(sMhKb + addr::kOffKbSuppressMask);
+        *pMask = (*pMask) & ~1U;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+}
+
+bool ReadKbActiveDevicePtrSEH(std::uintptr_t sMhKb, std::uint8_t& outDev) noexcept {
+    outDev = 0U;
+    if (!IsUserPtr(sMhKb)) return false;
+    __try {
+        outDev = *reinterpret_cast<const std::uint8_t*>(sMhKb + addr::kOffKbActiveDeviceFlag);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        outDev = 0U;
+        return false;
+    }
+}
+
+void FilterKeyboardForManualCgSkipPostOrigSEH(std::uintptr_t sMhKb,
+                                              char cgPath,
+                                              bool restoreActiveDevice,
+                                              std::uint8_t savedActiveDevice) noexcept {
+    if (!IsUserPtr(sMhKb)) return;
+    // Matches `0x140485d40` (`sMhKeyboard::isActionTrig`) called by `sEventDemo`:
+    // Path A (`0x141a85a21`) checks action 0x15; Path B (`0x141a874f9`) checks action 0x15 or 1.
+    const std::uint32_t skipMask = (cgPath == 'B') ? addr::kKbActionCgSkipMaskB : addr::kKbActionCgSkipMaskA;
+    __try {
+        auto* pOn  = reinterpret_cast<volatile std::uint32_t*>(sMhKb + addr::kOffKbActionOnBase);
+        auto* pTrg = reinterpret_cast<volatile std::uint32_t*>(sMhKb + addr::kOffKbActionTrigBase);
+        auto* pRel = reinterpret_cast<volatile std::uint32_t*>(sMhKb + addr::kOffKbActionRelBase);
+        auto* pRep = reinterpret_cast<volatile std::uint32_t*>(sMhKb + addr::kOffKbActionRepBase);
+
+        const std::uint32_t keepOn  = pOn[0]  & skipMask;
+        const std::uint32_t keepTrg = pTrg[0] & skipMask;
+
+        pOn[0]  = keepOn;
+        pTrg[0] = keepTrg;
+        pRel[0] = 0U;
+        pRep[0] = 0U;
+        for (int i = 1; i < 4; ++i) {
+            pOn[i]  = 0U;
+            pTrg[i] = 0U;
+            pRel[i] = 0U;
+            pRep[i] = 0U;
+        }
+
+        auto* pHold = reinterpret_cast<volatile float*>(sMhKb + addr::kOffKbActionHoldBase);
+        for (std::uint32_t id = 0U; id < addr::kKbActionHoldCount; ++id) {
+            pHold[id] = 0.0f;
+        }
+
+        *reinterpret_cast<volatile std::uint64_t*>(sMhKb + addr::kOffKbUiOn)   = 0ULL;
+        *reinterpret_cast<volatile std::uint64_t*>(sMhKb + addr::kOffKbUiTrig) = 0ULL;
+        *reinterpret_cast<volatile std::uint64_t*>(sMhKb + addr::kOffKbUiRel)  = 0ULL;
+        *reinterpret_cast<volatile std::uint64_t*>(sMhKb + addr::kOffKbUiRep)  = 0ULL;
+        *reinterpret_cast<volatile std::uint64_t*>(sMhKb + addr::kOffKbUiAux)  = 0ULL;
+
+        // Match `sMhKeyboard::move` suppressed-branch camera/timer defaults (`0x140485e42..0x140485e9d`)
+        *reinterpret_cast<volatile float*>(sMhKb + addr::kOffKbCamTimer0)        = 0.01f;
+        *reinterpret_cast<volatile float*>(sMhKb + addr::kOffKbCamTimer1)        = 0.01f;
+        *reinterpret_cast<volatile float*>(sMhKb + addr::kOffKbCamYaw)           = 0.0f;
+        *reinterpret_cast<volatile float*>(sMhKb + addr::kOffKbCamPitch)         = 0.0f;
+        *reinterpret_cast<volatile float*>(sMhKb + addr::kOffKbCamYaw2)          = 0.0f;
+        *reinterpret_cast<volatile float*>(sMhKb + addr::kOffKbCamPitch2)        = 0.0f;
+        *reinterpret_cast<volatile std::uint64_t*>(sMhKb + addr::kOffKbCamAux0)  = 0ULL;
+        *reinterpret_cast<volatile std::uint64_t*>(sMhKb + addr::kOffKbCamAux1)  = 0ULL;
+
+        if (restoreActiveDevice) {
+            *reinterpret_cast<volatile std::uint8_t*>(sMhKb + addr::kOffKbActiveDeviceFlag) = savedActiveDevice;
+        }
     } __except (EXCEPTION_EXECUTE_HANDLER) {
     }
 }

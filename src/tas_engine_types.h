@@ -20,6 +20,7 @@
 #include "tas_condstep.h"
 #include "tas_ff_mt.h"
 #include "tas_hook.h"
+#include "tas_hotkeys.h"
 #include "tas_ipc.h"
 #include "tas_profiler.h"
 #include "tas_renderskip.h"
@@ -259,7 +260,35 @@ enum class TasPendingCmdKind : std::uint8_t {
     SaveStateSlot   = 21,
     LoadStateSlot   = 22,
     RewindClear     = 23,
-    RewindSetConfig = 24
+    RewindSetConfig = 24,
+    SetFfMode         = 25,
+    SetLatch          = 26,
+    ClearLatch        = 27,
+    SaveUiConfig      = 28,
+    SetTargetFps      = 29,
+    SetFfMt1x         = 30,
+    ResetFfMtTripwire = 31,
+    SetAutoSkipCg     = 32,
+    SetJoinBlock      = 33,
+    SetSweetspot      = 34,
+    ExecMiraCmd       = 35,
+    ApplyTapeRng      = 36,
+    SetMarker         = 37,
+    DeleteMarker      = 38,
+    FfToMarker        = 39,
+    SetTapeBiqMeta    = 40,
+    RefreshBiqSets    = 41,
+    RefreshTapeList   = 42,
+    DeleteTape        = 43,
+    RestoreBackup     = 44,
+    EditSetFrame      = 45,
+    EditInsertFrames  = 46,
+    EditDeleteFrames  = 47,
+    EditTruncateFrames= 48,
+    UndoEdit          = 49,
+    RedoEdit          = 50,
+    EditAimHead       = 51,
+    UpdateHotkeys     = 52
 };
 
 struct TasPendingCmd {
@@ -268,13 +297,34 @@ struct TasPendingCmd {
     std::uint32_t     argU32_2   = 0U;
     std::uint32_t     argU32_3   = 0U;
     std::int32_t      argI32     = kBiqSetAuto;
+    float             argF32     = 0.0f;
     bool              argBool    = false;
     bool              argBool2   = false;
     PostRestartAction postAction = PostRestartAction::Pause;
     VerifyFfMode      verifyFf   = VerifyFfMode::Off;
     TasCondStepSpec   condSpec{};
+    TasShmLatchPod    latchPod{};
+    TasFrame          framePod{};
+    TasHotkeyConfig   hotkeyCfg{};
     std::string       argStr;
     std::string       argStr2;
+};
+
+enum class TasEditUndoKind : std::uint8_t {
+    SetFrame       = 0,
+    InsertFrames   = 1,
+    DeleteFrames   = 2,
+    TruncateFrames = 3
+};
+
+struct TasEditUndoEntry {
+    TasEditUndoKind            kind       = TasEditUndoKind::SetFrame;
+    std::uint32_t              startFrame = 0U;
+    std::uint32_t              count      = 0U;
+    std::vector<TasFrame>      oldFrames;
+    std::vector<TasFrame>      newFrames;
+    std::vector<TasTapeMarker> oldMarkers;
+    std::vector<TasTapeMarker> newMarkers;
 };
 
 #if TAS_DEV_TOOLS

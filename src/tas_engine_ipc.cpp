@@ -1,12 +1,308 @@
 #include "tas_engine_internal.h"
+#include "tas_tape_internal.h"
+
+#include <algorithm>
 
 namespace tas {
 using namespace engine_detail;
 
+namespace {
+
+bool ReadLastFingerprintQuick(const std::string& fpPath, TasDesyncFingerprint& outFp) noexcept {
+    outFp = TasDesyncFingerprint{};
+    std::wstring wpath;
+    if (!tas::tape_detail::Utf8ToWide(fpPath.c_str(), wpath)) return false;
+    HANDLE h = ::CreateFileW(wpath.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                             nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    LARGE_INTEGER sz{};
+    bool ok = false;
+    if (::GetFileSizeEx(h, &sz) &&
+        sz.QuadPart >= static_cast<LONGLONG>(sizeof(TasFpBinHeader) + sizeof(TasDesyncFingerprint))) {
+        TasFpBinHeader hdr{};
+        DWORD got = 0U;
+        if (::ReadFile(h, &hdr, static_cast<DWORD>(sizeof(hdr)), &got, nullptr) &&
+            got == sizeof(hdr) &&
+            hdr.magic == kFpBinMagic &&
+            hdr.version == kFpBinVersion &&
+            hdr.entrySize == sizeof(TasDesyncFingerprint) &&
+            hdr.count > 0U) {
+            LARGE_INTEGER off{};
+            off.QuadPart = static_cast<LONGLONG>(sizeof(TasFpBinHeader)) +
+                           static_cast<LONGLONG>(hdr.count - 1U) * static_cast<LONGLONG>(sizeof(TasDesyncFingerprint));
+            if (off.QuadPart + static_cast<LONGLONG>(sizeof(TasDesyncFingerprint)) <= sz.QuadPart &&
+                ::SetFilePointerEx(h, off, nullptr, FILE_BEGIN)) {
+                DWORD gotFp = 0U;
+                if (::ReadFile(h, &outFp, static_cast<DWORD>(sizeof(outFp)), &gotFp, nullptr) &&
+                    gotFp == sizeof(outFp)) {
+                    ok = true;
+                }
+            }
+        }
+    }
+    ::CloseHandle(h);
+    return ok;
+}
+
+void ClassifyAutoTapeTag(const std::string& name, char outTag[16]) noexcept {
+    outTag[0] = '\0';
+    if (!IsAutoCleanTapeName(name)) return;
+    if (ContainsAsciiICase(name, "_clear_")) {
+        std::snprintf(outTag, 16U, "CLEAR");
+    } else if (ContainsAsciiICase(name, "_reset_")) {
+        std::snprintf(outTag, 16U, "RESET");
+    } else if (ContainsAsciiICase(name, "_fail_")) {
+        std::snprintf(outTag, 16U, "FAIL");
+    } else if (ContainsAsciiICase(name, "_leave_")) {
+        std::snprintf(outTag, 16U, "LEAVE");
+    }
+}
+
+void FormatBackupDisplayTime(const std::string& stem, const std::string& prefix, char outBuf[32]) noexcept {
+    outBuf[0] = '\0';
+    const std::size_t off = prefix.size() + 1U;
+    if (stem.size() >= off + 15U) {
+        // YYYYMMDD_HHMMSS -> YYYY-MM-DD HH:MM:SS
+        std::snprintf(outBuf, 32U, "%.4s-%.2s-%.2s %.2s:%.2s:%.2s",
+                      stem.c_str() + off,
+                      stem.c_str() + off + 4U,
+                      stem.c_str() + off + 6U,
+                      stem.c_str() + off + 9U,
+                      stem.c_str() + off + 11U,
+                      stem.c_str() + off + 13U);
+    } else {
+        std::snprintf(outBuf, 32U, "%s", stem.c_str());
+    }
+}
+
+} // namespace
+
+TasOverlayExtraStatePod TasEngine::BuildOverlayExtraStatePodOnMainThread() noexcept {
+    TasOverlayExtraStatePod ex{};
+    auto copyStr = [](char* dst, std::size_t cap, const std::string& src) noexcept {
+        if (!dst || cap == 0U) return;
+        const std::size_t n = (src.size() < cap - 1U) ? src.size() : (cap - 1U);
+        if (n > 0U) std::memcpy(dst, src.data(), n);
+        dst[n] = '\0';
+    };
+    {
+        std::lock_guard<std::mutex> lk(stateMx_);
+        ex.tapeQuestId       = tapeMeta_.questId;
+        ex.tapeRerecords     = tapeMeta_.rerecords;
+        ex.tapeHasRngSeed    = tapeMeta_.hasRngMasterSeed ? 1U : 0U;
+        ex.tapeRngMasterSeed = tapeMeta_.rngMasterSeed;
+        copyStr(ex.tapeRngThkPreset, sizeof(ex.tapeRngThkPreset), tapeMeta_.rngThkPreset);
+        copyStr(ex.tapeRngCritMode,  sizeof(ex.tapeRngCritMode),  tapeMeta_.rngCritMode);
+        copyStr(ex.tapeRngCritRate,  sizeof(ex.tapeRngCritRate),  tapeMeta_.rngCritRate);
+        copyStr(ex.tapeRngSweetspot, sizeof(ex.tapeRngSweetspot), tapeMeta_.rngSweetspotMode);
+    }
+    ex.autoRecMaxResets    = autoRecMaxResets_.load(std::memory_order_acquire);
+    ex.undoDepth           = static_cast<std::uint32_t>(uiUndoStack_.size());
+    ex.redoDepth           = static_cast<std::uint32_t>(uiRedoStack_.size());
+    ex.joinBlockEnabled    = joinBlockEnabled_.load(std::memory_order_acquire) ? 1U : 0U;
+    ex.joinBlockLockedMask = joinBlockLockedMask_.load(std::memory_order_acquire);
+    ex.hotkeys             = GetHotkeyConfig();
+    return ex;
+}
+
+void TasEngine::RefreshOverlayTapeAndBackupListsOnMainThread() noexcept {
+    try {
+        cachedOverlayTapes_.clear();
+        cachedOverlayBackups_.clear();
+        if (tasDir_.empty()) {
+            overlayTapeListLoaded_ = true;
+            return;
+        }
+
+        const std::vector<std::string> names = ListTapeNames(tasDir_);
+        constexpr std::size_t kMaxUiTapes = 128U;
+        const std::size_t count = (names.size() < kMaxUiTapes) ? names.size() : kMaxUiTapes;
+        cachedOverlayTapes_.reserve(count);
+        for (std::size_t i = 0U; i < count; ++i) {
+            TasOverlayTapeRow row{};
+            std::snprintf(row.name, sizeof(row.name), "%s", names[i].c_str());
+            row.isAuto = IsAutoCleanTapeName(names[i]) ? 1U : 0U;
+            ClassifyAutoTapeTag(names[i], row.tag);
+
+            const std::string base = BuildTapeBasePathFromClean(tasDir_, names[i]);
+            TasTapeMeta meta{};
+            std::vector<TasTapeMarker> dummyMks;
+            if (LoadTapeMtasHeaderOnly((base + ".mtas").c_str(), meta, dummyMks, nullptr)) {
+                row.totalFrames = meta.totalFrames;
+                row.rerecords   = meta.rerecords;
+                row.questId     = meta.questId;
+            }
+            TasDesyncFingerprint lastFp{};
+            if (ReadLastFingerprintQuick(base + ".fp.bin", lastFp)) {
+                row.hasEndEmHp     = ((lastFp.flags & kFpFlagHasEm013) != 0U || lastFp.emCurHp > 0.0f) ? 1U : 0U;
+                row.endEmHp        = lastFp.emCurHp;
+                row.headBreakCount = static_cast<std::int32_t>(
+                    (lastFp.flags & kFpFlagEmHeadBreakMask) >> kFpFlagEmHeadBreakShift);
+            }
+            cachedOverlayTapes_.push_back(row);
+        }
+
+        // Scan rolling backups for active tape
+        std::string activeName;
+        {
+            std::lock_guard<std::mutex> lk(stateMx_);
+            activeName = tapeName_;
+        }
+        if (!activeName.empty()) {
+            const std::string bkDir = tasDir_ + "\\backups";
+            const std::string prefix = FlattenBackupPrefix(activeName);
+            std::vector<std::string> stems;
+            std::wstring wPat;
+            if (tas::tape_detail::Utf8ToWide((bkDir + "\\" + prefix + "_*.mtas").c_str(), wPat)) {
+                WIN32_FIND_DATAW fd{};
+                HANDLE hFind = ::FindFirstFileW(wPat.c_str(), &fd);
+                if (hFind != INVALID_HANDLE_VALUE) {
+                    do {
+                        if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0U) continue;
+                        std::string fn;
+                        if (tas::tape_detail::WideToUtf8(fd.cFileName, fn) && fn.size() > 5U) {
+                            const std::string stem = fn.substr(0U, fn.size() - 5U);
+                            if (IsBackupTimestampSuffix(stem, prefix)) {
+                                stems.push_back(stem);
+                            }
+                        }
+                    } while (::FindNextFileW(hFind, &fd) != 0);
+                    ::FindClose(hFind);
+                }
+            }
+            std::sort(stems.begin(), stems.end(), std::greater<std::string>());
+            if (stems.size() > 20U) stems.resize(20U);
+            cachedOverlayBackups_.reserve(stems.size());
+            for (const std::string& stem : stems) {
+                TasOverlayBackupRow br{};
+                std::snprintf(br.stem, sizeof(br.stem), "%s", stem.c_str());
+                FormatBackupDisplayTime(stem, prefix, br.displayTime);
+                const std::string bkBase = bkDir + "\\" + stem;
+                TasTapeMeta meta{};
+                std::vector<TasTapeMarker> dummyMks;
+                if (LoadTapeMtasHeaderOnly((bkBase + ".mtas").c_str(), meta, dummyMks, nullptr)) {
+                    br.totalFrames = meta.totalFrames;
+                }
+                br.hasFp = FileExistsNonEmptyA(bkBase + ".fp.bin") ? 1U : 0U;
+                cachedOverlayBackups_.push_back(br);
+            }
+        }
+        overlayTapeListLoaded_ = true;
+    } catch (...) {
+    }
+}
+
+void TasEngine::RefreshOverlayBiqSetsOnMainThread() noexcept {
+    try {
+        (void)GetBetterInqSetsSnapshot(cachedOverlayBiqSets_);
+        overlayBiqSetsLoaded_ = true;
+    } catch (...) {
+    }
+}
+
+void TasEngine::PublishOverlayStudioSnapOnMainThread(bool forcePublish) noexcept {
+    if (!overlayUi_.IsAttached()) return;
+    if (!forcePublish && !overlayUi_.IsTabRecentlyOpen()) return;
+
+    const std::uint64_t nowMs   = ::GetTickCount64();
+    const std::uint64_t editGen = tapeEditGen_.load(std::memory_order_acquire);
+    const std::uint32_t curF    = curFrame_.load(std::memory_order_acquire);
+    const std::uint32_t reqCtr  = overlayUi_.GetRequestedFrameWindowCenter();
+    const std::uint32_t center  = (reqCtr != 0xFFFFFFFFU) ? reqCtr : curF;
+
+    if (!forcePublish &&
+        editGen == overlayStudioLastEditGen_ &&
+        center == overlayStudioLastCenter_ &&
+        (nowMs - overlayStudioLastPublishMs_) < 100ULL) {
+        return;
+    }
+
+    overlayStudioLastPublishMs_ = nowMs;
+    overlayStudioLastEditGen_   = editGen;
+    overlayStudioLastCenter_    = center;
+
+    try {
+        TasOverlayStudioSnap snap{};
+        snap.tapeEditGen    = editGen;
+        snap.tapeListLoaded = overlayTapeListLoaded_;
+        snap.biqSetsLoaded  = overlayBiqSetsLoaded_;
+
+        std::vector<TasTapeMarker> markersCopy;
+        TasFingerprintDiff divCopy{};
+        const bool hasDiv = hasFirstDivergence_.load(std::memory_order_acquire);
+        {
+            std::lock_guard<std::mutex> lk(stateMx_);
+            markersCopy = tapeMarkers_;
+            if (hasDiv) divCopy = firstDivergence_;
+        }
+
+        const std::uint32_t totalF = frames_.size();
+        const std::uint32_t clampedCenter = (totalF > 0U && center >= totalF) ? (totalF - 1U) : center;
+        const std::uint32_t winStart = (clampedCenter > 6U) ? (clampedCenter - 6U) : 0U;
+        snap.windowStartFrame = winStart;
+
+        const std::uint32_t rwOldest = shmScratch_.rewind.ringOldestFrame;
+        const std::uint32_t rwNewest = shmScratch_.rewind.ringNewestFrame;
+        const bool hasRwWin = (rwOldest != kTasRewindSlotEmpty && rwNewest != kTasRewindSlotEmpty);
+
+        const std::uint32_t winEnd = (winStart + static_cast<std::uint32_t>(kOverlayFrameWindowSize) < totalF)
+            ? (winStart + static_cast<std::uint32_t>(kOverlayFrameWindowSize))
+            : totalF;
+        if (winEnd > winStart) {
+            snap.frameWindow.reserve(winEnd - winStart);
+            for (std::uint32_t f = winStart; f < winEnd; ++f) {
+                TasOverlayFrameRow row{};
+                row.frame = f;
+                if (!frames_.tryGet(f, row.raw)) break;
+                row.isDesync    = (hasDiv && divCopy.diverged && divCopy.frame == f) ? 1U : 0U;
+                row.inGreenzone = (hasRwWin && f >= rwOldest && f <= curF) ? 1U : 0U;
+                for (const auto& mk : markersCopy) {
+                    if (mk.frame == f) {
+                        row.hasMarker = 1U;
+                        std::snprintf(row.markerName, sizeof(row.markerName), "%s", mk.name.c_str());
+                        break;
+                    }
+                }
+                snap.frameWindow.push_back(row);
+            }
+        }
+
+        const std::size_t mkLimit = (markersCopy.size() < 256U) ? markersCopy.size() : 256U;
+        snap.markers.reserve(mkLimit);
+        for (std::size_t i = 0U; i < mkLimit; ++i) {
+            TasOverlayMarkerRow mr{};
+            mr.frame = markersCopy[i].frame;
+            std::snprintf(mr.name, sizeof(mr.name), "%s", markersCopy[i].name.c_str());
+            snap.markers.push_back(mr);
+        }
+
+        // Most recent up to 16 FP ring entries (newest first)
+        const std::uint64_t fpTotal = shmFpRingWriteCount_;
+        const std::uint64_t availFp = (fpTotal < kTasShmFpRingSz) ? fpTotal : kTasShmFpRingSz;
+        const std::uint32_t recCnt  = static_cast<std::uint32_t>(
+            (availFp < kOverlayRecentFpMax) ? availFp : kOverlayRecentFpMax);
+        snap.fpRecentCount = recCnt;
+        for (std::uint32_t i = 0U; i < recCnt; ++i) {
+            const std::uint64_t idx = (fpTotal - 1ULL - i) % kTasShmFpRingSz;
+            snap.recentFps[i] = shmScratch_.fpRing[idx];
+        }
+
+        snap.tapes   = cachedOverlayTapes_;
+        snap.backups = cachedOverlayBackups_;
+        snap.biqSets = cachedOverlayBiqSets_;
+
+        overlayUi_.PublishStudioSnapshot(std::move(snap));
+    } catch (...) {
+    }
+}
+
 void TasEngine::PublishShmOnMainThread(const TasTelemetrySnapshot* optFreshSnap,
                                        const TasDesyncFingerprint* optNewFp,
                                        bool forcePublish) noexcept {
-    if (!ipcServer_.IsRunning() || shuttingDown_.load(std::memory_order_acquire)) return;
+    if (shuttingDown_.load(std::memory_order_acquire) ||
+        (!forcePublish && !ipcServer_.IsRunning() && !overlayUi_.IsAttached())) {
+        return;
+    }
 
     try {
         if (optNewFp != nullptr) {
@@ -39,6 +335,9 @@ void TasEngine::PublishShmOnMainThread(const TasTelemetrySnapshot* optFreshSnap,
             if (CollectTelemetrySEH(exeBase_, exeEnd_, curF, liveThkSeq, liveCritSeq, liveSnap, GetTargetFps())) {
                 lastPublishedSnap_    = liveSnap;
                 hasLastPublishedSnap_ = true;
+            } else {
+                lastPublishedSnap_    = liveSnap;
+                hasLastPublishedSnap_ = false;
             }
         }
 
@@ -258,7 +557,12 @@ void TasEngine::PublishShmOnMainThread(const TasTelemetrySnapshot* optFreshSnap,
 
         shmScratch_.telemetry = lastPublishedSnap_;
 
-        ipcServer_.PublishShm(shmScratch_);
+        if (ipcServer_.IsRunning()) {
+            ipcServer_.PublishShm(shmScratch_);
+        }
+        const TasOverlayExtraStatePod extra = BuildOverlayExtraStatePodOnMainThread();
+        overlayUi_.PublishSnapshot(shmScratch_, lastLivePad0_, splicedRecording_, &extra);
+        PublishOverlayStudioSnapOnMainThread(forcePublish);
     } catch (...) {
     }
 }

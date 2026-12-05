@@ -1,7 +1,161 @@
 #include "tas_engine_internal.h"
+#include "tas_tape_internal.h"
+
+#include <algorithm>
 
 namespace tas {
 using namespace engine_detail;
+
+namespace {
+
+bool CopyFileUtf8Local(const std::string& src, const std::string& dst) noexcept {
+    std::wstring wsrc, wdst;
+    if (!tas::tape_detail::Utf8ToWide(src.c_str(), wsrc) ||
+        !tas::tape_detail::Utf8ToWide(dst.c_str(), wdst)) {
+        return false;
+    }
+    return ::CopyFileW(wsrc.c_str(), wdst.c_str(), FALSE) != 0;
+}
+
+bool DeleteFileUtf8Local(const std::string& path) noexcept {
+    std::wstring wpath;
+    if (!tas::tape_detail::Utf8ToWide(path.c_str(), wpath)) return false;
+    return ::DeleteFileW(wpath.c_str()) != 0;
+}
+
+} // namespace
+
+void TasEngine::ClearEditUndoStacksOnMainThread() noexcept {
+    uiUndoStack_.clear();
+    uiRedoStack_.clear();
+}
+
+void TasEngine::PushEditUndoOnMainThread(TasEditUndoEntry&& entry) noexcept {
+    constexpr std::size_t kMaxUndoDepth = 32U;
+    try {
+        if (uiUndoStack_.size() >= kMaxUndoDepth) {
+            uiUndoStack_.erase(uiUndoStack_.begin());
+        }
+        uiUndoStack_.push_back(std::move(entry));
+        uiRedoStack_.clear();
+    } catch (...) {
+    }
+}
+
+bool TasEngine::PerformUndoOnMainThread() noexcept {
+    if (uiUndoStack_.empty()) return false;
+    try {
+        {
+            std::lock_guard<std::mutex> lk(stateMx_);
+            if (!IsHotEditAllowedLocked(nullptr)) return false;
+        }
+        TasEditUndoEntry ent = std::move(uiUndoStack_.back());
+        uiUndoStack_.pop_back();
+
+        bool ok = false;
+        switch (ent.kind) {
+            case TasEditUndoKind::SetFrame: {
+                if (!ent.oldFrames.empty()) {
+                    ok = EditSetFramesRange(ent.startFrame, ent.oldFrames.data(),
+                                            static_cast<std::uint32_t>(ent.oldFrames.size()), nullptr);
+                }
+                break;
+            }
+            case TasEditUndoKind::InsertFrames: {
+                if (ent.count > 0U) {
+                    ok = EditDeleteFrames(ent.startFrame, ent.count, nullptr);
+                }
+                break;
+            }
+            case TasEditUndoKind::DeleteFrames: {
+                if (!ent.oldFrames.empty()) {
+                    ok = EditInsertFrames(ent.startFrame,
+                                          static_cast<std::uint32_t>(ent.oldFrames.size()),
+                                          ent.oldFrames.data(), nullptr);
+                }
+                break;
+            }
+            case TasEditUndoKind::TruncateFrames: {
+                if (!ent.oldFrames.empty()) {
+                    ok = EditInsertFrames(ent.startFrame,
+                                          static_cast<std::uint32_t>(ent.oldFrames.size()),
+                                          ent.oldFrames.data(), nullptr);
+                } else {
+                    ok = true;
+                }
+                break;
+            }
+        }
+        if (!ok) {
+            uiUndoStack_.push_back(std::move(ent));
+            return false;
+        }
+        {
+            std::lock_guard<std::mutex> lk(stateMx_);
+            tapeMarkers_ = ent.oldMarkers;
+        }
+        uiRedoStack_.push_back(std::move(ent));
+        tapeEditGen_.fetch_add(1ULL, std::memory_order_acq_rel);
+        shmDirty_.store(true, std::memory_order_release);
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+bool TasEngine::PerformRedoOnMainThread() noexcept {
+    if (uiRedoStack_.empty()) return false;
+    try {
+        {
+            std::lock_guard<std::mutex> lk(stateMx_);
+            if (!IsHotEditAllowedLocked(nullptr)) return false;
+        }
+        TasEditUndoEntry ent = std::move(uiRedoStack_.back());
+        uiRedoStack_.pop_back();
+
+        bool ok = false;
+        switch (ent.kind) {
+            case TasEditUndoKind::SetFrame: {
+                if (!ent.newFrames.empty()) {
+                    ok = EditSetFramesRange(ent.startFrame, ent.newFrames.data(),
+                                            static_cast<std::uint32_t>(ent.newFrames.size()), nullptr);
+                }
+                break;
+            }
+            case TasEditUndoKind::InsertFrames: {
+                if (ent.count > 0U) {
+                    ok = EditInsertFrames(ent.startFrame, ent.count,
+                                          ent.newFrames.empty() ? nullptr : ent.newFrames.data(), nullptr);
+                }
+                break;
+            }
+            case TasEditUndoKind::DeleteFrames: {
+                if (ent.count > 0U) {
+                    ok = EditDeleteFrames(ent.startFrame, ent.count, nullptr);
+                }
+                break;
+            }
+            case TasEditUndoKind::TruncateFrames: {
+                ok = EditTruncateFrames(ent.startFrame, nullptr);
+                break;
+            }
+        }
+        if (!ok) {
+            uiRedoStack_.push_back(std::move(ent));
+            return false;
+        }
+        {
+            std::lock_guard<std::mutex> lk(stateMx_);
+            tapeMarkers_ = ent.newMarkers;
+        }
+        uiUndoStack_.push_back(std::move(ent));
+        tapeEditGen_.fetch_add(1ULL, std::memory_order_acq_rel);
+        shmDirty_.store(true, std::memory_order_release);
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
 
 void TasEngine::ProcessPendingTailCmdOnMainThread(std::uintptr_t mhMain,
                                                   const PendingCmd& cmd,
@@ -75,7 +229,10 @@ void TasEngine::ProcessPendingTailCmdOnMainThread(std::uintptr_t mhMain,
             break;
         }
         case PendingCmdKind::SaveTape: {
-            (void)SaveTapeOnMainThread(cmd.argStr);
+            if (SaveTapeOnMainThread(cmd.argStr) && overlayUi_.IsAttached()) {
+                RefreshOverlayTapeAndBackupListsOnMainThread();
+                PublishOverlayStudioSnapOnMainThread(/*forcePublish=*/true);
+            }
             break;
         }
         case PendingCmdKind::LoadTape: {
@@ -102,6 +259,10 @@ void TasEngine::ProcessPendingTailCmdOnMainThread(std::uintptr_t mhMain,
                 if (host_ && host_->ChatPrintfAsync) {
                     host_->ChatPrintfAsync("[tas] Loaded tape: %s (%uF, refFPs=%zu)",
                                            mtasPath.c_str(), frames_.size(), refFingerprints_.size());
+                }
+                if (overlayUi_.IsAttached()) {
+                    RefreshOverlayTapeAndBackupListsOnMainThread();
+                    PublishOverlayStudioSnapOnMainThread(/*forcePublish=*/true);
                 }
             } else {
                 if (host_ && host_->Log) {
@@ -393,8 +554,65 @@ void TasEngine::ProcessPendingTailCmdOnMainThread(std::uintptr_t mhMain,
             shmDirty_.store(true, std::memory_order_release);
             break;
         }
+        case PendingCmdKind::SetFfMode: {
+            (void)SetFfMode(static_cast<TasFfMode>(cmd.argU32), cmd.argU32_2, nullptr);
+            break;
+        }
+        case PendingCmdKind::SetLatch: {
+            auto finiteOrZero = [](float v) noexcept -> float {
+                return std::isfinite(v) ? v : 0.0f;
+            };
+            {
+                std::lock_guard<std::mutex> lk(stateMx_);
+                if ((cmd.argU32 & kUiLatchUpdateHold) != 0U) {
+                    latch_.holdPadButtons = cmd.latchPod.holdPadButtons & 0xFFFFU;
+                }
+                if ((cmd.argU32 & kUiLatchUpdatePulse) != 0U) {
+                    latch_.pulsePadButtons = cmd.latchPod.pulsePadButtons & 0xFFFFU;
+                }
+                if ((cmd.argU32 & kUiLatchUpdateStick) != 0U) {
+                    latch_.hasStick = (cmd.latchPod.hasStick != 0U);
+                    latch_.lx       = ClampUnit(finiteOrZero(cmd.latchPod.lx));
+                    latch_.ly       = ClampUnit(finiteOrZero(cmd.latchPod.ly));
+                    latch_.rx       = ClampUnit(finiteOrZero(cmd.latchPod.rx));
+                    latch_.ry       = ClampUnit(finiteOrZero(cmd.latchPod.ry));
+                    latch_.lt       = Clamp01(finiteOrZero(cmd.latchPod.lt));
+                    latch_.rt       = Clamp01(finiteOrZero(cmd.latchPod.rt));
+                }
+                if ((cmd.argU32 & kUiLatchUpdateHotbar) != 0U) {
+                    latch_.holdHotbar  = static_cast<std::uint16_t>(cmd.latchPod.holdHotbar & kHotbarAllMask);
+                    latch_.pulseHotbar = static_cast<std::uint16_t>(cmd.latchPod.pulseHotbar & kHotbarAllMask);
+                }
+                if ((cmd.argU32 & kUiLatchUpdateCam) != 0U) {
+                    latch_.hasCam   = (cmd.latchPod.hasCam != 0U);
+                    latch_.camPitch = finiteOrZero(cmd.latchPod.camPitch);
+                    latch_.camYaw   = finiteOrZero(cmd.latchPod.camYaw);
+                }
+                if ((cmd.argU32 & kUiLatchUpdateCmd) != 0U) {
+                    latch_.hasCmdOverride = (cmd.latchPod.hasCmdOverride != 0U);
+                    latch_.cmdButtons     = cmd.latchPod.cmdButtons & addr::kCmdCtrlButtonsMask;
+                }
+                latch_.armed = (latch_.holdPadButtons != 0U || latch_.pulsePadButtons != 0U ||
+                                latch_.holdHotbar != 0U || latch_.pulseHotbar != 0U ||
+                                latch_.hasStick || latch_.hasCam || latch_.hasCmdOverride);
+            }
+            shmDirty_.store(true, std::memory_order_release);
+            break;
+        }
+        case PendingCmdKind::ClearLatch: {
+            ClearLatch();
+            shmDirty_.store(true, std::memory_order_release);
+            break;
+        }
+        case PendingCmdKind::SaveUiConfig: {
+            (void)SaveConfigIni();
+            shmDirty_.store(true, std::memory_order_release);
+            break;
+        }
         case PendingCmdKind::SetAutoRec: {
             const bool enable = cmd.argBool;
+            autoRecEnabled_.store(enable, std::memory_order_release);
+            (void)SaveConfigIni();
             bool inQuestNow = false;
             std::uint32_t qidNow = 0U;
             std::uintptr_t plNow = 0U;
@@ -438,6 +656,349 @@ void TasEngine::ProcessPendingTailCmdOnMainThread(std::uintptr_t mhMain,
                 }
             }
             shmDirty_.store(true, std::memory_order_release);
+            break;
+        }
+        case PendingCmdKind::SetTargetFps: {
+            (void)SetTargetFps(cmd.argF32, nullptr);
+            shmDirty_.store(true, std::memory_order_release);
+            break;
+        }
+        case PendingCmdKind::SetFfMt1x: {
+            if (cmd.argU32 <= static_cast<std::uint32_t>(TasFfMt1xMode::On)) {
+                (void)SetFfMt1xMode(static_cast<TasFfMt1xMode>(cmd.argU32), nullptr);
+                shmDirty_.store(true, std::memory_order_release);
+            }
+            break;
+        }
+        case PendingCmdKind::ResetFfMtTripwire: {
+            ResetFfMtTripwire();
+            shmDirty_.store(true, std::memory_order_release);
+            break;
+        }
+        case PendingCmdKind::SetAutoSkipCg: {
+            (void)SetAutoSkipCg(cmd.argBool);
+            shmDirty_.store(true, std::memory_order_release);
+            break;
+        }
+        case PendingCmdKind::SetJoinBlock: {
+            (void)SetJoinBlockEnabled(cmd.argBool);
+            shmDirty_.store(true, std::memory_order_release);
+            break;
+        }
+        case PendingCmdKind::SetSweetspot: {
+            std::string applied, err;
+            if (SetSweetspotMode(cmd.argStr.c_str(), &applied, &err) && !frames_.empty()) {
+                std::lock_guard<std::mutex> lk(stateMx_);
+                if (IsHotEditAllowedLocked(nullptr)) {
+                    tapeMeta_.rngSweetspotMode = applied;
+                    hasUnsavedEdits_.store(true, std::memory_order_release);
+                }
+            }
+            shmDirty_.store(true, std::memory_order_release);
+            break;
+        }
+        case PendingCmdKind::ExecMiraCmd: {
+            if (!host_ || !host_->ExecuteCommand || cmd.argStr.empty()) break;
+            std::string low = TrimAscii(cmd.argStr);
+            for (char& c : low) {
+                if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+            }
+            if (low.rfind("$rng ", 0U) == 0U) {
+                low = TrimAscii(low.substr(5U));
+            }
+            const bool isLifecycle =
+                (low == "reload" || low == "unload" ||
+                 low.rfind("reload ", 0U) == 0U || low.rfind("unload ", 0U) == 0U ||
+                 low.rfind("plugin reload", 0U) == 0U || low.rfind("plugin unload", 0U) == 0U);
+            if (isLifecycle) {
+                if (host_->ChatPrintAsync) {
+                    host_->ChatPrintAsync("[tas] Plugin reload/unload cannot be executed from TAS UI (use ~ console).");
+                }
+                break;
+            }
+            const bool ok = host_->ExecuteCommand(cmd.argStr.c_str());
+            if (ok && !frames_.empty() &&
+                (low.rfind("thk ", 0U) == 0U || low.rfind("crit ", 0U) == 0U ||
+                 low.rfind("seed ", 0U) == 0U)) {
+                bool canPin = false;
+                {
+                    std::lock_guard<std::mutex> lk(stateMx_);
+                    canPin = IsHotEditAllowedLocked(nullptr);
+                }
+                if (canPin) {
+                    SnapshotLiveRngProfileIntoMeta(/*isFrame0Latch=*/false);
+                    hasUnsavedEdits_.store(true, std::memory_order_release);
+                }
+            }
+            lastShmRngPollMs_ = 0ULL;
+            shmDirty_.store(true, std::memory_order_release);
+            break;
+        }
+        case PendingCmdKind::ApplyTapeRng: {
+            std::string summary, err;
+            (void)ApplyTapeRngDirectOnMainThread(cmd.argStr, &summary, &err);
+            lastShmRngPollMs_ = 0ULL;
+            shmDirty_.store(true, std::memory_order_release);
+            break;
+        }
+        case PendingCmdKind::SetMarker: {
+            (void)AddOrUpdateMarker(cmd.argU32, cmd.argStr.c_str(), nullptr);
+            PublishOverlayStudioSnapOnMainThread(/*forcePublish=*/true);
+            break;
+        }
+        case PendingCmdKind::DeleteMarker: {
+            (void)DeleteMarker(cmd.argStr.c_str(), nullptr);
+            PublishOverlayStudioSnapOnMainThread(/*forcePublish=*/true);
+            break;
+        }
+        case PendingCmdKind::FfToMarker: {
+            std::uint32_t mkFrame = 0U;
+            bool found = false;
+            {
+                std::lock_guard<std::mutex> lk(stateMx_);
+                found = ResolveMarkerFrameLocked(cmd.argStr.c_str(), mkFrame);
+            }
+            if (found) {
+                PendingCmd ffCmd{};
+                ffCmd.kind     = PendingCmdKind::SetTurbo;
+                ffCmd.argBool  = true;
+                ffCmd.argBool2 = true;
+                ffCmd.argU32   = mkFrame;
+                ProcessPendingTailCmdOnMainThread(mhMain, ffCmd, curMode);
+            } else if (host_ && host_->ChatPrintfAsync) {
+                host_->ChatPrintfAsync("[tas] FF marker '%s' not found.", cmd.argStr.c_str());
+            }
+            break;
+        }
+        case PendingCmdKind::SetTapeBiqMeta: {
+            TasIpcSetTapeBiqReq req{};
+            req.setId     = cmd.argI32;
+            req.equip     = static_cast<std::int32_t>(cmd.argU32);
+            req.itemStore = static_cast<std::int32_t>(cmd.argU32_2);
+            req.foodId    = static_cast<std::int32_t>(cmd.argU32_3);
+            std::snprintf(req.setName, sizeof(req.setName), "%s", cmd.argStr.c_str());
+            std::snprintf(req.foodName, sizeof(req.foodName), "%s", cmd.argStr2.c_str());
+            const bool wasClean = !hasUnsavedEdits_.load(std::memory_order_acquire) &&
+                                  !hasUnsavedRecording_.load(std::memory_order_acquire);
+            if (SetTapeBiqMeta(req, nullptr)) {
+                const EngineMode cm = static_cast<EngineMode>(mode_.load(std::memory_order_acquire));
+                if (cmd.argBool && cm == EngineMode::Idle && wasClean && !frames_.empty()) {
+                    (void)SaveTapeOnMainThread(std::string());
+                }
+                PublishOverlayStudioSnapOnMainThread(/*forcePublish=*/true);
+            }
+            break;
+        }
+        case PendingCmdKind::RefreshBiqSets: {
+            RefreshOverlayBiqSetsOnMainThread();
+            PublishOverlayStudioSnapOnMainThread(/*forcePublish=*/true);
+            break;
+        }
+        case PendingCmdKind::RefreshTapeList: {
+            RefreshOverlayTapeAndBackupListsOnMainThread();
+            PublishOverlayStudioSnapOnMainThread(/*forcePublish=*/true);
+            break;
+        }
+        case PendingCmdKind::DeleteTape: {
+            const std::string clean = SanitizeTapeNameImpl(cmd.argStr.c_str());
+            const std::string active = copyTapeNameLocked();
+            if (!clean.empty() && clean != active) {
+                const std::string base = BuildTapeBasePathFromClean(tasDir_, clean);
+                (void)DeleteFileUtf8Local(base + ".mtas");
+                (void)DeleteFileUtf8Local(base + ".fp.bin");
+                RefreshOverlayTapeAndBackupListsOnMainThread();
+                PublishOverlayStudioSnapOnMainThread(/*forcePublish=*/true);
+            }
+            break;
+        }
+        case PendingCmdKind::RestoreBackup: {
+            const EngineMode cm = static_cast<EngineMode>(mode_.load(std::memory_order_acquire));
+            if ((cm != EngineMode::Idle && cm != EngineMode::Paused) ||
+                GetRestartStage() != RestartStage::None ||
+                cmd.argStr.empty() || tasDir_.empty()) {
+                break;
+            }
+            // Reject path traversal in backup stem
+            if (cmd.argStr.find('/') != std::string::npos ||
+                cmd.argStr.find('\\') != std::string::npos ||
+                cmd.argStr.find("..") != std::string::npos) {
+                break;
+            }
+            const std::string bkBase  = tasDir_ + "\\backups\\" + cmd.argStr;
+            const std::string bkMtas  = bkBase + ".mtas";
+            const std::string bkFp    = bkBase + ".fp.bin";
+            if (!FileExistsNonEmptyA(bkMtas)) break;
+
+            const std::string active  = copyTapeNameLocked();
+            if (active.empty()) break;
+            EnsureTapeParentDirA(tasDir_, active);
+            (void)BackupExistingTapeFilesA(tasDir_, active, true, true, nullptr);
+            const std::string dstBase = BuildTapeBasePathFromClean(tasDir_, active);
+            if (CopyFileUtf8Local(bkMtas, dstBase + ".mtas")) {
+                if (FileExistsNonEmptyA(bkFp)) {
+                    (void)CopyFileUtf8Local(bkFp, dstBase + ".fp.bin");
+                }
+                if (LoadTapeOnMainThread(active, nullptr)) {
+                    if (cm == EngineMode::Paused) {
+                        pausedFromRecording_.store(false, std::memory_order_release);
+                        pausedFromPlaying_.store(!frames_.empty(), std::memory_order_release);
+                    }
+                    RefreshOverlayTapeAndBackupListsOnMainThread();
+                    PublishOverlayStudioSnapOnMainThread(/*forcePublish=*/true);
+                }
+            }
+            break;
+        }
+        case PendingCmdKind::EditSetFrame: {
+            TasFrame oldFr{};
+            if (!frames_.tryGet(cmd.argU32, oldFr)) break;
+            TasEditUndoEntry undo{};
+            undo.kind       = TasEditUndoKind::SetFrame;
+            undo.startFrame = cmd.argU32;
+            undo.count      = 1U;
+            undo.oldFrames.push_back(oldFr);
+            undo.newFrames.push_back(cmd.framePod);
+            {
+                std::lock_guard<std::mutex> lk(stateMx_);
+                undo.oldMarkers = tapeMarkers_;
+            }
+            if (EditSetFramesRange(cmd.argU32, &cmd.framePod, 1U, nullptr)) {
+                {
+                    std::lock_guard<std::mutex> lk(stateMx_);
+                    undo.newMarkers = tapeMarkers_;
+                }
+                PushEditUndoOnMainThread(std::move(undo));
+                PublishOverlayStudioSnapOnMainThread(/*forcePublish=*/true);
+            }
+            break;
+        }
+        case PendingCmdKind::EditInsertFrames: {
+            const std::uint32_t cnt = (cmd.argU32_2 == 0U) ? 1U : cmd.argU32_2;
+            TasEditUndoEntry undo{};
+            undo.kind       = TasEditUndoKind::InsertFrames;
+            undo.startFrame = cmd.argU32;
+            undo.count      = cnt;
+            {
+                std::lock_guard<std::mutex> lk(stateMx_);
+                undo.oldMarkers = tapeMarkers_;
+            }
+            if (EditInsertFrames(cmd.argU32, cnt, nullptr, nullptr)) {
+                {
+                    std::lock_guard<std::mutex> lk(stateMx_);
+                    undo.newMarkers = tapeMarkers_;
+                }
+                PushEditUndoOnMainThread(std::move(undo));
+                PublishOverlayStudioSnapOnMainThread(/*forcePublish=*/true);
+            }
+            break;
+        }
+        case PendingCmdKind::EditDeleteFrames: {
+            const std::uint32_t cnt = (cmd.argU32_2 == 0U) ? 1U : cmd.argU32_2;
+            std::vector<TasFrame> oldSlice;
+            if (!EditGetFramesRange(cmd.argU32, cnt, oldSlice) || oldSlice.empty()) break;
+            TasEditUndoEntry undo{};
+            undo.kind       = TasEditUndoKind::DeleteFrames;
+            undo.startFrame = cmd.argU32;
+            undo.count      = static_cast<std::uint32_t>(oldSlice.size());
+            undo.oldFrames  = std::move(oldSlice);
+            {
+                std::lock_guard<std::mutex> lk(stateMx_);
+                undo.oldMarkers = tapeMarkers_;
+            }
+            if (EditDeleteFrames(cmd.argU32, undo.count, nullptr)) {
+                {
+                    std::lock_guard<std::mutex> lk(stateMx_);
+                    undo.newMarkers = tapeMarkers_;
+                }
+                PushEditUndoOnMainThread(std::move(undo));
+                PublishOverlayStudioSnapOnMainThread(/*forcePublish=*/true);
+            }
+            break;
+        }
+        case PendingCmdKind::EditTruncateFrames: {
+            const std::uint32_t oldSz = frames_.size();
+            if (cmd.argU32 >= oldSz) break;
+            const std::uint32_t tailCnt = oldSz - cmd.argU32;
+            std::vector<TasFrame> oldTail;
+            if (tailCnt <= kTasIpcMaxFrameBatch) {
+                (void)EditGetFramesRange(cmd.argU32, tailCnt, oldTail);
+            }
+            TasEditUndoEntry undo{};
+            undo.kind       = TasEditUndoKind::TruncateFrames;
+            undo.startFrame = cmd.argU32;
+            undo.count      = tailCnt;
+            undo.oldFrames  = std::move(oldTail);
+            {
+                std::lock_guard<std::mutex> lk(stateMx_);
+                undo.oldMarkers = tapeMarkers_;
+            }
+            if (EditTruncateFrames(cmd.argU32, nullptr)) {
+                {
+                    std::lock_guard<std::mutex> lk(stateMx_);
+                    undo.newMarkers = tapeMarkers_;
+                }
+                if (undo.oldFrames.size() == tailCnt) {
+                    PushEditUndoOnMainThread(std::move(undo));
+                } else {
+                    ClearEditUndoStacksOnMainThread();
+                }
+                PublishOverlayStudioSnapOnMainThread(/*forcePublish=*/true);
+            }
+            break;
+        }
+        case PendingCmdKind::UndoEdit: {
+            if (PerformUndoOnMainThread()) {
+                PublishOverlayStudioSnapOnMainThread(/*forcePublish=*/true);
+            }
+            break;
+        }
+        case PendingCmdKind::RedoEdit: {
+            if (PerformRedoOnMainThread()) {
+                PublishOverlayStudioSnapOnMainThread(/*forcePublish=*/true);
+            }
+            break;
+        }
+        case PendingCmdKind::EditAimHead: {
+            float pitch = 0.0f;
+            float yaw   = 0.0f;
+            if (!ComputeFatalisHeadAimAnglesDeg(lastPublishedSnap_, cmd.argF32, cmd.argBool, pitch, yaw)) {
+                break;
+            }
+            if (cmd.argBool2) {
+                // Apply to Latch Cam
+                SetLatchCam(pitch, yaw, true);
+                shmDirty_.store(true, std::memory_order_release);
+            } else {
+                TasFrame fr{};
+                if (!frames_.tryGet(cmd.argU32, fr)) break;
+                TasFrame oldFr = fr;
+                fr.hasCamOverride = 1U;
+                fr.flags         |= kTasFrameFlagHasCam;
+                fr.camPitch       = pitch;
+                fr.camYaw         = yaw;
+                TasEditUndoEntry undo{};
+                undo.kind       = TasEditUndoKind::SetFrame;
+                undo.startFrame = cmd.argU32;
+                undo.count      = 1U;
+                undo.oldFrames.push_back(oldFr);
+                undo.newFrames.push_back(fr);
+                {
+                    std::lock_guard<std::mutex> lk(stateMx_);
+                    undo.oldMarkers = tapeMarkers_;
+                }
+                if (EditSetFramesRange(cmd.argU32, &fr, 1U, nullptr)) {
+                    {
+                        std::lock_guard<std::mutex> lk(stateMx_);
+                        undo.newMarkers = tapeMarkers_;
+                    }
+                    PushEditUndoOnMainThread(std::move(undo));
+                    PublishOverlayStudioSnapOnMainThread(/*forcePublish=*/true);
+                }
+            }
+            break;
+        }
+        case PendingCmdKind::UpdateHotkeys: {
+            (void)SetHotkeyConfig(cmd.hotkeyCfg, /*persistIni=*/cmd.argBool);
             break;
         }
         default:

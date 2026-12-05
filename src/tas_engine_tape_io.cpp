@@ -471,6 +471,7 @@ bool TasEngine::LoadTapeOnMainThread(const std::string& cleanName, std::string* 
         refFpCount_.store(static_cast<std::uint32_t>(refFingerprints_.size()), std::memory_order_release);
 
         curFrame_.store(0U, std::memory_order_release);
+        ClearEditUndoStacksOnMainThread();
         rewind_.EnqueueClearAll("load_tape");
         tapeEditGen_.fetch_add(1ULL, std::memory_order_release);
         shmDirty_.store(true, std::memory_order_release);

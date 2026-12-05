@@ -172,6 +172,12 @@ bool TasEngine::Init(const MhwRngHostApi* host, MhwRngPluginId selfId) noexcept 
     lastMouseTick_                 = 0ULL;
     lastCmdTick_                   = 0ULL;
     lastCamTick_                   = 0ULL;
+    lastSkippableCgPollTick_       = 0ULL;
+    lastSkippableCgQuestId_        = 0U;
+    lastSkippableCgPath_           = 0;
+    lastSkippableCgInQuest_        = false;
+    lastSkippableCgActive_         = false;
+    kbRestartSuppressSet_          = false;
     lastActiveFrame_               = 0U;
     lastTickWasActiveSim_          = false;
     lastTickWasRecording_          = false;
@@ -270,11 +276,21 @@ bool TasEngine::Init(const MhwRngHostApi* host, MhwRngPluginId selfId) noexcept 
     condStepTriggered_             = false;
     condStepTimedOut_              = false;
     shmScratch_                    = TasShmBody{};
+    lastLivePad0_                  = TasPadChannel{};
     lastPublishedSnap_             = TasTelemetrySnapshot{};
     hasLastPublishedSnap_          = false;
     shmDirty_.store(true, std::memory_order_release);
     shmLastPublishMs_              = 0ULL;
     shmFpRingWriteCount_           = 0ULL;
+    ClearEditUndoStacksOnMainThread();
+    cachedOverlayTapes_.clear();
+    cachedOverlayBackups_.clear();
+    cachedOverlayBiqSets_.clear();
+    overlayTapeListLoaded_         = false;
+    overlayBiqSetsLoaded_          = false;
+    overlayStudioLastPublishMs_    = 0ULL;
+    overlayStudioLastEditGen_      = 0ULL;
+    overlayStudioLastCenter_       = 0xFFFFFFFFU;
     {
         std::lock_guard<std::mutex> lk(sweetspotMx_);
         sweetspotCfg_   = SweetspotConfig{};
@@ -499,6 +515,9 @@ bool TasEngine::Init(const MhwRngHostApi* host, MhwRngPluginId selfId) noexcept 
     // Publish initial SHM snapshot BEFORE Hook #0 goes live so zero writers can race on shmView_.
     PublishShmOnMainThread(nullptr, nullptr, /*forcePublish=*/true);
 
+    // Lazy-acquire unified 2D overlay (`mhw_overlay.dll`); silent no-op if not yet loaded or absent.
+    overlayUi_.Init(this, host_, selfId_);
+
     // Install Hook #0 (`sMain::updateTiming`) last, rollback cleanly on failure.
     {
         const HookSpec& spec0 = addr::kHookSpecs[addr::kHookMainUpdateTiming];
@@ -517,6 +536,7 @@ bool TasEngine::Init(const MhwRngHostApi* host, MhwRngPluginId selfId) noexcept 
                 host_->UnregisterSlotHookHandle(selfId_, objColRngHookHandle_);
                 objColRngHookHandle_ = kMhwRngInvalidHandle;
             }
+            overlayUi_.Shutdown(/*waitForCallbacks=*/true);
             ipcServer_.JoinAndCleanup(false);
             betterInq_.Shutdown();
             rewind_.Shutdown();
@@ -547,6 +567,8 @@ void TasEngine::Shutdown() noexcept {
     if (!initialized_.exchange(false, std::memory_order_acq_rel)) return;
 
     shuttingDown_.store(true, std::memory_order_release);
+    // Unregister unified 2D overlay tab & HUD layer FIRST and drain any in-flight RenderingThread callback.
+    overlayUi_.Shutdown(/*waitForCallbacks=*/true);
 #if TAS_DEV_TOOLS
     // Opt-in profiler: serialize against concurrent ProfStart/ProfStop and join sampler thread
     // BEFORE anything else so no code of this module keeps running once the DLL may be unmapped.
@@ -775,6 +797,12 @@ void TasEngine::Shutdown() noexcept {
         hasFirstDivergence_.store(false, std::memory_order_release);
         latchReleasePending_.store(false, std::memory_order_release);
     }
+    ClearEditUndoStacksOnMainThread();
+    cachedOverlayTapes_.clear();
+    cachedOverlayBackups_.clear();
+    cachedOverlayBiqSets_.clear();
+    overlayTapeListLoaded_ = false;
+    overlayBiqSetsLoaded_  = false;
 
     host_    = nullptr;
     selfId_  = 0U;
@@ -825,6 +853,8 @@ void TasEngine::OnHostMainThreadTick(std::uint64_t /*tickSeq*/) noexcept {
         shuttingDown_.load(std::memory_order_acquire)) {
         return;
     }
+
+    overlayUi_.OnMainThreadTick();
 
     const std::uint64_t curTicks = mainTimingTicks_.load(std::memory_order_acquire);
 

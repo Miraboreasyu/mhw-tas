@@ -8,6 +8,28 @@ void TasEngine::EnqueuePendingCmd(const PendingCmd& cmd) {
     pendingCmds_.push_back(cmd);
 }
 
+void TasEngine::EnqueueUiCmd(const TasPendingCmd& cmd) noexcept {
+    try {
+        std::lock_guard<std::mutex> lk(stateMx_);
+        pendingCmds_.push_back(cmd);
+    } catch (...) {
+        return;
+    }
+    shmDirty_.store(true, std::memory_order_release);
+}
+
+#if TAS_UNIT_TESTS_ENABLED
+std::vector<TasPendingCmd> TasEngine::DrainPendingCmdsForTest() noexcept {
+    std::vector<TasPendingCmd> out;
+    try {
+        std::lock_guard<std::mutex> lk(stateMx_);
+        out.swap(pendingCmds_);
+    } catch (...) {
+    }
+    return out;
+}
+#endif
+
 void TasEngine::CancelRewindTransientOnMainThread() noexcept {
     pendingRewindOp_          = PendingRewindOp::None;
     rewindUnfrozeForBoundary_ = false;
@@ -304,6 +326,7 @@ void TasEngine::ProcessPendingActionOnMainThread(std::uintptr_t mhMain) noexcept
             SnapshotLiveRngProfileIntoMeta(/*isFrame0Latch=*/false);
             SnapshotBetterInqIntoTapeMetaOnMainThread(cmd.argI32);
             ResetInputPlaybackTrackers();
+            ClearEditUndoStacksOnMainThread();
             frames_.clear();
             frameCount_.store(0U, std::memory_order_release);
             recFingerprints_.clear();

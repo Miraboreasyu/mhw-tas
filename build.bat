@@ -13,7 +13,7 @@ set "ROOT=%~dp0"
 set "INCDIR=%ROOT%include"
 set "SRCDIR=%ROOT%src"
 set "OUTDIR=%ROOT%build"
-if "%MHW_GAME_DIR%"=="" set "MHW_GAME_DIR=C:\Program Files (x86)\Steam\steamapps\common\Monster Hunter World"
+if "%MHW_GAME_DIR%"=="" set "MHW_GAME_DIR=%ProgramFiles(x86)%\Steam\steamapps\common\Monster Hunter World"
 set "GAME_PLUG_DIR=%MHW_GAME_DIR%\nativePC\plugins\mhw_rng"
 
 set "USE_DEV=0"
@@ -23,7 +23,7 @@ for %%A in (%*) do (
     if /I "%%~A"=="--deploy" set "DO_DEPLOY=1"
 )
 
-for %%H in (mhw_rng_api.h mhw_world_api.h mhw_1523_world.h mhw_rng_math.h mhw_crit_api.h mhw_thk_api.h betterinq_api.h) do (
+for %%H in (mhw_rng_api.h mhw_world_api.h mhw_1523_world.h mhw_rng_math.h mhw_crit_api.h mhw_thk_api.h betterinq_api.h mhw_overlay_api.h) do (
     if not exist "%INCDIR%\%%H" goto :run_sync
 )
 goto :have_sdk
@@ -35,7 +35,7 @@ if exist "%ROOT%sync_sdk.bat" (
 )
 
 :have_sdk
-for %%H in (mhw_rng_api.h mhw_world_api.h mhw_1523_world.h mhw_rng_math.h mhw_crit_api.h mhw_thk_api.h betterinq_api.h) do (
+for %%H in (mhw_rng_api.h mhw_world_api.h mhw_1523_world.h mhw_rng_math.h mhw_crit_api.h mhw_thk_api.h betterinq_api.h mhw_overlay_api.h) do (
     if not exist "%INCDIR%\%%H" (
         echo ERROR: Missing "%INCDIR%\%%H". Run sync_sdk.bat first.
         exit /b 1
@@ -52,8 +52,8 @@ set "VSDIR="
 if exist "%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" (
     for /f "usebackq tokens=*" %%I in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "VSDIR=%%I"
 )
-if "%VSDIR%"=="" if exist "C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvars64.bat" (
-    set "VSDIR=C:\Program Files\Microsoft Visual Studio\2022\Community"
+if "%VSDIR%"=="" if exist "%ProgramFiles%\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvars64.bat" (
+    set "VSDIR=%ProgramFiles%\Microsoft Visual Studio\2022\Community"
 )
 if "%VSDIR%"=="" (
     echo ERROR: MSVC x64 toolchain not found.

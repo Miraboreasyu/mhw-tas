@@ -165,28 +165,67 @@ struct ScopedForceSideArenaGuard {
     ScopedForceSideArenaGuard& operator=(const ScopedForceSideArenaGuard&) = delete;
 };
 
-// Active rollback batch state (used ONLY on the Main Thread while `IsInQuarantineOp()` is true
-// during `Api_RollbackToEpoch`, so transitive child releases inside parent destructors like
-// `nDraw::Material::~Material` cancel their duplicate pending entry in `g_execBatch`!).
-constexpr std::uintptr_t kRvaMtObjectVft      = 0x02E4F640ULL; // MtObject::vft (destroyed sentinel; +0x28 == 0)
-constexpr std::uintptr_t kRvaNDrawMaterialVft = 0x03518AC8ULL; // nDraw::Material::vft (composite owner)
-constexpr std::uintptr_t kRvaNDrawRtvVft      = 0x0351C7F0ULL; // nDraw::RenderTargetView::vft (leaf view owned by Texture)
-constexpr std::uintptr_t kRvaNDrawDsvVft      = 0x0351C830ULL; // nDraw::DepthStencilView::vft (leaf view owned by Texture)
-constexpr std::uintptr_t kRvaNDrawTextureVft  = 0x0351C870ULL; // nDraw::Texture::vft (owns RTV/DSV children)
-constexpr std::uintptr_t kRvaInlinedBaseVft     = 0x03545740ULL; // cD3D11SRV/RTV vft whose dtor inlines lock xadd [rcx+8], -1
-constexpr std::uintptr_t kRvaInlinedBaseDtor    = 0x02553D80ULL; // 0x142553D80: inlined nDraw::Base release on [this+0x18]
-// Verified error-cleanup call-next RVAs (in TryLoadFile & FUN_1422225b0) where `cResource::release`
-// (`0x1422174D0`, tail-calling `sMhResource::releaseResource`) unwinds a failed load before returning nullptr:
+struct ScopedSideArenaGuard {
+    ScopedSideArenaGuard() noexcept  { Api_EnterSideArena(); }
+    ~ScopedSideArenaGuard() noexcept { Api_LeaveSideArena(); }
+    ScopedSideArenaGuard(const ScopedSideArenaGuard&)            = delete;
+    ScopedSideArenaGuard& operator=(const ScopedSideArenaGuard&) = delete;
+};
+
+// Active batch execution state (used ONLY on the Main Thread while `IsInQuarantineOp()` is true
+// during `Api_RollbackToEpoch` or `Api_ClearAllEpochs`, so transitive child releases inside parent
+// destructors cancel their duplicate pending entry in `g_execBatch`!).
+enum ExecBatchTag : std::uint16_t {
+    kExecTagNormal     = 0U, // Birth (in Rollback) or legitimate deferred release from g_releases (in Evict/ClearAll)
+    kExecTagAddRefUndo = 1U, // AddRef undo (in Rollback Tiers 0..4)
+    kExecTagExclOrphan = 2U  // Speculative excluded-slot orphan / Tier-5 dup orphan (cancellable in Rollback & ClearAll)
+};
+
+enum BatchExecMode : std::uint8_t {
+    kBatchModeNone     = 0U, // Api_EvictEpochsBefore: no cancellation, no ForceSyncDestroy
+    kBatchModeRollback = 1U, // Api_RollbackToEpoch: full cancellation + ForceSyncDestroy (GPU drained)
+    kBatchModeClearAll = 2U  // Api_ClearAllEpochs: cancel ONLY kExecTagExclOrphan; NO ForceSyncDestroy (GPU live)
+};
+
+constexpr std::uintptr_t kRvaMtObjectVft             = 0x02E4F640ULL; // MtObject::vft (destroyed sentinel; +0x28 == 0)
+constexpr std::uintptr_t kRvaNDrawMaterialVft        = 0x03518AC8ULL; // nDraw::Material::vft (composite owner)
+constexpr std::uintptr_t kRvaNDrawRtvVft             = 0x0351C7F0ULL; // nDraw::RenderTargetView::vft (leaf view owned by Texture)
+constexpr std::uintptr_t kRvaNDrawDsvVft             = 0x0351C830ULL; // nDraw::DepthStencilView::vft (leaf view owned by Texture)
+constexpr std::uintptr_t kRvaNDrawTextureVft         = 0x0351C870ULL; // nDraw::Texture::vft (owns RTV/DSV children)
+constexpr std::uintptr_t kRvaInlinedBaseVft          = 0x03545740ULL; // cD3D11SRV/RTV vft whose dtor inlines lock xadd [rcx+8], -1
+constexpr std::uintptr_t kRvaInlinedBaseDtor         = 0x02553D80ULL; // 0x142553D80: inlined nDraw::Base release on [this+0x18]
+// Verified 15.23 rTexture & subclass vftables (all call rTexture::ctor @ 0x1422E9C80)
+constexpr std::uintptr_t kRvaRTextureVft             = 0x03512160ULL; // rTexture::vft (0x143512160)
+constexpr std::uintptr_t kRvaRExternalTextureVft     = 0x02F84A78ULL; // rExternalTexture::vft (0x142F84A78)
+constexpr std::uintptr_t kRvaRRenderTargetTextureVft = 0x03522978ULL; // rRenderTargetTexture::vft (0x143522978)
+constexpr std::uintptr_t kRvaRSceneTextureVft        = 0x0353C510ULL; // rSceneTexture::vft (0x14353C510)
+// Verified 15.23 StreamRing layout (FUN_142220470, FUN_1422211c0, FUN_142225b50, FUN_142226400):
+//   - Global array `void* StreamRing[10][0x2000]` at VA 0x145123A40 (RVA 0x05123A40, 0xA0000 bytes).
+//   - `sMhResource+0x2193FC`: `uint32_t maxIdx[10]` (inclusive max slot index per ring).
+//   - `sMhResource+0x217190`: `void* evictQueue[0x400]` (0x2000 bytes, pending MonitorThread -> FUN_1422211c0 evictions).
+//   - `sMhResource+0x219428`: `void* inflightQueue[0x100]` (0x800 bytes, in-flight mip-stream completions).
+constexpr std::uintptr_t kRvaStreamRing              = 0x05123A40ULL;
+constexpr std::uint32_t  kStreamRingCount            = 10U;
+constexpr std::uint32_t  kStreamRingSlots            = 0x2000U;
+constexpr std::size_t    kOffSMhResEvictQueue        = 0x00217190U;
+constexpr std::uint32_t  kSMhResEvictQueueSlots      = 0x0400U;
+constexpr std::size_t    kOffSMhResStreamMaxIdx      = 0x002193FCU;
+constexpr std::size_t    kOffSMhResInflightQueue     = 0x00219428U;
+constexpr std::uint32_t  kSMhResInflightQueueSlots   = 0x0100U;
+// Verified error-cleanup & StreamRing eviction call-next RVAs where `cResource::release`
+// (`0x1422174D0`, tail-calling `sMhResource::releaseResource`) MUST run immediately:
 //   - 0x1422250D1 -> next 0x1422250D6 (TryLoadFile cache-hit wait failure)
 //   - 0x1422253CE -> next 0x1422253D3 (TryLoadFile fresh-birth load failure)
 //   - 0x1422228B0 -> next 0x1422228B5 (FUN_1422225b0 load failure)
-constexpr std::uintptr_t kRvaCResErrCleanupRet1 = 0x022250D6ULL;
-constexpr std::uintptr_t kRvaCResErrCleanupRet2 = 0x022253D3ULL;
-constexpr std::uintptr_t kRvaCResErrCleanupRet3 = 0x022228B5ULL;
-std::atomic<bool>        g_rollbackBatchActive{ false };
-std::uint32_t            g_rollbackBatchCurIdx    = 0U;
-std::uint32_t            g_rollbackBatchEnd       = 0U;
-std::uint32_t            g_rollbackNewOrphanStart = kInvalidOrphanIdx;
+//   - 0x1422212CE -> next 0x1422212D3 (FUN_1422211c0 StreamRing eviction when mRefCount == 1)
+constexpr std::uintptr_t kRvaCResErrCleanupRet1      = 0x022250D6ULL;
+constexpr std::uintptr_t kRvaCResErrCleanupRet2      = 0x022253D3ULL;
+constexpr std::uintptr_t kRvaCResErrCleanupRet3      = 0x022228B5ULL;
+constexpr std::uintptr_t kRvaStreamRingEvictRet      = 0x022212D3ULL;
+std::atomic<std::uint8_t> g_batchExecMode{ kBatchModeNone };
+std::uint32_t             g_rollbackBatchCurIdx    = 0U;
+std::uint32_t             g_rollbackBatchEnd       = 0U;
+std::uint32_t             g_rollbackNewOrphanStart = kInvalidOrphanIdx;
 
 // Mechanism 3 detours
 BootDetour g_hkNDrawResCtor;
@@ -269,6 +308,125 @@ inline bool IsCResFailedLoadCleanupRet(std::uintptr_t retAddr) noexcept {
     return rva == kRvaCResErrCleanupRet1 ||
            rva == kRvaCResErrCleanupRet2 ||
            rva == kRvaCResErrCleanupRet3;
+}
+
+inline bool IsCResStreamRingEvictRet(std::uintptr_t retAddr) noexcept {
+    if (!g_exeBase) return false;
+    return (retAddr - g_exeBase) == kRvaStreamRingEvictRet;
+}
+
+inline bool IsRTextureVft(std::uintptr_t vft) noexcept {
+    if (!g_exeBase) return false;
+    return vft == (g_exeBase + kRvaRTextureVft) ||
+           vft == (g_exeBase + kRvaRExternalTextureVft) ||
+           vft == (g_exeBase + kRvaRRenderTargetTextureVft) ||
+           vft == (g_exeBase + kRvaRSceneTextureVft);
+}
+
+bool IsRTextureObjectSEH(const void* obj) noexcept {
+    if (!obj || !g_exeBase) return false;
+    bool res = false;
+    EnterBootSehProbe();
+    __try {
+        const std::uintptr_t vft = *reinterpret_cast<const std::uintptr_t*>(obj);
+        res = IsRTextureVft(vft);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        res = false;
+    }
+    LeaveBootSehProbe();
+    return res;
+}
+
+// Read-only SEH-protected StreamRing membership guard for `rTexture` (Crash B / 16316.dmp fix):
+// `rTexture::load` (`0x1422EA5C6`) calls `FUN_142225b50(sMhResource, tex, r8b=1)` which executes
+// `cResource::addRef(tex)` (+1 ref owned by StreamRing) and inserts `tex` into global
+// `StreamRing[10][0x2000]` at `exeBase + 0x05123A40`. StreamRing retains that +1 ref until
+// `MonitorThread` moves `tex` to `[sMhResource + 0x217190]` and `FUN_1422211c0` observes
+// `mRefCount == 1` and releases it (`ret 0x022212D3`).
+// Therefore:
+//   - Hard floor (`minRefFloor == 1`, all quarantine `kResCResource` releases): while `tex` is
+//     present in StreamRing (or its pending eviction / in-flight queues), `curRef <= 1` means ONLY
+//     StreamRing holds a ref -> dropping `1 -> 0` ALWAYS destroys `[tex+0xA8]` underneath
+//     `MonitorThread` (`FUN_142220ac0+0x54`)!
+//   - Speculative orphan / Tier-5 floor (`minRefFloor == 2`, `kExecTagExclOrphan`): when `curRef <= 2`
+//     for a StreamRing-registered `rTexture`, at most 1 external ref remains alongside StreamRing's
+//     own ref; skipping the speculative orphan release prevents a latent `-1` deficit if that ref
+//     belongs to a surviving excluded-slot / Hub owner (trading a rare benign 1-texture cache
+//     retention for 100% immunity against deferred `MonitorThread` crashes on Hub unload).
+bool ShouldSkipStreamRingTextureReleaseSEH(const void* obj, std::int32_t minRefFloor) noexcept {
+    if (!obj || !g_exeBase || minRefFloor <= 0) return false;
+    bool shouldSkip = false;
+    EnterBootSehProbe();
+    __try {
+        const std::uintptr_t vft = *reinterpret_cast<const std::uintptr_t*>(obj);
+        if (IsRTextureVft(vft)) {
+            const auto* bytes = reinterpret_cast<const std::uint8_t*>(obj);
+            const std::int32_t curRef = *reinterpret_cast<const volatile std::int32_t*>(bytes + 0x5CU);
+            if (curRef <= minRefFloor) {
+                const auto* const streamRing = reinterpret_cast<void* const volatile*>(g_exeBase + kRvaStreamRing);
+                const void* const mgr        = GetLiveSMhResource();
+                const auto* const mgrBytes   = reinterpret_cast<const std::uint8_t*>(mgr);
+                const std::uint32_t hintedRing = *reinterpret_cast<const std::uint32_t*>(bytes + 0xD4U);
+
+                // 1. Scan full hinted ring (0..0x1FFF) first to avoid any race with maxIdx[ring] update.
+                if (hintedRing < kStreamRingCount) {
+                    const std::size_t ringBase = static_cast<std::size_t>(hintedRing) * kStreamRingSlots;
+                    for (std::uint32_t s = 0U; s < kStreamRingSlots; ++s) {
+                        if (streamRing[ringBase + s] == obj) {
+                            shouldSkip = true;
+                            break;
+                        }
+                    }
+                }
+
+                // 2. Scan remaining rings up to inclusive maxIdx[r] + 1 (or full ring if mgr is unavailable).
+                if (!shouldSkip) {
+                    const auto* const maxIdxArr = mgrBytes
+                        ? reinterpret_cast<const volatile std::uint32_t*>(mgrBytes + kOffSMhResStreamMaxIdx)
+                        : nullptr;
+                    for (std::uint32_t r = 0U; r < kStreamRingCount && !shouldSkip; ++r) {
+                        if (r == hintedRing) continue;
+                        std::uint32_t limit = kStreamRingSlots;
+                        if (maxIdxArr != nullptr) {
+                            const std::uint32_t m = maxIdxArr[r];
+                            limit = (m < kStreamRingSlots) ? (m + 1U) : kStreamRingSlots;
+                        }
+                        const std::size_t ringBase = static_cast<std::size_t>(r) * kStreamRingSlots;
+                        for (std::uint32_t s = 0U; s < limit; ++s) {
+                            if (streamRing[ringBase + s] == obj) {
+                                shouldSkip = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+
+                // 3. Also check MonitorThread -> FUN_1422211c0 pending eviction & in-flight mip queues.
+                if (!shouldSkip && mgrBytes != nullptr) {
+                    const auto* const evictQ = reinterpret_cast<void* const volatile*>(mgrBytes + kOffSMhResEvictQueue);
+                    for (std::uint32_t i = 0U; i < kSMhResEvictQueueSlots; ++i) {
+                        if (evictQ[i] == obj) {
+                            shouldSkip = true;
+                            break;
+                        }
+                    }
+                }
+                if (!shouldSkip && mgrBytes != nullptr) {
+                    const auto* const inflightQ = reinterpret_cast<void* const volatile*>(mgrBytes + kOffSMhResInflightQueue);
+                    for (std::uint32_t i = 0U; i < kSMhResInflightQueueSlots; ++i) {
+                        if (inflightQ[i] == obj) {
+                            shouldSkip = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        shouldSkip = false;
+    }
+    LeaveBootSehProbe();
+    return shouldSkip;
 }
 
 void RecordExclAcquire(void* obj, void* mgr, std::uint8_t kind) noexcept {
@@ -642,22 +800,64 @@ void* GetInlinedBaseChildSEH(const void* obj) noexcept {
 std::uint32_t g_nestedChildCancelCounter = 0U;
 
 void CancelPendingRollbackEntry(void* obj, std::uint8_t kind) noexcept {
-    if (!obj || !IsInQuarantineOp() || !g_rollbackBatchActive.load(std::memory_order_acquire)) return;
+    if (!obj || !IsInQuarantineOp()) return;
+    const std::uint8_t mode = g_batchExecMode.load(std::memory_order_acquire);
+    if (mode == kBatchModeNone) return;
     ++g_nestedChildCancelCounter;
+
+    if (mode == kBatchModeClearAll) {
+        // ClearAllEpochs mode: cancel ONLY speculative excluded-slot orphan pins (`kExecTagExclOrphan`),
+        // NEVER legitimate deferred game releases (`kExecTagNormal`), so parent dtors releasing child
+        // rTextures/glyphs cannot double-decrement `mRefCount` while distinct deferred releases still run!
+        if (g_execBatch) {
+            const std::uint32_t start = g_rollbackBatchCurIdx + 1U;
+            const std::uint32_t end   = g_rollbackBatchEnd;
+            for (std::uint32_t i = start; i < end; ++i) {
+                JournalEntry& e = g_execBatch[i];
+                if (e.reserved == kExecTagExclOrphan && e.kind == kind && e.obj == obj) {
+                    e.obj = nullptr;
+                    return;
+                }
+            }
+        }
+        if ((kind == kResCResource || kind == kResOutlineGlyph || kind == kResDistFieldGlyph) &&
+            g_exclCResOrphans) {
+            ::AcquireSRWLockExclusive(&g_quarLock);
+            for (std::uint32_t i = 0U; i < g_exclCResOrphanCount; ++i) {
+                const JournalEntry& e = g_exclCResOrphans[i];
+                if (e.obj == obj && e.kind == kind) {
+                    RemoveOrphanHashLocked(obj, kind, i);
+                    const std::uint32_t last = g_exclCResOrphanCount - 1U;
+                    if (i != last) {
+                        const JournalEntry moved = g_exclCResOrphans[last];
+                        g_exclCResOrphans[i] = moved;
+                        UpdateOrphanHashIdxLocked(moved.obj, moved.kind, last, i);
+                    }
+                    g_exclCResOrphans[last].obj = nullptr;
+                    --g_exclCResOrphanCount;
+                    break;
+                }
+            }
+            ::ReleaseSRWLockExclusive(&g_quarLock);
+        }
+        return;
+    }
+
     if (g_execBatch) {
         const std::uint32_t start = g_rollbackBatchCurIdx + 1U;
         const std::uint32_t end   = g_rollbackBatchEnd;
         if (start < end) {
             for (std::uint32_t i = start; i < end; ++i) {
                 JournalEntry& e = g_execBatch[i];
-                if (e.reserved == 1U && e.kind == kind && e.obj == obj) {
+                if ((e.reserved == kExecTagAddRefUndo || e.reserved == kExecTagExclOrphan) &&
+                    e.kind == kind && e.obj == obj) {
                     e.obj = nullptr;
                     return;
                 }
             }
             for (std::uint32_t i = start; i < end; ++i) {
                 JournalEntry& e = g_execBatch[i];
-                if (e.reserved == 0U && e.kind == kind && e.obj == obj) {
+                if (e.reserved == kExecTagNormal && e.kind == kind && e.obj == obj) {
                     e.obj = nullptr;
                     return;
                 }
@@ -692,7 +892,8 @@ void CancelPendingRollbackEntry(void* obj, std::uint8_t kind) noexcept {
 void ExecuteSingleRelease(const JournalEntry& e) noexcept {
     if (!e.obj) return;
     if (!IsLiveTrackedObjectSEH(e.obj, e.kind)) return;
-    const bool inRollback = IsInQuarantineOp() && g_rollbackBatchActive.load(std::memory_order_acquire);
+    const bool inRollback = IsInQuarantineOp() &&
+                            (g_batchExecMode.load(std::memory_order_acquire) == kBatchModeRollback);
     switch (e.kind) {
         case kResNDrawResource: {
             SanitizeMaterialBeforeReleaseSEH(e.obj);
@@ -730,6 +931,10 @@ void ExecuteSingleRelease(const JournalEntry& e) noexcept {
             break;
         }
         case kResCResource: {
+            const std::int32_t streamRingFloor = (e.reserved == kExecTagExclOrphan) ? 2 : 1;
+            if (ShouldSkipStreamRingTextureReleaseSEH(e.obj, streamRingFloor)) {
+                break;
+            }
             void* mgr = e.mgr ? e.mgr : GetLiveSMhResource();
             if (mgr) {
                 g_hkCResRelease.Original<CResReleaseFn>()(mgr, e.obj);
@@ -755,24 +960,24 @@ void ExecuteSingleRelease(const JournalEntry& e) noexcept {
     }
 }
 
-void ExecuteBatchReleases(JournalEntry* batch, std::uint32_t count, bool isRollbackBatch) noexcept {
+void ExecuteBatchReleases(JournalEntry* batch, std::uint32_t count, BatchExecMode mode) noexcept {
     if (!batch || count == 0U) return;
     SetInQuarantineOp(true);
-    if (isRollbackBatch) {
+    if (mode != kBatchModeNone) {
         g_rollbackBatchEnd    = count;
         g_rollbackBatchCurIdx = 0U;
-        g_rollbackBatchActive.store(true, std::memory_order_release);
+        g_batchExecMode.store(mode, std::memory_order_release);
     }
     for (std::uint32_t i = 0U; i < count; ++i) {
-        if (isRollbackBatch) {
+        if (mode != kBatchModeNone) {
             g_rollbackBatchCurIdx = i;
         }
         if (batch[i].obj != nullptr) {
             ExecuteSingleRelease(batch[i]);
         }
     }
-    if (isRollbackBatch) {
-        g_rollbackBatchActive.store(false, std::memory_order_release);
+    if (mode != kBatchModeNone) {
+        g_batchExecMode.store(kBatchModeNone, std::memory_order_release);
         g_rollbackBatchCurIdx = 0U;
         g_rollbackBatchEnd    = 0U;
     }
@@ -808,7 +1013,8 @@ std::uint8_t __fastcall Detour_NDrawResAddRef(void* self) noexcept {
 }
 
 void __fastcall Detour_NDrawResReleaseA(void* self) noexcept {
-    const bool    inRollback = (self != nullptr) && IsInQuarantineOp() && g_rollbackBatchActive.load(std::memory_order_acquire);
+    const bool    inRollback = (self != nullptr) && IsInQuarantineOp() &&
+                               (g_batchExecMode.load(std::memory_order_acquire) == kBatchModeRollback);
     void*         matChildren[256];
     std::uint32_t matChildCount = 0U;
     std::uint32_t cancelBefore  = 0U;
@@ -835,7 +1041,8 @@ void __fastcall Detour_NDrawResReleaseA(void* self) noexcept {
 }
 
 void __fastcall Detour_NDrawResReleaseB(void* self) noexcept {
-    const bool    inRollback = (self != nullptr) && IsInQuarantineOp() && g_rollbackBatchActive.load(std::memory_order_acquire);
+    const bool    inRollback = (self != nullptr) && IsInQuarantineOp() &&
+                               (g_batchExecMode.load(std::memory_order_acquire) == kBatchModeRollback);
     void*         matChildren[256];
     std::uint32_t matChildCount = 0U;
     std::uint32_t cancelBefore  = 0U;
@@ -884,7 +1091,7 @@ void __fastcall Detour_NDrawBaseAddRef(void* self) noexcept {
 
 void __fastcall Detour_NDrawBaseRelease(void* self) noexcept {
     if (!self) return;
-    if (IsInQuarantineOp() && g_rollbackBatchActive.load(std::memory_order_acquire)) {
+    if (IsInQuarantineOp() && g_batchExecMode.load(std::memory_order_acquire) == kBatchModeRollback) {
         CancelPendingRollbackEntry(self, kResNDrawBase);
         void* underlying = GetInlinedBaseChildSEH(self);
         if (underlying != nullptr) {
@@ -1010,8 +1217,16 @@ void* __fastcall Detour_CResFun2225b0(void* mgr, std::uint64_t a2, std::uint64_t
 
 void __fastcall Detour_CResRelease(void* mgr, void* res) noexcept {
     const auto retAddr = reinterpret_cast<std::uintptr_t>(_ReturnAddress());
-    if (res && IsInQuarantineOp() && g_rollbackBatchActive.load(std::memory_order_acquire)) {
+    if (res && IsInQuarantineOp() && g_batchExecMode.load(std::memory_order_acquire) != kBatchModeNone) {
         CancelPendingRollbackEntry(res, kResCResource);
+    } else if (res && IsCResStreamRingEvictRet(retAddr)) {
+        // FUN_1422211c0 (0x1422212CE -> ret 0x1422212D3): StreamRing eviction release when
+        // mRefCount == 1 (already removed from StreamRing by MonitorThread). Never defer into
+        // g_releases[]; run inside ScopedSideArenaGuard so rTexture::~rTexture also releases
+        // its owned [rTexture+0xA8] nDraw::Texture synchronously without journaling!
+        ScopedSideArenaGuard sideScope;
+        g_hkCResRelease.Original<CResReleaseFn>()(mgr, res);
+        return;
     } else if (res && ShouldTrack() && !IsCResFailedLoadCleanupRet(retAddr) &&
                DeferRelease(res, mgr, kResCResource, 0U)) {
         return;
@@ -1044,7 +1259,7 @@ void* __fastcall Detour_OutlineFontRequest(void* self, void* font, std::uint32_t
 }
 
 void __fastcall Detour_OutlineFontRelease(void* mgr, void* glyph) noexcept {
-    if (glyph && IsInQuarantineOp() && g_rollbackBatchActive.load(std::memory_order_acquire)) {
+    if (glyph && IsInQuarantineOp() && g_batchExecMode.load(std::memory_order_acquire) != kBatchModeNone) {
         CancelPendingRollbackEntry(glyph, kResOutlineGlyph);
     } else if (mgr && glyph && ShouldTrack() && DeferRelease(glyph, mgr, kResOutlineGlyph, 0U)) {
         return;
@@ -1069,7 +1284,7 @@ void* __fastcall Detour_DistanceFieldRequest(void* self, std::uint64_t a2, void*
 }
 
 void __fastcall Detour_DistanceFieldRelease(void* mgr, void* glyph) noexcept {
-    if (glyph && IsInQuarantineOp() && g_rollbackBatchActive.load(std::memory_order_acquire)) {
+    if (glyph && IsInQuarantineOp() && g_batchExecMode.load(std::memory_order_acquire) != kBatchModeNone) {
         CancelPendingRollbackEntry(glyph, kResDistFieldGlyph);
     } else if (mgr && glyph && ShouldTrack() && DeferRelease(glyph, mgr, kResDistFieldGlyph, 0U)) {
         return;
@@ -1371,7 +1586,7 @@ bool __fastcall Api_RollbackToEpoch(std::uint32_t targetFrame) noexcept {
                 ++writeIdx;
             } else if (e.reserved == 2U) {
                 JournalEntry copy = e;
-                copy.reserved = 1U; // Duplicate orphan release (cancellable by Tier 0 cResource dtors)
+                copy.reserved = kExecTagExclOrphan; // Speculative Tier-5 orphan release (cancellable + StreamRing floor=2)
                 g_execBatch[batchCount++] = copy;
             }
         }
@@ -1383,7 +1598,7 @@ bool __fastcall Api_RollbackToEpoch(std::uint32_t targetFrame) noexcept {
     ::ReleaseSRWLockExclusive(&g_quarLock);
 
     // Execute outside lock with transitive child-release & first-time orphan cancellation enabled!
-    ExecuteBatchReleases(g_execBatch, batchCount, true);
+    ExecuteBatchReleases(g_execBatch, batchCount, kBatchModeRollback);
     g_rollbackNewOrphanStart = kInvalidOrphanIdx;
 
     // Un-quarantine sim VM chunks freed after `targetFrame` (keeping their VAs mapped for Mirror restore!)
@@ -1467,7 +1682,7 @@ std::uint32_t __fastcall Api_EvictEpochsBefore(std::uint32_t oldestFrame) noexce
         ::ReleaseSRWLockExclusive(&g_quarLock);
 
         if (execCount == 0U) break;
-        ExecuteBatchReleases(g_execBatch, execCount, false);
+        ExecuteBatchReleases(g_execBatch, execCount, kBatchModeNone);
         totalExec += execCount;
         if (!morePending) break;
     }
@@ -1503,19 +1718,32 @@ void __fastcall Api_ClearAllEpochs() noexcept {
             JournalEntry& e = g_releases[i];
             if (e.obj != nullptr && e.reserved == 0U) {
                 JournalEntry copy = e;
-                copy.reserved = 0U;
+                copy.reserved = kExecTagNormal;
                 g_execBatch[execCount++] = copy;
                 e.obj = nullptr;
             }
         }
 
-        // Pillar 1/3 deduplicated excluded-slot orphans
+        // Pillar 1/3 deduplicated excluded-slot orphans (tagged kExecTagExclOrphan so parent dtors
+        // in Tier 0 g_releases or earlier non-rTexture orphans cancel child rTexture/glyph orphans!):
+        // Sub-pass 0: non-rTexture orphans (e.g. rMaterial/rModel in Slot 0x11, glyphs)
+        // Sub-pass 1: rTexture orphans (Slot 0x10) after all potential parent owners!
         if (g_exclCResOrphans) {
-            for (std::uint32_t i = 0U; i < g_exclCResOrphanCount && execCount < kMaxExecBatch; ++i) {
+            for (std::uint32_t i = 0U; i < g_exclCResOrphanCount; ++i) {
                 JournalEntry& e = g_exclCResOrphans[i];
                 if (e.obj != nullptr) {
-                    g_execBatch[execCount++] = e;
-                    e.obj = nullptr;
+                    e.reserved = (e.kind == kResCResource && IsRTextureObjectSEH(e.obj)) ? 1U : 0U;
+                }
+            }
+            for (std::uint16_t sub = 0U; sub < 2U; ++sub) {
+                for (std::uint32_t i = 0U; i < g_exclCResOrphanCount && execCount < kMaxExecBatch; ++i) {
+                    JournalEntry& e = g_exclCResOrphans[i];
+                    if (e.obj != nullptr && e.reserved == sub) {
+                        JournalEntry copy = e;
+                        copy.reserved = kExecTagExclOrphan;
+                        g_execBatch[execCount++] = copy;
+                        e.obj = nullptr;
+                    }
                 }
             }
         }
@@ -1526,7 +1754,7 @@ void __fastcall Api_ClearAllEpochs() noexcept {
                 JournalEntry& e = g_releases[i];
                 if (e.obj != nullptr && e.reserved == tier) {
                     JournalEntry copy = e;
-                    copy.reserved = 0U;
+                    copy.reserved = kExecTagNormal;
                     g_execBatch[execCount++] = copy;
                     e.obj = nullptr;
                 }
@@ -1549,6 +1777,7 @@ void __fastcall Api_ClearAllEpochs() noexcept {
             std::uint32_t writeIdx = 0U;
             for (std::uint32_t i = 0U; i < g_exclCResOrphanCount; ++i) {
                 if (g_exclCResOrphans[i].obj != nullptr) {
+                    g_exclCResOrphans[i].reserved = 0U;
                     if (writeIdx != i) g_exclCResOrphans[writeIdx] = g_exclCResOrphans[i];
                     ++writeIdx;
                 }
@@ -1568,7 +1797,7 @@ void __fastcall Api_ClearAllEpochs() noexcept {
         ::ReleaseSRWLockExclusive(&g_quarLock);
 
         if (execCount > 0U) {
-            ExecuteBatchReleases(g_execBatch, execCount, false);
+            ExecuteBatchReleases(g_execBatch, execCount, kBatchModeClearAll);
         }
         if (allDrained || execCount == 0U) break;
     }
