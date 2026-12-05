@@ -16,19 +16,21 @@
 | :--- | :--- | :--- | :--- | :--- |
 | **底层加载器** | **Stracker's Loader** (`dinput8.dll`) | Nexus Mods（社区标准） | **必需** | 加载 `nativePC\plugins\` 下的 C++ 原生 DLL 插件 |
 | **底层加载器** | **`!CRCBypass.dll`** | Nexus Mods（15.23 必备） | **必需** | 解除 15.23 内存校验保护，允许安装底层 Hook |
-| **底层加载器** | **补丁版 SharpPluginLoader (`winmm.dll`)** | 已内置于 [`Miraboreasyu/mhw-rng`](https://github.com/Miraboreasyu/mhw-rng) 发布包根目录 | **必需**（若用 SPL） | 修复返回标题画面时 `ResizeBuffers` 重复挂接窗口过程成环导致的**键鼠/手柄输入失灵**问题 |
+| **底层加载器** | **补丁版 SharpPluginLoader (`winmm.dll`)** | 已内置于 [`Miraboreasyu/mhw-rng`](https://github.com/Miraboreasyu/mhw-rng) 发布包根目录 | **必需** | 进程启动时通过静态导入提前预加载 `dinput8.dll`，使 `mhw_tas_boot.dll` 在 `MtMain` 前完成挂钩（启用 DX11 回退/即时存档必备）；同时修复返回标题画面时 `ResizeBuffers` 重复挂接窗口过程成环导致的**键鼠/手柄输入失灵**问题 |
 | **确定性内核** | **`mhw-rng` (MIRA 微内核)** | [`Miraboreasyu/mhw-rng`](https://github.com/Miraboreasyu/mhw-rng) | **必需** | 提供确定性 RNG / MasterSeed / Hook 调度主机，承载 `rng_tas.dll` 及可选子插件 `rng_thk.dll`、`rng_crit.dll` |
 | **TAS 引擎** | **`mhw-tas`** (`mhw_tas_boot.dll` + `rng_tas.dll` + 可选 `mhw_tas_studio.exe`) | **本仓库** ([`Miraboreasyu/mhw-tas`](https://github.com/Miraboreasyu/mhw-tas)) | **必需** | `mhw_tas_boot.dll`（Pre-`MtMain` 内存隔离，仅导入 `KERNEL32.dll`，驱动 DX11 0-ULP 回退/即时存档）+ `rng_tas.dll`（31 个校验 Hook + 游戏内 UI + 快捷键） |
 | **游戏内 UI & 快捷键** | **`mhw-overlay`** | [`Miraboreasyu/mhw-overlay`](https://github.com/Miraboreasyu/mhw-overlay) | **强烈推荐** | 统一 DX11/DX12/4K HDR 2D 叠加层：提供 **6 子视图 Studio 级游戏内 TAS 面板**、**12 组全局快捷键**、**Pin 只读常驻模式** 与 **4 个可独立隐藏的战斗 HUD** |
 | **稳帧动态分辨率** | **`mhw-dynres`** | [`Miraboreasyu/mhw-dynres`](https://github.com/Miraboreasyu/mhw-dynres) | **强烈推荐** | 基于硬件 GPU 时间戳动态调节游戏原生 `ContentScale`，**4K / 高画质 / 多叠加层同开时稳住目标帧率**，且对 TAS 确定性 **100% 零影响** |
 | **无缝重开 & 配装** | **`Better-IN-Q`** | [`Miraboreasyu/Better-IN-Q`](https://github.com/Miraboreasyu/Better-IN-Q) | **强烈推荐** | 实现 `-r` / `Play -r` / `Rec -r` / `Restart F0` / `Verify10` 一键无缝重开、录像 `[betterinq]` 配装/猫饭绑定与 AutoRec 联动 |
-| **判定盒 / 地形透视** | **`MHW-Hitbox-Frame-Inspector` (`mhw_hfi`)** | [`Miraboreasyu/MHW-Hitbox-Frame-Inspector`](https://github.com/Miraboreasyu/MHW-Hitbox-Frame-Inspector) | 可选 | 实时 3D 攻击框 / 受击框 / `.sbc` 地形碰撞体与帧冻结可视化，共用 `mhw-overlay` 面板的 `HFI / Hitbox` 标签页，热键零冲突 |
+
+> **为什么必须安装补丁版 SharpPluginLoader（`winmm.dll`）？**
+> `MonsterHunterWorld.exe` 是在 `setDefaultAppAllocator` 已初始化 `sAllocatorTable[1]` **之后**才动态加载 `dinput8.dll` 的，因此仅安装 Stracker's Loader 会导致 `mhw_tas_boot.dll` 加载过晚（触发 `kBootTooLate`，禁用 DX11 回退与即时存档并降级为 Rerun-Only 模式）。由于 `winmm.dll` 由游戏在进程启动时静态导入，**补丁版 SharpPluginLoader `winmm.dll`**（已打包在 [`Miraboreasyu/mhw-rng`](https://github.com/Miraboreasyu/mhw-rng) 发布包根目录，并同步修复返回标题 `ResizeBuffers` 引发的 `WndProc` 输入失灵）能够提前预加载 `dinput8.dll`，确保 `mhw_tas_boot.dll` 在 `MtMain` 之前完成 Hook。
 
 ---
 
 ### 1.2 为什么强烈推荐搭配 `mhw-dynres`？（核心配合说明）
 
-在 4K 高画质、复杂场景（如古代树森林、虚黑城黑龙火焰特效）下进行 **1x 实时 TAS 录制 / 回放观察**，或同时开启 `mhw-overlay` 战斗 HUD 与 `mhw_hfi` 3D 判定盒时，GPU 渲染负载波动很容易导致实时帧率跌破目标帧率（例如 60 FPS 或 90 FPS），让手操录制的体感发粘、节拍不稳。
+在 4K 高画质、复杂场景（如古代树森林、虚黑城黑龙火焰特效）下进行 **1x 实时 TAS 录制 / 回放观察**，或同时开启 `mhw-overlay` 面板与战斗 HUD 时，GPU 渲染负载波动很容易导致实时帧率跌破目标帧率（例如 60 FPS 或 90 FPS），让手操录制的体感发粘、节拍不稳。
 
 [`Miraboreasyu/mhw-dynres`](https://github.com/Miraboreasyu/mhw-dynres) 专门为此设计，与 `mhw-tas` 是绝配：
 
@@ -49,7 +51,7 @@
 <MHW Root>\
 ├── MonsterHunterWorld.exe
 ├── dinput8.dll                              # [必需] Stracker's Loader
-├── winmm.dll                                # [必需*] 补丁版 SharpPluginLoader (来自 mhw-rng 发布包根目录)
+├── winmm.dll                                # [必需] 补丁版 SharpPluginLoader (来自 mhw-rng 发布包根目录；提前预加载 dinput8.dll 以启用 DX11 回退)
 └── nativePC\
     └── plugins\
         ├── !CRCBypass.dll                   # [必需] 15.23 CRC 绕过 (放在 plugins 根目录)
@@ -63,7 +65,6 @@
         ├── BetterINQ.dll                    # [强烈推荐] 任务重开与配装管理 (来自 Better-IN-Q)
         ├── BetterINQ\
         │   └── BetterINQ.ini                # [强烈推荐] 需配置 [Api] 白名单 (见下文)
-        ├── mhw_hfi.dll                      # [可选] 3D 判定盒 / 地形查看器 (来自 MHW-Hitbox-Frame-Inspector)
         └── mhw_rng\
             ├── rng_tas.dll                  # [必需] 来自 mhw-tas-plugin-v1.1.0.zip (MIRA 子插件)
             ├── rng_thk.dll                  # [可选] AI 招式序列控制 (来自 mhw-rng)
@@ -133,7 +134,7 @@ Whitelist=tas.*.dll,rng_tas.dll
 
 ### 4.2 检查 `<MHW Root>\nativePC\plugins\mhw_overlay.log`
 
-- 确认 DX11（或 DX12）渲染后端初始化成功，且已注册 `TAS` 标签页（以及你安装的 `DynRes`、`HFI / Hitbox` 等协同标签页）。
+- 确认 DX11（或 DX12）渲染后端初始化成功，且已注册 `TAS` 标签页（以及你安装的 `DynRes` 等协同标签页）。
 - 在游戏中按 **`F10`**，屏幕右侧应弹出统一叠加层抽屉，顶部可见 `TAS`、`Overlay`（以及 `DynRes` 等）标签页。
 
 ---
@@ -200,7 +201,7 @@ Whitelist=tas.*.dll,rng_tas.dll
 ### Q1：面板顶部一直显示橙色 `DX12:RERUN` 或灰色 `NO BOOT`，无法使用回退与 `S1..S5`？
 - **显示 `DX12:RERUN`**：你当前运行在 DirectX 12 模式。Path P1 0-ULP 回退隔离仅支持 DX11——请在游戏主菜单关闭 DirectX 12（或设置 `graphics_option.ini` 中 `DirectX12Enable=Off`）后重启游戏。
 - **显示 `NO BOOT`**：说明 `mhw_tas_boot.dll` 未被加载器加载。请确认 `mhw_tas_boot.dll` 放在 **`<MHW Root>\nativePC\plugins\mhw_tas_boot.dll`**（Stracker's Loader 插件根目录），**不要**错放进 `nativePC\plugins\mhw_rng\`！
-- **日志出现 `tooLate=1`**：说明 `mhw_tas_boot.dll` 被延迟加载于引擎初始化之后。请确认它由 `dinput8.dll` 在游戏启动时直接加载，而非中途热注入。
+- **日志出现 `tooLate=1`（`kBootTooLate`，DX11 回退与即时存档被禁用，退回 Rerun-Only）**：`MonsterHunterWorld.exe` 在 `setDefaultAppAllocator` 初始化 `sAllocatorTable[1]` 之后才动态加载 `dinput8.dll`，仅装 Stracker's Loader 会导致 `mhw_tas_boot.dll` 加载过晚。请务必将 [`Miraboreasyu/mhw-rng`](https://github.com/Miraboreasyu/mhw-rng) 发布包根目录的**补丁版 SharpPluginLoader `winmm.dll`** 放入 `<MHW Root>\winmm.dll`，借其静态导入在进程启动极早期预加载 `dinput8.dll`（同时勿中途热注入 `mhw_tas_boot.dll`）。
 
 ### Q2：按 `F6` / `F10` 没反应，也看不到游戏内 TAS 面板和战斗 HUD？
 - 游戏内图形面板与 12 组全局快捷键由 **`mhw-overlay`** 提供。请确认已从 [`Miraboreasyu/mhw-overlay`](https://github.com/Miraboreasyu/mhw-overlay) 安装 `nativePC\plugins\mhw_overlay.dll`，并在 `mhw_rng.log` 中检查是否输出 `[tas] Attached to mhw_overlay.dll ABI v1 ...`。

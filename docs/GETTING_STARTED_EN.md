@@ -16,19 +16,21 @@ Because a full MHW TAS setup coordinates several focused mods working together, 
 | :--- | :--- | :--- | :--- | :--- |
 | **Loaders** | **Stracker's Loader** (`dinput8.dll`) | Nexus Mods (community standard) | **Required** | Loads native C++ DLL plugins from `nativePC\plugins\` |
 | **Loaders** | **`!CRCBypass.dll`** | Nexus Mods (required on 15.23) | **Required** | Disables 15.23 code integrity checks so engine hooks can install |
-| **Loaders** | **Patched SharpPluginLoader (`winmm.dll`)** | Bundled at the root of [`Miraboreasyu/mhw-rng`](https://github.com/Miraboreasyu/mhw-rng) release zips | **Required** (if using SPL) | Fixes the title-return `ResizeBuffers` `WndProc` hook-cycle bug that causes keyboard/gamepad input freeze |
+| **Loaders** | **Patched SharpPluginLoader (`winmm.dll`)** | Bundled at the root of [`Miraboreasyu/mhw-rng`](https://github.com/Miraboreasyu/mhw-rng) release zips | **Required** | Statically imported at process startup to preload `dinput8.dll` before `MtMain` (required for `mhw_tas_boot.dll` DX11 rewind/savestates), and fixes the title-return `ResizeBuffers` `WndProc` hook-cycle input freeze |
 | **Core Kernel** | **`mhw-rng` (MIRA Microkernel)** | [`Miraboreasyu/mhw-rng`](https://github.com/Miraboreasyu/mhw-rng) | **Required** | Deterministic RNG / MasterSeed / hook-dispatch kernel that hosts `rng_tas.dll` (and optional `rng_thk.dll` / `rng_crit.dll`) |
 | **TAS Engine** | **`mhw-tas`** (`mhw_tas_boot.dll` + `rng_tas.dll` + optional `mhw_tas_studio.exe`) | **This Repo** ([`Miraboreasyu/mhw-tas`](https://github.com/Miraboreasyu/mhw-tas)) | **Required** | `mhw_tas_boot.dll` (pre-`MtMain` allocator isolation for DX11 Path P1 0-ULP rewind/savestates, `KERNEL32.dll`-only) + `rng_tas.dll` (31 verified hooks + in-game UI + hotkeys) |
 | **In-Game UI & Hotkeys** | **`mhw-overlay`** | [`Miraboreasyu/mhw-overlay`](https://github.com/Miraboreasyu/mhw-overlay) | **Strongly Recommended** | Unified DX11/DX12/4K HDR 2D overlay hosting the **6-sub-view Studio-parity TAS drawer**, **12 global hotkeys**, **Pinned Read-Only mode**, and **4 individually hideable combat HUD widgets** |
 | **Dynamic Resolution** | **`mhw-dynres`** | [`Miraboreasyu/mhw-dynres`](https://github.com/Miraboreasyu/mhw-dynres) | **Strongly Recommended** | Drives MHW's native `ContentScale` from hardware GPU timestamps to hold target FPS at 4K/high settings with **100% 0-ULP determinism safety** |
 | **Quest Restart & Loadouts** | **`Better-IN-Q`** | [`Miraboreasyu/Better-IN-Q`](https://github.com/Miraboreasyu/Better-IN-Q) | **Strongly Recommended** | Enables fast seamless quest restart (`-r` / `Play -r` / `Rec -r` / `Restart F0` / `Verify10`), `[betterinq]` tape loadout binding, and AutoRec integration |
-| **Hitbox / Terrain Viewer** | **`MHW-Hitbox-Frame-Inspector` (`mhw_hfi`)** | [`Miraboreasyu/MHW-Hitbox-Frame-Inspector`](https://github.com/Miraboreasyu/MHW-Hitbox-Frame-Inspector) | Optional | Real-time 3D hitboxes, hurtboxes, `.sbc` terrain geometry, and frame-freeze inspection; shares the same `mhw-overlay` drawer (`HFI / Hitbox` tab) cleanly |
+
+> **Why Patched SharpPluginLoader (`winmm.dll`) Is Required**
+> `MonsterHunterWorld.exe` loads `dinput8.dll` dynamically **after** `setDefaultAppAllocator` has already initialized `sAllocatorTable[1]`, so Stracker's Loader alone loads `mhw_tas_boot.dll` too late (`kBootTooLate` -> DX11 Rewind & Savestates disabled, Rerun-Only fallback). Because `winmm.dll` is statically imported by the game at process startup, **SharpPluginLoader's patched `winmm.dll`** (bundled at the root of [`Miraboreasyu/mhw-rng`](https://github.com/Miraboreasyu/mhw-rng) release zips, which also fixes the title-return `ResizeBuffers` `WndProc` input freeze) preloads `dinput8.dll` early enough for `mhw_tas_boot.dll` to hook before `MtMain`.
 
 ---
 
 ### 1.2 Why & How to Pair `mhw-dynres` with `mhw-tas`
 
-During live 1x TAS recording, playback observation, or when running `mhw-overlay` combat HUDs + `mhw_hfi` 3D hitboxes simultaneously at 4K or high graphics settings (especially in GPU-heavy scenes like Ancient Forest or Castle Schrade Fatalis flames), GPU frame-time spikes can dip live FPS below your target rate (e.g. 60 or 90 FPS), making manual input rhythm feel sluggish.
+During live 1x TAS recording, playback observation, or when running the `mhw-overlay` drawer and combat HUDs at 4K or high graphics settings (especially in GPU-heavy scenes like Ancient Forest or Castle Schrade Fatalis flames), GPU frame-time spikes can dip live FPS below your target rate (e.g. 60 or 90 FPS), making manual input rhythm feel sluggish.
 
 [`Miraboreasyu/mhw-dynres`](https://github.com/Miraboreasyu/mhw-dynres) solves this cleanly alongside `mhw-tas`:
 
@@ -49,7 +51,7 @@ Extract each archive into `<MHW Root>` (the directory containing `MonsterHunterW
 <MHW Root>\
 ├── MonsterHunterWorld.exe
 ├── dinput8.dll                              # [Required] Stracker's Loader
-├── winmm.dll                                # [Required*] Patched SharpPluginLoader (from mhw-rng release zip root)
+├── winmm.dll                                # [Required] Patched SharpPluginLoader (from mhw-rng release zip root; preloads dinput8.dll early for DX11 rewind)
 └── nativePC\
     └── plugins\
         ├── !CRCBypass.dll                   # [Required] 15.23 CRC bypass (plugins root)
@@ -63,7 +65,6 @@ Extract each archive into `<MHW Root>` (the directory containing `MonsterHunterW
         ├── BetterINQ.dll                    # [Strongly Rec] Quest restart & loadout manager (from Better-IN-Q)
         ├── BetterINQ\
         │   └── BetterINQ.ini                # [Strongly Rec] Must enable [Api] whitelist (see below)
-        ├── mhw_hfi.dll                      # [Optional] 3D hitbox & terrain inspector (from MHW-Hitbox-Frame-Inspector)
         └── mhw_rng\
             ├── rng_tas.dll                  # [Required] from mhw-tas-plugin-v1.1.0.zip (MIRA sub-plugin)
             ├── rng_thk.dll                  # [Optional] AI move preset / RNG control (from mhw-rng)
@@ -131,7 +132,7 @@ Look for these three confirmation lines:
 
 ### 4.2 Check `<MHW Root>\nativePC\plugins\mhw_overlay.log`
 
-- Confirm the DX11 (or DX12) renderer attached cleanly and registered the `TAS` tab (plus `DynRes`, `HFI / Hitbox`, etc. if installed).
+- Confirm the DX11 (or DX12) renderer attached cleanly and registered the `TAS` tab (plus `DynRes`, etc. if installed).
 - Press **`F10`** in-game: the unified overlay drawer should open with the `TAS` and `Overlay` tabs visible.
 
 ---
@@ -198,7 +199,7 @@ For heavy multi-frame editing, fine KBM/hotbar tuning, camera ramping, and side-
 ### Q1: Rewind shows `DX12:RERUN` or `NO BOOT`, and `S1..S5` are disabled?
 - **`DX12:RERUN`**: You are running DirectX 12. Switch to DirectX 11 (`DirectX12Enable=Off` in `graphics_option.ini` or Title Screen Display options) and restart the game to enable Path P1 0-ULP rewind.
 - **`NO BOOT`**: `mhw_tas_boot.dll` was not loaded. Make sure it is placed at **`<MHW Root>\nativePC\plugins\mhw_tas_boot.dll`** (NOT inside `nativePC\plugins\mhw_rng\`).
-- **`tooLate=1` in `mhw_rng.log`**: `mhw_tas_boot.dll` was loaded after `MtMain` allocator initialization. Ensure Stracker's Loader (`dinput8.dll`) loads it at process startup rather than injecting it late.
+- **`tooLate=1` (`kBootTooLate`) in `mhw_rng.log` (DX11 Rewind & Savestates disabled, Rerun-Only fallback)**: `MonsterHunterWorld.exe` loads `dinput8.dll` dynamically after `setDefaultAppAllocator` has already initialized `sAllocatorTable[1]`, so Stracker's Loader alone loads `mhw_tas_boot.dll` too late. Install the **patched SharpPluginLoader `winmm.dll`** (bundled at the root of [`Miraboreasyu/mhw-rng`](https://github.com/Miraboreasyu/mhw-rng) release zips) at `<MHW Root>\winmm.dll` so its static import preloads `dinput8.dll` at process startup before `MtMain` (and do not late-inject `mhw_tas_boot.dll`).
 
 ### Q2: Pressing `F6` / `F10` does nothing and no in-game TAS panel appears?
 - The in-game drawer and 12 global hotkeys require **`mhw-overlay`**. Install `nativePC\plugins\mhw_overlay.dll` from [`Miraboreasyu/mhw-overlay`](https://github.com/Miraboreasyu/mhw-overlay) and check `mhw_rng.log` for `[tas] Attached to mhw_overlay.dll ABI v1 ...`.

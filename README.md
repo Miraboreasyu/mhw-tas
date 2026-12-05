@@ -37,12 +37,12 @@
 > 详细的多 Mod 生态矩阵、[`mhw-dynres`](https://github.com/Miraboreasyu/mhw-dynres) 配合指南与目录树见 **[新手快速上手指南](docs/GETTING_STARTED.md)**。
 
 1. **游戏版本**：*Monster Hunter: World — Iceborne* Steam 15.23（Build `15539686`），**强烈推荐 DirectX 11**（启用完整 0-ULP 回退与 `S1..S5` 即时存档）。
-2. **必需组件**：Stracker's Loader（`dinput8.dll`）、`!CRCBypass.dll`、[`mhw-rng`](https://github.com/Miraboreasyu/mhw-rng)（`mhw_rng.dll` + 根目录补丁版 `winmm.dll`）。
+2. **必需组件**：Stracker's Loader（`dinput8.dll`）、`!CRCBypass.dll`、**补丁版 SharpPluginLoader（`winmm.dll`）** 与 [`mhw-rng`](https://github.com/Miraboreasyu/mhw-rng)（`mhw_rng.dll`；补丁版 `winmm.dll` 已内置于 `mhw-rng` 发布包根目录）。
+   - **为何必须安装补丁版 `winmm.dll`**：`MonsterHunterWorld.exe` 在 `setDefaultAppAllocator` 初始化 `sAllocatorTable[1]` **之后**才动态加载 `dinput8.dll`，仅装 Stracker's Loader 会导致 `mhw_tas_boot.dll` 加载过晚（`kBootTooLate`，禁用 DX11 回退与即时存档并降级为 Rerun-Only）。由于 `winmm.dll` 在进程启动时由游戏静态导入，**补丁版 SharpPluginLoader `winmm.dll`**（同步修复返回标题 `ResizeBuffers` 引发的 `WndProc` 输入失灵）可提前预加载 `dinput8.dll`，使 `mhw_tas_boot.dll` 在 `MtMain` 前成功挂钩。
 3. **强烈推荐协同组件**：
    - [`mhw-overlay`](https://github.com/Miraboreasyu/mhw-overlay)（游戏内 6 子视图面板、4 个战斗 HUD 与 12 组全局热键）
    - [`mhw-dynres`](https://github.com/Miraboreasyu/mhw-dynres)（硬件 GPU 时间戳动态分辨率稳帧，100% 0-ULP 确定性安全，与 `mhw-overlay` 零冲突共存）
    - [`Better-IN-Q`](https://github.com/Miraboreasyu/Better-IN-Q)（在 `BetterINQ\BetterINQ.ini` 中配置 `[Api] Enabled=1`、`Whitelist=tas.*.dll,rng_tas.dll`）
-   - 可选：[`MHW-Hitbox-Frame-Inspector`](https://github.com/Miraboreasyu/MHW-Hitbox-Frame-Inspector)（3D 判定盒与 `.sbc` 地形透视）
 
 ---
 

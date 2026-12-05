@@ -37,12 +37,12 @@ Deterministic Tool-Assisted Speedrun (TAS) runtime engine and standalone Dear Im
 > See the **[Getting Started Guide](docs/GETTING_STARTED_EN.md)** for the full mod matrix, [`mhw-dynres`](https://github.com/Miraboreasyu/mhw-dynres) setup, exact directory tree, and troubleshooting.
 
 1. **Game Version**: *Monster Hunter: World — Iceborne* Steam 15.23 (Build `15539686`). **DirectX 11 (`DirectX12Enable=Off`) strongly recommended** for full Path P1 0-ULP rewind & `S1..S5` savestates.
-2. **Required Stack**: Stracker's Loader (`dinput8.dll`), `!CRCBypass.dll`, and [`mhw-rng`](https://github.com/Miraboreasyu/mhw-rng) (`mhw_rng.dll` + patched SharpPluginLoader `winmm.dll` at game root).
+2. **Required Stack**: Stracker's Loader (`dinput8.dll`), `!CRCBypass.dll`, **patched SharpPluginLoader (`winmm.dll`)**, and [`mhw-rng`](https://github.com/Miraboreasyu/mhw-rng) (`mhw_rng.dll`; patched `winmm.dll` is bundled at the root of `mhw-rng` release zips).
+   - **Why patched `winmm.dll` is required**: `MonsterHunterWorld.exe` loads `dinput8.dll` dynamically **after** `setDefaultAppAllocator` has already initialized `sAllocatorTable[1]`, so Stracker's Loader alone loads `mhw_tas_boot.dll` too late (`kBootTooLate` -> DX11 Rewind & Savestates disabled, Rerun-Only fallback). Because `winmm.dll` is statically imported at process startup, **SharpPluginLoader's patched `winmm.dll`** (which also fixes the title-return `ResizeBuffers` `WndProc` input freeze) preloads `dinput8.dll` early enough for `mhw_tas_boot.dll` to hook before `MtMain`.
 3. **Strongly Recommended Companions**:
    - [`mhw-overlay`](https://github.com/Miraboreasyu/mhw-overlay) (in-game 6-sub-view TAS drawer, 4 combat HUDs, and 12 global hotkeys)
    - [`mhw-dynres`](https://github.com/Miraboreasyu/mhw-dynres) (GPU-timestamp dynamic resolution scaling for locked live target FPS — 100% 0-ULP determinism safe and auto-yields `F10` to `mhw-overlay`)
    - [`Better-IN-Q`](https://github.com/Miraboreasyu/Better-IN-Q) (`[Api] Enabled=1` and `Whitelist=tas.*.dll,rng_tas.dll` in `BetterINQ\BetterINQ.ini`)
-   - Optional: [`MHW-Hitbox-Frame-Inspector`](https://github.com/Miraboreasyu/MHW-Hitbox-Frame-Inspector) (3D hitboxes & `.sbc` terrain overlay)
 
 ---
 
