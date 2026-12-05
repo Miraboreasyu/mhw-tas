@@ -1047,10 +1047,14 @@ bool Test_OverlayUiIntegrationAndCommandDispatch() {
                "Shift+F5 SaveS1 must dispatch SaveStateSlot(0, 'S1')");
 
         // 4h. Alt+F6 (TakeOver) & Alt+F8 (Restart F0)
+        g_mockOvl.panelOpen = true;
+        const std::uint32_t prevToOpenCalls = g_mockOvl.setPanelOpenCalls;
         ovl.InvokeHotkeyForTest(tas::TasHotkeyAction::TakeOver);
         cmds = eng.DrainPendingCmdsForTest();
         EXPECT(cmds.size() == 1U && cmds[0].kind == tas::TasPendingCmdKind::TakeOverRecord && !cmds[0].argBool,
                "Alt+F6 TakeOver must dispatch live TakeOverRecord");
+        EXPECT(g_mockOvl.setPanelOpenCalls == prevToOpenCalls + 1U && g_mockOvl.panelOpen == false,
+               "Alt+F6 TakeOver while panel is open must call SetPanelOpen(false)");
         ovl.InvokeHotkeyForTest(tas::TasHotkeyAction::RestartF0);
         cmds = eng.DrainPendingCmdsForTest();
         EXPECT(cmds.size() == 1U && cmds[0].kind == tas::TasPendingCmdKind::Restart &&
@@ -1172,8 +1176,22 @@ bool Test_OverlayUiIntegrationAndCommandDispatch() {
         EXPECT(cStep10.size() == 1U && cStep10[0].kind == tas::TasPendingCmdKind::Step && cStep10[0].argU32 == 10U, "Play: +10F failed");
         auto cRw1 = clickAndDrain("-1F##tas_rw1");
         EXPECT(cRw1.size() == 1U && cRw1[0].kind == tas::TasPendingCmdKind::RewindTo && cRw1[0].argU32 == 419U, "Play: -1F failed");
+
+        g_mockOvl.panelOpen = true;
+        const std::uint32_t prevTakeOverCalls = g_mockOvl.setPanelOpenCalls;
+        auto cTakeOver = clickAndDrain("TakeOver##tas_takeover");
+        EXPECT(cTakeOver.size() == 1U && cTakeOver[0].kind == tas::TasPendingCmdKind::TakeOverRecord && !cTakeOver[0].argBool,
+               "Play: TakeOver failed");
+        EXPECT(g_mockOvl.setPanelOpenCalls == prevTakeOverCalls + 1U && g_mockOvl.panelOpen == false,
+               "Play: TakeOver (live) must call SetPanelOpen(false)");
+
+        g_mockOvl.panelOpen = true;
+        const std::uint32_t prevSpliceCalls = g_mockOvl.setPanelOpenCalls;
         auto cSplice = clickAndDrain("Splice [P]##tas_splice_p");
-        EXPECT(cSplice.size() == 1U && cSplice[0].kind == tas::TasPendingCmdKind::TakeOverRecord && cSplice[0].argBool, "Play: Splice [P] failed");
+        EXPECT(cSplice.size() == 1U && cSplice[0].kind == tas::TasPendingCmdKind::TakeOverRecord && cSplice[0].argBool,
+               "Play: Splice [P] failed");
+        EXPECT(g_mockOvl.setPanelOpenCalls == prevSpliceCalls && g_mockOvl.panelOpen == true,
+               "Play: Splice [P] (paused) must NOT close the panel");
         auto cPlayR = clickAndDrain("Play -r##tas_play_r");
         EXPECT(cPlayR.size() == 1U && cPlayR[0].kind == tas::TasPendingCmdKind::Restart && cPlayR[0].postAction == tas::PostRestartAction::Play, "Play: Play -r failed");
         auto cAbort = clickAndDrain("Abort Rec##tas_abort_rec");
@@ -1228,6 +1246,15 @@ bool Test_OverlayUiIntegrationAndCommandDispatch() {
     {
         (void)clickAndDrain("Frames##tas_sv_frames");
         EXPECT(ovl.ActiveSubView() == tas::TasOverlaySubView::Frames, "Failed switching to Frames sub-view");
+
+        g_mockOvl.panelOpen = true;
+        const std::uint32_t prevFrSpliceCalls = g_mockOvl.setPanelOpenCalls;
+        auto cFrSplice = clickAndDrain("Splice->Sel##tas_fr_splice");
+        EXPECT(cFrSplice.size() == 1U && cFrSplice[0].kind == tas::TasPendingCmdKind::RewindTo &&
+               cFrSplice[0].argU32 == 420U && cFrSplice[0].argBool == true,
+               "Frames: Splice->Sel failed");
+        EXPECT(g_mockOvl.setPanelOpenCalls == prevFrSpliceCalls && g_mockOvl.panelOpen == true,
+               "Frames: Splice->Sel (paused [REC]) must NOT close the panel");
 
         auto cIns = clickAndDrain("Ins +1##tas_fr_ins1");
         EXPECT(cIns.size() == 1U && cIns[0].kind == tas::TasPendingCmdKind::EditInsertFrames && cIns[0].argU32 == 420U && cIns[0].argU32_2 == 1U,

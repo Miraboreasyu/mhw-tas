@@ -197,6 +197,9 @@ void TasOverlayUi::DrawSubViewPlay(const MhwOverlayTabCtx* ctx,
             cmd.argBool = false; // Live splice record
             cmd.argU32  = snap.slowFactor;
             dispatch(cmd);
+            if (ctx->api->layers && ctx->api->layers->SetPanelOpen) {
+                ctx->api->layers->SetPanelOpen(false);
+            }
         }
         if (ui->SameLine) ui->SameLine(0.0f, gap);
         if (ui->Button("Splice [P]##tas_splice_p", { btn3W, 0.0f })) {

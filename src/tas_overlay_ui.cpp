@@ -952,6 +952,9 @@ void TasOverlayUi::HandleHotkeyTrigger(std::size_t idx) noexcept {
             cmd.argBool = false; // Live splice record
             cmd.argU32  = 0U;
             eng->EnqueueUiCmd(cmd);
+            if (apiCopy && apiCopy->layers && apiCopy->layers->SetPanelOpen) {
+                apiCopy->layers->SetPanelOpen(false);
+            }
             break;
         }
         case TasHotkeyAction::RestartF0: {
