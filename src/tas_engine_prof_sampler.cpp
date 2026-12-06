@@ -184,7 +184,7 @@ bool ProfResolveUnitDtiNameSEH(std::uintptr_t exeBase,
         }
         if (IsUserPtr(dti)) {
             const std::uintptr_t namePtr = *reinterpret_cast<const volatile std::uintptr_t*>(dti + addr::kOffDtiName);
-            if (IsUserPtr(namePtr)) {
+            if (mhw_sdk::IsValidUserPtr(namePtr, 0U)) {
                 std::size_t k = 0U;
                 while (k + 1U < 64U) {
                     const char ch = *reinterpret_cast<const volatile char*>(namePtr + k);
