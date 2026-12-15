@@ -1136,6 +1136,42 @@ void TasOverlayUi::DrawSubViewConfig(const MhwOverlayTabCtx* ctx,
         }
     }
 
+    // Optional CG Skip Delay (ticks waited in opening quest CG before auto-skipping)
+    if (ui->Text) {
+        char cgDelayHdr[64]{};
+        std::snprintf(cgDelayHdr, sizeof(cgDelayHdr), "CG Skip Delay: %uT",
+                      static_cast<unsigned>(snap.extra.autoSkipCgDelayTicks));
+        ui->Text(cgDelayHdr);
+    }
+    if (ui->SliderInt) {
+        std::int32_t delayVal = static_cast<std::int32_t>(snap.extra.autoSkipCgDelayTicks);
+        const std::int32_t sliderMax = (delayVal > 180) ? delayVal : 180;
+        if (ui->SetNextItemWidth) ui->SetNextItemWidth(availW);
+        if (ui->SliderInt("##tas_cgd_slider", &delayVal, 0, sliderMax, "%d ticks")) {
+            if (delayVal < 0) delayVal = 0;
+            TasPendingCmd cmd{};
+            cmd.kind   = TasPendingCmdKind::SetAutoSkipCgDelay;
+            cmd.argU32 = static_cast<std::uint32_t>(delayVal);
+            dispatch(cmd);
+        }
+    }
+    if (ui->Button) {
+        constexpr std::uint32_t kCgDelays[4]   = { 0U, 20U, 25U, 30U };
+        constexpr const char*   kCgDelayLbl[4] = { "0T##tas_cgd_0", "20T##tas_cgd_20", "25T##tas_cgd_25", "30T##tas_cgd_30" };
+        for (int i = 0; i < 4; ++i) {
+            if (i > 0 && ui->SameLine) ui->SameLine(0.0f, gap);
+            const bool act = (snap.extra.autoSkipCgDelayTicks == kCgDelays[i]);
+            if (ui->PushStyleColor && act) ui->PushStyleColor(kMhwOvlColButton, MHW_OVL_COL32(42, 132, 186, 235));
+            if (ui->Button(kCgDelayLbl[i], { btn4W, 0.0f })) {
+                TasPendingCmd cmd{};
+                cmd.kind   = TasPendingCmdKind::SetAutoSkipCgDelay;
+                cmd.argU32 = kCgDelays[i];
+                dispatch(cmd);
+            }
+            if (ui->PopStyleColor && act) ui->PopStyleColor(1);
+        }
+    }
+
     // FF Mode & Preview ms
     if (ui->Text) ui->Text("FF Mode & Preview ms");
     if (ui->Button) {

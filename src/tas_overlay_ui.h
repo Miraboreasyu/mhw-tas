@@ -121,6 +121,10 @@ struct alignas(8) TasOverlayExtraStatePod {
     char            tapeRngCritRate[16];
     char            tapeRngSweetspot[64];
     TasHotkeyConfig hotkeys;
+    std::uint16_t   autoSkipCgDelayTicks;
+    std::uint16_t   tapeCgSkipDelayTicks;
+    std::uint8_t    tapeCgAutoSkip;
+    std::uint8_t    extraPad1[3];
 };
 static_assert(std::is_trivially_copyable_v<TasOverlayExtraStatePod>,
               "TasOverlayExtraStatePod must be POD");

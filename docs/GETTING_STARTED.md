@@ -1,4 +1,4 @@
-# mhw-tas v1.1.0 新手快速上手指南（Getting Started）
+# mhw-tas v1.1.1 新手快速上手指南（Getting Started）
 
 > [English Getting Started](GETTING_STARTED_EN.md) | [返回 README](../README.md) | [完整中文用户手册](USER_MANUAL.md) | [确定性技术说明](DETERMINISM_NOTES.md)
 
@@ -55,7 +55,7 @@
 └── nativePC\
     └── plugins\
         ├── !CRCBypass.dll                   # [必需] 15.23 CRC 绕过 (放在 plugins 根目录)
-        ├── mhw_tas_boot.dll                 # [必需] 来自 mhw-tas-plugin-v1.1.0.zip (⚠️ 必须在 plugins\ 根目录，不可放进 mhw_rng\!)
+        ├── mhw_tas_boot.dll                 # [必需] 来自 mhw-tas-plugin-v1.1.1.zip (⚠️ 必须在 plugins\ 根目录，不可放进 mhw_rng\!)
         ├── mhw_rng.dll                      # [必需] MIRA 微内核 (来自 mhw-rng)
         ├── mhw_rng.ini                      # [必需] MIRA 配置 (来自 mhw-rng)
         ├── mhw_overlay.dll                  # [强烈推荐] 统一 2D 叠加层 (来自 mhw-overlay)
@@ -66,13 +66,13 @@
         ├── BetterINQ\
         │   └── BetterINQ.ini                # [强烈推荐] 需配置 [Api] 白名单 (见下文)
         └── mhw_rng\
-            ├── rng_tas.dll                  # [必需] 来自 mhw-tas-plugin-v1.1.0.zip (MIRA 子插件)
+            ├── rng_tas.dll                  # [必需] 来自 mhw-tas-plugin-v1.1.1.zip (MIRA 子插件)
             ├── rng_thk.dll                  # [可选] AI 招式序列控制 (来自 mhw-rng)
             ├── rng_crit.dll                 # [可选] 会心掷骰控制 (来自 mhw-rng)
             └── tas\                         # [自动生成] 录像 *.mtas、指纹 *.fp.bin、mhw_tas.ini、auto\、backups\
 
 <任意独立目录>\
-└── mhw_tas_studio.exe                       # [可选] 来自 mhw-tas-studio-v1.1.0.zip，独立桌面编辑器
+└── mhw_tas_studio.exe                       # [可选] 来自 mhw-tas-studio-v1.1.1.zip，独立桌面编辑器
 ```
 
 ### Better-IN-Q API 白名单配置（启用 `-r` 自动重开必做）
@@ -153,7 +153,7 @@ Whitelist=tas.*.dll,rng_tas.dll
      - 用 `All / Manual / Auto` 筛选已有录像，在 **`Tape` 下拉选择器** 中一键选中并加载；或直接在输入框填入新录像名（如 `fatalis_p1`）。
      - 点 **`Rec -r`** —— 通过 Better-IN-Q 自动重开任务并从严格同步的 **Frame 0** 开始录制。
      - 录完一段后按 **`F6`** 暂停，点 **`Save`** 或 **`Stop`** 保存为 `nativePC\plugins\mhw_rng\tas\<name>.mtas` + `.fp.bin`。
-     - 点 **`Play -r`** —— 从 Frame 0 零误差回放当前录像；途中随时按 **`F8`** 回退、**`F5` / `Shift+F5`** 读写 `S1` 即时存档，或按 **`Alt+F6`**（`TakeOver`）从当前帧无缝接管续录！
+     - 点 **`Play -r`** —— 从 Frame 0 零误差回放当前录像；途中随时按 **`F8`** 回退、**`F5` / `Shift+F5`** 读写 `S1` 即时存档，或点 **`TakeOver`** / 按 **`Alt+F6`**（自动收起面板）从当前帧无缝接管续录！
 3. **12 组全局快捷键速查表**（默认零冲突，可在 `TAS -> Config` 开关或在 `mhw_tas.ini` 的 `[hotkeys]` 自定义）：
 
 | 默认快捷键 | 动作 | 说明 |
@@ -168,7 +168,7 @@ Whitelist=tas.*.dll,rng_tas.dll
 | **`PageUp`** | Step `-1F` | 精确回退 `-1F`（基于 Path P1 检查点 0-ULP 重建） |
 | **`F5`** | Quick Load `S1` | 一键读档即时存档槽位 `S1` |
 | **`Shift+F5`** | Quick Save `S1` | 一键保存当前精确状态至槽位 `S1`（面板内可操作全部 `S1..S5`） |
-| **`Alt+F6`** | TakeOver Splice | 回放中途从当前帧立即接管并实录续接 |
+| **`Alt+F6`** | TakeOver Splice | 回放中途从当前帧立即接管并实录续接（**自动收起叠加层面板**将焦点交还游戏） |
 | **`Alt+F8`** | Restart Quest `F0` | 经由 Better-IN-Q 重开当前任务并停在 Frame 0 |
 
 4. **用 `F10` 统一面板定制常驻信息与战斗 HUD**：
@@ -187,7 +187,7 @@ Whitelist=tas.*.dll,rng_tas.dll
 
 当你需要批量编辑几百帧输入、精修键鼠/快捷栏、做相机平滑插值或对比多条路线分支时，推荐使用独立桌面工具 **`mhw_tas_studio.exe`**（支持双屏或同屏并排）：
 
-1. 解压 `mhw-tas-studio-v1.1.0.zip` 到任意目录，直接双击运行 `mhw_tas_studio.exe`。
+1. 解压 `mhw-tas-studio-v1.1.1.zip` 到任意目录，直接双击运行 `mhw_tas_studio.exe`。
 2. 它会通过 **64 KB Seqlock 共享内存 + Named Pipe RPC** 自动热连接正在运行的 `MonsterHunterWorld.exe`（也支持离线打开和保存任意 `.mtas` 文件）。
 3. 典型进阶用法：
    - **22 列虚拟化 Piano-Roll**：批量勾选/拖拽填充按键、编辑 `Hotbar`、`KBM/Mouse` 弹窗与 `Marker` 书签，支持无限步 Undo/Redo。
@@ -207,9 +207,10 @@ Whitelist=tas.*.dll,rng_tas.dll
 - 游戏内图形面板与 12 组全局快捷键由 **`mhw-overlay`** 提供。请确认已从 [`Miraboreasyu/mhw-overlay`](https://github.com/Miraboreasyu/mhw-overlay) 安装 `nativePC\plugins\mhw_overlay.dll`，并在 `mhw_rng.log` 中检查是否输出 `[tas] Attached to mhw_overlay.dll ABI v1 ...`。
 - 若你不想装叠加层，依然可以按 `~` 打开 MIRA 控制台使用 `$rng tas ...` 指令，或直接配合外部桌面工具 `mhw_tas_studio.exe` 工作。
 
-### Q3：开场过场动画（CG）没有自动跳过？
+### Q3：开场过场动画（CG）没有自动跳过，或希望延迟几帧再跳过？
 - 检查 `TAS -> Config` 中的 **`Auto-Skip Quest CG`** 是否被误关（`mhw_tas.ini` 中 `auto_skip_cg = 0`）。
-- 当 `auto_skip_cg = OFF` 时，遇到可跳过过场需要你手动按键跳过；重新勾选该项（或执行 `$rng tas autoskip on`）即可恢复自动跳过并在首个可操作帧精确对齐 Frame 0。
+- 当 `auto_skip_cg = OFF` 时，遇到可跳过过场需要你手动按键跳过（若完整看完不跳，录像会记录 `auto_skip_cg = 0`）；重新勾选该项（或执行 `$rng tas config auto_skip_cg on`）即可恢复自动跳过并在首个可操作帧精确对齐 Frame 0。
+- 如需让自动跳过稍作等待（例如避开极早期的特定画面/音频边界），可在 `TAS -> Config` 调节 **`CG Skip Delay`** 滑块或预设按钮（`0T / 20T / 25T / 30T`），或执行 `$rng tas config auto_skip_cg_delay <N>`。录制时所用的实际 CG 跳过策略会自动写入 `.mtas` `[meta]`，回放该录像时始终按录像自身的策略严格复现。
 
 ### Q4：同时装了 `mhw-dynres` 后按 `F10` 是谁响应？会冲突吗？
 - **不会冲突**。`mhw-dynres` 检测到 `mhw_overlay.dll` 存在时，会**自动让出裸按 `F10`** 给 `mhw-overlay` 作为统一抽屉面板开关，并把自己挂载到抽屉的 **`DynRes`** 标签页中；`mhw-dynres` 自己的 `F9` / `F11` 快捷键也与 `mhw-tas` 的 12 组热键完全无重叠。

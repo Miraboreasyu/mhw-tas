@@ -1,4 +1,4 @@
-# mhw-tas v1.1.0 Getting Started Guide
+# mhw-tas v1.1.1 Getting Started Guide
 
 > [中文快速上手指南](GETTING_STARTED.md) | [Back to README](../README_EN.md) | [Full English User Manual](USER_MANUAL_EN.md) | [Determinism Notes](DETERMINISM_NOTES.md)
 
@@ -55,7 +55,7 @@ Extract each archive into `<MHW Root>` (the directory containing `MonsterHunterW
 └── nativePC\
     └── plugins\
         ├── !CRCBypass.dll                   # [Required] 15.23 CRC bypass (plugins root)
-        ├── mhw_tas_boot.dll                 # [Required] from mhw-tas-plugin-v1.1.0.zip (MUST be in plugins\, NOT mhw_rng\!)
+        ├── mhw_tas_boot.dll                 # [Required] from mhw-tas-plugin-v1.1.1.zip (MUST be in plugins\, NOT mhw_rng\!)
         ├── mhw_rng.dll                      # [Required] MIRA microkernel (from mhw-rng)
         ├── mhw_rng.ini                      # [Required] MIRA config (from mhw-rng)
         ├── mhw_overlay.dll                  # [Strongly Rec] Unified 2D overlay (from mhw-overlay)
@@ -66,13 +66,13 @@ Extract each archive into `<MHW Root>` (the directory containing `MonsterHunterW
         ├── BetterINQ\
         │   └── BetterINQ.ini                # [Strongly Rec] Must enable [Api] whitelist (see below)
         └── mhw_rng\
-            ├── rng_tas.dll                  # [Required] from mhw-tas-plugin-v1.1.0.zip (MIRA sub-plugin)
+            ├── rng_tas.dll                  # [Required] from mhw-tas-plugin-v1.1.1.zip (MIRA sub-plugin)
             ├── rng_thk.dll                  # [Optional] AI move preset / RNG control (from mhw-rng)
             ├── rng_crit.dll                 # [Optional] Critical-hit RNG control (from mhw-rng)
             └── tas\                         # [Auto-created] *.mtas tapes, *.fp.bin fingerprints, mhw_tas.ini, auto\, backups\
 
 <Any Standalone Folder>\
-└── mhw_tas_studio.exe                       # [Optional] from mhw-tas-studio-v1.1.0.zip (external desktop editor)
+└── mhw_tas_studio.exe                       # [Optional] from mhw-tas-studio-v1.1.1.zip (external desktop editor)
 ```
 
 ### Better-IN-Q API Whitelist (Required for `-r` Automated Restarts)
@@ -151,7 +151,7 @@ With `mhw-overlay` installed, you can record, play back, rewind, savestate, step
      - Filter tapes with `All / Manual / Auto` and pick an existing recording in the **`Tape` dropdown picker** (1-click load), or type a new tape name (e.g. `fatalis_p1`).
      - Click **`Rec -r`** — restarts via Better-IN-Q and starts recording cleanly at **Frame 0**.
      - Press **`F6`** when done and click **`Save`** or **`Stop`** to write `nativePC\plugins\mhw_rng\tas\<name>.mtas` + `.fp.bin`.
-     - Click **`Play -r`** to replay bit-exact from Frame 0. At any moment press **`F8`** to rewind, **`Shift+F5` / `F5`** to save/load slot `S1`, or **`Alt+F6`** (`TakeOver`) to splice live recording from the current frame!
+     - Click **`Play -r`** to replay bit-exact from Frame 0. At any moment press **`F8`** to rewind, **`Shift+F5` / `F5`** to save/load slot `S1`, or click **`TakeOver`** / press **`Alt+F6`** (auto-closes panel) to splice live recording from the current frame!
 3. **12 Global Hotkeys Cheat Sheet** (zero-collision defaults; toggleable in `TAS -> Config` or customizable in `mhw_tas.ini` `[hotkeys]`):
 
 | Default Key | Action | Description |
@@ -166,7 +166,7 @@ With `mhw-overlay` installed, you can record, play back, rewind, savestate, step
 | **`PageUp`** | Step `-1F` | Roll back exactly 1 frame (0-ULP Path P1 checkpoint restore) |
 | **`F5`** | Quick Load `S1` | Load savestate slot `S1` |
 | **`Shift+F5`** | Quick Save `S1` | Save current exact state to slot `S1` (`S1..S5` available in `Play` tab) |
-| **`Alt+F6`** | TakeOver Splice | Truncate playback at current frame and take over live recording |
+| **`Alt+F6`** | TakeOver Splice | Truncate playback at current frame, take over live recording, and **auto-close the overlay panel** |
 | **`Alt+F8`** | Restart Quest `F0` | Restart quest via Better-IN-Q and pause at Frame 0 |
 
 4. **Customize Pinned Telemetry & Combat HUDs (`F10`)**:
@@ -185,7 +185,7 @@ With `mhw-overlay` installed, you can record, play back, rewind, savestate, step
 
 For heavy multi-frame editing, fine KBM/hotbar tuning, camera ramping, and side-by-side branch comparison, use the standalone desktop companion **`mhw_tas_studio.exe`**:
 
-1. Extract `mhw-tas-studio-v1.1.0.zip` anywhere and launch `mhw_tas_studio.exe`.
+1. Extract `mhw-tas-studio-v1.1.1.zip` anywhere and launch `mhw_tas_studio.exe`.
 2. It auto-attaches to `MonsterHunterWorld.exe` over **64 KB Seqlock SHM + Overlapped Named Pipe RPC** (and also opens/saves `.mtas` files offline).
 3. Key workflows:
    - **Virtualized 22-Column Piano Roll**: drag-fill buttons, click `Hotbar` slots, edit full `KBM/Mouse` popups and `Markers`, with full Undo/Redo.
@@ -205,8 +205,9 @@ For heavy multi-frame editing, fine KBM/hotbar tuning, camera ramping, and side-
 - The in-game drawer and 12 global hotkeys require **`mhw-overlay`**. Install `nativePC\plugins\mhw_overlay.dll` from [`Miraboreasyu/mhw-overlay`](https://github.com/Miraboreasyu/mhw-overlay) and check `mhw_rng.log` for `[tas] Attached to mhw_overlay.dll ABI v1 ...`.
 - Without `mhw-overlay`, you can still control `rng_tas.dll` via the MIRA console (`~`, `$rng tas ...`) or the external `mhw_tas_studio.exe`.
 
-### Q3: Opening quest cutscenes (CG) are not skipped automatically?
-- Check **`Auto-Skip Quest CG`** in `TAS -> Config` (`auto_skip_cg` in `mhw_tas.ini`). When `auto_skip_cg = OFF`, you must skip skippable cutscenes manually; re-enable it (or run `$rng tas autoskip on`) to restore automatic CG skipping before Frame 0.
+### Q3: Opening quest cutscenes (CG) are not skipped automatically, or I want a short tick delay?
+- Check **`Auto-Skip Quest CG`** in `TAS -> Config` (`auto_skip_cg` in `mhw_tas.ini`). When `auto_skip_cg = OFF`, you must skip skippable cutscenes manually (if you watch the full cutscene unskipped, the tape records `auto_skip_cg = 0`); re-enable it (or run `$rng tas config auto_skip_cg on`) to restore automatic CG skipping before Frame 0.
+- To wait `N` skippable ticks before auto-skipping, adjust **`CG Skip Delay`** (`0T / 20T / 25T / 30T` presets or slider) in `TAS -> Config` or run `$rng tas config auto_skip_cg_delay <N>`. Every recorded tape stamps its effective CG skip policy into `.mtas` `[meta]` and enforces it on replay regardless of live UI settings.
 
 ### Q4: How do `F10` and `mhw-dynres` interact?
 - Automatically and with **zero conflict**. When `mhw_overlay.dll` is present, `mhw-dynres` yields raw `F10` to `mhw-overlay`'s unified panel toggle and exposes its controls under the **`DynRes`** tab inside the drawer (`F9`/`F11` remain conflict-free with all 12 `mhw-tas` hotkeys).

@@ -151,6 +151,17 @@ bool ParseTapeMtasImpl(const std::string& text,
                     } else {
                         tmpMeta.f0Anchor = "post_load";
                     }
+                } else if (keyLow == "auto_skip_cg" || keyLow == "cg_auto_skip") {
+                    const std::string v = ToLower(Trim(Unquote(val)));
+                    if (v == "1" || v == "true" || v == "on" || v == "yes") {
+                        tmpMeta.cgAutoSkip = true;
+                    } else if (v == "0" || v == "false" || v == "off" || v == "no") {
+                        tmpMeta.cgAutoSkip = false;
+                    }
+                } else if (keyLow == "cg_skip_delay_ticks" || keyLow == "auto_skip_cg_delay" || keyLow == "cg_skip_delay") {
+                    if (ParseStrictU32Base10(val, u32)) {
+                        tmpMeta.cgSkipDelayTicks = (std::min)(u32, kMaxCgSkipDelayTicks);
+                    }
                 }
             } else if (sec == Section::BetterInq) {
                 std::int32_t i32 = 0;

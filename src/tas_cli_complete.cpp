@@ -91,6 +91,7 @@ void __fastcall Complete_Tas(const char* /*subcmd*/,
             for (const char* c : kSt) addCand(c, sinkCtx);
         } else if (StrIEq(argv[0], "config") || StrIEq(argv[0], "cfg")) {
             addCand("auto_skip_cg", sinkCtx);
+            addCand("auto_skip_cg_delay", sinkCtx);
             addCand("join_block", sinkCtx);
             addCand("ff_mt_1x", sinkCtx);
             addCand("ff_mt_vfx_lines", sinkCtx);
@@ -171,6 +172,13 @@ void __fastcall Complete_Tas(const char* /*subcmd*/,
             StrIEq(argv[1], "rewind_enabled") || StrIEq(argv[1], "rewind_diag_scan")) {
             addCand("on", sinkCtx);
             addCand("off", sinkCtx);
+            return;
+        }
+        if (StrIEq(argv[1], "auto_skip_cg_delay") || StrIEq(argv[1], "cg_skip_delay") ||
+            StrIEq(argv[1], "cg_skip_delay_ticks") || StrIEq(argv[1], "autoskipcg_delay") ||
+            StrIEq(argv[1], "skipcg_delay")) {
+            static constexpr const char* kCgDelayEx[] = { "0", "20", "25", "30", "60" };
+            for (const char* c : kCgDelayEx) addCand(c, sinkCtx);
             return;
         }
     }

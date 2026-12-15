@@ -176,6 +176,23 @@ void TasEngine::ExecuteFrame0SyncBarrier(std::uintptr_t mhMain) noexcept {
     std::uint32_t     f0DispState     = 0U;
     (void)ReadNativeLoadingDispStateSEH(exeBase_, exeEnd_, f0DispState);
     const std::int32_t f0QuestTicks   = ReadQuestElapsedTicksQuickSEH(exeBase_, exeEnd_);
+
+    // Capture effective pre-Frame-0 CG skip policy BEFORE clearing `restartInProgress_` / `restartStage_`
+    // so new recordings & blank `Restart F0` stamp the exact deterministic CG skip timing into `tapeMeta_`.
+    const PreFrame0CgPolicy preF0CgPol = ResolvePreFrame0CgPolicy(EngineMode::Restarting);
+    bool          recCgAutoSkip       = true;
+    std::uint32_t recCgSkipDelayTicks = 0U;
+    if (preF0CgPol.autoSkip) {
+        recCgAutoSkip       = true;
+        recCgSkipDelayTicks = preF0CgPol.delayTicks;
+    } else if (preF0CgManualSkipped_) {
+        recCgAutoSkip       = true;
+        recCgSkipDelayTicks = preF0CgManualSkipDelayTicks_;
+    } else {
+        recCgAutoSkip       = false;
+        recCgSkipDelayTicks = 0U;
+    }
+    restartUseTapeCgPolicy_ = false;
     SetRestartStage(RestartStage::None);
     restartInProgress_.store(false, std::memory_order_release);
 
@@ -186,9 +203,11 @@ void TasEngine::ExecuteFrame0SyncBarrier(std::uintptr_t mhMain) noexcept {
             if (hasTape) {
                 ApplyTapeInitialUiState();
             } else {
-                // Blank `Restart F0` latches at `anchorTag` so subsequent frame-by-frame authoring saves matching f0_anchor!
+                // Blank `Restart F0` latches at `anchorTag` so subsequent frame-by-frame authoring saves matching f0_anchor & CG policy!
                 std::lock_guard<std::mutex> lk(stateMx_);
-                tapeMeta_.f0Anchor = anchorTag;
+                tapeMeta_.f0Anchor         = anchorTag;
+                tapeMeta_.cgAutoSkip       = recCgAutoSkip;
+                tapeMeta_.cgSkipDelayTicks = recCgSkipDelayTicks;
             }
             ApplyTurboState(mhMain, false);
             ApplyPauseRegisters(mhMain, true, 0);
@@ -236,7 +255,9 @@ void TasEngine::ExecuteFrame0SyncBarrier(std::uintptr_t mhMain) noexcept {
                     tapeMeta_     = TasTapeMeta{};
                     tapeMeta_.fps = GetTargetFps();
                 }
-                tapeMeta_.f0Anchor = anchorTag;
+                tapeMeta_.f0Anchor         = anchorTag;
+                tapeMeta_.cgAutoSkip       = recCgAutoSkip;
+                tapeMeta_.cgSkipDelayTicks = recCgSkipDelayTicks;
                 if (restartQuestId_ > 0U) {
                     tapeMeta_.questId = restartQuestId_;
                 }
@@ -542,6 +563,7 @@ void TasEngine::AbortRestartOnMainThread(std::uintptr_t mhMain,
     prevRecBiqRestartStage_ = 0;
     extBiqHubIdleSinceMs_   = 0ULL;
     questMismatchSinceMs_   = 0ULL;
+    restartUseTapeCgPolicy_ = false;
     SetRestartStage(RestartStage::None);
     verify10Active_.store(false, std::memory_order_release);
     if (wasVerify || wasWarmup) {
@@ -622,11 +644,41 @@ void TasEngine::BeginRestartSequence(std::uint32_t questId,
     extBiqHubIdleSinceMs_      = 0ULL;
     questMismatchSinceMs_      = 0ULL;
     restartUseEarlyCtrlAnchor_ = ComputeRestartEarlyCtrlAnchor(postAction);
+    {
+        const bool hasTape = !frames_.empty();
+        const bool replayTapePolicy =
+            (postAction == PostRestartAction::Play) ||
+            ((postAction == PostRestartAction::Verify10 || postAction == PostRestartAction::Pause) && hasTape);
+        const bool syncTapeFpsNow = replayTapePolicy
+#if TAS_DEV_TOOLS
+            || (postAction == PostRestartAction::AutoVerifyWarmup && hasTape)
+#endif
+            ;
+        if (syncTapeFpsNow) {
+            std::lock_guard<std::mutex> lk(stateMx_);
+            const float tfps = SanitizeTargetFps(tapeMeta_.fps);
+            tapeMeta_.fps = tfps;
+            targetFps_.store(tfps, std::memory_order_release);
+            restartUseTapeCgPolicy_      = replayTapePolicy;
+            restartTapeCgAutoSkip_       = tapeMeta_.cgAutoSkip;
+            restartTapeCgSkipDelayTicks_ = tapeMeta_.cgSkipDelayTicks;
+        } else {
+            restartUseTapeCgPolicy_      = false;
+            restartTapeCgAutoSkip_       = true;
+            restartTapeCgSkipDelayTicks_ = 0U;
+        }
+    }
     SetPostRestartAction(postAction);
     SetRestartStage(RestartStage::IssueRequest);
     restartInProgress_.store(true, std::memory_order_release);
-    lastAutoSkipPulseTick_     = 0ULL;
-    lastAutoSkipLogPath_       = 0;
+    lastAutoSkipPulseTick_        = 0ULL;
+    lastAutoSkipLogPath_          = 0;
+    lastSkippableCgPollTick_      = 0ULL;
+    lastSkippableCgActive_        = false;
+    preF0CgSkippableTicks_        = 0U;
+    preF0CgCurTickIndex_          = 0U;
+    preF0CgManualSkipped_         = false;
+    preF0CgManualSkipDelayTicks_  = 0U;
     restartStartMs_            = ::GetTickCount64();
     restartInactiveMs_         = 0ULL;
     restartReqId_              = 0ULL;

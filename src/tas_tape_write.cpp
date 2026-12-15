@@ -60,6 +60,13 @@ bool SerializeTapeMtas(const PagedFrameBuffer& frames,
     if (IsEarlyCtrlF0Anchor(meta.f0Anchor)) {
         AppendFmt(outText, "f0_anchor = \"ctrl\"\n");
     }
+    if (!meta.cgAutoSkip) {
+        AppendFmt(outText, "auto_skip_cg = 0\n");
+    }
+    if (meta.cgSkipDelayTicks > 0U) {
+        AppendFmt(outText, "cg_skip_delay_ticks = %u\n",
+                  (std::min)(meta.cgSkipDelayTicks, kMaxCgSkipDelayTicks));
+    }
 
     AppendFmt(outText, "\n[betterinq]\n");
     AppendFmt(outText, "set_id = %d\n", meta.biqSetId);

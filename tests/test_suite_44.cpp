@@ -225,6 +225,7 @@ bool Test_ManualCgSkipWhenAutoSkipOff() {
         }
         tas::TasTapeMeta meta{};
         meta.questId     = 66845U;
+        meta.fps         = 90.0f;
         meta.totalFrames = 3U;
         std::vector<tas::TasTapeMarker> markers;
         std::string saveErr;
@@ -274,6 +275,7 @@ bool Test_ManualCgSkipWhenAutoSkipOff() {
     const auto callPadMove   = reinterpret_cast<TickFn>(exeBase + tas::addr::kRvaSMhPadMove);
     const auto callKbMove    = reinterpret_cast<TickFn>(exeBase + tas::addr::kRvaSMhKeyboardMove);
     const auto callMouseMove = reinterpret_cast<TickFn>(exeBase + tas::addr::kRvaSMhMouseMove);
+    const auto callCmdUpdate = reinterpret_cast<TickFn>(exeBase + tas::addr::kRvaPlCmdCtrlUpdate);
 
     const std::uint32_t kCustomSkipMask = 0x00000080U;
     auto seedLiveInputs = [&](std::uint32_t padSkipBits, bool includeKbSkipA, bool includeKbSkipBAlt) {
@@ -510,9 +512,262 @@ bool Test_ManualCgSkipWhenAutoSkipOff() {
            *reinterpret_cast<const std::uint32_t*>(kbPtr + tas::addr::kOffKbActionTrigBase) == 0U,
            "Test 44(4): auto_skip_cg=ON behavior regressed!");
 
+    EXPECT(eng.Stop(), "Test 44(4): Stop failed");
+    callMainTick(mhMainPtr);
+
+    // --- Case 5: Replay Desync Fix + Early Pre-F0 targetFps_ Sync ---
+    // `cg44.mtas` is a legacy 90-FPS tape (omits `auto_skip_cg` / `cg_skip_delay_ticks` -> defaults to autoSkip=true, delay=0).
+    // Even after Stop() restores configuredTargetFps_ (60 FPS) AND user disables `auto_skip_cg = OFF` + sets delay=99,
+    // `StartPlay("", viaRestart=true)` on the already-loaded tape MUST:
+    //   (a) lock `GetTargetFps() == 90.0f` immediately in `BeginRestartSequence` (before WaitingControl / F0), AND
+    //   (b) auto-skip CG on tick 0 (`delay = 0`) while blocking live manual KB/Pad skip!
+    EXPECT(std::fabs(eng.GetTargetFps() - 60.0f) < 1e-3f,
+           "Test 44(5): Stop() should restore configuredTargetFps_=60 (got %.2f)",
+           static_cast<double>(eng.GetTargetFps()));
+    EXPECT(eng.SetAutoSkipCg(false) && eng.SetAutoSkipCgDelayTicks(99U),
+           "Test 44(5): SetAutoSkipCg(false)/Delay(99) failed");
+    g_mockBiq.status.loading = 0U;
+    EXPECT(eng.StartPlay("", /*viaRestart=*/true), "Test 44(5): StartPlay(in-mem, -r) failed");
+    callMainTick(mhMainPtr);
+    EXPECT(std::fabs(eng.GetTargetFps() - 90.0f) < 1e-3f,
+           "Test 44(5a): BeginRestartSequence did not pre-lock targetFps_ to tape 90 FPS (got %.2f)!",
+           static_cast<double>(eng.GetTargetFps()));
+    g_mockBiq.status.loading = 1U;
+    *reinterpret_cast<std::uint32_t*>(sQuestPtr + 0x0038U) = 0U;
+    callMainTick(mhMainPtr);
+    g_mockBiq.status.loading      = 0U;
+    g_mockBiq.status.restartStage = 0;
+    *reinterpret_cast<std::uint32_t*>(sQuestPtr + 0x0038U) = 2U;
+    *reinterpret_cast<std::uint32_t*>(sQuestPtr + 0x004CU) = 66845U;
+    *reinterpret_cast<std::uint8_t*>(plPtr + tas::addr::kOffPlCommandRestrictFlag) = 1U;
+    *reinterpret_cast<std::uint32_t*>(evDemoPtr + tas::addr::kOffEventDemoState)   = 5U;
+    *reinterpret_cast<std::uint8_t*>(evDemoPtr + tas::addr::kOffEventDemoSkipReq)  = 0U;
+    const std::uint32_t prevSup5 = g_fakeKb44.suppressedCalls;
+    seedLiveInputs(0U, true, true);
+    callMainTick(mhMainPtr);
+    callPadMove(padPtr);
+    callKbMove(kbPtr);
+    EXPECT(*reinterpret_cast<const std::uint32_t*>(padPtr + tas::addr::kOffSMhPadUi + tas::addr::kOffCPadTrig) == kCustomSkipMask &&
+           g_fakeKb44.suppressedCalls == prevSup5 + 1U &&
+           *reinterpret_cast<const std::uint32_t*>(kbPtr + tas::addr::kOffKbActionTrigBase) == 0U,
+           "Test 44(5b): Replay with local auto_skip_cg=OFF/delay=99 failed to enforce tape's 0-tick auto-skip!");
+    EXPECT(eng.Stop(), "Test 44(5): Stop failed");
+    callMainTick(mhMainPtr);
+
+    // --- Case 6: Optional `auto_skip_cg_delay` (INI persistence + N-tick wait + .mtas round-trip + replay enforcement) ---
+    EXPECT(eng.SetAutoSkipCg(true) && eng.SetAutoSkipCgDelayTicks(3U) && eng.GetAutoSkipCgDelayTicks() == 3U,
+           "Test 44(6): SetAutoSkipCgDelayTicks(3) failed");
+    {
+        std::string ini6;
+        EXPECT(ReadTextFileToString("build\\test_tas_engine_tmp\\tas\\mhw_tas.ini", ini6) &&
+               ini6.find("auto_skip_cg_delay = 3") != std::string::npos,
+               "Test 44(6a): mhw_tas.ini missing auto_skip_cg_delay = 3:\n%s", ini6.c_str());
+    }
+    eng.Shutdown();
+    EXPECT(eng.Init(&fakeHost, 1U), "Test 44(6a): Re-Init failed");
+    eng.AttachCustomBetterInqForTest(mockBiqApi, 145ULL);
+    EXPECT(eng.GetAutoSkipCg() && eng.GetAutoSkipCgDelayTicks() == 3U,
+           "Test 44(6a): auto_skip_cg_delay=3 did not persist across Init (got %u)!",
+           eng.GetAutoSkipCgDelayTicks());
+
+    g_mockBiq.status.loading = 0U;
+    EXPECT(eng.StartRecord("cg44_d3", /*viaRestart=*/true), "Test 44(6b): StartRecord -r failed");
+    callMainTick(mhMainPtr);
+    g_mockBiq.status.loading = 1U;
+    *reinterpret_cast<std::uint32_t*>(sQuestPtr + 0x0038U) = 0U;
+    callMainTick(mhMainPtr);
+    g_mockBiq.status.loading      = 0U;
+    g_mockBiq.status.restartStage = 0;
+    *reinterpret_cast<std::uint32_t*>(sQuestPtr + 0x0038U) = 2U;
+    *reinterpret_cast<std::uint32_t*>(sQuestPtr + 0x004CU) = 66845U;
+    *reinterpret_cast<std::uint8_t*>(plPtr + tas::addr::kOffPlCommandRestrictFlag) = 1U;
+    *reinterpret_cast<std::uint32_t*>(evDemoPtr + tas::addr::kOffEventDemoState)   = 5U;
+    *reinterpret_cast<std::uint8_t*>(evDemoPtr + tas::addr::kOffEventDemoSkipReq)  = 0U;
+
+    // Ticks 0, 1, 2: MUST wait (zero auto-skip pulse AND human pad/KB skip blocked during delay!)
+    for (int t = 0; t < 3; ++t) {
+        seedLiveInputs(kCustomSkipMask, true, true);
+        callMainTick(mhMainPtr);
+        callPadMove(padPtr);
+        callKbMove(kbPtr);
+        EXPECT(*reinterpret_cast<const std::uint32_t*>(padPtr + tas::addr::kOffSMhPadUi + tas::addr::kOffCPadTrig) == 0U &&
+               *reinterpret_cast<const std::uint32_t*>(kbPtr + tas::addr::kOffKbActionTrigBase) == 0U,
+               "Test 44(6b): Premature skip or human leak during delay tick %d!", t);
+    }
+    // Tick 3: delay elapsed -> MUST pulse auto-skip!
+    seedLiveInputs(0U, false, false);
+    callMainTick(mhMainPtr);
+    callPadMove(padPtr);
+    callKbMove(kbPtr);
+    EXPECT(*reinterpret_cast<const std::uint32_t*>(padPtr + tas::addr::kOffSMhPadUi + tas::addr::kOffCPadTrig) == kCustomSkipMask,
+           "Test 44(6b): Expected auto-skip pulse at delay tick 3!");
+
+    // Finish CG -> latch F0 -> record 2 frames -> Stop (saves `cg44_d3.mtas`)
+    *reinterpret_cast<std::uint8_t*>(evDemoPtr + tas::addr::kOffEventDemoSkipReq)  = 1U;
+    *reinterpret_cast<std::uint32_t*>(evDemoPtr + tas::addr::kOffEventDemoState)   = 0U;
+    *reinterpret_cast<std::uint8_t*>(plPtr + tas::addr::kOffPlCommandRestrictFlag) = 0U;
+    callCmdUpdate(cmdCtrlPtr);
+    callMainTick(mhMainPtr); // F0 latches -> Recording
+    callPadMove(padPtr);
+    callMainTick(mhMainPtr); // F1
+    callPadMove(padPtr);
+    EXPECT(eng.Stop(), "Test 44(6b): Stop recording failed");
+    callMainTick(mhMainPtr);
+
+    {
+        tas::TasTapeMeta savedMeta6{};
+        std::vector<tas::TasTapeMarker> savedMks6;
+        std::string err6;
+        EXPECT(tas::LoadTapeMtasHeaderOnly("build\\test_tas_engine_tmp\\tas\\cg44_d3.mtas", savedMeta6, savedMks6, &err6) &&
+               savedMeta6.cgAutoSkip && savedMeta6.cgSkipDelayTicks == 3U,
+               "Test 44(6c): Saved cg44_d3.mtas did not persist cg_skip_delay_ticks=3 (auto=%d dly=%u err='%s')",
+               savedMeta6.cgAutoSkip ? 1 : 0, savedMeta6.cgSkipDelayTicks, err6.c_str());
+    }
+
+    // Replay `cg44_d3` while local config has `auto_skip_cg = OFF` & `delay = 0` -> MUST replay exact 3-tick delay!
+    EXPECT(eng.SetAutoSkipCg(false) && eng.SetAutoSkipCgDelayTicks(0U), "Test 44(6d): Reset local config failed");
+    EXPECT(eng.StartPlay("cg44_d3", /*viaRestart=*/true), "Test 44(6d): StartPlay(cg44_d3, -r) failed");
+    callMainTick(mhMainPtr);
+    g_mockBiq.status.loading = 1U;
+    *reinterpret_cast<std::uint32_t*>(sQuestPtr + 0x0038U) = 0U;
+    callMainTick(mhMainPtr);
+    g_mockBiq.status.loading      = 0U;
+    g_mockBiq.status.restartStage = 0;
+    *reinterpret_cast<std::uint32_t*>(sQuestPtr + 0x0038U) = 2U;
+    *reinterpret_cast<std::uint32_t*>(sQuestPtr + 0x004CU) = 66845U;
+    *reinterpret_cast<std::uint8_t*>(plPtr + tas::addr::kOffPlCommandRestrictFlag) = 1U;
+    *reinterpret_cast<std::uint32_t*>(evDemoPtr + tas::addr::kOffEventDemoState)   = 5U;
+    *reinterpret_cast<std::uint8_t*>(evDemoPtr + tas::addr::kOffEventDemoSkipReq)  = 0U;
+    for (int t = 0; t < 3; ++t) {
+        seedLiveInputs(kCustomSkipMask, true, true);
+        callMainTick(mhMainPtr);
+        callPadMove(padPtr);
+        callKbMove(kbPtr);
+        EXPECT(*reinterpret_cast<const std::uint32_t*>(padPtr + tas::addr::kOffSMhPadUi + tas::addr::kOffCPadTrig) == 0U,
+               "Test 44(6d): Replay fired skip early at tick %d (expected delay=3)!", t);
+    }
+    seedLiveInputs(0U, false, false);
+    callMainTick(mhMainPtr);
+    callPadMove(padPtr);
+    EXPECT(*reinterpret_cast<const std::uint32_t*>(padPtr + tas::addr::kOffSMhPadUi + tas::addr::kOffCPadTrig) == kCustomSkipMask,
+           "Test 44(6d): Replay did not pulse skip at recorded delay tick 3!");
+    EXPECT(eng.Stop(), "Test 44(6d): Stop failed");
+    callMainTick(mhMainPtr);
+
+    // --- Case 7: Manual CG Skip during Record (`auto_skip_cg = OFF`) captures exact tick into `[meta]` ---
+    EXPECT(!eng.GetAutoSkipCg(), "Test 44(7): Expected auto_skip_cg=OFF");
+    EXPECT(eng.StartRecord("cg44_man", /*viaRestart=*/true), "Test 44(7): StartRecord(cg44_man) failed");
+    callMainTick(mhMainPtr);
+    g_mockBiq.status.loading = 1U;
+    *reinterpret_cast<std::uint32_t*>(sQuestPtr + 0x0038U) = 0U;
+    callMainTick(mhMainPtr);
+    g_mockBiq.status.loading      = 0U;
+    g_mockBiq.status.restartStage = 0;
+    *reinterpret_cast<std::uint32_t*>(sQuestPtr + 0x0038U) = 2U;
+    *reinterpret_cast<std::uint32_t*>(sQuestPtr + 0x004CU) = 66845U;
+    *reinterpret_cast<std::uint8_t*>(plPtr + tas::addr::kOffPlCommandRestrictFlag) = 1U;
+    *reinterpret_cast<std::uint32_t*>(evDemoPtr + tas::addr::kOffEventDemoState)   = 5U;
+    *reinterpret_cast<std::uint8_t*>(evDemoPtr + tas::addr::kOffEventDemoSkipReq)  = 0U;
+    // Ticks 0, 1: human watches CG
+    for (int t = 0; t < 2; ++t) {
+        seedLiveInputs(0U, false, false);
+        callMainTick(mhMainPtr);
+        callPadMove(padPtr);
+        callKbMove(kbPtr);
+    }
+    // Tick 2: human presses KB skip!
+    seedLiveInputs(0U, true, false);
+    callMainTick(mhMainPtr);
+    callPadMove(padPtr);
+    callKbMove(kbPtr);
+    *reinterpret_cast<std::uint8_t*>(evDemoPtr + tas::addr::kOffEventDemoSkipReq)  = 1U;
+    *reinterpret_cast<std::uint32_t*>(evDemoPtr + tas::addr::kOffEventDemoState)   = 0U;
+    *reinterpret_cast<std::uint8_t*>(plPtr + tas::addr::kOffPlCommandRestrictFlag) = 0U;
+    seedLiveInputs(0U, false, false);
+    callCmdUpdate(cmdCtrlPtr);
+    callMainTick(mhMainPtr); // F0 latches
+    callPadMove(padPtr);
+    callMainTick(mhMainPtr); // F1
+    callPadMove(padPtr);
+    EXPECT(eng.Stop(), "Test 44(7): Stop failed");
+    callMainTick(mhMainPtr);
+    {
+        tas::TasTapeMeta savedMeta7{};
+        std::vector<tas::TasTapeMarker> savedMks7;
+        std::string err7;
+        EXPECT(tas::LoadTapeMtasHeaderOnly("build\\test_tas_engine_tmp\\tas\\cg44_man.mtas", savedMeta7, savedMks7, &err7) &&
+               savedMeta7.cgAutoSkip && savedMeta7.cgSkipDelayTicks == 2U,
+               "Test 44(7): Manual skip @ tick 2 not captured into cg44_man.mtas (auto=%d dly=%u err='%s')",
+               savedMeta7.cgAutoSkip ? 1 : 0, savedMeta7.cgSkipDelayTicks, err7.c_str());
+    }
+
+    // --- Case 8: Unskipped CG during Record (`auto_skip_cg = OFF`, watched to end) persists `auto_skip_cg = 0` ---
+    EXPECT(eng.StartRecord("cg44_full", /*viaRestart=*/true), "Test 44(8): StartRecord(cg44_full) failed");
+    callMainTick(mhMainPtr);
+    g_mockBiq.status.loading = 1U;
+    *reinterpret_cast<std::uint32_t*>(sQuestPtr + 0x0038U) = 0U;
+    callMainTick(mhMainPtr);
+    g_mockBiq.status.loading      = 0U;
+    g_mockBiq.status.restartStage = 0;
+    *reinterpret_cast<std::uint32_t*>(sQuestPtr + 0x0038U) = 2U;
+    *reinterpret_cast<std::uint32_t*>(sQuestPtr + 0x004CU) = 66845U;
+    *reinterpret_cast<std::uint8_t*>(plPtr + tas::addr::kOffPlCommandRestrictFlag) = 1U;
+    *reinterpret_cast<std::uint32_t*>(evDemoPtr + tas::addr::kOffEventDemoState)   = 5U;
+    *reinterpret_cast<std::uint8_t*>(evDemoPtr + tas::addr::kOffEventDemoSkipReq)  = 0U;
+    seedLiveInputs(0U, false, false);
+    callMainTick(mhMainPtr);
+    callPadMove(padPtr);
+    callKbMove(kbPtr);
+    // Natural cutscene completion (`skipReq` stays 0, `state -> 0`)
+    *reinterpret_cast<std::uint32_t*>(evDemoPtr + tas::addr::kOffEventDemoState)   = 0U;
+    *reinterpret_cast<std::uint8_t*>(plPtr + tas::addr::kOffPlCommandRestrictFlag) = 0U;
+    callCmdUpdate(cmdCtrlPtr);
+    callMainTick(mhMainPtr); // F0 latches
+    callPadMove(padPtr);
+    callMainTick(mhMainPtr); // F1
+    callPadMove(padPtr);
+    EXPECT(eng.Stop(), "Test 44(8): Stop failed");
+    callMainTick(mhMainPtr);
+    {
+        tas::TasTapeMeta savedMeta8{};
+        std::vector<tas::TasTapeMarker> savedMks8;
+        std::string err8;
+        EXPECT(tas::LoadTapeMtasHeaderOnly("build\\test_tas_engine_tmp\\tas\\cg44_full.mtas", savedMeta8, savedMks8, &err8) &&
+               !savedMeta8.cgAutoSkip && savedMeta8.cgSkipDelayTicks == 0U,
+               "Test 44(8a): Full unskipped CG did not persist auto_skip_cg=0 (auto=%d dly=%u err='%s')",
+               savedMeta8.cgAutoSkip ? 1 : 0, savedMeta8.cgSkipDelayTicks, err8.c_str());
+    }
+    // Replaying `cg44_full` even with local `auto_skip_cg = ON` MUST NOT auto-skip!
+    EXPECT(eng.SetAutoSkipCg(true), "Test 44(8b): SetAutoSkipCg(true) failed");
+    EXPECT(eng.StartPlay("cg44_full", /*viaRestart=*/true), "Test 44(8b): StartPlay(cg44_full, -r) failed");
+    callMainTick(mhMainPtr);
+    g_mockBiq.status.loading = 1U;
+    *reinterpret_cast<std::uint32_t*>(sQuestPtr + 0x0038U) = 0U;
+    callMainTick(mhMainPtr);
+    g_mockBiq.status.loading      = 0U;
+    g_mockBiq.status.restartStage = 0;
+    *reinterpret_cast<std::uint32_t*>(sQuestPtr + 0x0038U) = 2U;
+    *reinterpret_cast<std::uint32_t*>(sQuestPtr + 0x004CU) = 66845U;
+    *reinterpret_cast<std::uint8_t*>(plPtr + tas::addr::kOffPlCommandRestrictFlag) = 1U;
+    *reinterpret_cast<std::uint32_t*>(evDemoPtr + tas::addr::kOffEventDemoState)   = 5U;
+    *reinterpret_cast<std::uint8_t*>(evDemoPtr + tas::addr::kOffEventDemoSkipReq)  = 0U;
+    seedLiveInputs(kCustomSkipMask, true, true);
+    callMainTick(mhMainPtr);
+    callPadMove(padPtr);
+    callKbMove(kbPtr);
+    EXPECT(*reinterpret_cast<const std::uint32_t*>(padPtr + tas::addr::kOffSMhPadUi + tas::addr::kOffCPadTrig) == 0U &&
+           *reinterpret_cast<const std::uint32_t*>(kbPtr + tas::addr::kOffKbActionTrigBase) == 0U,
+           "Test 44(8b): Replaying unskipped auto_skip_cg=0 tape pulsed auto-skip or leaked manual skip!");
+
     eng.Shutdown();
     ::DeleteFileA("build\\test_tas_engine_tmp\\tas\\cg44.mtas");
     ::DeleteFileA("build\\test_tas_engine_tmp\\tas\\cg44.fp.bin");
+    ::DeleteFileA("build\\test_tas_engine_tmp\\tas\\cg44_d3.mtas");
+    ::DeleteFileA("build\\test_tas_engine_tmp\\tas\\cg44_d3.fp.bin");
+    ::DeleteFileA("build\\test_tas_engine_tmp\\tas\\cg44_man.mtas");
+    ::DeleteFileA("build\\test_tas_engine_tmp\\tas\\cg44_man.fp.bin");
+    ::DeleteFileA("build\\test_tas_engine_tmp\\tas\\cg44_full.mtas");
+    ::DeleteFileA("build\\test_tas_engine_tmp\\tas\\cg44_full.fp.bin");
     ::DeleteFileA("build\\test_tas_engine_tmp\\tas\\mhw_tas.ini");
     ::RemoveDirectoryA("build\\test_tas_engine_tmp\\tas");
     ::RemoveDirectoryA("build\\test_tas_engine_tmp");

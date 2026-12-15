@@ -272,7 +272,8 @@ void ZeroAllPadChannelsSEH(std::uintptr_t sMhPad) noexcept {
     }
 }
 
-void ZeroAllPadChannelsPreservingCgSkipSEH(std::uintptr_t sMhPad) noexcept {
+void ZeroAllPadChannelsPreservingCgSkipSEH(std::uintptr_t sMhPad, bool* outSkipTriggered) noexcept {
+    if (outSkipTriggered) *outSkipTriggered = false;
     if (!IsUserPtr(sMhPad)) return;
     std::uint32_t liveSkipOn   = 0U;
     std::uint32_t liveSkipTrig = 0U;
@@ -292,6 +293,9 @@ void ZeroAllPadChannelsPreservingCgSkipSEH(std::uintptr_t sMhPad) noexcept {
             const std::uintptr_t uiPad = sMhPad + addr::kOffSMhPadUi;
             *reinterpret_cast<volatile std::uint32_t*>(uiPad + addr::kOffCPadOn)   = liveSkipOn;
             *reinterpret_cast<volatile std::uint32_t*>(uiPad + addr::kOffCPadTrig) = liveSkipTrig;
+            if (outSkipTriggered && liveSkipTrig != 0U) {
+                *outSkipTriggered = true;
+            }
         } __except (EXCEPTION_EXECUTE_HANDLER) {
         }
     }
@@ -330,7 +334,9 @@ bool ReadKbActiveDevicePtrSEH(std::uintptr_t sMhKb, std::uint8_t& outDev) noexce
 void FilterKeyboardForManualCgSkipPostOrigSEH(std::uintptr_t sMhKb,
                                               char cgPath,
                                               bool restoreActiveDevice,
-                                              std::uint8_t savedActiveDevice) noexcept {
+                                              std::uint8_t savedActiveDevice,
+                                              bool* outSkipTriggered) noexcept {
+    if (outSkipTriggered) *outSkipTriggered = false;
     if (!IsUserPtr(sMhKb)) return;
     // Matches `0x140485d40` (`sMhKeyboard::isActionTrig`) called by `sEventDemo`:
     // Path A (`0x141a85a21`) checks action 0x15; Path B (`0x141a874f9`) checks action 0x15 or 1.
@@ -346,6 +352,9 @@ void FilterKeyboardForManualCgSkipPostOrigSEH(std::uintptr_t sMhKb,
 
         pOn[0]  = keepOn;
         pTrg[0] = keepTrg;
+        if (outSkipTriggered && keepTrg != 0U) {
+            *outSkipTriggered = true;
+        }
         pRel[0] = 0U;
         pRep[0] = 0U;
         for (int i = 1; i < 4; ++i) {

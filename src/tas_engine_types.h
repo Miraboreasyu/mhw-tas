@@ -143,6 +143,7 @@ struct TasStatusSnapshot {
     std::string          tapeBiqSetName;
     std::string          tapeBiqFoodName;
     bool                 autoSkipCg           = true;
+    std::uint32_t        autoSkipCgDelayTicks = 0U;
     bool                 joinBlockEnabled     = true;
     std::uint8_t         joinBlockLockedMask  = 0U; // bit 0 = Quest (Session 0), bit 1 = Hub Lobby (Session 1)
     bool                 autoVerifyArmed      = false;
@@ -288,7 +289,8 @@ enum class TasPendingCmdKind : std::uint8_t {
     UndoEdit          = 49,
     RedoEdit          = 50,
     EditAimHead       = 51,
-    UpdateHotkeys     = 52
+    UpdateHotkeys     = 52,
+    SetAutoSkipCgDelay= 53
 };
 
 struct TasPendingCmd {

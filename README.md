@@ -1,4 +1,4 @@
-# mhw-tas v1.1.0 (`mhw_tas_boot.dll` + `rng_tas.dll` & `mhw_tas_studio.exe`)
+# mhw-tas v1.1.1 (`mhw_tas_boot.dll` + `rng_tas.dll` & `mhw_tas_studio.exe`)
 
 > **[新手快速上手指南（推荐先读）](docs/GETTING_STARTED.md)** | **[English Getting Started](docs/GETTING_STARTED_EN.md)** | [English README](README_EN.md) | [中文使用手册](docs/USER_MANUAL.md) | [English User Manual](docs/USER_MANUAL_EN.md) | [确定性技术说明](docs/DETERMINISM_NOTES.md)
 
@@ -8,15 +8,22 @@
 
 ---
 
-## v1.1.0 更新日志与核心特性
+## v1.1.1 更新日志与核心特性
 
-### v1.1.0 新增重磅特性
+### v1.1.1 改进与最新特性
+- **开场过场动画（CG）跳过延迟与录像级确定性策略**：
+  - 新增可持久化配置 **`auto_skip_cg_delay`**（`0..3600` ticks，默认 `0`），可在 `TAS -> Config`（滑块与 `0T / 20T / 25T / 30T` 快捷按钮）、`$rng tas config auto_skip_cg_delay <N>` 或 `mhw_tas.ini` 中设定检测到可跳过开场 CG 后等待的 tick 数再触发自动跳过。
+  - **录像写入与回放强制对齐**：录制或 `Restart F0` 锁存 Frame 0 时，`.mtas` `[meta]` 自动记录该次实际的 `auto_skip_cg`（自动跳过、手动跳过或自然播完 `auto_skip_cg = 0`）与 `cg_skip_delay_ticks`；回放 / `verify` / 带录像重启时严格按录像自身的 CG 策略与目标帧率（在 `BeginRestartSequence` 阶段提前锁定 `target_fps`）执行，并屏蔽实机手动按键跳过，彻底消除跨配置回放导致的预帧 0 阶段漂移。
+- **游戏内 Live `TakeOver` 自动收起面板**：
+  - 点击 `TAS -> Play` 的 `TakeOver` 按钮或按下全局热键 `Alt+F6` 进入实时接管续录时，自动关闭叠加层面板将操作焦点直接交还游戏（`Splice [P]` 暂停接管仍保留面板方便逐帧微调）。
+
+### v1.1.0 核心里程碑特性
 - **DX11 Path P1 生产级 0-ULP 实时回退与 5 槽位即时存档（`mhw_tas_boot.dll` + `src/state_runtime/`）**：
-  - 全新 Pre-`MtMain` 启动隔离插件 **`mhw_tas_boot.dll`**（81 个静态校验字节序言、16B 原子 CAS 安全、与 `rng_tas.dll` 零碰撞、仅导入 `KERNEL32.dll`），在引擎分配器表初始化前完成堆槽位隔离（`Slot 0x21/0x22`）与纪元引用计数隔离。
+  - Pre-`MtMain` 启动隔离插件 **`mhw_tas_boot.dll`**（81 个静态校验字节序言、16B 原子 CAS 安全、与 `rng_tas.dll` 零碰撞、仅导入 `KERNEL32.dll`），在引擎分配器表初始化前完成堆槽位隔离（`Slot 0x21/0x22`）与纪元引用计数隔离。
   - DX11 下支持 **0-ULP 精确回退**（`-1F` / `-10F` / `-60F` / `-300F` / 跳转任意帧 / 跳至标记点 / 跳至首帧偏移）与 **`S1..S5` 五槽位即时存档**；DX12 下自动安全降级为 `DX12:RERUN` 模式（录制/回放/快进/重跑全部不受影响）。
-  - 可配置环形检查点预算（`512 / 1024 / 2048 MB`）、关键帧间隔（`30 / 60 / 120 F`）与可选悬垂指针诊断扫描（`rewind_diag_scan`）。
+  - 可配置环形检查点预算（`256..4096 MB`，界面预设 `512 / 1024 / 2048 MB`）、关键帧间隔（`15..600 F`，界面预设 `30 / 60 / 120 F`）与可选悬垂指针诊断扫描（`rewind_diag_scan`）。
 - **游戏内 Studio 级 6 子视图叠加层面板 + 4 个战斗 HUD + 12 组全局热键（集成 [`mhw-overlay`](https://github.com/Miraboreasyu/mhw-overlay) ABI v1）**：
-  - **6 大子视图**：`Play`（播放/录制/回退/`S1..S5`/Smart Jump/慢放/录像下拉选择器/Better-IN-Q 配装绑定）、`Step`（全部 11 种条件步进 `stepuntil` + 完整暂停输入锁存）、`Frames`（Mini Piano-Roll/单帧编辑/Undo-Redo/Markers）、`RNG`（实时种子/THK/Crit/大剑刃中运 Sweetspot/MIRA 指令/指纹偏移/分支管理与滚动备份）、`Info`（完整玩家+怪物全部位遥测，完美适配 **Pinned Read-Only** 常驻监控）、`Config`（帧率/AutoRec/AutoSkip/JoinBlock/FF/MT/Rewind/HUD/热键一站式配置）。
+  - **6 大子视图**：`Play`（播放/录制/回退/`S1..S5`/Smart Jump/慢放/录像下拉选择器/Better-IN-Q 配装绑定）、`Step`（全部 11 种条件步进 `stepuntil` + 完整暂停输入锁存）、`Frames`（Mini Piano-Roll/单帧编辑/Undo-Redo/Markers）、`RNG`（实时种子/THK/Crit/大剑刃中运 Sweetspot/MIRA 指令/指纹偏移/分支管理与滚动备份）、`Info`（完整玩家+怪物全部位遥测，完美适配 **Pinned Read-Only** 常驻监控）、`Config`（帧率/AutoRec/AutoSkip/CG Skip Delay/JoinBlock/FF/MT/Rewind/HUD/热键一站式配置）。
   - **4 个可独立隐藏的战斗 HUD**：`Frame & Rewind`（默认开启）、`Monster HP & Gauge`（默认开启）、`Monster Action`（按需开启）、`Input Viewer`（按需开启），支持 `ScrollLock` 洁净截图。
   - **12 组零冲突全局快捷键**（`F6` 一键暂停直达 `TAS -> Play` / 二次恢复关闭，`Pause`、`F7`、`F8`/`Shift+F8`、`PageDown`/`Shift+PageDown`/`PageUp`、`F5`/`Shift+F5`、`Alt+F6`、`Alt+F8`），支持面板开关与 `mhw_tas.ini` `[hotkeys]` 自定义。
 - **31 个字节校验底层 Hook + 1 个 MIRA RNG Pre-Hook + Patch P1**：
@@ -46,16 +53,16 @@
 
 ---
 
-## 安装 v1.1.0 发布包
+## 安装 v1.1.1 发布包
 
 从 [Releases](https://github.com/Miraboreasyu/mhw-tas/releases) 页面下载两个纯净压缩包：
 
-1. **`mhw-tas-plugin-v1.1.0.zip`**
+1. **`mhw-tas-plugin-v1.1.1.zip`**
    - 压缩包内**仅包含游戏直接加载的两个 DLL**：
      - `nativePC/plugins/mhw_tas_boot.dll`（Pre-`MtMain` 隔离启动插件）
      - `nativePC/plugins/mhw_rng/rng_tas.dll`（MIRA TAS 核心子插件）
    - 直接解压到游戏根目录 `<GameDir>\` 即可。
-2. **`mhw-tas-studio-v1.1.0.zip`**
+2. **`mhw-tas-studio-v1.1.1.zip`**
    - 压缩包内仅包含独立可执行程序 `mhw_tas_studio.exe`。
    - 解压到任意文件夹，直接双击运行或带 `--tape path\to\tape.mtas` / `--pid <pid>` 启动。
 
@@ -63,7 +70,7 @@
 
 ## 快速上手
 
-- **游戏内控制（搭配 `mhw-overlay`）**：按 **`F6`** 一键暂停并直达 `TAS -> Play`（再按 `F6` 恢复关闭），使用 `Tape` 下拉菜单选带、`Rec -r` / `Play -r` 自动重开录制/回放、`F8` 回退、`Shift+F5`/`F5` 读写 `S1`；按 **`F10`** 打开统一叠加层管理 HUD 与 `DynRes`。
+- **游戏内控制（搭配 `mhw-overlay`）**：按 **`F6`** 一键暂停并直达 `TAS -> Play`（再按 `F6` 恢复关闭），使用 `Tape` 下拉菜单选带、`Rec -r` / `Play -r` 自动重开录制/回放、`F8` 回退、`Shift+F5`/`F5` 读写 `S1`、`Alt+F6` 接管续录（自动收起面板）；按 **`F10`** 打开统一叠加层管理 HUD 与 `DynRes`。
 - **控制台指令（按 `~` 打开 MIRA 控制台）**：
   ```text
   $rng tas record -r my_tape
@@ -98,7 +105,7 @@ python boot\verify_boot_prologues.py
 ::    （设置 MHW_TEXT_BIN=path\to\text_1523.bin 开启全部 31 个 Hook 序言字节级校验）
 run_tests.bat
 
-:: 6. 生成并校验 dist\ 下的纯净 v1.1.0 发布压缩包
+:: 6. 生成并校验 dist\ 下的纯净 v1.1.1 发布压缩包
 python tools\package_release.py
 python tools\package_release.py --check
 ```

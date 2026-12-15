@@ -680,6 +680,11 @@ void TasEngine::ProcessPendingTailCmdOnMainThread(std::uintptr_t mhMain,
             shmDirty_.store(true, std::memory_order_release);
             break;
         }
+        case PendingCmdKind::SetAutoSkipCgDelay: {
+            (void)SetAutoSkipCgDelayTicks(cmd.argU32);
+            shmDirty_.store(true, std::memory_order_release);
+            break;
+        }
         case PendingCmdKind::SetJoinBlock: {
             (void)SetJoinBlockEnabled(cmd.argBool);
             shmDirty_.store(true, std::memory_order_release);

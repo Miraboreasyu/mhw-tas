@@ -32,6 +32,15 @@ bool TasEngine::SetAutoSkipCg(bool enable) {
     return SaveConfigIni();
 }
 
+bool TasEngine::SetAutoSkipCgDelayTicks(std::uint32_t delayTicks) {
+    if (delayTicks > kMaxAutoSkipCgDelayTicks) delayTicks = kMaxAutoSkipCgDelayTicks;
+    autoSkipCgDelayTicks_.store(delayTicks, std::memory_order_release);
+    if (host_ && host_->Log) {
+        host_->Log(selfId_, "[tas] Config auto_skip_cg_delay set to %u ticks", delayTicks);
+    }
+    return SaveConfigIni();
+}
+
 bool TasEngine::SetJoinBlockEnabled(bool enable) {
     joinBlockEnabled_.store(enable, std::memory_order_release);
     if (host_ && host_->Log) {
@@ -129,6 +138,7 @@ bool TasEngine::IsMultiplayerQuestLive() const noexcept {
 void TasEngine::LoadConfigIni() noexcept {
     std::lock_guard<std::mutex> iniLk(configIniMx_);
     autoSkipCg_.store(true, std::memory_order_release); // Default ON per #138
+    autoSkipCgDelayTicks_.store(kDefaultAutoSkipCgDelayTicks, std::memory_order_release);
     joinBlockEnabled_.store(true, std::memory_order_release); // Default ON per #245
     autoRecEnabled_.store(false, std::memory_order_release);
     autoRecActiveAtomic_.store(false, std::memory_order_release);
@@ -190,6 +200,15 @@ void TasEngine::LoadConfigIni() noexcept {
             const std::string val = TrimAscii(line.substr(eq + 1U));
             if (StrIEqAscii(key, "auto_skip_cg")) {
                 autoSkipCg_.store(ParseIniBoolVal(val, true), std::memory_order_release);
+            } else if (StrIEqAscii(key, "auto_skip_cg_delay") ||
+                       StrIEqAscii(key, "cg_skip_delay") ||
+                       StrIEqAscii(key, "cg_skip_delay_ticks") ||
+                       StrIEqAscii(key, "auto_skip_cg_delay_ticks")) {
+                std::uint32_t parsed = 0U;
+                if (ParseIniDecU32(val, parsed)) {
+                    if (parsed > kMaxAutoSkipCgDelayTicks) parsed = kMaxAutoSkipCgDelayTicks;
+                    autoSkipCgDelayTicks_.store(parsed, std::memory_order_release);
+                }
             } else if (StrIEqAscii(key, "join_block")) {
                 joinBlockEnabled_.store(ParseIniBoolVal(val, true), std::memory_order_release);
             } else if (StrIEqAscii(key, "auto_rec")) {
@@ -298,9 +317,10 @@ void TasEngine::LoadConfigIni() noexcept {
         overlayUi_.SyncHotkeysToOverlay(hkCfg);
         if (host_ && host_->Log) {
             host_->Log(selfId_,
-                       "[tas] Loaded %s (auto_skip_cg=%d, join_block=%d, auto_rec=%d, auto_rec_max_resets=%u, target_fps=%.1f, ff_mode=%s, ff_preview_ms=%u, ff_mt_mode=%s, ff_mt_1x=%s, ff_mt_threads=%u, ff_mt_vfx_lines=%d, rewind=%d/%uMB/%uF/diag=%d)",
+                       "[tas] Loaded %s (auto_skip_cg=%d, auto_skip_cg_delay=%u, join_block=%d, auto_rec=%d, auto_rec_max_resets=%u, target_fps=%.1f, ff_mode=%s, ff_preview_ms=%u, ff_mt_mode=%s, ff_mt_1x=%s, ff_mt_threads=%u, ff_mt_vfx_lines=%d, rewind=%d/%uMB/%uF/diag=%d)",
                        cfgPath.c_str(),
                        autoSkipCg_.load(std::memory_order_acquire) ? 1 : 0,
+                       autoSkipCgDelayTicks_.load(std::memory_order_acquire),
                        joinBlockEnabled_.load(std::memory_order_acquire) ? 1 : 0,
                        autoRecEnabled_.load(std::memory_order_acquire) ? 1 : 0,
                        autoRecMaxResets_.load(std::memory_order_acquire),
@@ -337,6 +357,7 @@ bool TasEngine::SaveConfigIni() const noexcept {
                       "# MHW:I 15.23 rng_tas persistent config\n"
                       "[tas]\n"
                       "auto_skip_cg = %d\n"
+                      "auto_skip_cg_delay = %u\n"
                       "join_block = %d\n"
                       "auto_rec = %d\n"
                       "auto_rec_max_resets = %u\n"
@@ -353,6 +374,7 @@ bool TasEngine::SaveConfigIni() const noexcept {
                       "rewind_diag_scan = %d\n"
                       "\n[hotkeys]\n",
                       autoSkipCg_.load(std::memory_order_acquire) ? 1 : 0,
+                      autoSkipCgDelayTicks_.load(std::memory_order_acquire),
                       joinBlockEnabled_.load(std::memory_order_acquire) ? 1 : 0,
                       autoRecEnabled_.load(std::memory_order_acquire) ? 1 : 0,
                       autoRecMaxResets_.load(std::memory_order_acquire),

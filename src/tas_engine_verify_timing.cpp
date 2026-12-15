@@ -946,6 +946,10 @@ void TasEngine::RestoreRewindPlaybackState(const TasRewindPlaybackState& st) noe
     lastSkippableCgPath_     = 0;
     lastSkippableCgInQuest_  = false;
     lastSkippableCgActive_   = false;
+    preF0CgSkippableTicks_   = 0U;
+    preF0CgCurTickIndex_     = 0U;
+    preF0CgManualSkipped_    = false;
+    preF0CgManualSkipDelayTicks_ = 0U;
     kbRestartSuppressSet_    = false;
     lastMainCmdCtrlTick_.store(st.lastMainCmdCtrlTick, std::memory_order_release);
 

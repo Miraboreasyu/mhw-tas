@@ -283,8 +283,9 @@ bool HandleMiscConfigCmd(const MhwRngHostApi* host,
         if (argc < 2) {
             const tas::TasRewindConfig rwCfg = eng.GetRewindConfig();
             ChatPrintfSafe(host,
-                           "[tas] Config: auto_skip_cg=%s | join_block=%s | auto_rec=%s(max=%u) | target_fps=%.2f | ff=%s/%ums | mt=%s/%uT | vfx=%s | rewind=%s(%uMB/%uF/diag=%s)",
+                           "[tas] Config: auto_skip_cg=%s(delay=%uT) | join_block=%s | auto_rec=%s(max=%u) | target_fps=%.2f | ff=%s/%ums | mt=%s/%uT | vfx=%s | rewind=%s(%uMB/%uF/diag=%s)",
                            eng.GetAutoSkipCg() ? "ON" : "OFF",
+                           eng.GetAutoSkipCgDelayTicks(),
                            eng.GetJoinBlockEnabled() ? "ON" : "OFF",
                            eng.GetAutoRecEnabled() ? "ON" : "OFF",
                            eng.GetAutoRecMaxResets(),
@@ -318,6 +319,24 @@ bool HandleMiscConfigCmd(const MhwRngHostApi* host,
             const bool saved = eng.SetAutoSkipCg(val);
             ChatPrintfSafe(host, "[tas] Config auto_skip_cg = %s (%s).",
                            val ? "ON" : "OFF", saved ? "saved to mhw_tas.ini" : "in-memory only");
+            return true;
+        }
+        if (StrIEq(argv[1], "auto_skip_cg_delay") || StrIEq(argv[1], "cg_skip_delay") ||
+            StrIEq(argv[1], "cg_skip_delay_ticks") || StrIEq(argv[1], "autoskipcg_delay") ||
+            StrIEq(argv[1], "skipcg_delay")) {
+            if (argc < 3) {
+                ChatPrintfSafe(host, "[tas] Config auto_skip_cg_delay = %u ticks", eng.GetAutoSkipCgDelayTicks());
+                return true;
+            }
+            std::uint32_t v = 0U;
+            if (!ParseU32(argv[2], v) || v > tas::TasEngine::kMaxAutoSkipCgDelayTicks) {
+                ChatPrintfSafe(host, "[tas] Invalid value '%s' for auto_skip_cg_delay (expected 0..%u).",
+                               argv[2], tas::TasEngine::kMaxAutoSkipCgDelayTicks);
+                return true;
+            }
+            const bool saved = eng.SetAutoSkipCgDelayTicks(v);
+            ChatPrintfSafe(host, "[tas] Config auto_skip_cg_delay = %u ticks (%s).",
+                           eng.GetAutoSkipCgDelayTicks(), saved ? "saved to mhw_tas.ini" : "in-memory only");
             return true;
         }
         if (StrIEq(argv[1], "join_block") || StrIEq(argv[1], "joinblock") || StrIEq(argv[1], "blockjoin")) {
@@ -452,7 +471,7 @@ bool HandleMiscConfigCmd(const MhwRngHostApi* host,
             ChatPrintfSafe(host, "[tas] Config rewind_diag_scan = %s (%s).", v ? "ON" : "OFF", ok ? "saved to mhw_tas.ini" : "failed");
             return true;
         }
-        ChatPrintfSafe(host, "[tas] Unknown config key '%s'. Supported: auto_skip_cg, join_block, ff_mt_1x, ff_mt_vfx_lines, auto_rec_max_resets, rewind_enabled, rewind_interval_f, rewind_budget_mb, rewind_diag_scan", argv[1]);
+        ChatPrintfSafe(host, "[tas] Unknown config key '%s'. Supported: auto_skip_cg, auto_skip_cg_delay, join_block, ff_mt_1x, ff_mt_vfx_lines, auto_rec_max_resets, rewind_enabled, rewind_interval_f, rewind_budget_mb, rewind_diag_scan", argv[1]);
         return true;
     }
 

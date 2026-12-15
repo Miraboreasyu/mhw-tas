@@ -14,6 +14,8 @@
 
 namespace tas {
 
+constexpr std::uint32_t kMaxCgSkipDelayTicks = 3600U;
+
 struct TasTapeMeta {
     std::uint32_t formatVersion = 1U;
     std::string   gameBuild     = "15.23-15539686";
@@ -26,6 +28,8 @@ struct TasTapeMeta {
     std::int32_t  shortcutPage        = 0;  // Initial radial/F1..F4 page (0..3; default 0 for legacy tapes)
     std::uint8_t  initialActiveDevice = 0U; // Initial sMhKeyboard+0x2C20 activeDevice (0=pad, 1=kbm)
     std::string   f0Anchor            = "post_load"; // "post_load" (legacy default) or "ctrl" (true 1st controllable frame during fade-out)
+    bool          cgAutoSkip          = true; // Opening quest CG auto-skip policy at recording time (default true for legacy tapes)
+    std::uint32_t cgSkipDelayTicks    = 0U;   // Skippable-CG ticks waited before skipping (0 = immediate on 1st skippable tick)
 
     // [betterinq]
     std::int32_t  biqSetId        = -1;

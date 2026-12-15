@@ -1367,6 +1367,10 @@ bool Test_OverlayUiIntegrationAndCommandDispatch() {
         auto cCg = clickAndDrain("Auto-Skip Quest CG##tas_cfg_autoskip");
         EXPECT(cCg.size() == 1U && cCg[0].kind == tas::TasPendingCmdKind::SetAutoSkipCg && !cCg[0].argBool,
                "Config: SetAutoSkipCg failed");
+        auto cCgDly = clickAndDrain("25T##tas_cgd_25");
+        EXPECT(cCgDly.size() == 1U && cCgDly[0].kind == tas::TasPendingCmdKind::SetAutoSkipCgDelay &&
+               cCgDly[0].argU32 == 25U,
+               "Config: SetAutoSkipCgDelay(25) failed");
         auto cMt = clickAndDrain("On##tas_mt1x_on");
         EXPECT(cMt.size() == 1U && cMt[0].kind == tas::TasPendingCmdKind::SetFfMt1x && cMt[0].argU32 == 2U,
                "Config: SetFfMt1x(On) failed");

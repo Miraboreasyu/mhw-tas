@@ -212,8 +212,12 @@ public:
     std::string GetTasDirectory() const;
 
     // Persistent config (`mhw_tas.ini`)
+    static constexpr std::uint32_t kDefaultAutoSkipCgDelayTicks = 0U;
+    static constexpr std::uint32_t kMaxAutoSkipCgDelayTicks = kMaxCgSkipDelayTicks;
     bool GetAutoSkipCg() const noexcept { return autoSkipCg_.load(std::memory_order_acquire); }
     bool SetAutoSkipCg(bool enable);
+    std::uint32_t GetAutoSkipCgDelayTicks() const noexcept { return autoSkipCgDelayTicks_.load(std::memory_order_acquire); }
+    bool SetAutoSkipCgDelayTicks(std::uint32_t delayTicks);
     bool GetJoinBlockEnabled() const noexcept { return joinBlockEnabled_.load(std::memory_order_acquire); }
     bool SetJoinBlockEnabled(bool enable);
     std::uint8_t GetJoinBlockLockedMask() const noexcept { return joinBlockLockedMask_.load(std::memory_order_acquire); }
@@ -554,7 +558,13 @@ private:
     bool ShouldUseTurboForVerifyTrial(std::uint32_t trialZeroBased) const noexcept;
     bool CheckCanEnableFastForward(EngineMode curM, bool asyncChat) const noexcept;
     bool ShouldBlockLiveInputDuringRestart(EngineMode curMode) const noexcept;
+    struct PreFrame0CgPolicy {
+        bool          autoSkip        = true;
+        std::uint32_t delayTicks      = 0U;
+        bool          allowManualSkip = false;
+    };
     bool IsAutoSkipCgEffective() const noexcept;
+    PreFrame0CgPolicy ResolvePreFrame0CgPolicy(EngineMode curMode) const noexcept;
     bool PollPreFrame0SkippableCgOnMainThread(std::uint64_t tick,
                                               char& outCgPath,
                                               std::uint32_t& outQuestId,
@@ -626,6 +636,7 @@ private:
     std::atomic<bool> hasUnsavedEdits_{ false };
     std::atomic<bool> restartInProgress_{ false };
     std::atomic<bool> autoSkipCg_{ true };
+    std::atomic<std::uint32_t> autoSkipCgDelayTicks_{ kDefaultAutoSkipCgDelayTicks };
     std::atomic<bool> joinBlockEnabled_{ true };
     std::atomic<std::uint8_t> joinBlockLockedMask_{ 0U };
     std::atomic<bool> autoRecEnabled_{ false };
@@ -784,6 +795,10 @@ private:
     std::uint32_t verify10RefFpFirstDiffFrame_ = 0U;
     std::uint32_t lastAutoSkipLogQuest_ = 0U;
     std::uint32_t lastSkippableCgQuestId_ = 0U;
+    std::uint32_t preF0CgSkippableTicks_ = 0U;
+    std::uint32_t preF0CgCurTickIndex_ = 0U;
+    std::uint32_t preF0CgManualSkipDelayTicks_ = 0U;
+    std::uint32_t restartTapeCgSkipDelayTicks_ = 0U;
 #if TAS_DEV_TOOLS
     std::uint32_t autoVerifyWarmupQuestId_ = 0U;
     std::uint32_t autoVerifyWarmupTrials_ = 2U;
@@ -858,6 +873,9 @@ private:
     bool lastTickWasLatchStep_ = false;
     bool lastSkippableCgInQuest_ = false;
     bool lastSkippableCgActive_ = false;
+    bool preF0CgManualSkipped_ = false;
+    bool restartUseTapeCgPolicy_ = false;
+    bool restartTapeCgAutoSkip_ = true;
     bool kbRestartSuppressSet_ = false;
     bool tasOwnsPause_ = false;
     bool hasSavedThreadNum_ = false;

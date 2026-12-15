@@ -182,9 +182,9 @@ void PrintHelp(const MhwRngHostApi* host) {
     if (en) {
         host->ChatPrint("[tas] Commands ($rng tas <cmd>):");
 #if TAS_DEV_TOOLS
-        host->ChatPrint("  status | probe | fps [30..240] | joinblock [on|off|status] | config [auto_skip_cg|join_block|ff_mt_1x|ff_mt_vfx_lines|auto_rec_max_resets] | help");
+        host->ChatPrint("  status | probe | fps [30..240] | joinblock [on|off|status] | config [auto_skip_cg|auto_skip_cg_delay|join_block|ff_mt_1x|ff_mt_vfx_lines|auto_rec_max_resets] | help");
 #else
-        host->ChatPrint("  status | fps [30..240] | joinblock [on|off|status] | config [auto_skip_cg|join_block|ff_mt_1x|ff_mt_vfx_lines|auto_rec_max_resets] | help");
+        host->ChatPrint("  status | fps [30..240] | joinblock [on|off|status] | config [auto_skip_cg|auto_skip_cg_delay|join_block|ff_mt_1x|ff_mt_vfx_lines|auto_rec_max_resets] | help");
 #endif
         host->ChatPrint("  record [-r] [name] | autorec [on|off|status] | play [-r] [name] | takeover [slowN|paused] | stop | abort");
         host->ChatPrint("  pause | resume | step [N] | stepuntil <cond> [arg] [maxF] | ff [-r <name>] [frame|marker|off] | ffmode [render|skip] [ms] | ffmt [off|tier1a|tier1b|1x|vfx|status|reset] [arg] | slow <N>");
@@ -202,9 +202,9 @@ void PrintHelp(const MhwRngHostApi* host) {
     } else {
         host->ChatPrint(u8"[tas] 指令列表 ($rng tas <指令>):");
 #if TAS_DEV_TOOLS
-        host->ChatPrint(u8"  status | probe | fps [30..240] | joinblock [on|off|status] | config [auto_skip_cg|join_block|ff_mt_1x|ff_mt_vfx_lines|auto_rec_max_resets] | help");
+        host->ChatPrint(u8"  status | probe | fps [30..240] | joinblock [on|off|status] | config [auto_skip_cg|auto_skip_cg_delay|join_block|ff_mt_1x|ff_mt_vfx_lines|auto_rec_max_resets] | help");
 #else
-        host->ChatPrint(u8"  status | fps [30..240] | joinblock [on|off|status] | config [auto_skip_cg|join_block|ff_mt_1x|ff_mt_vfx_lines|auto_rec_max_resets] | help");
+        host->ChatPrint(u8"  status | fps [30..240] | joinblock [on|off|status] | config [auto_skip_cg|auto_skip_cg_delay|join_block|ff_mt_1x|ff_mt_vfx_lines|auto_rec_max_resets] | help");
 #endif
         host->ChatPrint(u8"  record [-r] [名] | autorec [on|off|status] (自动录制) | play [-r] [名] | takeover [慢放N|paused] (接管续录) | stop (停止) | abort (放弃录制不覆盖)");
         host->ChatPrint(u8"  pause | resume | step [N] | stepuntil <条件> [参数] [最大帧] | ff [-r <录像名>] [目标帧|标记|off] | ffmode [render|skip] [ms] | ffmt [off|tier1a|tier1b|1x|vfx|status|reset] [参数] | slow <N>");
@@ -286,9 +286,17 @@ void PrintStatus(const MhwRngHostApi* host) {
         st.biqStatus.loading, st.biqStatus.restartStage,
         st.tapeBiqSetId, st.tapeBiqSetName.empty() ? "-" : st.tapeBiqSetName.c_str(),
         st.tapeBiqEquip, st.tapeBiqItemStore, st.tapeBiqFoodId);
+    char cgTag[32]{};
+    if (!st.autoSkipCg) {
+        std::snprintf(cgTag, sizeof(cgTag), "OFF");
+    } else if (st.autoSkipCgDelayTicks > 0U) {
+        std::snprintf(cgTag, sizeof(cgTag), "ON(+%uT)", st.autoSkipCgDelayTicks);
+    } else {
+        std::snprintf(cgTag, sizeof(cgTag), "ON");
+    }
     host->ChatPrintf(
         "[tas] AutoSkipCG=%s | JoinBlock=%s%s | FPs rec=%u ref=%u | Latch=%s(btn=0x%X/0x%X kbm=0x%03X/0x%03X)",
-        st.autoSkipCg ? "ON" : "OFF",
+        cgTag,
         jbTag,
 #if TAS_DEV_TOOLS
         st.autoVerifyArmed ? " | AutoVerify=ARMED" : "",

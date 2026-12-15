@@ -87,21 +87,28 @@ TasOverlayExtraStatePod TasEngine::BuildOverlayExtraStatePodOnMainThread() noexc
     };
     {
         std::lock_guard<std::mutex> lk(stateMx_);
-        ex.tapeQuestId       = tapeMeta_.questId;
-        ex.tapeRerecords     = tapeMeta_.rerecords;
-        ex.tapeHasRngSeed    = tapeMeta_.hasRngMasterSeed ? 1U : 0U;
-        ex.tapeRngMasterSeed = tapeMeta_.rngMasterSeed;
+        ex.tapeQuestId          = tapeMeta_.questId;
+        ex.tapeRerecords        = tapeMeta_.rerecords;
+        ex.tapeHasRngSeed       = tapeMeta_.hasRngMasterSeed ? 1U : 0U;
+        ex.tapeRngMasterSeed    = tapeMeta_.rngMasterSeed;
+        ex.tapeCgAutoSkip       = tapeMeta_.cgAutoSkip ? 1U : 0U;
+        ex.tapeCgSkipDelayTicks = static_cast<std::uint16_t>(
+            (tapeMeta_.cgSkipDelayTicks > 65535U) ? 65535U : tapeMeta_.cgSkipDelayTicks);
         copyStr(ex.tapeRngThkPreset, sizeof(ex.tapeRngThkPreset), tapeMeta_.rngThkPreset);
         copyStr(ex.tapeRngCritMode,  sizeof(ex.tapeRngCritMode),  tapeMeta_.rngCritMode);
         copyStr(ex.tapeRngCritRate,  sizeof(ex.tapeRngCritRate),  tapeMeta_.rngCritRate);
         copyStr(ex.tapeRngSweetspot, sizeof(ex.tapeRngSweetspot), tapeMeta_.rngSweetspotMode);
     }
-    ex.autoRecMaxResets    = autoRecMaxResets_.load(std::memory_order_acquire);
-    ex.undoDepth           = static_cast<std::uint32_t>(uiUndoStack_.size());
-    ex.redoDepth           = static_cast<std::uint32_t>(uiRedoStack_.size());
-    ex.joinBlockEnabled    = joinBlockEnabled_.load(std::memory_order_acquire) ? 1U : 0U;
-    ex.joinBlockLockedMask = joinBlockLockedMask_.load(std::memory_order_acquire);
-    ex.hotkeys             = GetHotkeyConfig();
+    ex.autoRecMaxResets     = autoRecMaxResets_.load(std::memory_order_acquire);
+    ex.undoDepth            = static_cast<std::uint32_t>(uiUndoStack_.size());
+    ex.redoDepth            = static_cast<std::uint32_t>(uiRedoStack_.size());
+    ex.joinBlockEnabled     = joinBlockEnabled_.load(std::memory_order_acquire) ? 1U : 0U;
+    ex.joinBlockLockedMask  = joinBlockLockedMask_.load(std::memory_order_acquire);
+    ex.autoSkipCgDelayTicks = static_cast<std::uint16_t>(
+        (autoSkipCgDelayTicks_.load(std::memory_order_acquire) > 65535U)
+            ? 65535U
+            : autoSkipCgDelayTicks_.load(std::memory_order_acquire));
+    ex.hotkeys              = GetHotkeyConfig();
     return ex;
 }
 

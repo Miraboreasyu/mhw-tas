@@ -758,6 +758,7 @@ TasStatusSnapshot TasEngine::GetStatusSnapshot() {
     s.verify10TotalTrials = verify10TotalTrials_.load(std::memory_order_acquire);
     s.verify10Passed      = verify10Passed_.load(std::memory_order_acquire);
     s.autoSkipCg          = autoSkipCg_.load(std::memory_order_acquire);
+    s.autoSkipCgDelayTicks= autoSkipCgDelayTicks_.load(std::memory_order_acquire);
     s.joinBlockEnabled    = joinBlockEnabled_.load(std::memory_order_acquire);
     s.joinBlockLockedMask = joinBlockLockedMask_.load(std::memory_order_acquire);
 #if TAS_DEV_TOOLS

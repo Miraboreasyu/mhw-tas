@@ -1,4 +1,4 @@
-# mhw-tas v1.1.0 (`mhw_tas_boot.dll` + `rng_tas.dll` & `mhw_tas_studio.exe`)
+# mhw-tas v1.1.1 (`mhw_tas_boot.dll` + `rng_tas.dll` & `mhw_tas_studio.exe`)
 
 > **[Getting Started Guide (Read First)](docs/GETTING_STARTED_EN.md)** | **[中文快速上手指南](docs/GETTING_STARTED.md)** | [中文 README](README.md) | [English User Manual](docs/USER_MANUAL_EN.md) | [中文使用手册](docs/USER_MANUAL.md) | [Determinism Notes](docs/DETERMINISM_NOTES.md)
 
@@ -8,15 +8,22 @@ Deterministic Tool-Assisted Speedrun (TAS) runtime engine and standalone Dear Im
 
 ---
 
-## What's New in v1.1.0
+## What's New in v1.1.1
 
-### Headline v1.1.0 Additions
+### v1.1.1 Refinements & Latest Additions
+- **Configurable Opening CG Skip Delay & Tape-Authoritative Pre-F0 Determinism**:
+  - Added persistent **`auto_skip_cg_delay`** (`0..3600` ticks, default `0`) configurable via `TAS -> Config` (slider + `0T / 20T / 25T / 30T` presets), `$rng tas config auto_skip_cg_delay <N>`, or `mhw_tas.ini` to wait `N` skippable cutscene ticks before triggering auto-skip.
+  - **Per-Tape Recording & Replay Enforcement**: Recordings and blank `Restart F0` latches stamp exact opening CG policy (`auto_skip_cg` — auto-skip, manual skip, or unskipped `auto_skip_cg = 0` — plus `cg_skip_delay_ticks`) into `.mtas` `[meta]`. During playback, `verify`, or tape restarts, the engine pre-locks `targetFps_` in `BeginRestartSequence`, enforces the tape's own CG skip policy regardless of live UI settings, and blocks live manual CG skip inputs to eliminate pre-F0 timing drift.
+- **Auto-Close Overlay Panel on Live `TakeOver`**:
+  - Clicking `TakeOver` in `TAS -> Play` or pressing `Alt+F6` now closes the overlay drawer automatically so live gameplay focus returns immediately (`Splice [P]` keeps the drawer open for frame-by-frame authoring).
+
+### Core v1.1.0 Milestones
 - **DX11 Path P1 0-ULP Real-Time Rewind & 5 Savestate Slots (`mhw_tas_boot.dll` + `src/state_runtime/`)**:
-  - New pre-`MtMain` boot segregation DLL **`mhw_tas_boot.dll`** (81 byte-verified hook prologues, 16-byte atomic CAS safe, zero collision with `rng_tas.dll`, imports `KERNEL32.dll` only) isolating heap slots (`Slot 0x21/0x22`) and epoch refcounts before engine allocator init.
+  - Pre-`MtMain` boot segregation DLL **`mhw_tas_boot.dll`** (81 byte-verified hook prologues, 16-byte atomic CAS safe, zero collision with `rng_tas.dll`, imports `KERNEL32.dll` only) isolating heap slots (`Slot 0x21/0x22`) and epoch refcounts before engine allocator init.
   - Full **0-ULP frame-accurate Rewind** (`-1F` / `-10F` / `-60F` / `-300F` / arbitrary frame / marker / first-desync jump) and **`S1..S5` Savestates** under DX11; gracefully falls back to `DX12:RERUN` mode under DX12 (recording, playback, Turbo FF, Studio, and Rerun-to-Frame remain fully functional).
-  - Configurable checkpoint RAM budget (`512 / 1024 / 2048 MB`), keyframe interval (`30 / 60 / 120 F`), and opt-in dangling-pointer diagnostic scan (`rewind_diag_scan`).
+  - Configurable checkpoint RAM budget (`256..4096 MB`, UI presets `512 / 1024 / 2048 MB`), keyframe interval (`15..600 F`, UI presets `30 / 60 / 120 F`), and opt-in dangling-pointer diagnostic scan (`rewind_diag_scan`).
 - **Studio-Parity In-Game 6-Sub-View Overlay Drawer + 4 HUD Widgets + 12 Global Hotkeys ([`mhw-overlay`](https://github.com/Miraboreasyu/mhw-overlay) ABI v1)**:
-  - **6 Sub-Views**: `Play` (Transport, `S1..S5`, Smart Jump, Slow-Mo, `Tape` dropdown picker, Better-IN-Q loadout binding), `Step` (all 11 `stepuntil` predicates + full Pause Input Latch), `Frames` (Mini Piano-Roll, quick frame editor, Undo/Redo, Markers), `RNG` (live seed/THK/Crit/GS Sweetspot, MIRA CLI, FP/Desync, Branches & Rolling Backups), `Info` (full player/GS & monster part telemetry built for **Pinned Read-Only** monitoring), and `Config` (FPS, AutoRec, AutoSkip, JoinBlock, FF, MT, Rewind, HUD toggles, Hotkeys).
+  - **6 Sub-Views**: `Play` (Transport, `S1..S5`, Smart Jump, Slow-Mo, `Tape` dropdown picker, Better-IN-Q loadout binding), `Step` (all 11 `stepuntil` predicates + full Pause Input Latch), `Frames` (Mini Piano-Roll, quick frame editor, Undo/Redo, Markers), `RNG` (live seed/THK/Crit/GS Sweetspot, MIRA CLI, FP/Desync, Branches & Rolling Backups), `Info` (full player/GS & monster part telemetry built for **Pinned Read-Only** monitoring), and `Config` (FPS, AutoRec, AutoSkip, CG Skip Delay, JoinBlock, FF, MT, Rewind, HUD toggles, Hotkeys).
   - **4 Individually Hideable Combat HUD Layers**: `Frame & Rewind` (default ON), `Monster HP & Gauge` (default ON), `Monster Action` (opt-in), and `Input Viewer` (opt-in), with `ScrollLock` Clean Screenshot support.
   - **12 Zero-Collision Global Hotkeys** (`F6` 1-tap Pause & Open directly into `TAS -> Play` / 2nd tap Resume & Close, `Pause`, `F7`, `F8`/`Shift+F8`, `PageDown`/`Shift+PageDown`/`PageUp`, `F5`/`Shift+F5`, `Alt+F6`, `Alt+F8`), toggleable in-game and customizable in `mhw_tas.ini` `[hotkeys]`.
 - **31 Byte-Verified Engine Hooks + 1 MIRA RNG Pre-Hook + Patch P1**:
@@ -46,16 +53,16 @@ Deterministic Tool-Assisted Speedrun (TAS) runtime engine and standalone Dear Im
 
 ---
 
-## Installing v1.1.0 Release Archives
+## Installing v1.1.1 Release Archives
 
 Download the two clean archives from [Releases](https://github.com/Miraboreasyu/mhw-tas/releases):
 
-1. **`mhw-tas-plugin-v1.1.0.zip`**
+1. **`mhw-tas-plugin-v1.1.1.zip`**
    - Contains **only** the two game-loaded DLLs:
      - `nativePC/plugins/mhw_tas_boot.dll` (pre-`MtMain` boot segregation DLL)
      - `nativePC/plugins/mhw_rng/rng_tas.dll` (MIRA TAS runtime sub-plugin)
    - Extract directly into `<GameDir>\`.
-2. **`mhw-tas-studio-v1.1.0.zip`**
+2. **`mhw-tas-studio-v1.1.1.zip`**
    - Contains `mhw_tas_studio.exe` only.
    - Extract to any folder and launch directly (optionally pass `--tape path\to\tape.mtas` or `--pid <pid>`).
 
@@ -63,7 +70,7 @@ Download the two clean archives from [Releases](https://github.com/Miraboreasyu/
 
 ## Quick Start
 
-- **In-Game (with `mhw-overlay`)**: Press **`F6`** to pause & jump straight into `TAS -> Play` (press `F6` again to resume & close), pick a tape in the `Tape` dropdown, click `Rec -r` / `Play -r`, rewind with `F8`, save/load `S1` with `Shift+F5`/`F5`, or press **`F10`** for the unified `Overlay` / `DynRes` drawer.
+- **In-Game (with `mhw-overlay`)**: Press **`F6`** to pause & jump straight into `TAS -> Play` (press `F6` again to resume & close), pick a tape in the `Tape` dropdown, click `Rec -r` / `Play -r`, rewind with `F8`, save/load `S1` with `Shift+F5`/`F5`, or splice live with `Alt+F6` (auto-closes panel); press **`F10`** for the unified `Overlay` / `DynRes` drawer.
 - **MIRA Console (`~`)**:
   ```text
   $rng tas record -r my_tape
@@ -98,7 +105,7 @@ python boot\verify_boot_prologues.py
 ::    (Set MHW_TEXT_BIN=path\to\text_1523.bin to verify all 31 hook prologues byte-for-byte)
 run_tests.bat
 
-:: 6. Build and verify clean v1.1.0 release archives under dist\
+:: 6. Build and verify clean v1.1.1 release archives under dist\
 python tools\package_release.py
 python tools\package_release.py --check
 ```

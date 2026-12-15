@@ -239,6 +239,13 @@ bool TasEngine::Init(const MhwRngHostApi* host, MhwRngPluginId selfId) noexcept 
     lastAutoSkipPulseTick_         = 0ULL;
     lastAutoSkipLogPath_           = 0;
     lastAutoSkipLogQuest_          = 0U;
+    preF0CgSkippableTicks_         = 0U;
+    preF0CgCurTickIndex_           = 0U;
+    preF0CgManualSkipDelayTicks_   = 0U;
+    restartTapeCgSkipDelayTicks_   = 0U;
+    preF0CgManualSkipped_          = false;
+    restartUseTapeCgPolicy_        = false;
+    restartTapeCgAutoSkip_         = true;
 #if TAS_DEV_TOOLS
     autoVerifyReadySinceMs_        = 0ULL;
     autoVerifyExitOnComplete_      = false;
