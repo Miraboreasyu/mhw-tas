@@ -11,6 +11,7 @@ setlocal
 set "ROOT=%~dp0"
 set "SRCDIR=%ROOT%src"
 set "INCDIR=%ROOT%include"
+set "HOOKDIR=%ROOT%third_party\mhw_hook"
 set "OUTDIR=%ROOT%build"
 set "OBJ=%OUTDIR%\test_obj"
 
@@ -73,7 +74,7 @@ if not exist "%OBJ%" mkdir "%OBJ%"
 echo ===== Building test_tas_offline.exe =====
 cl.exe /nologo /std:c++17 /O2 /MP /W4 /WX- /EHsc /MT /utf-8 ^
     /D "WIN32" /D "NDEBUG" /D "NOMINMAX" /D "TAS_UNIT_TESTS" /D "TAS_ENABLE_DEV_TOOLS" ^
-    /I "%SRCDIR%" /I "%INCDIR%" /I "%ROOT%studio\src" /I "%ROOT%tests" ^
+    /I "%SRCDIR%" /I "%INCDIR%" /I "%HOOKDIR%\include" /I "%ROOT%studio\src" /I "%ROOT%tests" ^
     "%ROOT%tests\test_main.cpp" ^
     "%ROOT%tests\test_common_stubs.cpp" ^
     "%ROOT%tests\test_t52_helpers.cpp" ^
@@ -90,6 +91,8 @@ cl.exe /nologo /std:c++17 /O2 /MP /W4 /WX- /EHsc /MT /utf-8 ^
     "%SRCDIR%\tas_telemetry_*.cpp" ^
     "%SRCDIR%\dev\tas_profiler_report.cpp" ^
     "%SRCDIR%\state_runtime\*.cpp" ^
+    "%HOOKDIR%\src\memory.cpp" ^
+    "%HOOKDIR%\src\detour.cpp" ^
     "%ROOT%studio\src\studio_ipc_client.cpp" ^
     /Fe:"%OUTDIR%\test_tas_offline.exe" ^
     /Fo:"%OBJ%\\" ^

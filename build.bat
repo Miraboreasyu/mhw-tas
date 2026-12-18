@@ -12,6 +12,7 @@ setlocal EnableDelayedExpansion
 set "ROOT=%~dp0"
 set "INCDIR=%ROOT%include"
 set "SRCDIR=%ROOT%src"
+set "HOOKDIR=%ROOT%third_party\mhw_hook"
 set "OUTDIR=%ROOT%build"
 if "%MHW_GAME_DIR%"=="" set "MHW_GAME_DIR=%ProgramFiles(x86)%\Steam\steamapps\common\Monster Hunter World"
 set "GAME_PLUG_DIR=%MHW_GAME_DIR%\nativePC\plugins\mhw_rng"
@@ -96,9 +97,12 @@ cl.exe /nologo /std:c++17 /O2 /GL /GR- /MP ^
     /utf-8 ^
     /I "%INCDIR%" ^
     /I "%SRCDIR%" ^
+    /I "%HOOKDIR%\include" ^
     "%SRCDIR%\*.cpp" ^
     "%SRCDIR%\dev\tas_profiler_report.cpp" ^
     "%SRCDIR%\state_runtime\*.cpp" ^
+    "%HOOKDIR%\src\memory.cpp" ^
+    "%HOOKDIR%\src\detour.cpp" ^
     /Fe:"%OUTDIR%\rng_tas.dll" ^
     /Fo:"%OBJDIR%\\" ^
     /LD ^

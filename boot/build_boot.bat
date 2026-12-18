@@ -10,6 +10,7 @@ set "BOOTDIR=%~dp0"
 if "%BOOTDIR:~-1%"=="\" set "BOOTDIR=%BOOTDIR:~0,-1%"
 for %%I in ("%BOOTDIR%\..") do set "ROOT=%%~fI"
 set "INCDIR=%ROOT%\include"
+set "HOOKDIR=%ROOT%\third_party\mhw_hook"
 set "OUTDIR=%ROOT%\build"
 set "OBJDIR=%OUTDIR%\obj_boot"
 
@@ -48,10 +49,12 @@ cl.exe /nologo /std:c++17 /O2 /GL /GR- /MP ^
     /utf-8 ^
     /I "%INCDIR%" ^
     /I "%BOOTDIR%" ^
+    /I "%HOOKDIR%\include" ^
     "%BOOTDIR%\boot_hook.cpp" ^
     "%BOOTDIR%\boot_segregation.cpp" ^
     "%BOOTDIR%\boot_quarantine.cpp" ^
     "%BOOTDIR%\boot_main.cpp" ^
+    "%HOOKDIR%\src\memory.cpp" ^
     /Fe:"%OUTDIR%\mhw_tas_boot.dll" ^
     /Fo:"%OBJDIR%\\" ^
     /LD ^

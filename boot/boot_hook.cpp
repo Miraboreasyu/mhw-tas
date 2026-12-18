@@ -1,5 +1,6 @@
 #include "boot_hook.h"
 #include "boot_segregation.h"
+#include "mhw_hook/memory.h"
 
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -73,91 +74,15 @@ void EmitAbsJmp14(std::uint8_t* dst, std::uintptr_t target) noexcept {
 std::uintptr_t ReserveArenaNear(std::uintptr_t reqMin,
                                 std::uintptr_t reqMax,
                                 std::uintptr_t anchor) noexcept {
-    SYSTEM_INFO si{};
-    ::GetSystemInfo(&si);
-    const std::uintptr_t gran  = si.dwAllocationGranularity ? si.dwAllocationGranularity : 0x10000ULL;
-    const std::uintptr_t rSize = (kArenaReserveSize >= gran) ? kArenaReserveSize : gran;
-    const std::uintptr_t sysLo = reinterpret_cast<std::uintptr_t>(si.lpMinimumApplicationAddress);
-    const std::uintptr_t sysHi = reinterpret_cast<std::uintptr_t>(si.lpMaximumApplicationAddress);
-
-    std::uintptr_t minAddr = reqMin;
-    if (minAddr < gran)  minAddr = gran;
-    if (minAddr < sysLo) minAddr = sysLo;
-    std::uintptr_t maxAddr = (reqMax < sysHi) ? reqMax : sysHi;
-    if (maxAddr <= minAddr + rSize) return 0U;
-    if (anchor < minAddr) anchor = minAddr;
-    if (anchor > maxAddr) anchor = maxAddr;
-
-    // 1. Scan upward from anchor
-    std::uintptr_t cur = anchor;
-    for (int iter = 0; iter < 65536 && cur + rSize <= maxAddr; ++iter) {
-        MEMORY_BASIC_INFORMATION mbi{};
-        if (::VirtualQuery(reinterpret_cast<LPCVOID>(cur), &mbi, sizeof(mbi)) == 0U || mbi.RegionSize == 0U) {
-            break;
-        }
-        const auto regBase = reinterpret_cast<std::uintptr_t>(mbi.BaseAddress);
-        if (regBase > UINTPTR_MAX - mbi.RegionSize) break;
-        const std::uintptr_t regEnd = regBase + mbi.RegionSize;
-
-        if (mbi.State == MEM_FREE && mbi.RegionSize >= rSize) {
-            const std::uintptr_t lo = (minAddr > regBase) ? minAddr : regBase;
-            const std::uintptr_t hi = (maxAddr < regEnd) ? maxAddr : regEnd;
-            if (hi >= lo + rSize) {
-                std::uintptr_t cand = (lo + gran - 1ULL) & ~(gran - 1ULL);
-                for (int tries = 0; tries < 64 && cand + rSize <= hi; ++tries) {
-                    if (void* p = ::VirtualAlloc(reinterpret_cast<void*>(cand), rSize, MEM_RESERVE, PAGE_NOACCESS)) {
-                        return reinterpret_cast<std::uintptr_t>(p);
-                    }
-                    if (cand > UINTPTR_MAX - gran) break;
-                    cand += gran;
-                }
-            }
-        }
-        if (regEnd <= cur || regEnd >= maxAddr) break;
-        cur = regEnd;
-    }
-
-    // 2. Scan downward from anchor with AllocationBase leapfrogging
-    cur = anchor;
-    for (int iter = 0; iter < 65536 && cur > minAddr + rSize; ++iter) {
-        MEMORY_BASIC_INFORMATION mbi{};
-        if (::VirtualQuery(reinterpret_cast<LPCVOID>(cur - 1U), &mbi, sizeof(mbi)) == 0U) break;
-        const auto regBase   = reinterpret_cast<std::uintptr_t>(mbi.BaseAddress);
-        const auto allocBase = reinterpret_cast<std::uintptr_t>(mbi.AllocationBase);
-
-        if (mbi.State != MEM_FREE) {
-            const std::uintptr_t nextCur = (allocBase != 0U && allocBase < regBase) ? allocBase : regBase;
-            if (nextCur >= cur || nextCur <= minAddr) break;
-            cur = nextCur;
-            continue;
-        }
-
-        if (cur < rSize) break;
-        const std::uintptr_t cand = (cur - rSize) & ~(gran - 1ULL);
-        if (cand < minAddr) break;
-
-        MEMORY_BASIC_INFORMATION mbiCand{};
-        if (::VirtualQuery(reinterpret_cast<LPCVOID>(cand), &mbiCand, sizeof(mbiCand)) == 0U) break;
-        if (mbiCand.State == MEM_FREE && mbiCand.RegionSize >= rSize && cand + rSize <= maxAddr) {
-            if (void* p = ::VirtualAlloc(reinterpret_cast<void*>(cand), rSize, MEM_RESERVE, PAGE_NOACCESS)) {
-                return reinterpret_cast<std::uintptr_t>(p);
-            }
-        }
-
-        const auto candBase  = reinterpret_cast<std::uintptr_t>(mbiCand.BaseAddress);
-        const auto candAlloc = reinterpret_cast<std::uintptr_t>(mbiCand.AllocationBase);
-        std::uintptr_t nextCur = cand;
-        if (mbiCand.State != MEM_FREE && candAlloc != 0U && candAlloc < candBase) {
-            nextCur = candAlloc;
-        } else if (nextCur >= cur) {
-            if (cur <= gran) break;
-            nextCur = cur - gran;
-        }
-        if (nextCur <= minAddr || nextCur >= cur) break;
-        cur = nextCur;
-    }
-
-    return 0U;
+    mhw_hook::NearAllocOptions opts{};
+    opts.minAddr    = reqMin;
+    opts.maxAddr    = reqMax;
+    opts.anchorUp   = anchor;
+    opts.anchorDown = anchor;
+    opts.size       = kArenaReserveSize;
+    opts.commit     = false;
+    opts.executable = false;
+    return mhw_hook::ReserveNearRegion(opts);
 }
 
 std::uintptr_t AllocIsolatedHookPage(std::uintptr_t site) noexcept {
