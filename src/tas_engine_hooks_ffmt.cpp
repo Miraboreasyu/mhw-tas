@@ -1,4 +1,5 @@
 #include "tas_engine_internal.h"
+#include "tas_capture_service.h"
 
 namespace tas {
 using namespace engine_detail;
@@ -79,6 +80,24 @@ void __fastcall TasEngine::Hook_UnitMoveLine(std::uintptr_t sUnit, std::uint32_t
     const auto orig = d.Original<UnitMoveLineFn>();
     if (!orig) return;
 
+    bool lineExecuted = false;
+    struct PostMoveLineCaptureGuard {
+        TasEngine& self;
+        AtomicDetour& detour;
+        std::uintptr_t sUnit;
+        std::uint32_t lineIdx;
+        bool& lineExecuted;
+        ~PostMoveLineCaptureGuard() noexcept {
+            if (lineExecuted && !detour.IsShuttingDown() &&
+                !self.shuttingDown_.load(std::memory_order_acquire) &&
+                MhwTasCapture_IsWhitelistMoveLine(lineIdx) &&
+                (!self.paused_.load(std::memory_order_acquire) ||
+                 self.inActiveSimTick_.load(std::memory_order_acquire))) {
+                tas::capture::DispatchPostMoveLine(sUnit, lineIdx);
+            }
+        }
+    } postMoveLineCaptureGuard{ self, d, sUnit, lineIdx, lineExecuted };
+
     const bool shuttingDown = d.IsShuttingDown() || self.shuttingDown_.load(std::memory_order_acquire);
     const std::uint32_t curTid = static_cast<std::uint32_t>(::GetCurrentThreadId());
     const bool onMainThread = (curTid == self.ffMtMainTid_.load(std::memory_order_relaxed))
@@ -124,6 +143,7 @@ void __fastcall TasEngine::Hook_UnitMoveLine(std::uintptr_t sUnit, std::uint32_t
 
     if (!wantProfClasses && !wantCoreSplitMt && !wantVfxSplitMt) {
         orig(sUnit, lineIdx);
+        lineExecuted = true;
         return;
     }
 
@@ -148,6 +168,7 @@ void __fastcall TasEngine::Hook_UnitMoveLine(std::uintptr_t sUnit, std::uint32_t
     UnitMoveLineHeaderInfo hdr{};
     if (!ReadUnitMoveLineHeaderSEH(mhMain, sUnit, lineIdx, hdr)) {
         orig(sUnit, lineIdx);
+        lineExecuted = true;
         return;
     }
     if (hdr.skipLine) {
@@ -164,6 +185,7 @@ void __fastcall TasEngine::Hook_UnitMoveLine(std::uintptr_t sUnit, std::uint32_t
             if (self.prof_.classCaptureRetries < 8U) {
                 ++self.prof_.classCaptureRetries;
                 orig(sUnit, lineIdx);
+                lineExecuted = true;
                 return;
             }
             struct PreSnap {
@@ -183,6 +205,7 @@ void __fastcall TasEngine::Hook_UnitMoveLine(std::uintptr_t sUnit, std::uint32_t
             }
             const std::uint64_t tLine0 = ProfNow();
             orig(sUnit, lineIdx);
+            lineExecuted = true;
             const std::uint64_t tLine1 = ProfNow();
 
             prof::MoveLineClassProfile profData{};
@@ -245,6 +268,7 @@ void __fastcall TasEngine::Hook_UnitMoveLine(std::uintptr_t sUnit, std::uint32_t
 
         if (!genMoveFn || !WriteUnitMoveLineDeltasSEH(sUnit, lineIdx, hdr.mainDt, hdr.targetFps, hdr.scale)) {
             orig(sUnit, lineIdx);
+            lineExecuted = true;
             return;
         }
 
@@ -307,6 +331,7 @@ void __fastcall TasEngine::Hook_UnitMoveLine(std::uintptr_t sUnit, std::uint32_t
             ++walked;
             cur = nxt;
         }
+        lineExecuted = true;
         if (cur != 0U) profData.truncated = true;
         const std::uint64_t tLine1 = ProfNow();
         profData.lineTotalTicks = (tLine1 > tLine0) ? (tLine1 - tLine0) : 0ULL;
@@ -341,6 +366,7 @@ void __fastcall TasEngine::Hook_UnitMoveLine(std::uintptr_t sUnit, std::uint32_t
     // ---- Mode 2: Split-Pass Selective MT (L15/L10 core + default-ON L19/L34 VFX; pure batch 8T + strict-order serial tail) ----
     if (!genMoveFn || !execJobFn) {
         orig(sUnit, lineIdx);
+        lineExecuted = true;
         return;
     }
 
@@ -369,6 +395,7 @@ void __fastcall TasEngine::Hook_UnitMoveLine(std::uintptr_t sUnit, std::uint32_t
             !CanDrainMoveLineQueuesSEH(sUnit, lineIdx) ||
             !WriteUnitMoveLineDeltasSEH(sUnit, lineIdx, hdr.mainDt, hdr.targetFps, hdr.scale)) {
             orig(sUnit, lineIdx);
+            lineExecuted = true;
             return;
         }
         deltasWritten = true;
@@ -388,6 +415,7 @@ void __fastcall TasEngine::Hook_UnitMoveLine(std::uintptr_t sUnit, std::uint32_t
         // Re-read post-drain head (Queue 3 may have unlinked previous head or emptied the line).
         if (!ReadUnitMoveLineHeadSEH(sUnit, lineIdx, walkHead) || walkHead == 0U) {
             WriteUnitMoveLineElapsedUsSEH(sUnit, lineIdx, 0U);
+            lineExecuted = true;
             return;
         }
     }
@@ -468,11 +496,13 @@ void __fastcall TasEngine::Hook_UnitMoveLine(std::uintptr_t sUnit, std::uint32_t
         } else {
             orig(sUnit, lineIdx);
         }
+        lineExecuted = true;
         return;
     }
 
     if (!deltasWritten && !WriteUnitMoveLineDeltasSEH(sUnit, lineIdx, hdr.mainDt, hdr.targetFps, hdr.scale)) {
         orig(sUnit, lineIdx);
+        lineExecuted = true;
         return;
     }
 
@@ -508,6 +538,7 @@ void __fastcall TasEngine::Hook_UnitMoveLine(std::uintptr_t sUnit, std::uint32_t
         } else {
             orig(sUnit, lineIdx);
         }
+        lineExecuted = true;
         return;
     }
 
@@ -532,6 +563,7 @@ void __fastcall TasEngine::Hook_UnitMoveLine(std::uintptr_t sUnit, std::uint32_t
     const std::uint64_t elapsedUs64 = (t1 > t0) ? (((t1 - t0) * 1000000ULL) / qpcFreq) : 0ULL;
     WriteUnitMoveLineElapsedUsSEH(sUnit, lineIdx,
                                   (elapsedUs64 > 0xFFFFFFFFULL) ? 0xFFFFFFFFU : static_cast<std::uint32_t>(elapsedUs64));
+    lineExecuted = true;
 }
 
 

@@ -1,4 +1,5 @@
 #include "tas_engine_internal.h"
+#include "tas_capture_service.h"
 
 namespace tas {
 using namespace engine_detail;
@@ -917,7 +918,8 @@ void TasEngine::OnPlCmdCtrlUpdate(std::uintptr_t cmdCtrl) noexcept {
     if (!orig) return;
 
     std::uintptr_t owner = 0U;
-    if (CheckIsMainPlayerCmdCtrlSEH(cmdCtrl, owner)) {
+    const bool isMainPlayer = CheckIsMainPlayerCmdCtrlSEH(cmdCtrl, owner);
+    if (isMainPlayer) {
         cachedMainCmdCtrl_.store(cmdCtrl, std::memory_order_release);
         const std::uint64_t tick = simTickCounter_.load(std::memory_order_relaxed);
         lastMainCmdCtrlTick_.store(tick, std::memory_order_release);
@@ -934,6 +936,10 @@ void TasEngine::OnPlCmdCtrlUpdate(std::uintptr_t cmdCtrl) noexcept {
     }
 
     orig(cmdCtrl);
+    if (isMainPlayer && !shuttingDown_.load(std::memory_order_acquire) &&
+        (!paused_.load(std::memory_order_acquire) || inActiveSimTick_.load(std::memory_order_acquire))) {
+        tas::capture::DispatchPostCmdCtrl(cmdCtrl);
+    }
 }
 
 void TasEngine::OnCameraMove(std::uintptr_t camUnit) noexcept {

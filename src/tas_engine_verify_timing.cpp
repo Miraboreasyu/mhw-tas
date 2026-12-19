@@ -1,4 +1,5 @@
 #include "tas_engine_internal.h"
+#include "tas_capture_service.h"
 
 namespace tas {
 using namespace engine_detail;
@@ -672,6 +673,9 @@ void TasEngine::OnMainUpdateTiming(std::uintptr_t mhMain) noexcept {
     }
 
     inActiveSimTick_.store(activeSim, std::memory_order_release);
+    if (activeSim && !shuttingDown_.load(std::memory_order_acquire)) {
+        tas::capture::DispatchPreActiveTick(mhMain);
+    }
     UpdateLiveSimFpsOnMainThread(activeSim);
 
     bool approachingStop = false;
@@ -922,7 +926,7 @@ void TasEngine::RestoreRewindPlaybackState(const TasRewindPlaybackState& st) noe
     lastTickWasRecording_ = (st.lastTickWasRecording != 0U);
     lastTickWasPlaying_   = (st.lastTickWasPlaying != 0U);
     lastTickWasLatchStep_ = (st.lastTickWasLatchStep != 0U);
-    inActiveSimTick_.store(st.inActiveSimTick != 0U, std::memory_order_release);
+    inActiveSimTick_.store(false, std::memory_order_release);
     hasActiveInjectFrame_.store(st.hasActiveInjectFrame != 0U, std::memory_order_release);
     hasPrevPlaySnap_      = (st.hasPrevPlaySnap != 0U);
     hasFirstDivergence_.store(st.hasFirstDivergence != 0U, std::memory_order_release);
@@ -981,11 +985,19 @@ void __fastcall TasEngine::Hook_SMhMainMove(std::uintptr_t mhMain) {
         self.OnSMhMainMovePre(mhMain);
     }
     orig(mhMain);
+    if (!d.IsShuttingDown() &&
+        !self.shuttingDown_.load(std::memory_order_acquire) &&
+        self.initialized_.load(std::memory_order_acquire) &&
+        self.inActiveSimTick_.load(std::memory_order_acquire)) {
+        tas::capture::DispatchPostMainMove(mhMain);
+        self.inActiveSimTick_.store(false, std::memory_order_release);
+    }
 }
 
 void TasEngine::OnSMhMainMovePre(std::uintptr_t mhMain) noexcept {
     mhMainMoveTicks_.fetch_add(1ULL, std::memory_order_acq_rel);
     cachedMhMain_.store(mhMain, std::memory_order_release);
+    inActiveSimTick_.store(false, std::memory_order_release);
 
     // Pillar D (S6): Drain queued IPC/CLI/Present-thread rewind config/edit/clear requests
     // strictly on the Game Simulation Main Thread (applies within 1 frame even while Paused!).

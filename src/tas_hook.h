@@ -70,6 +70,15 @@ public:
         return reinterpret_cast<FnPtr>(origTramp_.load(std::memory_order_acquire));
     }
 
+#if defined(TAS_UNIT_TESTS)
+    void* SwapOrigForTest(void* newOrig) noexcept {
+        return origTramp_.exchange(newOrig, std::memory_order_acq_rel);
+    }
+    bool SwapShuttingDownForTest(bool shuttingDown) noexcept {
+        return shuttingDown_.exchange(shuttingDown, std::memory_order_acq_rel);
+    }
+#endif
+
     class ScopedCall {
     public:
         explicit ScopedCall(AtomicDetour& d) noexcept : d_(d) {

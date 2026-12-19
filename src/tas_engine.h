@@ -317,6 +317,23 @@ public:
         testApplyLobbyTypeFn_ = fn;
     }
     void SetWwiseWakeFnForTest(WwiseWakeFn fn) noexcept { testWwiseWakeFn_ = fn; }
+    bool IsInActiveSimTickForTest() const noexcept { return inActiveSimTick_.load(std::memory_order_acquire); }
+    void SetInActiveSimTickForTest(bool v) noexcept { inActiveSimTick_.store(v, std::memory_order_release); }
+    void CaptureRewindPlaybackStateForTest(TasRewindPlaybackState& out) noexcept { CaptureRewindPlaybackState(out); }
+    void RestoreRewindPlaybackStateForTest(const TasRewindPlaybackState& st) noexcept { RestoreRewindPlaybackState(st); }
+    void InvokeOnMainUpdateTimingForTest(std::uintptr_t mhMain) noexcept { OnMainUpdateTiming(mhMain); }
+    static void InvokeHookSMhMainMoveForTest(std::uintptr_t mhMain) noexcept { Hook_SMhMainMove(mhMain); }
+    void* SwapHookOrigForTest(std::size_t hookIdx, void* newOrig) noexcept {
+        return hooks_[hookIdx].SwapOrigForTest(newOrig);
+    }
+    bool SwapHookShuttingDownForTest(std::size_t hookIdx, bool shuttingDown) noexcept {
+        return hooks_[hookIdx].SwapShuttingDownForTest(shuttingDown);
+    }
+    bool SetLifecycleFlagsForTest(bool init, bool shuttingDown, bool& outPrevInit, bool& outPrevShuttingDown) noexcept {
+        outPrevInit = initialized_.exchange(init, std::memory_order_acq_rel);
+        outPrevShuttingDown = shuttingDown_.exchange(shuttingDown, std::memory_order_acq_rel);
+        return true;
+    }
     void ArmRewindCatchupForTest(std::uintptr_t mhMain, std::uint32_t ffTargetFrame) noexcept {
         rewindCatchupActive_ = true;
         rewind_.SetCatchupActive(true);

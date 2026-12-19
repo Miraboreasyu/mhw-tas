@@ -1,4 +1,5 @@
 #include "tas_engine_internal.h"
+#include "tas_capture_service.h"
 
 namespace tas {
 using namespace engine_detail;
@@ -566,6 +567,11 @@ bool TasEngine::Init(const MhwRngHostApi* host, MhwRngPluginId selfId) noexcept 
     }
     installedHookMask_.store(mask, std::memory_order_release);
     initialized_.store(true, std::memory_order_release);
+    if (!tas::capture::InitAndRegisterHostService(host_, selfId_)) {
+        if (host_ && host_->Log) host_->Log(selfId_, "[tas] capture service registration failed");
+        Shutdown();
+        return false;
+    }
     return true;
 }
 
@@ -574,6 +580,7 @@ void TasEngine::Shutdown() noexcept {
     if (!initialized_.exchange(false, std::memory_order_acq_rel)) return;
 
     shuttingDown_.store(true, std::memory_order_release);
+    tas::capture::ShutdownAndUnregisterHostService(host_, selfId_);
     // Unregister unified 2D overlay tab & HUD layer FIRST and drain any in-flight RenderingThread callback.
     overlayUi_.Shutdown(/*waitForCallbacks=*/true);
 #if TAS_DEV_TOOLS

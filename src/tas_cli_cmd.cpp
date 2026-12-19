@@ -1,4 +1,5 @@
 #include "tas_cli.h"
+#include "tas_capture_service.h"
 
 #include <cstdio>
 #include <string>
@@ -16,6 +17,17 @@ void __fastcall Cmd_Tas(int argc, const char* const* argv, const char* /*rawArgS
     }
 
     const char* sub = argv[0];
+    if (StrIEq(sub, "dump_state")) {
+        if (argc < 2 || !argv[1] || argv[1][0] == '\0') {
+            ChatPrintfSafe(host, "[tas] Usage: $rng tas dump_state <output_path>");
+            return;
+        }
+        const bool ok = tas::capture::DumpCanonicalProfileAStateJsonSEH(
+            host->exeBase, host->exeEnd, host, argv[1]);
+        ChatPrintfSafe(host, "[tas] dump_state %s: %s", ok ? "OK" : "FAIL", argv[1]);
+        if (host->Log) host->Log(g_selfId, "[tas] dump_state %s: %s", ok ? "OK" : "FAIL", argv[1]);
+        return;
+    }
     if (StrIEq(sub, "help") || StrIEq(sub, "?")) {
         PrintHelp(host);
         return;

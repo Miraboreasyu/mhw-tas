@@ -352,3 +352,4 @@ bool Test_1xScopedMtAutoAndSessionLifecycle();
 bool Test_RewindEngineCodecRingDiagIpcAndHooks();
 bool Test_OverlayUiIntegrationAndCommandDispatch();
 bool Test_ManualCgSkipWhenAutoSkipOff();
+bool Test_TasCaptureService();

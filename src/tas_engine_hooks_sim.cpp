@@ -1,4 +1,5 @@
 #include "tas_engine_internal.h"
+#include "tas_capture_service.h"
 
 namespace tas {
 using namespace engine_detail;
@@ -242,9 +243,19 @@ void __fastcall TasEngine::Hook_ObjColConsumeContacts(std::uintptr_t cpObjCol) {
         const bool isCombat = IsCombatCollisionSEH(self.exeBase_, self.exeEnd_, cpObjCol);
         ScopedConsumeContext ctxGuard(isCombat, cpObjCol);
         orig(cpObjCol);
+        if (!d.IsShuttingDown() && !self.shuttingDown_.load(std::memory_order_acquire) &&
+            (!self.paused_.load(std::memory_order_acquire) ||
+             self.inActiveSimTick_.load(std::memory_order_acquire))) {
+            tas::capture::DispatchPostContacts(cpObjCol);
+        }
         return;
     }
     orig(cpObjCol);
+    if (!d.IsShuttingDown() && !self.shuttingDown_.load(std::memory_order_acquire) &&
+        (!self.paused_.load(std::memory_order_acquire) ||
+         self.inActiveSimTick_.load(std::memory_order_acquire))) {
+        tas::capture::DispatchPostContacts(cpObjCol);
+    }
 }
 
 namespace engine_detail {
