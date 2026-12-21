@@ -678,6 +678,7 @@ void TrimZombieVmChunksLocked(std::size_t    maxBytes,
 // Detour objects for Mechanism 2
 BootDetour g_hkSetDefaultAppAlloc;
 BootDetour g_hkAllocMtHeader;
+BootDetour g_hkFreeMtHeader;
 BootDetour g_hkMtVirtualAlloc;
 BootDetour g_hkMtVirtualFreeDecommit;
 BootDetour g_hkMtVirtualFreeRelease;
@@ -1154,6 +1155,19 @@ using MtScalableAlloc7Fn = void* (__fastcall *)(
     std::uint64_t a4, std::uint64_t a5, std::uint64_t a6, std::uint64_t a7);
 using AkAllocFn = void* (__fastcall *)(std::size_t size);
 using AkFreeFn  = void (__fastcall *)(void* ptr);
+
+using FreeMtHeaderFn = void (__fastcall *)(void* ptr);
+
+void __fastcall Detour_FreeMtHeader(void* ptr) noexcept {
+    if (ptr != nullptr && g_bootHeaderPage != nullptr) {
+        const auto pAddr = reinterpret_cast<std::uintptr_t>(ptr);
+        const auto hBase = reinterpret_cast<std::uintptr_t>(g_bootHeaderPage);
+        if (pAddr >= hBase && pAddr < hBase + kBootHeaderPageSize) {
+            return; // Isolated VirtualAlloc header slab; never pass to MtDefaultAllocator::Free
+        }
+    }
+    g_hkFreeMtHeader.Original<FreeMtHeaderFn>()(ptr);
+}
 
 void* __fastcall Detour_AllocMtHeader(std::size_t size, std::uint32_t align) noexcept {
     ScopedAllocBarrier barrier;
@@ -1914,6 +1928,7 @@ bool InstallSegregationHooks(std::uintptr_t exeBase,
     const HookBind binds[] = {
         { addr::kBhSetDefaultAppAllocator,  &g_hkSetDefaultAppAlloc,  &Detour_SetDefaultAppAllocator,  true  },
         { addr::kBhAllocMtHeader,           &g_hkAllocMtHeader,       &Detour_AllocMtHeader,           true  },
+        { addr::kBhFreeMtHeader,            &g_hkFreeMtHeader,        &Detour_FreeMtHeader,            true  },
         { addr::kBhMtVirtualAlloc,          &g_hkMtVirtualAlloc,      &Detour_MtVirtualAlloc,          true  },
         { addr::kBhMtVirtualFreeDecommit,   &g_hkMtVirtualFreeDecommit,&Detour_MtVirtualFreeDecommit,  true  },
         { addr::kBhMtVirtualFreeRelease,    &g_hkMtVirtualFreeRelease,&Detour_MtVirtualFreeRelease,    true  },

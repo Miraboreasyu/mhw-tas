@@ -53,7 +53,7 @@ constexpr std::uint16_t kMtChunkMagic            = 0xCEEDU;
 // Callable engine helpers (called, not hooked)
 constexpr std::uint32_t kRvaCreateScalableAlloc  = 0x013A6A20U; // MtScalableAllocator* (name, flags, maxSize, memFlags, shardFlags, unk6)
 
-// ---- Boot Hook Enum & Spec Table (81 Hooks, ALL verified against text_1523.bin) ----
+// ---- Boot Hook Enum & Spec Table (82 Hooks, ALL verified against text_1523.bin) ----
 enum BootHookId : std::size_t {
     // Core allocator & VM hooks (Mechanism 2)
     kBhSetDefaultAppAllocator = 0,
@@ -141,6 +141,7 @@ enum BootHookId : std::size_t {
     kBhOutlineFontRelease,
     kBhDistanceFieldRequest,
     kBhDistanceFieldRelease,
+    kBhFreeMtHeader,
 
     kBootHookCount
 };
@@ -564,6 +565,13 @@ inline constexpr BootHookSpec kBootHookSpecs[kBootHookCount] = {
     {
         "DistanceFieldManager_releaseGlyph", 0x024DAB70U, 9U,
         { 0x48, 0x85, 0xD2, 0x0F, 0x84, 0x5A, 0x01, 0x00, 0x00, 0x48, 0x89, 0x54, 0x24, 0x10, 0x56, 0x48 }
+    },
+    // MtScalableAllocator::operator delete (0x1421F2200, 6B: push rbx; sub rsp, 0x20)
+    // Symmetric counterpart of MtScalableAllocator_HeaderNew: prevents MtDefaultAllocator::Free
+    // from reading [ptr - 0x10] on headers bump-allocated out of VirtualAlloc'd g_bootHeaderPage.
+    {
+        "MtScalableAllocator_HeaderDelete", 0x021F2200U, 6U,
+        { 0x40, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x8B, 0xD9, 0x48, 0x8D, 0x0D, 0xD0, 0x11, 0xF3, 0x02 }
     }
 };
 
