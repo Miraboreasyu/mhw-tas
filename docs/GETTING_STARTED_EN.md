@@ -1,4 +1,4 @@
-# mhw-tas v1.1.1 Getting Started Guide
+# mhw-tas v1.2.0 Getting Started Guide
 
 > [中文快速上手指南](GETTING_STARTED.md) | [Back to README](../README_EN.md) | [Full English User Manual](USER_MANUAL_EN.md) | [Determinism Notes](DETERMINISM_NOTES.md)
 
@@ -18,7 +18,7 @@ Because a full MHW TAS setup coordinates several focused mods working together, 
 | **Loaders** | **`!CRCBypass.dll`** | Nexus Mods (required on 15.23) | **Required** | Disables 15.23 code integrity checks so engine hooks can install |
 | **Loaders** | **Patched SharpPluginLoader (`winmm.dll`)** | Bundled at the root of [`Miraboreasyu/mhw-rng`](https://github.com/Miraboreasyu/mhw-rng) release zips | **Required** | Statically imported at process startup to preload `dinput8.dll` before `MtMain` (required for `mhw_tas_boot.dll` DX11 rewind/savestates), and fixes the title-return `ResizeBuffers` `WndProc` hook-cycle input freeze |
 | **Core Kernel** | **`mhw-rng` (MIRA Microkernel)** | [`Miraboreasyu/mhw-rng`](https://github.com/Miraboreasyu/mhw-rng) | **Required** | Deterministic RNG / MasterSeed / hook-dispatch kernel that hosts `rng_tas.dll` (and optional `rng_thk.dll` / `rng_crit.dll`) |
-| **TAS Engine** | **`mhw-tas`** (`mhw_tas_boot.dll` + `rng_tas.dll` + optional `mhw_tas_studio.exe`) | **This Repo** ([`Miraboreasyu/mhw-tas`](https://github.com/Miraboreasyu/mhw-tas)) | **Required** | `mhw_tas_boot.dll` (pre-`MtMain` allocator isolation for DX11 Path P1 0-ULP rewind/savestates, `KERNEL32.dll`-only) + `rng_tas.dll` (31 verified hooks + in-game UI + hotkeys) |
+| **TAS Engine** | **`mhw-tas`** (`mhw_tas_boot.dll` + `rng_tas.dll` + optional `mhw_tas_studio.exe`) | **This Repo** ([`Miraboreasyu/mhw-tas`](https://github.com/Miraboreasyu/mhw-tas)) | **Required** | `mhw_tas_boot.dll` (pre-`MtMain` allocator isolation with 82 byte-verified boot hooks for DX11 Path P1 0-ULP rewind/savestates, `KERNEL32.dll`-only) + `rng_tas.dll` (31 verified hooks + in-game UI + hotkeys) |
 | **In-Game UI & Hotkeys** | **`mhw-overlay`** | [`Miraboreasyu/mhw-overlay`](https://github.com/Miraboreasyu/mhw-overlay) | **Strongly Recommended** | Unified DX11/DX12/4K HDR 2D overlay hosting the **6-sub-view Studio-parity TAS drawer**, **12 global hotkeys**, **Pinned Read-Only mode**, and **4 individually hideable combat HUD widgets** |
 | **Dynamic Resolution** | **`mhw-dynres`** | [`Miraboreasyu/mhw-dynres`](https://github.com/Miraboreasyu/mhw-dynres) | **Strongly Recommended** | Drives MHW's native `ContentScale` from hardware GPU timestamps to hold target FPS at 4K/high settings with **100% 0-ULP determinism safety** |
 | **Quest Restart & Loadouts** | **`Better-IN-Q`** | [`Miraboreasyu/Better-IN-Q`](https://github.com/Miraboreasyu/Better-IN-Q) | **Strongly Recommended** | Enables fast seamless quest restart (`-r` / `Play -r` / `Rec -r` / `Restart F0` / `Verify10`), `[betterinq]` tape loadout binding, and AutoRec integration |
@@ -55,7 +55,7 @@ Extract each archive into `<MHW Root>` (the directory containing `MonsterHunterW
 └── nativePC\
     └── plugins\
         ├── !CRCBypass.dll                   # [Required] 15.23 CRC bypass (plugins root)
-        ├── mhw_tas_boot.dll                 # [Required] from mhw-tas-plugin-v1.1.1.zip (MUST be in plugins\, NOT mhw_rng\!)
+        ├── mhw_tas_boot.dll                 # [Required] from mhw-tas-plugin-v1.2.0.zip (MUST be in plugins\, NOT mhw_rng\!)
         ├── mhw_rng.dll                      # [Required] MIRA microkernel (from mhw-rng)
         ├── mhw_rng.ini                      # [Required] MIRA config (from mhw-rng)
         ├── mhw_overlay.dll                  # [Strongly Rec] Unified 2D overlay (from mhw-overlay)
@@ -66,13 +66,13 @@ Extract each archive into `<MHW Root>` (the directory containing `MonsterHunterW
         ├── BetterINQ\
         │   └── BetterINQ.ini                # [Strongly Rec] Must enable [Api] whitelist (see below)
         └── mhw_rng\
-            ├── rng_tas.dll                  # [Required] from mhw-tas-plugin-v1.1.1.zip (MIRA sub-plugin)
+            ├── rng_tas.dll                  # [Required] from mhw-tas-plugin-v1.2.0.zip (MIRA sub-plugin)
             ├── rng_thk.dll                  # [Optional] AI move preset / RNG control (from mhw-rng)
             ├── rng_crit.dll                 # [Optional] Critical-hit RNG control (from mhw-rng)
             └── tas\                         # [Auto-created] *.mtas tapes, *.fp.bin fingerprints, mhw_tas.ini, auto\, backups\
 
 <Any Standalone Folder>\
-└── mhw_tas_studio.exe                       # [Optional] from mhw-tas-studio-v1.1.1.zip (external desktop editor)
+└── mhw_tas_studio.exe                       # [Optional] from mhw-tas-studio-v1.2.0.zip (external desktop editor)
 ```
 
 ### Better-IN-Q API Whitelist (Required for `-r` Automated Restarts)
@@ -102,6 +102,9 @@ Whitelist=tas.*.dll,rng_tas.dll
    - Solo online lock (`join_block = 1`) is enabled by default during active TAS sessions; hosting a Private Online Session is still good practice.
 5. **Close In-Game Chat Before Restarts**:
    - Ensure the native chat box is closed before triggering `-r` / `Restart F0` / `Verify10` so keyboard input isn't intercepted.
+6. **Align Deterministic Gameplay Options Across Saves (Important)**:
+   - When replaying the same `.mtas` across different save files, keep determinism-critical in-game gameplay options strictly identical: **Camera Distance**, **Dash Controls**, **Auto-Sheathe**, **Directional Control Type**, **R1/R2 Swap**, **camera style/tracking**, etc.
+   - v1.2.0 `[options]` attempts temporary in-memory masked synchronization of determinism-critical fields (without touching HUD, damage numbers, vibration, button prompt icons, etc.), but if cross-save desync still occurs, manually verify and align these in-game options first.
 
 ---
 
@@ -185,7 +188,7 @@ With `mhw-overlay` installed, you can record, play back, rewind, savestate, step
 
 For heavy multi-frame editing, fine KBM/hotbar tuning, camera ramping, and side-by-side branch comparison, use the standalone desktop companion **`mhw_tas_studio.exe`**:
 
-1. Extract `mhw-tas-studio-v1.1.1.zip` anywhere and launch `mhw_tas_studio.exe`.
+1. Extract `mhw-tas-studio-v1.2.0.zip` anywhere and launch `mhw_tas_studio.exe`.
 2. It auto-attaches to `MonsterHunterWorld.exe` over **64 KB Seqlock SHM + Overlapped Named Pipe RPC** (and also opens/saves `.mtas` files offline).
 3. Key workflows:
    - **Virtualized 22-Column Piano Roll**: drag-fill buttons, click `Hotbar` slots, edit full `KBM/Mouse` popups and `Markers`, with full Undo/Redo.
@@ -194,7 +197,65 @@ For heavy multi-frame editing, fine KBM/hotbar tuning, camera ramping, and side-
 
 ---
 
-## 6. Troubleshooting & FAQ
+## 6. Experimental Embedded Loadout / Items / Radial / Food / Options
+
+> **Experimental**: The embedded tape sections and temporary scratch-slot application mechanism below are experimental. Cross-save edge cases may continue to evolve; back up saves and treat a fresh `verify` run as authoritative.
+
+### 6.1 Self-Contained `.mtas` Sections
+
+v1.2.0 can store these optional sections in `.mtas`, each Base64-encoded with framed CRC32 validation (legacy tapes without them retain their existing behavior):
+
+- **`[equip]`**: weapon type/ID, bowgun mods, kinsect, special upgrades, augments (attack/affinity/defense/slot/health/element, etc.), armor and levels, charm, mantles and upgrades, decorations, plus optional weapon layered appearance, pendant, custom parts, Safi awaken, layered IDs, and pigments.
+- **`[items]`**: 24 pouch items, 16 ammo entries, 40 item-bar slots, 40 ammo-bar slots, 4 radial wheels x 8 slots, radial names, and the active pad/PC wheel.
+- **`[item_hide]`**: `0x190` bytes / 3200 item visibility bits.
+- **`[food]`**: 8 meal stat integers.
+- **`[options]`**: `0x80`-byte `cUserData` user-options block with determinism-masked synchronization.
+
+### 6.2 Application Without Better-IN-Q & Safe Defaults
+
+- **No Better-IN-Q needed to apply**: applying embedded gear/items/radial/food/options during playback **does not require Better-IN-Q**, and works even on saves that do not own the gear, decorations, augments, pouch items, or collab gestures (e.g., Witcher Igni). Temporary scratch slots unlock collab gestures (Witcher Igni / FF14 Dragoon Jump / RE etc.) in memory before quest departure / early pre-HUD, then restore them automatically.
+- **Scope nuance**: `-r` / automated restarts still rely on Better-IN-Q as before, and `$rng tas equip biq` requires Better-IN-Q to capture a BIQ set. Only applying embedded playback data itself is BIQ-independent.
+- **Zero permanent save mutation**: embedded data is written only temporarily in memory via scratch slots before quest departure / early pre-HUD and is restored automatically on quest exit, world leave, native restore, or `stop`; the permanent save is never mutated.
+- **Runtime-only defaults (not persisted in `mhw_tas.ini`)**: `Apply` is **ON**, `Items/Radial` is **ON**, `Embed on Rec` is **ON**; **`Layered` / `apply_layered` defaults to OFF**, preserving your own layered armor and weapon layered appearance/pendant. Only explicitly enabling `Layered` applies tape layered cosmetics and pigments.
+
+### 6.3 Coexistence with Better-IN-Q
+
+When embedded `[food]` is active and a BIQ session patch is needed, the plugin sends `BETTERINQ_PATCH_FOOD` (`food = -1`) via an ephemeral `PatchSessionConfig` for the current session only. This suppresses Better-IN-Q's global meal override so the tape's meal is not overwritten, **without modifying `BetterINQ.ini`**.
+
+### 6.4 Exact Controls
+
+**Console commands**:
+
+```text
+$rng tas equip [status]                         # Query status (alias loadout)
+$rng tas equip stamp [tape]                     # Stamp current live state / named tape (aliases attach / save)
+$rng tas equip biq [setId|auto] [tape]          # Stamp from a Better-IN-Q set (alias frombiq)
+$rng tas equip clear [tape]                     # Clear all 5 embedded sections (alias remove)
+$rng tas equip on|off                           # Toggle playback apply (also accepts 1|0)
+$rng tas equip layered on|off                   # Toggle tape layered appearance/pigment apply
+$rng tas equip items on|off                     # Toggle pouch/bar/radial apply
+$rng tas equip record on|off                    # Toggle automatic embedding while recording
+```
+
+**Overlay (`TAS -> Play -> Embedded Tape Loadout`)**:
+
+- Status labels: `[EMBEDDED] Equip + Items + Radial`, `[EMBEDDED] Equip only (no items)`, `[NONE] No embedded loadout in tape`.
+- Buttons: `Stamp Live`, `Stamp BIQ Set`, `Clear Embedded`.
+- Checkboxes: `Apply`, `Layered`, `Items/Radial`, `Embed on Rec`.
+
+**Studio (`Embedded Tape Loadout:`)**:
+
+- Status labels: `[Equip + Items + Radial]`, `[Equip only]`, `[None]`.
+- Buttons: `Stamp Live -> Tape`, `Stamp from BIQ -> Tape`, `Clear Embedded`.
+- Checkboxes: `Apply`, `Layered`, `Items/Radial`, `Embed on Rec`.
+
+### 6.5 Critical Cross-Save Determinism Warning
+
+> **Cross-save warning**: When replaying a tape across different save files, these in-game gameplay options must match strictly: **Camera Distance**, **Dash Controls**, **Auto-Sheathe**, **Directional Control Type**, **R1/R2 Swap**, **camera style/tracking**, etc. `[options]` attempts automatic temporary masked synchronization of determinism-critical options without touching HUD, damage numbers, vibration, button prompt icons, etc. If cross-save desync still occurs, manually verify and align these in-game settings rather than relying on automatic synchronization alone.
+
+---
+
+## 7. Troubleshooting & FAQ
 
 ### Q1: Rewind shows `DX12:RERUN` or `NO BOOT`, and `S1..S5` are disabled?
 - **`DX12:RERUN`**: You are running DirectX 12. Switch to DirectX 11 (`DirectX12Enable=Off` in `graphics_option.ini` or Title Screen Display options) and restart the game to enable Path P1 0-ULP rewind.
@@ -227,6 +288,10 @@ For heavy multi-frame editing, fine KBM/hotbar tuning, camera ramping, and side-
 ### Q7: Coexistence notes for third-party mods (`WorldTuningTool.dll`, `QuestLoader.dll`, etc.)
 - `rng_tas.dll` supports E9 detour chaining (reported as `chained=N` in `mhw_rng.log`), so safe hooks can coexist. However, any third-party mod that modifies monster stats, quest scripts, frame pacing, or global simulation state (such as `WorldTuningTool.dll`, `QuestLoader.dll`, or external frame-generation/pacing mods) will alter deterministic state and can cause desyncs when replaying tapes from a clean setup.
 - **Best practice**: For reproducible runs and `verify` checks, run only the standard TAS stack listed in Section 1; if a tape targets a custom quest, document the exact custom-quest mod & version alongside the `.mtas` file.
+
+### Q8: Does experimental embedded loadout playback still need Better-IN-Q? Why can cross-save playback still desync?
+- **Applying embedded data itself does not need Better-IN-Q**: experimental scratch slots temporarily supply gear, items, radial, food, and options in memory and restore them on `stop` / quest exit without mutating permanent saves. However, `-r` automated restarts still require Better-IN-Q, and `stamp biq` requires it to read a BIQ set.
+- **Align gameplay options first for cross-save runs**: make sure both saves match **Camera Distance**, **Dash Controls**, **Auto-Sheathe**, **Directional Control Type**, **R1/R2 Swap**, **camera style/tracking**, etc. Although `[options]` tries temporary masked synchronization of determinism-critical fields (excluding HUD/damage numbers/vibration/button icons), manually verify and align these options if cross-save desync occurs; use `$rng tas verify` and `$rng tas rebaseline` to distinguish consistent replay from a changed baseline.
 
 ---
 

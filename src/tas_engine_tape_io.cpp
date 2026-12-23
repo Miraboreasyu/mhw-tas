@@ -707,6 +707,33 @@ void TasEngine::WriteDesyncLastFile(std::uint32_t frame,
                       ffMtSnap.tripwireTripped ? 1 : 0);
         out += lineBuf;
 
+        {
+            char ulpHexBuf[768]{};
+            (void)FormatFingerprintUlpHexDiff(diff.expected, curFp, ulpHexBuf, sizeof(ulpHexBuf));
+            out += "fp_ulp_hex = ";
+            out += (ulpHexBuf[0] != '\0') ? ulpHexBuf : "<none>";
+            out.push_back('\n');
+        }
+        {
+            auto fbits = [](float v) noexcept -> std::uint32_t {
+                std::uint32_t u = 0U;
+                std::memcpy(&u, &v, sizeof(u));
+                return u;
+            };
+            std::snprintf(lineBuf, sizeof(lineBuf),
+                          "hash_sub = plQ(%08X,%08X,%08X,%08X) emQ(%08X,%08X,%08X,%08X) flinch=%08X stam=%08X frost=%08X(%.6f) hdBrk=%d hasQT=%u qT=%d qAcc=%08X(%.6f)\n",
+                          fbits(curSnap.plQuat[0]), fbits(curSnap.plQuat[1]),
+                          fbits(curSnap.plQuat[2]), fbits(curSnap.plQuat[3]),
+                          fbits(curSnap.emQuat[0]), fbits(curSnap.emQuat[1]),
+                          fbits(curSnap.emQuat[2]), fbits(curSnap.emQuat[3]),
+                          fbits(curSnap.emHeadFlinchCurHp), fbits(curSnap.plCurStamina),
+                          fbits(curSnap.frostcraftGauge), static_cast<double>(curSnap.frostcraftGauge),
+                          curSnap.emHeadBreakCount, static_cast<unsigned>(curSnap.hasQuestTimer),
+                          curSnap.questElapsedTicks, fbits(curSnap.questTickAccum),
+                          static_cast<double>(curSnap.questTickAccum));
+            out += lineBuf;
+        }
+
         if (hasRefSnapF) {
             char fieldBuf[768]{};
             (void)FormatSnapshotFieldDiff(refSnaps_[frame], curSnap, fieldBuf, sizeof(fieldBuf));

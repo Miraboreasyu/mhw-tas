@@ -239,6 +239,8 @@ private:
     char                       forkNameBuf_[64]    = "tas_01_b2";
     std::string                compareBranchName_;
     std::string                confirmDeleteBranch_;
+    std::string                renamingBranch_;
+    char                       renameBranchBuf_[64]{};
     int                        branchCmpFrame_     = 0;
     bool                       branchesDirty_      = true;
 

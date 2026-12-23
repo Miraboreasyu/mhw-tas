@@ -545,6 +545,8 @@ const char* TasEngine::PostRestartActionName(PostRestartAction a) noexcept {
         case PostRestartAction::Verify10:         return "VERIFY10";
 #if TAS_DEV_TOOLS
         case PostRestartAction::AutoVerifyWarmup: return "AUTOVERIFY_WARMUP";
+#else
+        case PostRestartAction::AutoVerifyWarmup: return "HUB_WARMUP";
 #endif
         default:                                  return "UNKNOWN";
     }
@@ -674,11 +676,8 @@ bool TasEngine::ShouldBlockLiveInputDuringRestart(EngineMode curMode) const noex
         return post == PostRestartAction::Play ||
                post == PostRestartAction::Record ||
                post == PostRestartAction::Pause ||
-               post == PostRestartAction::Verify10
-#if TAS_DEV_TOOLS
-               || post == PostRestartAction::AutoVerifyWarmup
-#endif
-               ;
+               post == PostRestartAction::Verify10 ||
+               post == PostRestartAction::AutoVerifyWarmup;
     }
     if (curMode == EngineMode::Verify10 && GetRestartStage() != RestartStage::None) {
         return true;

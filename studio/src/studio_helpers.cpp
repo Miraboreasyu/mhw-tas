@@ -152,6 +152,13 @@ bool CopyFileUtf8(const std::string& srcUtf8, const std::string& dstUtf8) noexce
     return ::CopyFileW(wsrc.c_str(), wdst.c_str(), FALSE) != 0;
 }
 
+bool MoveFileUtf8(const std::string& srcUtf8, const std::string& dstUtf8) noexcept {
+    const std::wstring wsrc = Utf8ToWide(srcUtf8.c_str());
+    const std::wstring wdst = Utf8ToWide(dstUtf8.c_str());
+    if (wsrc.empty() || wdst.empty()) return false;
+    return ::MoveFileExW(wsrc.c_str(), wdst.c_str(), MOVEFILE_COPY_ALLOWED) != 0;
+}
+
 bool DeleteFileUtf8(const std::string& pathUtf8) noexcept {
     const std::wstring wpath = Utf8ToWide(pathUtf8.c_str());
     if (wpath.empty()) return false;

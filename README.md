@@ -1,4 +1,4 @@
-# mhw-tas v1.1.1 (`mhw_tas_boot.dll` + `rng_tas.dll` & `mhw_tas_studio.exe`)
+# mhw-tas v1.2.0 (`mhw_tas_boot.dll` + `rng_tas.dll` & `mhw_tas_studio.exe`)
 
 > **[新手快速上手指南（推荐先读）](docs/GETTING_STARTED.md)** | **[English Getting Started](docs/GETTING_STARTED_EN.md)** | [English README](README_EN.md) | [中文使用手册](docs/USER_MANUAL.md) | [English User Manual](docs/USER_MANUAL_EN.md) | [确定性技术说明](docs/DETERMINISM_NOTES.md)
 
@@ -8,9 +8,32 @@
 
 ---
 
-## v1.1.1 更新日志与核心特性
+## v1.2.0 更新日志与核心特性
 
-### v1.1.1 改进与最新特性
+### v1.2.0 最新特性
+- **实验性（Experimental）内嵌配装 / 道具 / 径向菜单 / 猫饭 / 游戏选项（回放无需 Better-IN-Q）**：
+  - **明确标记为实验性功能**：`.mtas` 可携带以下自包含的 Base64 + 帧头 CRC32 段：`[equip]`（武器类型/ID、弩枪客制零件、猎虫、特殊强化、克制强化、防具与等级、护石、衣装与升级、装饰品，以及可选武器外观/挂饰/自定义零件/冥赤觉醒、防具外观与染色）、`[items]`（24 格道具袋、16 格弹药、40 格道具栏、40 格弹药栏、4 组 × 8 槽径向轮盘、径向名称与当前手柄/键鼠轮盘）、`[item_hide]`（`0x190` 字节 / 3200 可见性位）、`[food]`（8 项猫饭数值）与 `[options]`（`0x80` 字节 `cUserData` 用户选项块，仅按掩码同步确定性相关项）。
+  - **应用内嵌数据不依赖 Better-IN-Q**：回放期间应用内嵌装备/道具/径向/猫饭/选项**无需安装 Better-IN-Q**，且可在不拥有对应装备、装饰品、克制强化、道具袋物品或联动动作（如巫师 Igni）的存档上生效；临时 scratch 槽会在离开任务前与 HUD 初始化前于内存中解锁联动动作（Witcher Igni / FF14 Jump / RE 等）并自动恢复。注意：`-r` 等自动重开流程仍依赖 Better-IN-Q，`stamp biq` 抓取 BIQ 配装时亦需要 BIQ。
+  - **零永久存档改动与安全默认值**：所有内嵌数据仅通过 scratch 槽在内存中临时应用，并在任务退出、离图、原生恢复或 `stop` 时自动还原，不写入永久存档。运行时开关不持久化到 `mhw_tas.ini`：`Apply` 默认开启、`Items/Radial` 默认开启、`Embed on Rec` 默认开启，而 **`Layered` / `apply_layered` 默认关闭**，以保留玩家自己的防具外观以及武器外观/挂饰；只有显式开启后才应用录像中的外观与染色。
+  - **与 Better-IN-Q 共存**：当内嵌 `[food]` 生效时，插件仅在当前会话通过临时 `PatchSessionConfig` 向 Better-IN-Q 发送 `food = -1` 抑制其全局猫饭覆盖，**不会修改 `BetterINQ.ini`**，避免录像猫饭被覆盖。
+  - **精确入口**：控制台 `$rng tas equip [status]`（别名 `loadout`）、`$rng tas equip stamp [tape]`（别名 `attach` / `save`）、`$rng tas equip biq [setId|auto] [tape]`（别名 `frombiq`）、`$rng tas equip clear [tape]`（别名 `remove`）、`$rng tas equip on|off`、`$rng tas equip layered on|off`、`$rng tas equip items on|off`、`$rng tas equip record on|off`；叠加层 `Embedded Tape Loadout` 区提供 `Stamp Live` / `Stamp BIQ Set` / `Clear Embedded` 与 `Apply` / `Layered` / `Items/Radial` / `Embed on Rec` 复选框；Studio 的 `Embedded Tape Loadout:` 区提供 `Stamp Live -> Tape` / `Stamp from BIQ -> Tape` / `Clear Embedded` 与同名复选框。
+  - **跨存档确定性关键提醒（必须阅读）**：跨不同存档文件回放时，所有影响游戏逻辑的读盘选项必须严格一致，包括 **镜头距离（Camera Distance）**、**冲刺操作（Dash Controls）**、**自动收刀（Auto-Sheathe）**、**方向键类型（Directional Control Type）**、**R1/R2 Swap**、**相机风格/追踪（camera style/tracking）** 等。`[options]` 会尝试在内存中临时同步确定性关键选项（不触碰 HUD、伤害数字、震动、按键提示图标等），但它不是万能兜底；若跨存档仍出现偏移，请先手动逐项核对并对齐上述游戏内选项。
+- **Hub Warmup QuickReset 与 Frame-0 `uEnemy` 非活跃槽清理**：
+  - 新增持久化配置 **`hub_warmup_quickreset`**（`0/1`，默认 `1`；解析别名 `hub_warmup`）与 `$rng tas hub_warmup [on|off|status]`：针对从集会所出发的 `Play` / `RerunTo`（含 `.fp.bin`）、`Verify10` 及换装 `ResetToHub -> HubApplyLoadout`，自动将一次性的 Hub 预热进场串接为立即的同类任务内 `QuickReset`（`setId = -1`），目标实现 Hub 出发与 QuickReset 的 0-ULP 对齐。
+  - Frame-0 同步屏障新增 `ResetActiveEnemiesF0StateSEH`：非破坏性清理非活跃 `uEnemy` 动画槽（仅 `motId == -1`）、延迟碰撞非活跃节点与死亡/重复活跃项，同时保留活跃动作槽与计时器。
+- **Playing 亚毫米 ULP 容差与有符号 ULP 十六进制诊断**：
+  - 新增持久化配置 **`play_ulp_tolerance`**（`0/1`，默认 `1`；解析别名 `ulp_tolerance`）与 `$rng tas ulp_tolerance [on|off|status]`。仅在 **`Playing`** 模式容忍不超过 **`0.005 cm`** 的有限浮点舍入漂移（`plPos` / `emPos`），并带近零 ULP 误报保护及动作/标记/HP/RNG/任务计时/耐力/冰咒槽/头破等子状态一致性校验；**`Verify` 仍严格保持 0-ULP**。
+  - 新增有符号 ULP 十六进制差异格式 `field=0xEXP->0xACT(ulp=+N,d=...)`（如 `plPos.x=0x44E9C81F->0x44E9C822(ulp=+3,d=...)`），并将 `-0.0/+0.0` 规范化，便于亚 ULP 偏移定位。
+- **录像原子重命名（Tape Rename）**：
+  - 新增 `$rng tas rename <new_name>`（当前录像）或 `$rng tas rename <old_name> <new_name>`（别名 `ren` / `mv`），原子移动 `.mtas` 与可选 `.fp.bin`（后者失败会回滚 `.mtas`），支持仅大小写改名、拒绝目标碰撞、可将 `auto/` 录像提升为手动录像；仅允许在 `Idle` / `Paused` 且未处于 AutoRec 时执行。
+  - 叠加层 `TAS -> RNG -> Branches & Tapes` 提供 `Ren Cur` 与逐条 `Ren`（内联 `OK` / `X`）；Studio 提供 `Rename Cur` 与逐条 `Ren`（内联 `OK` / `Cancel`）。
+- **基础设施与发行工程**：
+  - 新增 Profile A 精确捕获服务 API：`include/mhw_tas_capture_api.h`，服务名 `mhw.tas.capture`（API v1），提供 post-main-move / cmd-ctrl / move-line / contacts / pre-active-tick 固定回调。
+  - Hook 工程迁移至 `mhw_hook` 子模块（`third_party/mhw_hook`）；`mhw_tas_boot.dll` 增至 **82 个**字节校验 Hook，并增加启动退出期 `MtScalableAllocator::operator delete`（`MtScalableAllocator_HeaderDelete`）保护，避免对 boot 头页指针执行 `MtDefaultAllocator::Free` 时读取非法 `[ptr - 0x10]`。
+  - 新增 GitHub Actions 滚动 `nightly` 构建：自动编译插件与 Studio、运行离线测试、打包 nightly 发行包并发布预发行版本；Release 标签包仍固定为 `mhw-tas-plugin-v1.2.0.zip` 与 `mhw-tas-studio-v1.2.0.zip`。
+  - 同时持久化 `play_end_mode`（`pause` / `end_quest` / `continue`，默认 `pause`），可在 `TAS -> Config -> On Play End`、Studio `End:Pause` / `End:Quest` / `End:Unfrz` 或 `$rng tas play_end` 配置。
+
+### 上一周期增强（CG 跳过策略与 Live TakeOver）
 - **开场过场动画（CG）跳过延迟与录像级确定性策略**：
   - 新增可持久化配置 **`auto_skip_cg_delay`**（`0..3600` ticks，默认 `0`），可在 `TAS -> Config`（滑块与 `0T / 20T / 25T / 30T` 快捷按钮）、`$rng tas config auto_skip_cg_delay <N>` 或 `mhw_tas.ini` 中设定检测到可跳过开场 CG 后等待的 tick 数再触发自动跳过。
   - **录像写入与回放强制对齐**：录制或 `Restart F0` 锁存 Frame 0 时，`.mtas` `[meta]` 自动记录该次实际的 `auto_skip_cg`（自动跳过、手动跳过或自然播完 `auto_skip_cg = 0`）与 `cg_skip_delay_ticks`；回放 / `verify` / 带录像重启时严格按录像自身的 CG 策略与目标帧率（在 `BeginRestartSequence` 阶段提前锁定 `target_fps`）执行，并屏蔽实机手动按键跳过，彻底消除跨配置回放导致的预帧 0 阶段漂移。
@@ -19,7 +42,7 @@
 
 ### v1.1.0 核心里程碑特性
 - **DX11 Path P1 生产级 0-ULP 实时回退与 5 槽位即时存档（`mhw_tas_boot.dll` + `src/state_runtime/`）**：
-  - Pre-`MtMain` 启动隔离插件 **`mhw_tas_boot.dll`**（81 个静态校验字节序言、16B 原子 CAS 安全、与 `rng_tas.dll` 零碰撞、仅导入 `KERNEL32.dll`），在引擎分配器表初始化前完成堆槽位隔离（`Slot 0x21/0x22`）与纪元引用计数隔离。
+  - Pre-`MtMain` 启动隔离插件 **`mhw_tas_boot.dll`**（82 个静态校验字节序言、16B 原子 CAS 安全、与 `rng_tas.dll` 零碰撞、仅导入 `KERNEL32.dll`），在引擎分配器表初始化前完成堆槽位隔离（`Slot 0x21/0x22`）与纪元引用计数隔离，并在退出期保护 boot 头页分配器的 `operator delete` 路径。
   - DX11 下支持 **0-ULP 精确回退**（`-1F` / `-10F` / `-60F` / `-300F` / 跳转任意帧 / 跳至标记点 / 跳至首帧偏移）与 **`S1..S5` 五槽位即时存档**；DX12 下自动安全降级为 `DX12:RERUN` 模式（录制/回放/快进/重跑全部不受影响）。
   - 可配置环形检查点预算（`256..4096 MB`，界面预设 `512 / 1024 / 2048 MB`）、关键帧间隔（`15..600 F`，界面预设 `30 / 60 / 120 F`）与可选悬垂指针诊断扫描（`rewind_diag_scan`）。
 - **游戏内 Studio 级 6 子视图叠加层面板 + 4 个战斗 HUD + 12 组全局热键（集成 [`mhw-overlay`](https://github.com/Miraboreasyu/mhw-overlay) ABI v1）**：
@@ -28,7 +51,7 @@
   - **12 组零冲突全局快捷键**（`F6` 一键暂停直达 `TAS -> Play` / 二次恢复关闭，`Pause`、`F7`、`F8`/`Shift+F8`、`PageDown`/`Shift+PageDown`/`PageUp`、`F5`/`Shift+F5`、`Alt+F6`、`Alt+F8`），支持面板开关与 `mhw_tas.ini` `[hotkeys]` 自定义。
 - **31 个字节校验底层 Hook + 1 个 MIRA RNG Pre-Hook + Patch P1**：
   - 在 v1.0.0 基础上新增 `sMhMain::move`、`WwiseQueue1::drain`、`sMhCamera::move` 与 `sMhRender::updateDynamicResolution` 冻结 Hook，进一步稳固回退边界与 [`mhw-dynres`](https://github.com/Miraboreasyu/mhw-dynres) 0-ULP 协同。
-- **离线验证与回归升级**：**67/67 离线单元与 IPC/Rewind/Overlay 回归套件全部通过**（含 81 个 Boot Hook + 31 个 TAS Hook 字节级序言校验）。
+- **离线验证与回归升级**：**70/70 离线单元与 IPC/Rewind/Overlay/Embedded-Loadout 回归套件全部通过**（含 82 个 Boot Hook + 31 个 TAS Hook 字节级序言校验）。
 
 ### 核心基础能力（继承自 v1.0.0）
 - 全确定性 `30..240 FPS`（含 `60`/`90`/`120`/`144`/`165`/`240`）固定步长虚拟时钟与多设备完整输入捕获/回放（手柄、102 键鼠动作位图、快捷栏、鼠标滚轮、无视差 `uMhCamera` 绝对视角同步）。
@@ -53,16 +76,16 @@
 
 ---
 
-## 安装 v1.1.1 发布包
+## 安装 v1.2.0 发布包
 
 从 [Releases](https://github.com/Miraboreasyu/mhw-tas/releases) 页面下载两个纯净压缩包：
 
-1. **`mhw-tas-plugin-v1.1.1.zip`**
+1. **`mhw-tas-plugin-v1.2.0.zip`**
    - 压缩包内**仅包含游戏直接加载的两个 DLL**：
      - `nativePC/plugins/mhw_tas_boot.dll`（Pre-`MtMain` 隔离启动插件）
      - `nativePC/plugins/mhw_rng/rng_tas.dll`（MIRA TAS 核心子插件）
    - 直接解压到游戏根目录 `<GameDir>\` 即可。
-2. **`mhw-tas-studio-v1.1.1.zip`**
+2. **`mhw-tas-studio-v1.2.0.zip`**
    - 压缩包内仅包含独立可执行程序 `mhw_tas_studio.exe`。
    - 解压到任意文件夹，直接双击运行或带 `--tape path\to\tape.mtas` / `--pid <pid>` 启动。
 
@@ -98,20 +121,21 @@ build.bat --dev --deploy
 :: 3. 编译独立编辑器 build\mhw_tas_studio.exe
 studio\build_studio.bat
 
-:: 4. 校验 81 个 Boot Hook 序言、零碰撞及 KERNEL32.dll-only 导入
+:: 4. 校验 82 个 Boot Hook 序言、零碰撞及 KERNEL32.dll-only 导入
 python boot\verify_boot_prologues.py
 
-:: 5. 运行全部 67 个离线单元测试与 IPC/Rewind/Overlay 回归套件
+:: 5. 运行全部 70 个离线单元测试与 IPC/Rewind/Overlay/Embedded-Loadout 回归套件
 ::    （设置 MHW_TEXT_BIN=path\to\text_1523.bin 开启全部 31 个 Hook 序言字节级校验）
 run_tests.bat
 
-:: 6. 生成并校验 dist\ 下的纯净 v1.1.1 发布压缩包
+:: 6. 生成并校验 dist\ 下的纯净 v1.2.0 发布压缩包
+::    （mhw-tas-plugin-v1.2.0.zip / mhw-tas-studio-v1.2.0.zip）
 python tools\package_release.py
 python tools\package_release.py --check
 ```
 
 ---
 
-## 开源协议
+## 许可协议
 
-本项目基于 [MIT License](LICENSE) 开源；第三方依赖版权与许可声明见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
+本项目采用自定义的源码可见许可 **MIT + NO ANTHROPIC License（`MITNA-Strict-1.0`，SPDX：`LicenseRef-MITNA-Strict-1.0`）**，详见 [LICENSE](LICENSE)。该许可在未修改的 MIT 许可文本之外附加 NA-STRICT-1.0 限制，**并非 OSI 认可的开源许可，也不是单纯的 MIT License**。第三方依赖版权与许可声明见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。

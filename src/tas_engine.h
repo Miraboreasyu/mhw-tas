@@ -184,6 +184,7 @@ public:
     // Tape & Fingerprint Sidecar persistence
     bool SaveTape(const char* tapeNameOrNull, std::string* outPath = nullptr, std::string* outErr = nullptr);
     bool LoadTape(const char* tapeNameOrNull, std::string* outPath = nullptr, std::string* outErr = nullptr);
+    bool RenameTape(const char* oldNameOrNull, const char* newName, std::string* outNewClean = nullptr, std::string* outErr = nullptr);
 
     // Pause-Time Input Latch API
     void SetLatchButtons(std::uint32_t padButtons, bool isPulse,
@@ -196,6 +197,10 @@ public:
 
     // Thread-safe UI Command Enqueue & Unified 2D Overlay Integration (`mhw_overlay.dll`)
     void EnqueueUiCmd(const TasPendingCmd& cmd) noexcept;
+    std::uint8_t PackEquipFlags() const noexcept;
+    std::uint8_t PackEquipFlagsLocked() const noexcept;
+    void SetEquipConfig(int applyEquip, int applyLayered, int applyItems, int embedOnRecord) noexcept;
+    TasEquipConfigSnapshot GetEquipConfigSnapshot() const noexcept;
     TasOverlayUi& OverlayUi() noexcept { return overlayUi_; }
     const TasOverlayUi& OverlayUi() const noexcept { return overlayUi_; }
     TasHotkeyConfig GetHotkeyConfig() const noexcept;
@@ -221,6 +226,14 @@ public:
     bool GetJoinBlockEnabled() const noexcept { return joinBlockEnabled_.load(std::memory_order_acquire); }
     bool SetJoinBlockEnabled(bool enable);
     std::uint8_t GetJoinBlockLockedMask() const noexcept { return joinBlockLockedMask_.load(std::memory_order_acquire); }
+    bool GetHubWarmupQuickReset() const noexcept { return hubWarmupQuickReset_.load(std::memory_order_acquire); }
+    bool SetHubWarmupQuickReset(bool enable);
+    bool GetPlayUlpTolerance() const noexcept { return playUlpTolerance_.load(std::memory_order_acquire); }
+    bool SetPlayUlpTolerance(bool enable);
+    TasPlayEndMode GetPlayEndMode() const noexcept {
+        return static_cast<TasPlayEndMode>(playEndMode_.load(std::memory_order_acquire));
+    }
+    bool SetPlayEndMode(TasPlayEndMode mode);
 
     // Auto-Record Mode (`tas/auto/`, solo-only, fresh random seed per quest/reset)
     static constexpr std::uint32_t kDefaultAutoRecMaxResets = 20U;
@@ -269,6 +282,18 @@ public:
                                                              std::uint32_t* outNzOver = nullptr,
                                                              std::uint32_t* outActNzOver = nullptr,
                                                              float* outMaxOver = nullptr) noexcept;
+    static bool ResetEnemyInactiveAnimSlotsOnlyForTest(std::uintptr_t exeBase,
+                                                       std::uintptr_t em,
+                                                       std::uint32_t* outInactiveResetCount = nullptr,
+                                                       std::uint32_t* outInactiveNzOverCount = nullptr) noexcept;
+    static bool ResetActiveEnemiesF0StateForTest(std::uintptr_t exeBase,
+                                                 std::uintptr_t exeEnd,
+                                                 std::uint32_t* outEnemyCount = nullptr,
+                                                 std::uint32_t* outAnimSlotsReset = nullptr,
+                                                 std::uint32_t* outAnimNzOver = nullptr,
+                                                 std::uint32_t* outPurgedCollNodes = nullptr) noexcept;
+    std::uint32_t GetPlayUlpDriftCountForTest() const noexcept { return ulpDriftCount_; }
+    std::uint32_t GetFirstPlayUlpDriftFrameForTest() const noexcept { return firstUlpDriftFrame_; }
     static bool ApplyPatchP1ForTest(std::uintptr_t site,
                                     bool& outAppliedByUs,
                                     bool& outAlreadyPatched) noexcept;
@@ -550,6 +575,19 @@ private:
     void ApplyTapeRngProfileOnMainThread(bool emitChatWarnings = true) noexcept;
     void RestoreUserRngProfileIfSaved() noexcept;
     void ResetRngPluginsRuntimeOnMainThread() noexcept;
+    void SnapshotLiveEquipIntoMetaOnMainThread() noexcept;
+    void ApplyTapeItemsEarlyOnMainThread() noexcept;
+    bool ApplyTapeEquipBeforeDepartOnMainThread(bool isInHub) noexcept;
+    bool PollEmbeddedHubSettleOnMainThread(std::uintptr_t curPl, std::uint64_t nowMs) noexcept;
+    void EnsureTapeEquipEarlyOnMainThread(std::uintptr_t curPl, bool isLoading, bool inQuest, std::uint32_t questId) noexcept;
+    void ApplyTapeEquipOnMainThread(bool keepPersistForWarmup = false) noexcept;
+    void RestoreTapeEquipOnMainThread(const char* reasonTag, bool allowVisualReload = true) noexcept;
+    void PollScratchEquipExitOnMainThread() noexcept;
+    bool StampCurrentEquipToTapeOnMainThread(const char* cleanNameOrEmpty, std::string* outErr = nullptr) noexcept;
+    bool StampEquipFromBiqSetOnMainThread(std::int32_t setIdOrAuto,
+                                          const char* cleanNameOrEmpty,
+                                          std::string* outErr = nullptr) noexcept;
+    bool ClearEmbeddedEquipFromTapeOnMainThread(const char* cleanNameOrEmpty, std::string* outErr = nullptr) noexcept;
     void ApplySweetspotConfig(const SweetspotConfig& cfg, bool resetStats) noexcept;
     void SaveUserShortcutPageIfNeeded() noexcept;
     void RestoreUserShortcutPageIfSaved() noexcept;
@@ -816,18 +854,30 @@ private:
     std::uint32_t preF0CgCurTickIndex_ = 0U;
     std::uint32_t preF0CgManualSkipDelayTicks_ = 0U;
     std::uint32_t restartTapeCgSkipDelayTicks_ = 0U;
-#if TAS_DEV_TOOLS
-    std::uint32_t autoVerifyWarmupQuestId_ = 0U;
-    std::uint32_t autoVerifyWarmupTrials_ = 2U;
-#endif
+    std::atomic<bool> hubWarmupQuickReset_{ true };
+    std::atomic<bool> playUlpTolerance_{ true };
+    std::atomic<std::uint8_t> playEndMode_{ static_cast<std::uint8_t>(TasPlayEndMode::Pause) };
+    bool RenameTapeOnMainThread(const std::string& rawOldName,
+                                const std::string& rawNewName,
+                                std::string* outCleanNew = nullptr,
+                                std::string* outErr = nullptr) noexcept;
+    HubWarmupContext hubWarmupCtx_{};
+    bool ulpDriftLogged_ = false;
+    std::uint32_t ulpDriftCount_ = 0U;
+    std::uint32_t firstUlpDriftFrame_ = 0U;
+    float maxUlpDriftPosCm_ = 0.0f;
+    void ClearHubWarmupContext() noexcept { hubWarmupCtx_ = HubWarmupContext{}; }
+    void ResetPlayUlpDriftTrackers() noexcept {
+        ulpDriftLogged_     = false;
+        ulpDriftCount_      = 0U;
+        firstUlpDriftFrame_ = 0U;
+        maxUlpDriftPosCm_   = 0.0f;
+    }
     std::uint16_t latchPrevHotbarOn_ = 0U;
     std::uint8_t savedFixedFrameRate_ = 0U;
     char lastAutoSkipLogPath_ = 0;
     char lastSkippableCgPath_ = 0;
     VerifyFfMode verify10FfMode_ = VerifyFfMode::Off;
-#if TAS_DEV_TOOLS
-    VerifyFfMode autoVerifyWarmupFfMode_= VerifyFfMode::Compare;
-#endif
     RefFpStatus verify10RefFpStatus_ = RefFpStatus::None;
 
     bool postRestartTurbo_ = false;
@@ -976,6 +1026,22 @@ private:
     bool hasSavedUserRngProfile_ = false;
     bool rngProfileCapturedAtF0_ = false;
     TasRngProfile savedUserRngProfile_{};
+
+    // Main-thread zero-hook embedded scratch loadout state (never depends on Better-IN-Q or external DLLs)
+    std::atomic<bool> embedEquipOnRecord_{ true };
+    std::atomic<bool> applyTapeEquip_{ true };
+    std::atomic<bool> applyTapeLayered_{ false }; // Optional: off by default to preserve player's layered armor
+    std::atomic<bool> applyTapeItems_{ true };    // Apply pouch items, ammo pouch, bar order, and radial wheels
+    bool              tasScratchEquipActive_     = false;
+    bool              tasScratchSaveFlagSeen_    = false;
+    bool              tasScratchRestorePending_  = false;
+    bool              earlyItemsAppliedThisLoad_ = false;
+    bool              earlyEquipAppliedThisLoad_ = false;
+    std::uint32_t     earlyEquipReapplyCount_    = 0U;
+    bool              embeddedHubSettlePending_  = false;
+    std::uint64_t     embeddedHubSettleStartMs_  = 0ULL;
+    TasScratchBackup  tasScratchBackup_{};
+    std::uint64_t     tasScratchWorldLeaveSeq_ = 0ULL;
 
     // Phase 1A: Condition-Gated Stepping + Hot-Edit generation + Dual-Channel IPC
     std::atomic<std::uint64_t> tapeEditGen_{ 1ULL };

@@ -617,6 +617,7 @@ void TasOverlayUi::PublishSnapshot(const TasShmBody& shm,
     next.tapeEditGen           = shm.tapeEditGen;
     next.ffPreviewMs           = (shm.ffPreviewMs > 0U) ? shm.ffPreviewMs : kTasFfPreviewDefaultMs;
     next.ffMtPacked            = shm.ffMtPacked;
+    next.equipFlagsPacked      = shm.equipFlagsPacked;
     next.hook0Health           = shm.hook0Health;
     next.condStepKind          = shm.condStepKind;
     next.mode                  = shm.mode;

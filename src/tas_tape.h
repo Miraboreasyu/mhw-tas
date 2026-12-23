@@ -5,6 +5,7 @@
 //  sparse RLE, camera keyframes `CAM(p,y)` / `CAM->(p,y)`, gamepad buttons/
 //  sticks, AND keyboard shortcut tokens `F1..F4`, `K1..K8`.
 // ============================================================================
+#include "tas_equip_scratch.h"
 #include "tas_types.h"
 
 #include <cstddef>
@@ -51,6 +52,18 @@ struct TasTapeMeta {
     std::string              rngCritMode;
     std::string              rngCritRate     = "auto";
     std::string              rngSweetspotMode = "vanilla";
+
+    // [equip] & [items] (Base64-encoded self-contained scratch loadout)
+    bool                     hasEmbeddedEquip = false;
+    TasCustomEquip           embeddedEquip{};
+    bool                     hasEmbeddedItems = false;
+    TasCustomItems           embeddedItems{};
+    bool                     hasHiddenItemBits = false;
+    std::uint8_t             hiddenItemBits[kTasHiddenItemBytes] = {};
+    bool                     hasEmbeddedFood = false;
+    std::int32_t             embeddedFood[8] = {};
+    bool                     hasEmbeddedOptions = false;
+    std::uint8_t             embeddedOptions[kTasGameOptionsBytes] = {};
 };
 
 inline bool IsEarlyCtrlF0Anchor(const std::string& anchor) noexcept {

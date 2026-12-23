@@ -279,14 +279,60 @@ bool HandleMiscConfigCmd(const MhwRngHostApi* host,
         return true;
     }
 
+    if (StrIEq(sub, "hub_warmup") || StrIEq(sub, "hubwarmup") || StrIEq(sub, "hub_warmup_quickreset")) {
+        if (argc < 2 || StrIEq(argv[1], "status")) {
+            ChatPrintfSafe(host,
+                           "[tas] HubWarmupQuickReset=%s (1-time Hub warm-up entry -> homogeneous in-quest QuickReset for 0-ULP replay/verify)",
+                           eng.GetHubWarmupQuickReset() ? "ON" : "OFF");
+            return true;
+        }
+        bool enable = true;
+        if (StrIEq(argv[1], "on") || StrIEq(argv[1], "1") || StrIEq(argv[1], "true")) {
+            enable = true;
+        } else if (StrIEq(argv[1], "off") || StrIEq(argv[1], "0") || StrIEq(argv[1], "false")) {
+            enable = false;
+        } else {
+            ChatPrintSafe(host, "[tas] Usage: $rng tas hub_warmup [on|off|status]");
+            return true;
+        }
+        const bool saved = eng.SetHubWarmupQuickReset(enable);
+        ChatPrintfSafe(host, "[tas] Config hub_warmup_quickreset = %s (%s).",
+                       enable ? "ON" : "OFF", saved ? "saved to mhw_tas.ini" : "in-memory only");
+        return true;
+    }
+
+    if (StrIEq(sub, "ulp_tolerance") || StrIEq(sub, "ulptol") || StrIEq(sub, "play_ulp_tolerance")) {
+        if (argc < 2 || StrIEq(argv[1], "status")) {
+            ChatPrintfSafe(host,
+                           "[tas] PlayUlpTolerance=%s (tolerates <=0.005cm sub-mm float ULP drift in Playing while keeping Verify 0-ULP strict)",
+                           eng.GetPlayUlpTolerance() ? "ON" : "OFF");
+            return true;
+        }
+        bool enable = true;
+        if (StrIEq(argv[1], "on") || StrIEq(argv[1], "1") || StrIEq(argv[1], "true")) {
+            enable = true;
+        } else if (StrIEq(argv[1], "off") || StrIEq(argv[1], "0") || StrIEq(argv[1], "false")) {
+            enable = false;
+        } else {
+            ChatPrintSafe(host, "[tas] Usage: $rng tas ulp_tolerance [on|off|status]");
+            return true;
+        }
+        const bool saved = eng.SetPlayUlpTolerance(enable);
+        ChatPrintfSafe(host, "[tas] Config play_ulp_tolerance = %s (%s).",
+                       enable ? "ON" : "OFF", saved ? "saved to mhw_tas.ini" : "in-memory only");
+        return true;
+    }
+
     if (StrIEq(sub, "config") || StrIEq(sub, "cfg")) {
         if (argc < 2) {
             const tas::TasRewindConfig rwCfg = eng.GetRewindConfig();
             ChatPrintfSafe(host,
-                           "[tas] Config: auto_skip_cg=%s(delay=%uT) | join_block=%s | auto_rec=%s(max=%u) | target_fps=%.2f | ff=%s/%ums | mt=%s/%uT | vfx=%s | rewind=%s(%uMB/%uF/diag=%s)",
+                           "[tas] Config: auto_skip_cg=%s(delay=%uT) | join_block=%s | hub_warmup=%s | ulp_tol=%s | auto_rec=%s(max=%u) | target_fps=%.2f | ff=%s/%ums | mt=%s/%uT | vfx=%s | rewind=%s(%uMB/%uF/diag=%s)",
                            eng.GetAutoSkipCg() ? "ON" : "OFF",
                            eng.GetAutoSkipCgDelayTicks(),
                            eng.GetJoinBlockEnabled() ? "ON" : "OFF",
+                           eng.GetHubWarmupQuickReset() ? "ON" : "OFF",
+                           eng.GetPlayUlpTolerance() ? "ON" : "OFF",
                            eng.GetAutoRecEnabled() ? "ON" : "OFF",
                            eng.GetAutoRecMaxResets(),
                            static_cast<double>(eng.GetTargetFps()),
@@ -471,7 +517,62 @@ bool HandleMiscConfigCmd(const MhwRngHostApi* host,
             ChatPrintfSafe(host, "[tas] Config rewind_diag_scan = %s (%s).", v ? "ON" : "OFF", ok ? "saved to mhw_tas.ini" : "failed");
             return true;
         }
-        ChatPrintfSafe(host, "[tas] Unknown config key '%s'. Supported: auto_skip_cg, auto_skip_cg_delay, join_block, ff_mt_1x, ff_mt_vfx_lines, auto_rec_max_resets, rewind_enabled, rewind_interval_f, rewind_budget_mb, rewind_diag_scan", argv[1]);
+        if (StrIEq(argv[1], "hub_warmup_quickreset") || StrIEq(argv[1], "hub_warmup") || StrIEq(argv[1], "hubwarmup")) {
+            if (argc < 3) {
+                ChatPrintfSafe(host, "[tas] Config hub_warmup_quickreset = %s", eng.GetHubWarmupQuickReset() ? "ON" : "OFF");
+                return true;
+            }
+            bool val = true;
+            if (StrIEq(argv[2], "on") || StrIEq(argv[2], "1") || StrIEq(argv[2], "true")) {
+                val = true;
+            } else if (StrIEq(argv[2], "off") || StrIEq(argv[2], "0") || StrIEq(argv[2], "false")) {
+                val = false;
+            } else {
+                ChatPrintfSafe(host, "[tas] Invalid value '%s' for hub_warmup_quickreset (expected on|off).", argv[2]);
+                return true;
+            }
+            const bool saved = eng.SetHubWarmupQuickReset(val);
+            ChatPrintfSafe(host, "[tas] Config hub_warmup_quickreset = %s (%s).",
+                           val ? "ON" : "OFF", saved ? "saved to mhw_tas.ini" : "in-memory only");
+            return true;
+        }
+        if (StrIEq(argv[1], "play_ulp_tolerance") || StrIEq(argv[1], "ulp_tolerance") || StrIEq(argv[1], "ulptol")) {
+            if (argc < 3) {
+                ChatPrintfSafe(host, "[tas] Config play_ulp_tolerance = %s", eng.GetPlayUlpTolerance() ? "ON" : "OFF");
+                return true;
+            }
+            bool val = true;
+            if (StrIEq(argv[2], "on") || StrIEq(argv[2], "1") || StrIEq(argv[2], "true")) {
+                val = true;
+            } else if (StrIEq(argv[2], "off") || StrIEq(argv[2], "0") || StrIEq(argv[2], "false")) {
+                val = false;
+            } else {
+                ChatPrintfSafe(host, "[tas] Invalid value '%s' for play_ulp_tolerance (expected on|off).", argv[2]);
+                return true;
+            }
+            const bool saved = eng.SetPlayUlpTolerance(val);
+            ChatPrintfSafe(host, "[tas] Config play_ulp_tolerance = %s (%s).",
+                           val ? "ON" : "OFF", saved ? "saved to mhw_tas.ini" : "in-memory only");
+            return true;
+        }
+        if (StrIEq(argv[1], "play_end_mode") || StrIEq(argv[1], "play_end") || StrIEq(argv[1], "on_play_end")) {
+            if (argc < 3) {
+                ChatPrintfSafe(host, "[tas] Config play_end_mode = %s (pause|end_quest|continue)",
+                               tas::PlayEndModeName(eng.GetPlayEndMode()));
+                return true;
+            }
+            tas::TasPlayEndMode parsedMode = tas::TasPlayEndMode::Pause;
+            if (!tas::ParsePlayEndModeStr(argv[2], parsedMode)) {
+                ChatPrintfSafe(host, "[tas] Invalid play_end_mode '%s' (expected pause|end_quest|continue).", argv[2]);
+                return true;
+            }
+            const bool saved = eng.SetPlayEndMode(parsedMode);
+            ChatPrintfSafe(host, "[tas] Config play_end_mode = %s (%s).",
+                           tas::PlayEndModeName(parsedMode),
+                           saved ? "saved to mhw_tas.ini" : "in-memory only");
+            return true;
+        }
+        ChatPrintfSafe(host, "[tas] Unknown config key '%s'. Supported: auto_skip_cg, auto_skip_cg_delay, join_block, hub_warmup_quickreset, play_ulp_tolerance, play_end_mode, ff_mt_1x, ff_mt_vfx_lines, auto_rec_max_resets, rewind_enabled, rewind_interval_f, rewind_budget_mb, rewind_diag_scan", argv[1]);
         return true;
     }
 
@@ -494,6 +595,41 @@ bool HandleMiscConfigCmd(const MhwRngHostApi* host,
         } else {
             if (host->Log) host->Log(g_selfId, "[tas] Save failed: %s", err.c_str());
             ChatPrintfSafe(host, "[tas] Save failed: %s", err.c_str());
+        }
+        return true;
+    }
+
+    if (StrIEq(sub, "play_end") || StrIEq(sub, "playend") || StrIEq(sub, "on_play_end") || StrIEq(sub, "play_end_mode")) {
+        if (argc < 2 || StrIEq(argv[1], "status")) {
+            ChatPrintfSafe(host, "[tas] play_end_mode = %s (usage: $rng tas play_end <pause|end_quest|continue>)",
+                           tas::PlayEndModeName(eng.GetPlayEndMode()));
+            return true;
+        }
+        tas::TasPlayEndMode parsedMode = tas::TasPlayEndMode::Pause;
+        if (!tas::ParsePlayEndModeStr(argv[1], parsedMode)) {
+            ChatPrintfSafe(host, "[tas] Invalid play_end mode '%s' (expected pause|end_quest|continue).", argv[1]);
+            return true;
+        }
+        const bool saved = eng.SetPlayEndMode(parsedMode);
+        ChatPrintfSafe(host, "[tas] On Play End -> %s (%s).",
+                       tas::PlayEndModeName(parsedMode),
+                       saved ? "saved to mhw_tas.ini" : "in-memory only");
+        return true;
+    }
+
+    if (StrIEq(sub, "rename") || StrIEq(sub, "ren") || StrIEq(sub, "mv")) {
+        if (argc < 2) {
+            ChatPrintSafe(host, "[tas] Usage: $rng tas rename <new_name>  OR  $rng tas rename <old_name> <new_name>");
+            return true;
+        }
+        const char* oldArg = (argc >= 3) ? argv[1] : nullptr;
+        const char* newArg = (argc >= 3) ? argv[2] : argv[1];
+        std::string cleanNew, err;
+        if (eng.RenameTape(oldArg, newArg, &cleanNew, &err)) {
+            ChatPrintfSafe(host, "[tas] Rename queued -> '%s'...", cleanNew.c_str());
+            WarnIfHook0Stalled(host, eng, "rename");
+        } else {
+            ChatPrintfSafe(host, "[tas] Rename failed: %s", err.c_str());
         }
         return true;
     }

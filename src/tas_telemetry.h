@@ -77,6 +77,33 @@ bool CompareFingerprints(const TasDesyncFingerprint& expected,
 
 const char* DesyncCauseName(TasDesyncCause cause) noexcept;
 
+// Computes exact IEEE-754 ordered signed ULP distance (`ordered(actual) - ordered(expected)`),
+// canonicalizing `-0.0f` and `+0.0f` to `0x00000000U`.
+// Populates `outExpBits` and `outActBits` with canonicalized raw IEEE-754 bits.
+// Returns `false` (with `outSignedUlp = 0`) if either input is NaN or Inf.
+bool ComputeSignedFloatUlpDiff(float expected,
+                               float actual,
+                               std::int64_t& outSignedUlp,
+                               std::uint32_t& outExpBits,
+                               std::uint32_t& outActBits) noexcept;
+
+// Formats compact `field=0xEXP->0xACT(ulp=+N,d=...)` entries for all differing unpacked floats
+// in `TasDesyncFingerprint` (`plPos.x/y/z`, `plActTime`, `emPos.x/y/z`, `emCurHp`, `emHeadBreakHp`)
+// plus `stateHash32=0xEXP->0xACT` if `stateHash32` differs. Writes `<none>` when 0 items differ.
+// Returns the count of differing items emitted.
+std::uint32_t FormatFingerprintUlpHexDiff(const TasDesyncFingerprint& expected,
+                                          const TasDesyncFingerprint& actual,
+                                          char* outBuf,
+                                          std::size_t outCap) noexcept;
+
+// Evaluates whether a `CompareFingerprints` mismatch (`diff.diverged == true`) is strictly
+// a benign sub-millimeter float ULP drift with 100% matching discrete actions/flags/HP/RNG
+// and verified `stateHash32` sub-fields (32-bit FNV-1a sub-field integrity check when `expSnapOrNull == nullptr`,
+// or direct sub-field check when `expSnapOrNull != nullptr`).
+bool IsBenignSubMmUlpDrift(const TasFingerprintDiff& diff,
+                           const TasTelemetrySnapshot* expSnapOrNull,
+                           const TasTelemetrySnapshot* actSnapOrNull) noexcept;
+
 // Compares two full `TasTelemetrySnapshot`s (all `stateHash32` sub-fields plus primary
 // gameplay/camera/headbone state) and formats exact `field=(expected -> actual)` diffs
 // into `outBuf`. Returns the number of differing fields found (0 if identical).

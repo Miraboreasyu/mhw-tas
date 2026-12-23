@@ -707,6 +707,166 @@ bool ResetPlayerInactiveAnimSlotsSEH(std::uintptr_t exeBase,
     }
 }
 
+// Strictly non-destructive `uEnemy` (`uCharacterModel + 0x468 mpAnimationLayer`) inactive-slot reset:
+// - Verified via `uCharacterModel::setup @ 0x141BFD760`: `param_1[0x8d] (+0x468) = cpAnimationLayer*`.
+// - Triple vtable guard (`cpAnimationLayer::vft`, `MotionLayer::vft`, `nAnimation::Motion::vft`).
+// - Touches ONLY inactive slots (`motId == -1`), restoring `Motion::ctor @ 0x1423B7F40` defaults.
+// - NEVER writes to active slots (`motId != -1`, preserving active F0 monster pose & existing `.fp.bin`),
+//   NEVER touches `frameSkip (+0xE278)` / `dtAccum (+0xE27C)`, and NEVER touches `cpLookAt` / `cpUpperBodyAdjust`.
+bool ResetEnemyInactiveAnimSlotsOnlySEH(std::uintptr_t exeBase,
+                                        std::uintptr_t em,
+                                        std::uint32_t* outInactiveResetCount,
+                                        std::uint32_t* outInactiveNzOverCount) noexcept {
+    if (outInactiveResetCount)  *outInactiveResetCount  = 0U;
+    if (outInactiveNzOverCount) *outInactiveNzOverCount = 0U;
+    if (!exeBase || !IsUserPtr(em) || (em & 7U) != 0U) return false;
+    __try {
+        const std::uintptr_t animLayer = *reinterpret_cast<const std::uintptr_t*>(
+            em + addr::kOffPlAnimLayer);
+        if (!IsUserPtr(animLayer) || (animLayer & 7U) != 0U) return false;
+        const std::uintptr_t expLayerVft = exeBase + static_cast<std::uintptr_t>(addr::kRvaCpAnimationLayerVft);
+        if (*reinterpret_cast<const std::uintptr_t*>(animLayer) != expLayerVft) return false;
+
+        const std::uintptr_t expMlVft  = exeBase + static_cast<std::uintptr_t>(addr::kRvaMotionLayerVft);
+        const std::uintptr_t expMotVft = exeBase + static_cast<std::uintptr_t>(addr::kRvaAnimationMotionVft);
+
+        std::uint32_t inactiveReset = 0U;
+        std::uint32_t inactiveNzOv  = 0U;
+
+        for (std::uint32_t li = 0U; li < addr::kAnimLayerCount; ++li) {
+            const std::uintptr_t ml = animLayer + addr::kOffAnimLayerArrayBase +
+                                      static_cast<std::size_t>(li) * addr::kAnimLayerStride;
+            if (*reinterpret_cast<const std::uintptr_t*>(ml) != expMlVft) continue;
+
+            const std::size_t setBases[2] = {
+                addr::kOffMotionLayerActSlots,
+                addr::kOffMotionLayerOldSlots
+            };
+            for (std::uint32_t siSet = 0U; siSet < 2U; ++siSet) {
+                for (std::uint32_t s = 0U; s < addr::kAnimSlotCount; ++s) {
+                    const std::uintptr_t slot = ml + setBases[siSet] +
+                                                static_cast<std::size_t>(s) * addr::kAnimSlotStride;
+                    if (*reinterpret_cast<const std::uintptr_t*>(slot) != expMotVft) continue;
+
+                    const std::int16_t motId = *reinterpret_cast<const std::int16_t*>(
+                        slot + addr::kOffAnimSlotMotId);
+                    if (motId != -1) {
+                        continue;
+                    }
+
+                    const float curOver = *reinterpret_cast<const float*>(
+                        slot + addr::kOffAnimSlotOverFrame);
+                    if (!std::isfinite(curOver) || curOver != 0.0f) {
+                        ++inactiveNzOv;
+                    }
+                    *reinterpret_cast<volatile float*>(slot + addr::kOffAnimSlotOverFrame) = 0.0f;
+                    *reinterpret_cast<volatile float*>(slot + addr::kOffAnimSlotPrevStep)  = 1.0f;
+                    auto* rot = reinterpret_cast<volatile float*>(slot + addr::kOffAnimSlotRotDelta);
+                    rot[0] = 0.0f; rot[1] = 0.0f; rot[2] = 0.0f; rot[3] = 1.0f;
+                    auto* pos = reinterpret_cast<volatile float*>(slot + addr::kOffAnimSlotPosDelta);
+                    pos[0] = 0.0f; pos[1] = 0.0f; pos[2] = 0.0f; pos[3] = 0.0f;
+                    *reinterpret_cast<volatile float*>(slot + addr::kOffAnimSlotEvalFrame) = 0.0f;
+                    *reinterpret_cast<volatile float*>(slot + addr::kOffAnimSlotNextFrame) = 0.0f;
+                    ++inactiveReset;
+                }
+            }
+        }
+        if (outInactiveResetCount)  *outInactiveResetCount  = inactiveReset;
+        if (outInactiveNzOverCount) *outInactiveNzOverCount = inactiveNzOv;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+namespace {
+
+bool ReadAliveEnemySlotSEH(std::uintptr_t sEnemy,
+                           std::size_t slot,
+                           std::uintptr_t& outEm) noexcept {
+    outEm = 0U;
+    __try {
+        const std::uintptr_t aiEm = *reinterpret_cast<const std::uintptr_t*>(
+            sEnemy + addr::kOffSEnemyList + slot * sizeof(std::uintptr_t));
+        if (!IsUserPtr(aiEm) || (aiEm & 7U) != 0U) return false;
+        const std::uintptr_t em = *reinterpret_cast<const std::uintptr_t*>(
+            aiEm + addr::kOffAiEmParent);
+        if (!IsUserPtr(em) || (em & 7U) != 0U) return false;
+        if ((*reinterpret_cast<const std::uint32_t*>(em + addr::kOffUnitAliveFlags) & 0x0EU) == 0U) {
+            return false;
+        }
+        outEm = em;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        outEm = 0U;
+        return false;
+    }
+}
+
+} // namespace
+
+bool ResetActiveEnemiesF0StateSEH(std::uintptr_t exeBase,
+                                  std::uintptr_t exeEnd,
+                                  std::uint32_t* outEnemyCount,
+                                  std::uint32_t* outAnimSlotsReset,
+                                  std::uint32_t* outAnimNzOver,
+                                  std::uint32_t* outPurgedCollNodes) noexcept {
+    if (outEnemyCount)      *outEnemyCount      = 0U;
+    if (outAnimSlotsReset)  *outAnimSlotsReset  = 0U;
+    if (outAnimNzOver)      *outAnimNzOver      = 0U;
+    if (outPurgedCollNodes) *outPurgedCollNodes = 0U;
+    if (!exeBase || exeEnd <= exeBase ||
+        (exeEnd - exeBase) < (static_cast<std::uintptr_t>(addr::kRvaSEnemyPtr) + sizeof(std::uintptr_t))) {
+        return false;
+    }
+
+    std::uintptr_t seen[addr::kSEnemyListMax]{};
+    std::uint32_t  seenCnt       = 0U;
+    std::uint32_t  animRstTotal  = 0U;
+    std::uint32_t  animNzTotal   = 0U;
+    std::uint32_t  purgedTotal   = 0U;
+
+    __try {
+        const std::uintptr_t sEnemy = *reinterpret_cast<const std::uintptr_t*>(
+            exeBase + addr::kRvaSEnemyPtr);
+        if (!IsUserPtr(sEnemy) || (sEnemy & 7U) != 0U) return false;
+
+        for (std::size_t slot = 0U; slot < addr::kSEnemyListMax; ++slot) {
+            std::uintptr_t em = 0U;
+            if (!ReadAliveEnemySlotSEH(sEnemy, slot, em)) continue;
+
+            bool dup = false;
+            for (std::uint32_t i = 0U; i < seenCnt; ++i) {
+                if (seen[i] == em) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (dup) continue;
+            seen[seenCnt++] = em;
+
+            std::uint32_t unitSlots = 0U;
+            std::uint32_t unitNz    = 0U;
+            (void)ResetEnemyInactiveAnimSlotsOnlySEH(exeBase, em, &unitSlots, &unitNz);
+            animRstTotal += unitSlots;
+            animNzTotal  += unitNz;
+            purgedTotal  += PurgeUnitLazyCollNodesSEH(em);
+        }
+
+        if (outEnemyCount)      *outEnemyCount      = seenCnt;
+        if (outAnimSlotsReset)  *outAnimSlotsReset  = animRstTotal;
+        if (outAnimNzOver)      *outAnimNzOver      = animNzTotal;
+        if (outPurgedCollNodes) *outPurgedCollNodes = purgedTotal;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        if (outEnemyCount)      *outEnemyCount      = seenCnt;
+        if (outAnimSlotsReset)  *outAnimSlotsReset  = animRstTotal;
+        if (outAnimNzOver)      *outAnimNzOver      = animNzTotal;
+        if (outPurgedCollNodes) *outPurgedCollNodes = purgedTotal;
+        return false;
+    }
+}
+
 // Clear spurious `cpPlCombineArmorCtrl + 0x572` (`mMantleDirty`) when no mantle is attached or requested:
 // On quest restart (`0x14119A050 -> 0x142038C50`), `0x1412EF060` already removes the mantle model and clears
 // `+0x570/+0x571/+0x572 = 0`, then `0x14118F640 -> vft+0x80 (0x141195720) -> 0x1412EF530` spuriously re-sets

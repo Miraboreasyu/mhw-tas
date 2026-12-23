@@ -140,6 +140,7 @@ bool         DirectoryExists(const std::string& path) noexcept;
 bool         FileExists(const std::string& path) noexcept;
 bool         CreateDirectoryUtf8(const std::string& path) noexcept;
 bool         CopyFileUtf8(const std::string& srcUtf8, const std::string& dstUtf8) noexcept;
+bool         MoveFileUtf8(const std::string& srcUtf8, const std::string& dstUtf8) noexcept;
 bool         DeleteFileUtf8(const std::string& pathUtf8) noexcept;
 std::string  GetExeDirUtf8();
 std::string  GetEnvUtf8(const char* varName);

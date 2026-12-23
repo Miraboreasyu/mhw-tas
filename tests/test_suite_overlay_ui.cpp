@@ -1302,6 +1302,15 @@ bool Test_OverlayUiIntegrationAndCommandDispatch() {
         auto cRefTp = clickAndDrain("Refresh##tas_tp_refresh");
         EXPECT(cRefTp.size() == 1U && cRefTp[0].kind == tas::TasPendingCmdKind::RefreshTapeList,
                "RNG: RefreshTapeList failed");
+        auto cRenArm = clickAndDrain("Ren##tas_tp_ren_1");
+        EXPECT(cRenArm.empty(), "RNG: Clicking Ren row button must arm inline rename bar without dispatching yet");
+        auto cRenOk = clickAndDrain("OK##tas_tp_ren_ok");
+        EXPECT(cRenOk.size() == 2U &&
+               cRenOk[0].kind == tas::TasPendingCmdKind::RenameTape &&
+               cRenOk[0].argStr == "auto/run_03" &&
+               cRenOk[0].argStr2 == "run_03" &&
+               cRenOk[1].kind == tas::TasPendingCmdKind::RefreshTapeList,
+               "RNG: Confirming RenameTape on auto/run_03 must strip auto/ prefix and dispatch RenameTape + RefreshTapeList");
         auto cDel1 = clickAndDrain("Del##tas_tp_del_0");
         EXPECT(cDel1.empty(), "RNG: First Del click must arm confirmation without deleting");
         auto cDel2 = clickAndDrain("Sure?##tas_tp_del_0");
@@ -1357,13 +1366,33 @@ bool Test_OverlayUiIntegrationAndCommandDispatch() {
                g_mockOvl.saveConfigCalls == prevSaves + 1U,
                "Config HUD checkbox toggle must update mhw_overlay directly and SaveConfigNow");
 
-        // Engine settings dispatch
+        // Engine settings dispatch (presets + custom FPS slider & +/- step buttons)
         auto cFps = clickAndDrain("120##tas_fps_120");
         EXPECT(cFps.size() == 1U && cFps[0].kind == tas::TasPendingCmdKind::SetTargetFps &&
                std::fabs(cFps[0].argF32 - 120.0f) < 1e-3f, "Config: SetTargetFps(120) failed");
+        auto cFps180 = clickAndDrain("180##tas_fps_180");
+        EXPECT(cFps180.size() == 1U && cFps180[0].kind == tas::TasPendingCmdKind::SetTargetFps &&
+               std::fabs(cFps180[0].argF32 - 180.0f) < 1e-3f, "Config: SetTargetFps(180) failed");
+        auto cFpsP5 = clickAndDrain("+5##tas_fps_p5");
+        EXPECT(cFpsP5.size() == 1U && cFpsP5[0].kind == tas::TasPendingCmdKind::SetTargetFps &&
+               std::fabs(cFpsP5[0].argF32 - 65.0f) < 1e-3f, "Config: SetTargetFps(+5 -> 65) failed");
+        g_mockOvl.ResetFrameCounters();
+        g_mockOvl.clickLabel.clear();
+        g_mockOvl.openComboLabel.clear();
+        g_mockOvl.sliderOverride = true;
+        g_mockOvl.sliderLabel    = "##tas_fps_slider";
+        g_mockOvl.sliderValue    = 195.0f;
+        g_mockOvl.regTabFn(&tctx, g_mockOvl.regTabUserData);
+        g_mockOvl.sliderOverride = false;
+        auto cFpsCustom          = eng.DrainPendingCmdsForTest();
+        EXPECT(cFpsCustom.size() == 1U && cFpsCustom[0].kind == tas::TasPendingCmdKind::SetTargetFps &&
+               std::fabs(cFpsCustom[0].argF32 - 195.0f) < 1e-3f, "Config: Custom FPS slider (195) failed");
         auto cAr = clickAndDrain("Auto-Record (Solo)##tas_cfg_autorec");
         EXPECT(cAr.size() == 1U && cAr[0].kind == tas::TasPendingCmdKind::SetAutoRec && cAr[0].argBool,
                "Config: SetAutoRec failed");
+        auto cPe = clickAndDrain("End Quest##tas_pe_end");
+        EXPECT(cPe.size() == 1U && cPe[0].kind == tas::TasPendingCmdKind::SetPlayEndMode && cPe[0].argU32 == 1U,
+               "Config: SetPlayEndMode(EndQuest=1) failed");
         auto cCg = clickAndDrain("Auto-Skip Quest CG##tas_cfg_autoskip");
         EXPECT(cCg.size() == 1U && cCg[0].kind == tas::TasPendingCmdKind::SetAutoSkipCg && !cCg[0].argBool,
                "Config: SetAutoSkipCg failed");

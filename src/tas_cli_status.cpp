@@ -182,9 +182,9 @@ void PrintHelp(const MhwRngHostApi* host) {
     if (en) {
         host->ChatPrint("[tas] Commands ($rng tas <cmd>):");
 #if TAS_DEV_TOOLS
-        host->ChatPrint("  status | probe | fps [30..240] | joinblock [on|off|status] | config [auto_skip_cg|auto_skip_cg_delay|join_block|ff_mt_1x|ff_mt_vfx_lines|auto_rec_max_resets] | help");
+        host->ChatPrint("  status | probe | fps [30..240] | joinblock [on|off|status] | hub_warmup [on|off|status] | ulp_tolerance [on|off|status] | config [auto_skip_cg|auto_skip_cg_delay|join_block|hub_warmup_quickreset|play_ulp_tolerance|ff_mt_1x|ff_mt_vfx_lines|auto_rec_max_resets] | help");
 #else
-        host->ChatPrint("  status | fps [30..240] | joinblock [on|off|status] | config [auto_skip_cg|auto_skip_cg_delay|join_block|ff_mt_1x|ff_mt_vfx_lines|auto_rec_max_resets] | help");
+        host->ChatPrint("  status | fps [30..240] | joinblock [on|off|status] | hub_warmup [on|off|status] | ulp_tolerance [on|off|status] | config [auto_skip_cg|auto_skip_cg_delay|join_block|hub_warmup_quickreset|play_ulp_tolerance|ff_mt_1x|ff_mt_vfx_lines|auto_rec_max_resets] | help");
 #endif
         host->ChatPrint("  record [-r] [name] | autorec [on|off|status] | play [-r] [name] | takeover [slowN|paused] | stop | abort");
         host->ChatPrint("  pause | resume | step [N] | stepuntil <cond> [arg] [maxF] | ff [-r <name>] [frame|marker|off] | ffmode [render|skip] [ms] | ffmt [off|tier1a|tier1b|1x|vfx|status|reset] [arg] | slow <N>");
@@ -195,16 +195,16 @@ void PrintHelp(const MhwRngHostApi* host) {
         host->ChatPrint("  latch hotbar <F1..F4|1..8|K1..K8> [pulse|hold]");
         host->ChatPrint("  latch stick <lx> <ly> [rx ry] [lt rt] | latch cam <p> <y>|off");
         host->ChatPrint("  sweetspot [status|vanilla|always|never|seq <pat> [loop|hold|vanilla]|rate <0..100>|reset]");
-        host->ChatPrint("  save [name] | load [name]");
+        host->ChatPrint("  save [name] | load [name] | rename [old_name] <new_name> | play_end [pause|end_quest|continue]");
 #if TAS_DEV_TOOLS
         host->ChatPrint("  prof [on [period_us]|off|dump|reset|status|classes <line>]  (phase profiler -> tas\\prof_last.txt)");
 #endif
     } else {
         host->ChatPrint(u8"[tas] 指令列表 ($rng tas <指令>):");
 #if TAS_DEV_TOOLS
-        host->ChatPrint(u8"  status | probe | fps [30..240] | joinblock [on|off|status] | config [auto_skip_cg|auto_skip_cg_delay|join_block|ff_mt_1x|ff_mt_vfx_lines|auto_rec_max_resets] | help");
+        host->ChatPrint(u8"  status | probe | fps [30..240] | joinblock [on|off|status] | hub_warmup [on|off|status] | ulp_tolerance [on|off|status] | config [auto_skip_cg|auto_skip_cg_delay|join_block|hub_warmup_quickreset|play_ulp_tolerance|ff_mt_1x|ff_mt_vfx_lines|auto_rec_max_resets] | help");
 #else
-        host->ChatPrint(u8"  status | fps [30..240] | joinblock [on|off|status] | config [auto_skip_cg|auto_skip_cg_delay|join_block|ff_mt_1x|ff_mt_vfx_lines|auto_rec_max_resets] | help");
+        host->ChatPrint(u8"  status | fps [30..240] | joinblock [on|off|status] | hub_warmup [on|off|status] | ulp_tolerance [on|off|status] | config [auto_skip_cg|auto_skip_cg_delay|join_block|hub_warmup_quickreset|play_ulp_tolerance|ff_mt_1x|ff_mt_vfx_lines|auto_rec_max_resets] | help");
 #endif
         host->ChatPrint(u8"  record [-r] [名] | autorec [on|off|status] (自动录制) | play [-r] [名] | takeover [慢放N|paused] (接管续录) | stop (停止) | abort (放弃录制不覆盖)");
         host->ChatPrint(u8"  pause | resume | step [N] | stepuntil <条件> [参数] [最大帧] | ff [-r <录像名>] [目标帧|标记|off] | ffmode [render|skip] [ms] | ffmt [off|tier1a|tier1b|1x|vfx|status|reset] [参数] | slow <N>");
@@ -215,7 +215,7 @@ void PrintHelp(const MhwRngHostApi* host) {
         host->ChatPrint(u8"  latch hotbar <F1..F4|1..8|K1..K8> [pulse|hold]");
         host->ChatPrint(u8"  latch stick <lx> <ly> [rx ry] [lt rt] | latch cam <p> <y>|off");
         host->ChatPrint(u8"  sweetspot (刃中运) [status|vanilla|always|never|seq <序列> [loop|hold|vanilla]|rate <0..100>|reset]");
-        host->ChatPrint(u8"  save [名] | load [名]");
+        host->ChatPrint(u8"  save [名] | load [名] | rename [旧名] <新名> (改名/提取auto录像) | play_end [pause|end_quest|continue] (播完动作)");
 #if TAS_DEV_TOOLS
         host->ChatPrint(u8"  prof [on [采样周期us]|off|dump|reset|status|classes <线>] (性能分段分析 -> tas\\prof_last.txt)");
 #endif

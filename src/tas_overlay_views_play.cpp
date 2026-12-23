@@ -703,6 +703,64 @@ void TasOverlayUi::DrawSubViewPlay(const MhwOverlayTabCtx* ctx,
             dispatch(cmd);
         }
     }
+
+    // ---- 6. Embedded Tape Loadout (Base64 Scratch, 0-Dependency) ----
+    if (ui->SeparatorText) ui->SeparatorText("Embedded Tape Loadout");
+    const std::uint8_t eqFlags   = snap.equipFlagsPacked;
+    const bool hasEq             = (eqFlags & kShmEquipHasEquip) != 0U;
+    const bool hasIt             = (eqFlags & kShmEquipHasItems) != 0U;
+    const bool eqApply           = (eqFlags & kShmEquipApplyEquip) != 0U;
+    const bool eqLayered         = (eqFlags & kShmEquipApplyLayered) != 0U;
+    const bool eqItems           = (eqFlags & kShmEquipApplyItems) != 0U;
+    const bool eqRec             = (eqFlags & kShmEquipEmbedOnRec) != 0U;
+
+    if (ui->TextColored) {
+        if (hasEq && hasIt) {
+            ui->TextColored(MHW_OVL_COL32(96, 230, 148, 255), "[EMBEDDED] Equip + Items + Radial");
+        } else if (hasEq) {
+            ui->TextColored(MHW_OVL_COL32(255, 212, 82, 255), "[EMBEDDED] Equip only (no items)");
+        } else {
+            ui->TextColored(MHW_OVL_COL32(160, 170, 185, 255), "[NONE] No embedded loadout in tape");
+        }
+    }
+    if (ui->Button) {
+        if (ui->Button("Stamp Live##tas_eq_stamp", { btn2W, 0.0f })) {
+            TasPendingCmd cmd{};
+            cmd.kind = TasPendingCmdKind::StampTapeEquip;
+            dispatch(cmd);
+        }
+        if (ui->SameLine) ui->SameLine(0.0f, gap);
+        if (ui->Button("Stamp BIQ Set##tas_eq_biq", { btn2W, 0.0f })) {
+            TasPendingCmd cmd{};
+            cmd.kind   = TasPendingCmdKind::StampEquipFromBiq;
+            cmd.argI32 = (selectedBiqSetId_ > 0) ? selectedBiqSetId_ : -1;
+            dispatch(cmd);
+        }
+        if (ui->Button("Clear Embedded##tas_eq_clear", { availW, 0.0f })) {
+            TasPendingCmd cmd{};
+            cmd.kind = TasPendingCmdKind::ClearTapeEquip;
+            dispatch(cmd);
+        }
+    }
+    if (ui->Checkbox) {
+        bool vApply = eqApply;
+        bool vLay   = eqLayered;
+        bool vItems = eqItems;
+        bool vRec   = eqRec;
+        auto sendCfg = [&](int ae, int al, int ai, int er) {
+            TasPendingCmd cmd{};
+            cmd.kind = TasPendingCmdKind::SetEquipConfig;
+            auto b = [](int x) -> std::uint32_t { return (x < 0) ? 0xFFU : (x ? 1U : 0U); };
+            cmd.argU32 = b(ae) | (b(al) << 8U) | (b(ai) << 16U) | (b(er) << 24U);
+            dispatch(cmd);
+        };
+        if (ui->Checkbox("Apply##tas_eq_apply", &vApply))         sendCfg(vApply ? 1 : 0, -1, -1, -1);
+        if (ui->SameLine) ui->SameLine(0.0f, gap);
+        if (ui->Checkbox("Layered##tas_eq_lay", &vLay))           sendCfg(-1, vLay ? 1 : 0, -1, -1);
+        if (ui->Checkbox("Items/Radial##tas_eq_items", &vItems))  sendCfg(-1, -1, vItems ? 1 : 0, -1);
+        if (ui->SameLine) ui->SameLine(0.0f, gap);
+        if (ui->Checkbox("Embed on Rec##tas_eq_rec", &vRec))      sendCfg(-1, -1, -1, vRec ? 1 : 0);
+    }
 }
 
 // ============================================================================

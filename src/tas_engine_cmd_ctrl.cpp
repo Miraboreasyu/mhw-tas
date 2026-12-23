@@ -79,6 +79,8 @@ void TasEngine::ProcessPendingActionOnMainThread(std::uintptr_t mhMain) noexcept
             restartExternalBiq_     = false;
             prevRecBiqRestartStage_ = -1;
             SetRestartStage(RestartStage::None);
+            ClearHubWarmupContext();
+            ResetPlayUlpDriftTrackers();
             latchReleasePending_.store(false, std::memory_order_release);
             hasPrevPlaySnap_     = false;
             hasActiveInjectFrame_.store(false, std::memory_order_release);
@@ -117,6 +119,8 @@ void TasEngine::ProcessPendingActionOnMainThread(std::uintptr_t mhMain) noexcept
             restartExternalBiq_     = false;
             prevRecBiqRestartStage_ = -1;
             SetRestartStage(RestartStage::None);
+            ClearHubWarmupContext();
+            ResetPlayUlpDriftTrackers();
             latchReleasePending_.store(false, std::memory_order_release);
             hasPrevPlaySnap_        = false;
             hasActiveInjectFrame_.store(false, std::memory_order_release);
@@ -587,20 +591,40 @@ void TasEngine::ProcessPendingActionOnMainThread(std::uintptr_t mhMain) noexcept
                     effectiveQuestId = tapeQid;
                 }
             }
-            if (effectiveQuestId == 0U) {
-                bool           inQNow = false;
-                std::uint32_t  qidNow = 0U;
-                std::uintptr_t plNow  = 0U;
-                PollRestartWorldState(inQNow, qidNow, plNow);
-                if (inQNow && qidNow >= 101U) {
-                    effectiveQuestId = qidNow;
-                }
+            bool           inQNow = false;
+            std::uint32_t  qidNow = 0U;
+            std::uintptr_t plNow  = 0U;
+            PollRestartWorldState(inQNow, qidNow, plNow);
+            if (effectiveQuestId == 0U && inQNow && qidNow >= 101U) {
+                effectiveQuestId = qidNow;
             }
-            BeginRestartSequence(effectiveQuestId, cmd.postAction, cmd.argI32);
-            postRestartTurbo_         = wantPostTurbo;
-            postRestartHasFfTarget_   = wantPostTarget;
-            postRestartSpliceAfter_   = false;
-            postRestartFfTargetFrame_ = postFrame;
+            ClearHubWarmupContext();
+            const bool useHubWarmupPlay =
+                (cmd.postAction == PostRestartAction::Play) &&
+                !inQNow &&
+                hubWarmupQuickReset_.load(std::memory_order_acquire) &&
+                betterInq_.IsConnected() &&
+                !frames_.empty() &&
+                !refFingerprints_.empty();
+            if (useHubWarmupPlay) {
+                hubWarmupCtx_.continuation      = HubWarmupContinuation::Play;
+                hubWarmupCtx_.questId           = effectiveQuestId;
+                hubWarmupCtx_.postTurbo         = wantPostTurbo;
+                hubWarmupCtx_.postHasFfTarget   = wantPostTarget;
+                hubWarmupCtx_.postSpliceAfter   = false;
+                hubWarmupCtx_.postFfTargetFrame = postFrame;
+                BeginRestartSequence(effectiveQuestId, PostRestartAction::AutoVerifyWarmup, cmd.argI32);
+                postRestartTurbo_         = false;
+                postRestartHasFfTarget_   = false;
+                postRestartSpliceAfter_   = false;
+                postRestartFfTargetFrame_ = 0xFFFFFFFFU;
+            } else {
+                BeginRestartSequence(effectiveQuestId, cmd.postAction, cmd.argI32);
+                postRestartTurbo_         = wantPostTurbo;
+                postRestartHasFfTarget_   = wantPostTarget;
+                postRestartSpliceAfter_   = false;
+                postRestartFfTargetFrame_ = postFrame;
+            }
             hasFfTarget_.store(false, std::memory_order_release);
             ffTargetFrame_.store(0U, std::memory_order_release);
             pendingAutoPause_         = false;
@@ -701,18 +725,55 @@ void TasEngine::ProcessPendingActionOnMainThread(std::uintptr_t mhMain) noexcept
                     effectiveVerifyQid = tapeQid;
                 }
             }
-            if (effectiveVerifyQid == 0U) {
-                bool           inQNow = false;
-                std::uint32_t  qidNow = 0U;
-                std::uintptr_t plNow  = 0U;
-                PollRestartWorldState(inQNow, qidNow, plNow);
-                if (inQNow && qidNow >= 101U) {
-                    effectiveVerifyQid = qidNow;
-                }
+            bool           inQVer = false;
+            std::uint32_t  qidVer = 0U;
+            std::uintptr_t plVer  = 0U;
+            PollRestartWorldState(inQVer, qidVer, plVer);
+            if (effectiveVerifyQid == 0U && inQVer && qidVer >= 101U) {
+                effectiveVerifyQid = qidVer;
             }
             CancelRewindTransientOnMainThread();
             rewind_.ClearAll("verify10");
-            StartVerify10OnMainThread(mhMain, effectiveVerifyQid, cmd.argU32_2, cmd.verifyFf, cmd.argI32, cmd.argU32_3);
+            ClearHubWarmupContext();
+            if (!inQVer && hubWarmupQuickReset_.load(std::memory_order_acquire) && betterInq_.IsConnected()) {
+                const std::uint32_t clampedTrials =
+                    (cmd.argU32_2 >= 2U && cmd.argU32_2 <= 100U) ? cmd.argU32_2 : 10U;
+                const std::uint32_t warmQid =
+                    (effectiveVerifyQid > 0U) ? effectiveVerifyQid : addr::kQuestIdFatalis;
+                hubWarmupCtx_.continuation      = HubWarmupContinuation::Verify10;
+                hubWarmupCtx_.questId           = warmQid;
+                hubWarmupCtx_.verifyTrials      = clampedTrials;
+                hubWarmupCtx_.verifyFfMode      = cmd.verifyFf;
+                hubWarmupCtx_.verifyMaxFrames   = cmd.argU32_3;
+                hubWarmupCtx_.fromDevAutoVerify = false;
+                verify10Active_.store(false, std::memory_order_release);
+                verify10Trial_.store(0U, std::memory_order_release);
+                verify10TotalTrials_.store(clampedTrials, std::memory_order_release);
+                verify10Passed_.store(0U, std::memory_order_release);
+                verify10FfMode_              = cmd.verifyFf;
+                verify10HasRef_              = false;
+                verify10RefFpStatus_         = RefFpStatus::None;
+                verify10RefFpCheckActive_    = false;
+                verify10RefFpDiffFound_      = false;
+                verify10RefFpMatchedFrames_  = 0U;
+                verify10RefFpTotalFrames_    = frames_.size();
+                verify10RefFpFirstDiffFrame_ = 0U;
+                try { verify10RefFpDetail_ = "pending_warmup"; } catch (...) {}
+                verify10ReportLines_.clear();
+                BeginRestartSequence(warmQid, PostRestartAction::AutoVerifyWarmup, cmd.argI32);
+                hasActiveInjectFrame_.store(false, std::memory_order_release);
+                ApplyTurboState(mhMain, false);
+                ApplyPauseRegisters(mhMain, false, 0);
+                EnsureRngTakeoverEnabled(true);
+                mode_.store(static_cast<std::uint8_t>(EngineMode::Restarting), std::memory_order_release);
+                if (host_ && host_->Log) {
+                    host_->Log(selfId_,
+                               "[tas] Verify triggered outside quest (!inQuest) -> starting Hub warm-up entry into Q%u before %u-trial verify...",
+                               warmQid, clampedTrials);
+                }
+            } else {
+                StartVerify10OnMainThread(mhMain, effectiveVerifyQid, cmd.argU32_2, cmd.verifyFf, cmd.argI32, cmd.argU32_3);
+            }
             break;
         }
 

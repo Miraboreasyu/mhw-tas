@@ -1,4 +1,4 @@
-# mhw-tas v1.1.1 新手快速上手指南（Getting Started）
+# mhw-tas v1.2.0 新手快速上手指南（Getting Started）
 
 > [English Getting Started](GETTING_STARTED_EN.md) | [返回 README](../README.md) | [完整中文用户手册](USER_MANUAL.md) | [确定性技术说明](DETERMINISM_NOTES.md)
 
@@ -18,7 +18,7 @@
 | **底层加载器** | **`!CRCBypass.dll`** | Nexus Mods（15.23 必备） | **必需** | 解除 15.23 内存校验保护，允许安装底层 Hook |
 | **底层加载器** | **补丁版 SharpPluginLoader (`winmm.dll`)** | 已内置于 [`Miraboreasyu/mhw-rng`](https://github.com/Miraboreasyu/mhw-rng) 发布包根目录 | **必需** | 进程启动时通过静态导入提前预加载 `dinput8.dll`，使 `mhw_tas_boot.dll` 在 `MtMain` 前完成挂钩（启用 DX11 回退/即时存档必备）；同时修复返回标题画面时 `ResizeBuffers` 重复挂接窗口过程成环导致的**键鼠/手柄输入失灵**问题 |
 | **确定性内核** | **`mhw-rng` (MIRA 微内核)** | [`Miraboreasyu/mhw-rng`](https://github.com/Miraboreasyu/mhw-rng) | **必需** | 提供确定性 RNG / MasterSeed / Hook 调度主机，承载 `rng_tas.dll` 及可选子插件 `rng_thk.dll`、`rng_crit.dll` |
-| **TAS 引擎** | **`mhw-tas`** (`mhw_tas_boot.dll` + `rng_tas.dll` + 可选 `mhw_tas_studio.exe`) | **本仓库** ([`Miraboreasyu/mhw-tas`](https://github.com/Miraboreasyu/mhw-tas)) | **必需** | `mhw_tas_boot.dll`（Pre-`MtMain` 内存隔离，仅导入 `KERNEL32.dll`，驱动 DX11 0-ULP 回退/即时存档）+ `rng_tas.dll`（31 个校验 Hook + 游戏内 UI + 快捷键） |
+| **TAS 引擎** | **`mhw-tas`** (`mhw_tas_boot.dll` + `rng_tas.dll` + 可选 `mhw_tas_studio.exe`) | **本仓库** ([`Miraboreasyu/mhw-tas`](https://github.com/Miraboreasyu/mhw-tas)) | **必需** | `mhw_tas_boot.dll`（Pre-`MtMain` 内存隔离，82 个字节校验 Boot Hook，仅导入 `KERNEL32.dll`，驱动 DX11 0-ULP 回退/即时存档）+ `rng_tas.dll`（31 个校验 Hook + 游戏内 UI + 快捷键） |
 | **游戏内 UI & 快捷键** | **`mhw-overlay`** | [`Miraboreasyu/mhw-overlay`](https://github.com/Miraboreasyu/mhw-overlay) | **强烈推荐** | 统一 DX11/DX12/4K HDR 2D 叠加层：提供 **6 子视图 Studio 级游戏内 TAS 面板**、**12 组全局快捷键**、**Pin 只读常驻模式** 与 **4 个可独立隐藏的战斗 HUD** |
 | **稳帧动态分辨率** | **`mhw-dynres`** | [`Miraboreasyu/mhw-dynres`](https://github.com/Miraboreasyu/mhw-dynres) | **强烈推荐** | 基于硬件 GPU 时间戳动态调节游戏原生 `ContentScale`，**4K / 高画质 / 多叠加层同开时稳住目标帧率**，且对 TAS 确定性 **100% 零影响** |
 | **无缝重开 & 配装** | **`Better-IN-Q`** | [`Miraboreasyu/Better-IN-Q`](https://github.com/Miraboreasyu/Better-IN-Q) | **强烈推荐** | 实现 `-r` / `Play -r` / `Rec -r` / `Restart F0` / `Verify10` 一键无缝重开、录像 `[betterinq]` 配装/猫饭绑定与 AutoRec 联动 |
@@ -55,7 +55,7 @@
 └── nativePC\
     └── plugins\
         ├── !CRCBypass.dll                   # [必需] 15.23 CRC 绕过 (放在 plugins 根目录)
-        ├── mhw_tas_boot.dll                 # [必需] 来自 mhw-tas-plugin-v1.1.1.zip (⚠️ 必须在 plugins\ 根目录，不可放进 mhw_rng\!)
+        ├── mhw_tas_boot.dll                 # [必需] 来自 mhw-tas-plugin-v1.2.0.zip (⚠️ 必须在 plugins\ 根目录，不可放进 mhw_rng\!)
         ├── mhw_rng.dll                      # [必需] MIRA 微内核 (来自 mhw-rng)
         ├── mhw_rng.ini                      # [必需] MIRA 配置 (来自 mhw-rng)
         ├── mhw_overlay.dll                  # [强烈推荐] 统一 2D 叠加层 (来自 mhw-overlay)
@@ -66,13 +66,13 @@
         ├── BetterINQ\
         │   └── BetterINQ.ini                # [强烈推荐] 需配置 [Api] 白名单 (见下文)
         └── mhw_rng\
-            ├── rng_tas.dll                  # [必需] 来自 mhw-tas-plugin-v1.1.1.zip (MIRA 子插件)
+            ├── rng_tas.dll                  # [必需] 来自 mhw-tas-plugin-v1.2.0.zip (MIRA 子插件)
             ├── rng_thk.dll                  # [可选] AI 招式序列控制 (来自 mhw-rng)
             ├── rng_crit.dll                 # [可选] 会心掷骰控制 (来自 mhw-rng)
             └── tas\                         # [自动生成] 录像 *.mtas、指纹 *.fp.bin、mhw_tas.ini、auto\、backups\
 
 <任意独立目录>\
-└── mhw_tas_studio.exe                       # [可选] 来自 mhw-tas-studio-v1.1.1.zip，独立桌面编辑器
+└── mhw_tas_studio.exe                       # [可选] 来自 mhw-tas-studio-v1.2.0.zip，独立桌面编辑器
 ```
 
 ### Better-IN-Q API 白名单配置（启用 `-r` 自动重开必做）
@@ -104,6 +104,9 @@ Whitelist=tas.*.dll,rng_tas.dll
    - 默认已开启 `join_block = 1`（单人 TAS 期间自动锁房防切入），建议在「单人在线 / 私人集会所」中录制。
 5. **重开前关闭游戏内聊天框**：
    - 触发 `-r` / `Restart F0` / `Verify10` 前请确保原生聊天输入框已关闭，避免游戏拦截键盘输入。
+6. **跨存档回放时的确定性选项对齐（重要）**：
+   - 在不同存档之间回放同一份 `.mtas` 时，请严格保持所有影响游戏逻辑的读盘选项一致：**镜头距离（Camera Distance）**、**冲刺操作（Dash Controls）**、**自动收刀（Auto-Sheathe）**、**方向键类型（Directional Control Type）**、**R1/R2 Swap**、**相机风格/追踪（camera style/tracking）** 等。
+   - v1.2.0 的 `[options]` 段会尝试在内存中临时同步确定性关键选项（不触碰 HUD、伤害数字、震动、按键提示图标等），但若跨存档仍出现偏移，请先手动逐项核对并对齐上述游戏内选项。
 
 ---
 
@@ -187,7 +190,7 @@ Whitelist=tas.*.dll,rng_tas.dll
 
 当你需要批量编辑几百帧输入、精修键鼠/快捷栏、做相机平滑插值或对比多条路线分支时，推荐使用独立桌面工具 **`mhw_tas_studio.exe`**（支持双屏或同屏并排）：
 
-1. 解压 `mhw-tas-studio-v1.1.1.zip` 到任意目录，直接双击运行 `mhw_tas_studio.exe`。
+1. 解压 `mhw-tas-studio-v1.2.0.zip` 到任意目录，直接双击运行 `mhw_tas_studio.exe`。
 2. 它会通过 **64 KB Seqlock 共享内存 + Named Pipe RPC** 自动热连接正在运行的 `MonsterHunterWorld.exe`（也支持离线打开和保存任意 `.mtas` 文件）。
 3. 典型进阶用法：
    - **22 列虚拟化 Piano-Roll**：批量勾选/拖拽填充按键、编辑 `Hotbar`、`KBM/Mouse` 弹窗与 `Marker` 书签，支持无限步 Undo/Redo。
@@ -196,7 +199,65 @@ Whitelist=tas.*.dll,rng_tas.dll
 
 ---
 
-## 6. 常见问题与排查（FAQ）
+## 6. 实验性（Experimental）功能：内嵌配装 / 道具 / 径向 / 猫饭 / 游戏选项
+
+> **实验性（Experimental）声明**：以下内嵌数据段与临时 scratch 应用机制属于实验性功能，跨存档兼容性与不同存档进度下的边界情况仍可能继续调整；请先备份存档，并以重新验证结果为准。
+
+### 6.1 自包含的 `.mtas` 段
+
+v1.2.0 可在 `.mtas` 中加入以下可选段，均以 Base64 承载并带帧头 CRC32 校验（旧录像不含这些段时保持原有行为）：
+
+- **`[equip]`**：武器类型/ID、轻重弩客制零件、猎虫、特殊强化、克制强化（攻击/会心/防御/镶嵌槽/吸血/属性等）、防具与等级、护石、衣装与升级、装饰品，以及可选的武器外观、挂饰、自定义零件、冥赤觉醒、防具外观 ID 与染色。
+- **`[items]`**：24 格道具袋、16 格弹药、40 格道具栏、40 格弹药栏、4 组径向轮盘 × 8 槽、径向名称、当前手柄/键鼠激活轮盘。
+- **`[item_hide]`**：`0x190` 字节 / 3200 个道具可见性位。
+- **`[food]`**：8 项猫饭数值。
+- **`[options]`**：`0x80` 字节 `cUserData` 用户选项块，仅按确定性掩码同步游戏逻辑相关项。
+
+### 6.2 无需 Better-IN-Q 的应用机制与安全默认值
+
+- **回放应用不要求 Better-IN-Q**：应用内嵌装备/道具/径向/猫饭/选项时**不需要安装 Better-IN-Q**，即使当前存档并不拥有录像中的装备、装饰品、克制强化、道具袋物品或联动动作（例如 Witcher Igni）也可生效；临时 scratch 槽会在离开任务前与早期 pre-HUD 阶段在内存中解锁联动动作（Witcher Igni / FF14 Jump / RE 等），随后自动还原。
+- **注意边界**：`-r` / 自动化重开流程仍和以前一样依赖 Better-IN-Q；`$rng tas equip biq` 抓取 Better-IN-Q 配装时也需要 Better-IN-Q。只有“回放中应用内嵌数据”本身不依赖 BIQ。
+- **零永久存档改动**：内嵌数据只在任务出发前 / pre-HUD 阶段通过 scratch 槽临时写入内存，并在任务退出、世界离开、原生恢复或 `stop` 时自动还原；不会写入永久存档。
+- **运行时开关默认值（不持久化到 `mhw_tas.ini`）**：`Apply` 默认 **ON**、`Items/Radial` 默认 **ON**、`Embed on Rec` 默认 **ON**；**`Layered` / `apply_layered` 默认 OFF**，保留玩家自己的防具外观以及武器外观/挂饰。仅当你显式开启 `Layered` 后，才会应用录像中的防具/武器外观与染色。
+
+### 6.3 与 Better-IN-Q 共存
+
+当内嵌 `[food]` 处于激活状态且需要会话补丁时，插件只在当前会话通过临时 `PatchSessionConfig` 向 Better-IN-Q 发送 `BETTERINQ_PATCH_FOOD`（`food = -1`），抑制 Better-IN-Q 的全局猫饭覆盖，避免录像猫饭被覆盖；**不会修改 `BetterINQ.ini`**。
+
+### 6.4 精确操作入口
+
+**控制台指令**：
+
+```text
+$rng tas equip [status]                         # 查询状态（别名 loadout）
+$rng tas equip stamp [tape]                     # 写入当前内存状态/指定录像（别名 attach / save）
+$rng tas equip biq [setId|auto] [tape]          # 从 Better-IN-Q 配装抓取（别名 frombiq）
+$rng tas equip clear [tape]                     # 清除全部 5 个内嵌段（别名 remove）
+$rng tas equip on|off                           # 开关回放应用（也接受 1|0）
+$rng tas equip layered on|off                   # 开关录像外观/染色应用
+$rng tas equip items on|off                     # 开关道具袋/栏位/径向应用
+$rng tas equip record on|off                    # 开关录制时自动内嵌
+```
+
+**Overlay 控件（`TAS -> Play -> Embedded Tape Loadout`）**：
+
+- 状态标签：`[EMBEDDED] Equip + Items + Radial`、`[EMBEDDED] Equip only (no items)`、`[NONE] No embedded loadout in tape`。
+- 按钮：`Stamp Live`、`Stamp BIQ Set`、`Clear Embedded`。
+- 复选框：`Apply`、`Layered`、`Items/Radial`、`Embed on Rec`。
+
+**Studio 控件（`Embedded Tape Loadout:`）**：
+
+- 状态标签：`[Equip + Items + Radial]`、`[Equip only]`、`[None]`。
+- 按钮：`Stamp Live -> Tape`、`Stamp from BIQ -> Tape`、`Clear Embedded`。
+- 复选框：`Apply`、`Layered`、`Items/Radial`、`Embed on Rec`。
+
+### 6.5 跨存档确定性警告（必读）
+
+> **跨存档回放警告**：在不同存档文件之间回放录像时，以下游戏内玩法选项必须严格一致：**镜头距离（Camera Distance）**、**冲刺操作（Dash Controls）**、**自动收刀（Auto-Sheathe）**、**方向键类型（Directional Control Type）**、**R1/R2 Swap**、**相机风格/追踪（camera style/tracking）** 等。`[options]` 会尝试自动、临时且按掩码同步这些确定性关键选项（不触碰 HUD、伤害数字、震动、按键提示图标等），但如果跨存档仍出现偏移，请仍以手动核对并对齐上述游戏内设置为准，而不要只依赖自动同步。
+
+---
+
+## 7. 常见问题与排查（FAQ）
 
 ### Q1：面板顶部一直显示橙色 `DX12:RERUN` 或灰色 `NO BOOT`，无法使用回退与 `S1..S5`？
 - **显示 `DX12:RERUN`**：你当前运行在 DirectX 12 模式。Path P1 0-ULP 回退隔离仅支持 DX11——请在游戏主菜单关闭 DirectX 12（或设置 `graphics_option.ini` 中 `DirectX12Enable=Off`）后重启游戏。
@@ -230,6 +291,10 @@ Whitelist=tas.*.dll,rng_tas.dll
 ### Q7：与第三方 Mod（如 `WorldTuningTool.dll`、`QuestLoader.dll` 等）共存的注意事项？
 - `rng_tas.dll` 支持底层 E9 链式 Hook（`mhw_rng.log` 中可见 `chained=N`），但在进行**严格确定性验证（`verify`）**或**共享 `.mtas` 录像**时，任何会修改怪物数值、任务脚本、物理帧率或全局内存布局的第三方 Mod（例如 `WorldTuningTool.dll`、`QuestLoader.dll`、帧生成/改帧率插件等）都可能改变模拟状态，导致与纯净环境录像不同步（Desync）。
 - **最佳实践**：做公开/可复现 TAS 录制与 `verify` 验证时，仅保留本指南第 1 节列出的标准 TAS 生态栈；若录像本身依赖自定义任务，请在分享 `.mtas` 时注明所需任务 Mod 及版本。
+
+### Q8：实验性内嵌配装回放还需要 Better-IN-Q 吗？为什么跨存档仍可能偏移？
+- **应用内嵌数据本身不需要 Better-IN-Q**：实验性 scratch 槽会在内存中临时提供装备、道具、径向、猫饭和选项，`stop` / 任务退出后自动还原，也不会改动永久存档。但 `-r` 自动重开仍依赖 Better-IN-Q，`stamp biq` 也需要 BIQ。
+- **跨存档偏移先手动对齐游戏选项**：请确保两个存档的**镜头距离（Camera Distance）**、**冲刺操作（Dash Controls）**、**自动收刀（Auto-Sheathe）**、**方向键类型（Directional Control Type）**、**R1/R2 Swap**、**相机风格/追踪（camera style/tracking）** 完全一致。`[options]` 虽会尝试临时自动同步确定性关键项（不触碰 HUD/伤害数字/震动/按键图标），但跨存档不一致时仍需手动核对；视觉/存档差异也可先用 `$rng tas verify` 与 `$rng tas rebaseline` 确认回放自身是否一致。
 
 ---
 

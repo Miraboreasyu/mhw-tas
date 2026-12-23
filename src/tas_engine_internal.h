@@ -366,6 +366,8 @@ bool ResetPlayerPendulumSEH(std::uintptr_t uPlayer) noexcept;
 bool IsPersistentBlendWalkVft(std::uintptr_t exeBase, std::uintptr_t vft) noexcept;
 bool ResetPlayerPersistentBlendWalkActionsSEH(std::uintptr_t exeBase, std::uintptr_t uPlayer, std::uint32_t* outResetCount = nullptr) noexcept;
 bool ResetPlayerInactiveAnimSlotsSEH(std::uintptr_t exeBase, std::uintptr_t uPlayer, std::uint32_t* outInactiveResetCount = nullptr, std::uint32_t* outInactiveNzOverCount = nullptr, std::uint32_t* outActiveNzOverCount = nullptr, float* outMaxOverFrame = nullptr) noexcept;
+bool ResetEnemyInactiveAnimSlotsOnlySEH(std::uintptr_t exeBase, std::uintptr_t em, std::uint32_t* outInactiveResetCount = nullptr, std::uint32_t* outInactiveNzOverCount = nullptr) noexcept;
+bool ResetActiveEnemiesF0StateSEH(std::uintptr_t exeBase, std::uintptr_t exeEnd, std::uint32_t* outEnemyCount = nullptr, std::uint32_t* outAnimSlotsReset = nullptr, std::uint32_t* outAnimNzOver = nullptr, std::uint32_t* outPurgedCollNodes = nullptr) noexcept;
 bool ClearSpuriousMantleDirtyFlagSEH(std::uintptr_t exeBase, std::uintptr_t uPlayer) noexcept;
 struct MantleCleanupDiag {
     std::uint8_t activeBefore = 0U;

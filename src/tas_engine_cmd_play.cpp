@@ -23,6 +23,37 @@ bool DeleteFileUtf8Local(const std::string& path) noexcept {
     return ::DeleteFileW(wpath.c_str()) != 0;
 }
 
+bool MoveFileUtf8Local(const std::string& src, const std::string& dst, bool replaceExisting) noexcept {
+    std::wstring wsrc, wdst;
+    if (!tas::tape_detail::Utf8ToWide(src.c_str(), wsrc) ||
+        !tas::tape_detail::Utf8ToWide(dst.c_str(), wdst)) {
+        return false;
+    }
+    DWORD flags = MOVEFILE_COPY_ALLOWED;
+    if (replaceExisting) flags |= MOVEFILE_REPLACE_EXISTING;
+    return ::MoveFileExW(wsrc.c_str(), wdst.c_str(), flags) != 0;
+}
+
+bool HasValidTapeStemCharsLocal(const char* raw) noexcept {
+    if (!raw || raw[0] == '\0') return false;
+    const char* p = raw;
+    if ((p[0] == 'a' || p[0] == 'A') &&
+        (p[1] == 'u' || p[1] == 'U') &&
+        (p[2] == 't' || p[2] == 'T') &&
+        (p[3] == 'o' || p[3] == 'O') &&
+        (p[4] == '/' || p[4] == '\\')) {
+        p += 5;
+    }
+    for (; *p != '\0'; ++p) {
+        const unsigned char c = static_cast<unsigned char>(*p);
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+            (c >= '0' && c <= '9') || c == '_' || c == '-') {
+            return true;
+        }
+    }
+    return false;
+}
+
 } // namespace
 
 void TasEngine::ClearEditUndoStacksOnMainThread() noexcept {
@@ -247,6 +278,7 @@ void TasEngine::ProcessPendingTailCmdOnMainThread(std::uintptr_t mhMain,
             }
             std::string loadErr;
             if (LoadTapeOnMainThread(cmd.argStr, &loadErr)) {
+                ResetPlayUlpDriftTrackers();
                 if (curM == EngineMode::Paused) {
                     pausedFromRecording_.store(false, std::memory_order_release);
                     pausedFromPlaying_.store(!frames_.empty(), std::memory_order_release);
@@ -399,11 +431,36 @@ void TasEngine::ProcessPendingTailCmdOnMainThread(std::uintptr_t mhMain,
             verify10Active_.store(false, std::memory_order_release);
             CancelRewindTransientOnMainThread();
             rewind_.ClearAll("rerun_to");
-            BeginRestartSequence(qid, PostRestartAction::Play, cmd.argI32);
-            postRestartTurbo_         = useTrb;
-            postRestartHasFfTarget_   = true;
-            postRestartSpliceAfter_   = spliceEnd;
-            postRestartFfTargetFrame_ = tgtF;
+            ClearHubWarmupContext();
+            bool           inQRerun  = false;
+            std::uint32_t  qidRerun  = 0U;
+            std::uintptr_t plRerun   = 0U;
+            PollRestartWorldState(inQRerun, qidRerun, plRerun);
+            const bool useHubWarmupRerun =
+                !inQRerun &&
+                hubWarmupQuickReset_.load(std::memory_order_acquire) &&
+                betterInq_.IsConnected() &&
+                !frames_.empty() &&
+                !refFingerprints_.empty();
+            if (useHubWarmupRerun) {
+                hubWarmupCtx_.continuation      = HubWarmupContinuation::Play;
+                hubWarmupCtx_.questId           = qid;
+                hubWarmupCtx_.postTurbo         = useTrb;
+                hubWarmupCtx_.postHasFfTarget   = true;
+                hubWarmupCtx_.postSpliceAfter   = spliceEnd;
+                hubWarmupCtx_.postFfTargetFrame = tgtF;
+                BeginRestartSequence(qid, PostRestartAction::AutoVerifyWarmup, cmd.argI32);
+                postRestartTurbo_         = false;
+                postRestartHasFfTarget_   = false;
+                postRestartSpliceAfter_   = false;
+                postRestartFfTargetFrame_ = 0xFFFFFFFFU;
+            } else {
+                BeginRestartSequence(qid, PostRestartAction::Play, cmd.argI32);
+                postRestartTurbo_         = useTrb;
+                postRestartHasFfTarget_   = true;
+                postRestartSpliceAfter_   = spliceEnd;
+                postRestartFfTargetFrame_ = tgtF;
+            }
             hasFfTarget_.store(false, std::memory_order_release);
             ffTargetFrame_.store(0U, std::memory_order_release);
             pendingAutoPause_         = false;
@@ -685,6 +742,24 @@ void TasEngine::ProcessPendingTailCmdOnMainThread(std::uintptr_t mhMain,
             shmDirty_.store(true, std::memory_order_release);
             break;
         }
+        case PendingCmdKind::SetPlayEndMode: {
+            const TasPlayEndMode m = (cmd.argU32 <= static_cast<std::uint32_t>(TasPlayEndMode::Continue))
+                ? static_cast<TasPlayEndMode>(cmd.argU32)
+                : TasPlayEndMode::Pause;
+            (void)SetPlayEndMode(m);
+            shmDirty_.store(true, std::memory_order_release);
+            break;
+        }
+        case PendingCmdKind::RenameTape: {
+            std::string cleanNew, renErr;
+            if (!RenameTapeOnMainThread(cmd.argStr, cmd.argStr2, &cleanNew, &renErr)) {
+                if (host_ && host_->ChatPrintfAsync) {
+                    host_->ChatPrintfAsync("[tas] Rename failed: %s",
+                                           renErr.empty() ? "rejected" : renErr.c_str());
+                }
+            }
+            break;
+        }
         case PendingCmdKind::SetJoinBlock: {
             (void)SetJoinBlockEnabled(cmd.argBool);
             shmDirty_.store(true, std::memory_order_release);
@@ -744,6 +819,41 @@ void TasEngine::ProcessPendingTailCmdOnMainThread(std::uintptr_t mhMain,
             (void)ApplyTapeRngDirectOnMainThread(cmd.argStr, &summary, &err);
             lastShmRngPollMs_ = 0ULL;
             shmDirty_.store(true, std::memory_order_release);
+            break;
+        }
+        case PendingCmdKind::StampTapeEquip: {
+            std::string err;
+            if (!StampCurrentEquipToTapeOnMainThread(cmd.argStr.c_str(), &err) && host_ && host_->ChatPrintfAsync) {
+                host_->ChatPrintfAsync("[tas] equip stamp FAILED: %s", err.c_str());
+            }
+            PublishOverlayStudioSnapOnMainThread(/*forcePublish=*/true);
+            break;
+        }
+        case PendingCmdKind::StampEquipFromBiq: {
+            std::string err;
+            if (!StampEquipFromBiqSetOnMainThread(cmd.argI32, cmd.argStr.c_str(), &err) && host_ && host_->ChatPrintfAsync) {
+                host_->ChatPrintfAsync("[tas] equip biq stamp FAILED: %s", err.c_str());
+            }
+            PublishOverlayStudioSnapOnMainThread(/*forcePublish=*/true);
+            break;
+        }
+        case PendingCmdKind::ClearTapeEquip: {
+            std::string err;
+            if (!ClearEmbeddedEquipFromTapeOnMainThread(cmd.argStr.c_str(), &err) && host_ && host_->ChatPrintfAsync) {
+                host_->ChatPrintfAsync("[tas] equip clear FAILED: %s", err.c_str());
+            }
+            PublishOverlayStudioSnapOnMainThread(/*forcePublish=*/true);
+            break;
+        }
+        case PendingCmdKind::SetEquipConfig: {
+            // argU32 low 4 bytes: applyEquip, applyLayered, applyItems, embedOnRecord (0/1/0xFF=keep)
+            auto decode = [](std::uint32_t v, int shift) -> int {
+                const std::uint8_t b = static_cast<std::uint8_t>((v >> shift) & 0xFFU);
+                return (b == 0xFFU) ? -1 : static_cast<int>(b != 0U);
+            };
+            SetEquipConfig(decode(cmd.argU32, 0), decode(cmd.argU32, 8),
+                           decode(cmd.argU32, 16), decode(cmd.argU32, 24));
+            PublishOverlayStudioSnapOnMainThread(/*forcePublish=*/true);
             break;
         }
         case PendingCmdKind::SetMarker: {
@@ -1008,6 +1118,118 @@ void TasEngine::ProcessPendingTailCmdOnMainThread(std::uintptr_t mhMain,
         }
         default:
             break;
+    }
+}
+
+bool TasEngine::RenameTapeOnMainThread(const std::string& rawOldName,
+                                       const std::string& rawNewName,
+                                       std::string* outCleanNew,
+                                       std::string* outErr) noexcept {
+    if (outCleanNew) outCleanNew->clear();
+    if (outErr) outErr->clear();
+    try {
+        const EngineMode cm = static_cast<EngineMode>(mode_.load(std::memory_order_acquire));
+        if ((cm != EngineMode::Idle && cm != EngineMode::Paused) ||
+            GetRestartStage() != RestartStage::None ||
+            autoRecActive_) {
+            if (outErr) *outErr = "stop or pause playback/recording before renaming tapes";
+            return false;
+        }
+        if (tasDir_.empty()) {
+            if (outErr) *outErr = "TAS directory not initialized";
+            return false;
+        }
+        if (!HasValidTapeStemCharsLocal(rawNewName.c_str())) {
+            if (outErr) *outErr = "new tape name must contain letters, digits, '_' or '-'";
+            return false;
+        }
+
+        std::string activeTape;
+        {
+            std::lock_guard<std::mutex> lk(stateMx_);
+            activeTape = tapeName_;
+        }
+        const std::string cleanOld = rawOldName.empty()
+            ? activeTape
+            : SanitizeTapeNameImpl(rawOldName.c_str());
+        const std::string cleanNew = SanitizeTapeNameImpl(rawNewName.c_str());
+        if (cleanOld.empty() || cleanNew.empty()) {
+            if (outErr) *outErr = "invalid source or target tape name";
+            return false;
+        }
+        if (cleanOld == cleanNew) {
+            if (outErr) *outErr = "source and target tape names are identical";
+            return false;
+        }
+
+        const std::string srcBase = BuildTapeBasePathFromClean(tasDir_, cleanOld);
+        const std::string dstBase = BuildTapeBasePathFromClean(tasDir_, cleanNew);
+        const std::string srcMtas = srcBase + ".mtas";
+        const std::string srcFp   = srcBase + ".fp.bin";
+        const std::string dstMtas = dstBase + ".mtas";
+        const std::string dstFp   = dstBase + ".fp.bin";
+
+        if (!FileExistsNonEmptyA(srcMtas)) {
+            if (outErr) *outErr = "source tape '" + cleanOld + ".mtas' not found";
+            return false;
+        }
+        const bool caseOnlyRename = StrIEqAscii(cleanOld, cleanNew.c_str());
+        if (!caseOnlyRename && (FileExistsUtf8(dstMtas) || FileExistsUtf8(dstFp))) {
+            if (outErr) *outErr = "target tape '" + cleanNew + "' already exists";
+            return false;
+        }
+
+        EnsureTapeParentDirA(tasDir_, cleanNew);
+        if (!MoveFileUtf8Local(srcMtas, dstMtas, caseOnlyRename)) {
+            if (outErr) *outErr = "failed moving '" + cleanOld + ".mtas' -> '" + cleanNew + ".mtas'";
+            return false;
+        }
+
+        const bool hadFp = FileExistsUtf8(srcFp);
+        bool movedFp     = false;
+        if (hadFp) {
+            movedFp = MoveFileUtf8Local(srcFp, dstFp, caseOnlyRename);
+            if (!movedFp) {
+                (void)MoveFileUtf8Local(dstMtas, srcMtas, true);
+                if (outErr) *outErr = "failed moving companion '.fp.bin' (rolled back)";
+                return false;
+            }
+        }
+
+        bool renamedActive = false;
+        {
+            std::lock_guard<std::mutex> lk(stateMx_);
+            if (StrIEqAscii(tapeName_, cleanOld.c_str())) {
+                tapeName_     = cleanNew;
+                renamedActive = true;
+            }
+            if (StrIEqAscii(lastAutoSavedTape_, cleanOld.c_str())) {
+                lastAutoSavedTape_ = cleanNew;
+            }
+        }
+        tapeEditGen_.fetch_add(1ULL, std::memory_order_acq_rel);
+        shmDirty_.store(true, std::memory_order_release);
+
+        RefreshOverlayTapeAndBackupListsOnMainThread();
+        PublishShmOnMainThread(nullptr, nullptr, /*forcePublish=*/true);
+
+        if (outCleanNew) *outCleanNew = cleanNew;
+        if (host_ && host_->Log) {
+            host_->Log(selfId_, "[tas] Renamed tape '%s' -> '%s' (fp=%d, active=%d)",
+                       cleanOld.c_str(), cleanNew.c_str(), movedFp ? 1 : 0, renamedActive ? 1 : 0);
+        }
+        if (host_ && host_->ChatPrintfAsync) {
+            host_->ChatPrintfAsync("[tas] Renamed tape '%s' -> '%s'%s%s.",
+                                   cleanOld.c_str(), cleanNew.c_str(),
+                                   movedFp ? " (+ .fp.bin)" : "",
+                                   renamedActive ? " [active]" : "");
+        }
+        return true;
+    } catch (...) {
+        if (outErr) {
+            try { *outErr = "out of memory while renaming tape"; } catch (...) {}
+        }
+        return false;
     }
 }
 

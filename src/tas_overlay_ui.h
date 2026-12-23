@@ -124,7 +124,8 @@ struct alignas(8) TasOverlayExtraStatePod {
     std::uint16_t   autoSkipCgDelayTicks;
     std::uint16_t   tapeCgSkipDelayTicks;
     std::uint8_t    tapeCgAutoSkip;
-    std::uint8_t    extraPad1[3];
+    std::uint8_t    playEndMode;
+    std::uint8_t    extraPad1[2];
 };
 static_assert(std::is_trivially_copyable_v<TasOverlayExtraStatePod>,
               "TasOverlayExtraStatePod must be POD");
@@ -164,6 +165,7 @@ struct alignas(8) TasOverlaySnapshot {
     std::uint64_t             tapeEditGen;
     std::uint16_t             ffPreviewMs;
     std::uint8_t              ffMtPacked;
+    std::uint8_t              equipFlagsPacked;
     std::uint8_t              hook0Health;
     std::uint8_t              condStepKind;
     std::uint8_t              mode;             // EngineMode
@@ -416,6 +418,8 @@ private:
     std::int32_t      sweetspotSeqTail_    = 0; // 0=loop, 1=hold, 2=vanilla
     char              miraCmdBuf_[160]{};
     char              forkNameBuf_[64]{};
+    char              renamingTape_[64]{};
+    char              renameTapeBuf_[64]{};
     std::int32_t      tapeFilterMode_      = 0; // 0=All, 1=Manual, 2=Auto
     char              confirmDelTape_[64]{};
     bool              autoRequestedBiq_    = false;

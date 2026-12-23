@@ -75,6 +75,7 @@ cl.exe /nologo /std:c++17 /O2 /MP /GR- ^
     "%SRCDIR%\tas_tape_common.cpp" ^
     "%SRCDIR%\tas_tape_read.cpp" ^
     "%SRCDIR%\tas_tape_write.cpp" ^
+    "%SRCDIR%\tas_equip_scratch.cpp" ^
     "%SRCDIR%\tas_telemetry_diag.cpp" ^
     "%SRCDIR%\tas_telemetry_fp.cpp" ^
     "%SRCDIR%\tas_telemetry_read_em.cpp" ^

@@ -387,11 +387,8 @@ bool TasEngine::ShouldBlockJoinsForCurrentMode() const noexcept {
         return post == PostRestartAction::Record ||
                post == PostRestartAction::Play   ||
                post == PostRestartAction::Verify10 ||
-               post == PostRestartAction::Pause
-#if TAS_DEV_TOOLS
-               || post == PostRestartAction::AutoVerifyWarmup
-#endif
-               ;
+               post == PostRestartAction::Pause    ||
+               post == PostRestartAction::AutoVerifyWarmup;
     }
     return false;
 }

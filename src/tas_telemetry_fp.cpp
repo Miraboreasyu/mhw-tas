@@ -1,6 +1,7 @@
 #include "tas_telemetry_internal.h"
 
 #include <cstdio>
+#include <cstdlib>
 
 namespace tas {
 using namespace telemetry_detail;
@@ -105,6 +106,82 @@ bool CaptureFingerprintSEH(std::uintptr_t exeBase,
     return ok;
 }
 
+bool ComputeSignedFloatUlpDiff(float expected,
+                               float actual,
+                               std::int64_t& outSignedUlp,
+                               std::uint32_t& outExpBits,
+                               std::uint32_t& outActBits) noexcept {
+    expected = (expected == 0.0f) ? 0.0f : expected;
+    actual = (actual == 0.0f) ? 0.0f : actual;
+    std::memcpy(&outExpBits, &expected, sizeof(outExpBits));
+    std::memcpy(&outActBits, &actual, sizeof(outActBits));
+    if (!std::isfinite(expected) || !std::isfinite(actual)) {
+        outSignedUlp = 0;
+        return false;
+    }
+    auto toOrdered = [](std::uint32_t u) noexcept -> std::int64_t {
+        return ((u & 0x80000000U) != 0U) ? -static_cast<std::int64_t>(u & 0x7FFFFFFFU)
+                                         : static_cast<std::int64_t>(u);
+    };
+    outSignedUlp = toOrdered(outActBits) - toOrdered(outExpBits);
+    return true;
+}
+
+std::uint32_t FormatFingerprintUlpHexDiff(const TasDesyncFingerprint& expected,
+                                          const TasDesyncFingerprint& actual,
+                                          char* outBuf,
+                                          std::size_t outCap) noexcept {
+    if (outBuf && outCap > 0U) outBuf[0] = '\0';
+    std::size_t off = 0U;
+    std::uint32_t diffs = 0U;
+    auto append = [&](const char* name, float expValue, float actValue) noexcept {
+        if (FloatBitsEqual(expValue, actValue)) return;
+        std::int64_t ulp = 0;
+        std::uint32_t eb = 0U, ab = 0U;
+        const bool finite = ComputeSignedFloatUlpDiff(expValue, actValue, ulp, eb, ab);
+        char item[128]{};
+        if (finite) {
+            std::snprintf(item, sizeof(item), "%s=0x%08X->0x%08X(ulp=%+lld,d=%+.6f)",
+                          name, eb, ab, static_cast<long long>(ulp),
+                          static_cast<double>(actValue - expValue));
+        } else {
+            std::snprintf(item, sizeof(item), "%s=0x%08X->0x%08X(ulp=nan_inf)", name, eb, ab);
+        }
+        if (outBuf && outCap > 0U) {
+            const std::size_t used = (off < outCap) ? off : outCap - 1U;
+            const std::size_t remaining = outCap - 1U - used;
+            const int n = std::snprintf(outBuf + used, remaining + 1U, "%s%s",
+                                        diffs == 0U ? "" : "; ", item);
+            if (n > 0) off = used + static_cast<std::size_t>(n < static_cast<int>(remaining + 1U) ? n : remaining);
+        }
+        ++diffs;
+    };
+    append("plPos.x", expected.plPos[0], actual.plPos[0]);
+    append("plPos.y", expected.plPos[1], actual.plPos[1]);
+    append("plPos.z", expected.plPos[2], actual.plPos[2]);
+    append("plActTime", expected.plActTime, actual.plActTime);
+    append("emPos.x", expected.emPos[0], actual.emPos[0]);
+    append("emPos.y", expected.emPos[1], actual.emPos[1]);
+    append("emPos.z", expected.emPos[2], actual.emPos[2]);
+    append("emCurHp", expected.emCurHp, actual.emCurHp);
+    append("emHeadBreakHp", expected.emHeadBreakHp, actual.emHeadBreakHp);
+    if (expected.stateHash32 != actual.stateHash32) {
+        char item[48]{};
+        std::snprintf(item, sizeof(item), "stateHash32=0x%08X->0x%08X", expected.stateHash32, actual.stateHash32);
+        if (outBuf && outCap > 0U) {
+            const std::size_t used = (off < outCap) ? off : outCap - 1U;
+            const std::size_t remaining = outCap - 1U - used;
+            const int n = std::snprintf(outBuf + used, remaining + 1U, "%s%s",
+                                        diffs == 0U ? "" : "; ", item);
+            if (n > 0) off = used + static_cast<std::size_t>(n < static_cast<int>(remaining + 1U) ? n : remaining);
+        }
+        ++diffs;
+    }
+    if (diffs == 0U && outBuf && outCap > 0U) {
+        std::snprintf(outBuf, outCap, "<none>");
+    }
+    return diffs;
+}
 const char* DesyncCauseName(TasDesyncCause cause) noexcept {
     switch (cause) {
     case TasDesyncCause::None:               return "NONE";
@@ -174,14 +251,55 @@ bool CompareFingerprints(const TasDesyncFingerprint& expected,
     } else if ((mask & (kFpDiffPlPos | kFpDiffPlAct | kFpDiffPlActTime | kFpDiffGsCharge)) != 0U ||
                (flagXor & kPlFlagBits) != 0U) {
         outDiff.cause = TasDesyncCause::InputOrCamera;
-        std::snprintf(outDiff.message, sizeof(outDiff.message),
-                      "F%u plPos(%.2f,%.2f,%.2f)->(%.2f,%.2f,%.2f) plAct(%u:%u %.3f)->(%u:%u %.3f) chgQ(%u->%u)",
-                      expected.frame,
-                      expected.plPos[0], expected.plPos[1], expected.plPos[2],
-                      actual.plPos[0], actual.plPos[1], actual.plPos[2],
-                      expected.plActSet, expected.plActId, expected.plActTime,
-                      actual.plActSet, actual.plActId, actual.plActTime,
-                      expected.gsChargeQ, actual.gsChargeQ);
+        const bool onlyFloatFields =
+            (mask & ~(kFpDiffPlPos | kFpDiffPlActTime | kFpDiffStateHash)) == 0U &&
+            (flagXor & kPlFlagBits) == 0U;
+        bool allFin = true;
+        float maxPosAbs = 0.0f;
+        for (std::size_t i = 0U; i < 3U; ++i) {
+            allFin = allFin && std::isfinite(expected.plPos[i]) && std::isfinite(actual.plPos[i]);
+            const float delta = std::fabs(actual.plPos[i] - expected.plPos[i]);
+            if (delta > maxPosAbs) maxPosAbs = delta;
+        }
+        allFin = allFin && std::isfinite(expected.plActTime) && std::isfinite(actual.plActTime);
+        const float actTimeAbs = std::fabs(actual.plActTime - expected.plActTime);
+        if (onlyFloatFields && allFin && maxPosAbs < 0.01f && actTimeAbs < 0.001f) {
+            std::uint32_t eb[3]{}, ab[3]{};
+            std::int64_t ulp[3]{};
+            for (std::size_t i = 0U; i < 3U; ++i) {
+                ComputeSignedFloatUlpDiff(expected.plPos[i], actual.plPos[i], ulp[i], eb[i], ab[i]);
+            }
+            std::uint32_t etb = 0U, atb = 0U;
+            std::int64_t tulp = 0;
+            ComputeSignedFloatUlpDiff(expected.plActTime, actual.plActTime, tulp, etb, atb);
+            if ((mask & kFpDiffPlPos) != 0U && (mask & kFpDiffPlActTime) == 0U) {
+                std::snprintf(outDiff.message, sizeof(outDiff.message),
+                              "F%u plPos[%08X,%08X,%08X->%08X,%08X,%08X ulp(%+lld,%+lld,%+lld) maxD=%.6f] plAct(%u:%u %.3f) chgQ(%u)",
+                              expected.frame, eb[0], eb[1], eb[2], ab[0], ab[1], ab[2],
+                              static_cast<long long>(ulp[0]), static_cast<long long>(ulp[1]), static_cast<long long>(ulp[2]),
+                              static_cast<double>(maxPosAbs), expected.plActSet, expected.plActId, expected.plActTime, expected.gsChargeQ);
+            } else if ((mask & kFpDiffPlActTime) != 0U && (mask & kFpDiffPlPos) == 0U) {
+                std::snprintf(outDiff.message, sizeof(outDiff.message),
+                              "F%u plActTime[%08X->%08X ulp(%+lld) d=%.6f] plAct(%u:%u) chgQ(%u)",
+                              expected.frame, etb, atb, static_cast<long long>(tulp), static_cast<double>(actTimeAbs),
+                              expected.plActSet, expected.plActId, expected.gsChargeQ);
+            } else {
+                std::snprintf(outDiff.message, sizeof(outDiff.message),
+                              "F%u plPos[%08X,%08X,%08X->%08X,%08X,%08X ulp(%+lld,%+lld,%+lld)] plActTime[%08X->%08X ulp(%+lld)] plAct(%u:%u)",
+                              expected.frame, eb[0], eb[1], eb[2], ab[0], ab[1], ab[2],
+                              static_cast<long long>(ulp[0]), static_cast<long long>(ulp[1]), static_cast<long long>(ulp[2]),
+                              etb, atb, static_cast<long long>(tulp), expected.plActSet, expected.plActId);
+            }
+        } else {
+            std::snprintf(outDiff.message, sizeof(outDiff.message),
+                          "F%u plPos(%.2f,%.2f,%.2f)->(%.2f,%.2f,%.2f) plAct(%u:%u %.3f)->(%u:%u %.3f) chgQ(%u->%u)",
+                          expected.frame,
+                          expected.plPos[0], expected.plPos[1], expected.plPos[2],
+                          actual.plPos[0], actual.plPos[1], actual.plPos[2],
+                          expected.plActSet, expected.plActId, expected.plActTime,
+                          actual.plActSet, actual.plActId, actual.plActTime,
+                          expected.gsChargeQ, actual.gsChargeQ);
+        }
     } else if ((mask & (kFpDiffThkSeq | kFpDiffEmAct)) != 0U) {
         outDiff.cause = TasDesyncCause::RngOrThk;
         std::snprintf(outDiff.message, sizeof(outDiff.message),
@@ -203,13 +321,35 @@ bool CompareFingerprints(const TasDesyncFingerprint& expected,
     } else if ((mask & (kFpDiffEmPos | kFpDiffEmActTime)) != 0U ||
                (flagXor & kFpFlagHasEm013) != 0U) {
         outDiff.cause = TasDesyncCause::PreAnchorCampDrift;
-        std::snprintf(outDiff.message, sizeof(outDiff.message),
-                      "F%u emPos(%.2f,%.2f,%.2f)->(%.2f,%.2f,%.2f) emActTimeQ(%u->%u) hasEm(%u->%u)",
-                      expected.frame,
-                      expected.emPos[0], expected.emPos[1], expected.emPos[2],
-                      actual.emPos[0], actual.emPos[1], actual.emPos[2],
-                      expected.emActTimeQ, actual.emActTimeQ,
-                      expected.flags & kFpFlagHasEm013, actual.flags & kFpFlagHasEm013);
+        bool emFinite = true;
+        float maxEmPosAbs = 0.0f;
+        for (std::size_t i = 0U; i < 3U; ++i) {
+            emFinite = emFinite && std::isfinite(expected.emPos[i]) && std::isfinite(actual.emPos[i]);
+            const float delta = std::fabs(actual.emPos[i] - expected.emPos[i]);
+            if (delta > maxEmPosAbs) maxEmPosAbs = delta;
+        }
+        if ((mask & ~(kFpDiffEmPos | kFpDiffStateHash)) == 0U &&
+            (flagXor & kFpFlagHasEm013) == 0U && emFinite && maxEmPosAbs < 0.01f) {
+            std::uint32_t eb[3]{}, ab[3]{};
+            std::int64_t ulp[3]{};
+            for (std::size_t i = 0U; i < 3U; ++i) {
+                ComputeSignedFloatUlpDiff(expected.emPos[i], actual.emPos[i], ulp[i], eb[i], ab[i]);
+            }
+            std::snprintf(outDiff.message, sizeof(outDiff.message),
+                          "F%u emPos[%08X,%08X,%08X->%08X,%08X,%08X ulp(%+lld,%+lld,%+lld) maxD=%.6f] emActTimeQ(%u) hasEm(%u)",
+                          expected.frame, eb[0], eb[1], eb[2], ab[0], ab[1], ab[2],
+                          static_cast<long long>(ulp[0]), static_cast<long long>(ulp[1]), static_cast<long long>(ulp[2]),
+                          static_cast<double>(maxEmPosAbs), expected.emActTimeQ,
+                          expected.flags & kFpFlagHasEm013);
+        } else {
+            std::snprintf(outDiff.message, sizeof(outDiff.message),
+                          "F%u emPos(%.2f,%.2f,%.2f)->(%.2f,%.2f,%.2f) emActTimeQ(%u->%u) hasEm(%u->%u)",
+                          expected.frame,
+                          expected.emPos[0], expected.emPos[1], expected.emPos[2],
+                          actual.emPos[0], actual.emPos[1], actual.emPos[2],
+                          expected.emActTimeQ, actual.emActTimeQ,
+                          expected.flags & kFpFlagHasEm013, actual.flags & kFpFlagHasEm013);
+        }
     } else {
         outDiff.cause = TasDesyncCause::HashOnlySubtle;
         std::snprintf(outDiff.message, sizeof(outDiff.message),
@@ -219,6 +359,60 @@ bool CompareFingerprints(const TasDesyncFingerprint& expected,
     return false;
 }
 
+bool IsBenignSubMmUlpDrift(const TasFingerprintDiff& diff,
+                           const TasTelemetrySnapshot* expSnapOrNull,
+                           const TasTelemetrySnapshot* actSnapOrNull) noexcept {
+    if (!diff.diverged || diff.diffMask == kFpDiffNone || diff.frame == 0U) return false;
+    if (diff.expected.frame != diff.actual.frame || diff.expected.flags != diff.actual.flags) return false;
+    constexpr std::uint32_t kUnpackedFloatMask = kFpDiffPlPos | kFpDiffPlActTime | kFpDiffEmPos;
+    constexpr std::uint32_t kAllowedMask       = kUnpackedFloatMask | kFpDiffStateHash;
+    if ((diff.diffMask & ~kAllowedMask) != 0U) return false;
+    if ((diff.diffMask & kUnpackedFloatMask) == 0U) return false;
+    const TasDesyncFingerprint& exp = diff.expected;
+    const TasDesyncFingerprint& act = diff.actual;
+    if (exp.plActSet != act.plActSet || exp.plActId != act.plActId ||
+        exp.plSharpness != act.plSharpness || exp.gsChargeQ != act.gsChargeQ ||
+        exp.emActId != act.emActId || exp.emActTimeQ != act.emActTimeQ ||
+        exp.thkSeq != act.thkSeq || exp.critSeq != act.critSeq ||
+        !FloatBitsEqual(exp.emCurHp, act.emCurHp) || !FloatBitsEqual(exp.emHeadBreakHp, act.emHeadBreakHp)) return false;
+    auto checkVec = [](const float* e, const float* a, float maxDist) noexcept {
+        float sum = 0.0f;
+        for (std::size_t i = 0U; i < 3U; ++i) {
+            std::int64_t ulp = 0; std::uint32_t eb = 0U, ab = 0U;
+            if (!ComputeSignedFloatUlpDiff(e[i], a[i], ulp, eb, ab)) return false;
+            const float d = a[i] - e[i];
+            if (std::llabs(ulp) > 64LL && std::fabs(d) > 1e-3f) return false;
+            sum += d * d;
+        }
+        return std::sqrt(sum) <= maxDist;
+    };
+    if (!checkVec(exp.plPos, act.plPos, 0.005f) || !checkVec(exp.emPos, act.emPos, 0.005f)) return false;
+    std::int64_t timeUlp = 0; std::uint32_t teb = 0U, tab = 0U;
+    if (!ComputeSignedFloatUlpDiff(exp.plActTime, act.plActTime, timeUlp, teb, tab) ||
+        std::llabs(timeUlp) > 8LL || std::fabs(act.plActTime - exp.plActTime) > 1e-4f) return false;
+    if (!actSnapOrNull) return false;
+    if (!expSnapOrNull) {
+        return ComputeFingerprintHash32(exp, *actSnapOrNull) == exp.stateHash32;
+    }
+    if (expSnapOrNull->emHeadBreakCount != actSnapOrNull->emHeadBreakCount ||
+        expSnapOrNull->hasQuestTimer != actSnapOrNull->hasQuestTimer) return false;
+    if (expSnapOrNull->hasQuestTimer != 0U &&
+        (expSnapOrNull->questElapsedTicks != actSnapOrNull->questElapsedTicks ||
+         !FloatBitsEqual(expSnapOrNull->questTickAccum, actSnapOrNull->questTickAccum))) return false;
+    if (!FloatBitsEqual(expSnapOrNull->emHeadFlinchCurHp, actSnapOrNull->emHeadFlinchCurHp) ||
+        !FloatBitsEqual(expSnapOrNull->plCurStamina, actSnapOrNull->plCurStamina) ||
+        !FloatBitsEqual(expSnapOrNull->frostcraftGauge, actSnapOrNull->frostcraftGauge)) return false;
+    auto checkQuat = [](const float* e, const float* a) noexcept {
+        for (std::size_t i = 0U; i < 4U; ++i) {
+            std::int64_t ulp = 0; std::uint32_t eb = 0U, ab = 0U;
+            if (!ComputeSignedFloatUlpDiff(e[i], a[i], ulp, eb, ab) || std::llabs(ulp) > 32LL ||
+                std::fabs(a[i] - e[i]) > 1e-4f) return false;
+        }
+        return true;
+    };
+    return checkQuat(expSnapOrNull->plQuat, actSnapOrNull->plQuat) &&
+           checkQuat(expSnapOrNull->emQuat, actSnapOrNull->emQuat);
+}
 std::uint32_t FormatSnapshotFieldDiff(const TasTelemetrySnapshot& expected,
                                       const TasTelemetrySnapshot& actual,
                                       char* outBuf,

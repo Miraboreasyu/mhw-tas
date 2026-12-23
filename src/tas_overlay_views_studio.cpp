@@ -680,15 +680,15 @@ void TasOverlayUi::DrawSubViewRng(const MhwOverlayTabCtx* ctx,
     if (ui->SeparatorText) ui->SeparatorText("Branches & Tapes");
 
     {
-        const float forkBtnW = ClampF(availW * 0.24f, 84.0f, 130.0f);
+        const float actBtnW = ClampF(availW * 0.18f, 66.0f, 102.0f);
         if (ui->InputText) {
-            const float forkInW = std::max(100.0f, availW - forkBtnW - gap);
+            const float forkInW = std::max(88.0f, availW - (actBtnW * 2.0f) - (gap * 2.0f));
             if (ui->SetNextItemWidth) ui->SetNextItemWidth(forkInW);
-            (void)ui->InputText("##tas_fork_name", forkNameBuf_, sizeof(forkNameBuf_), "Fork / branch name", kMhwOvlInputTextNone);
+            (void)ui->InputText("##tas_fork_name", forkNameBuf_, sizeof(forkNameBuf_), "New / branch name", kMhwOvlInputTextNone);
         }
         if (ui->SameLine && ui->Button) {
             ui->SameLine(0.0f, gap);
-            if (ui->Button("Fork##tas_tp_fork", { forkBtnW, 0.0f }) && forkNameBuf_[0] != '\0') {
+            if (ui->Button("Fork##tas_tp_fork", { actBtnW, 0.0f }) && forkNameBuf_[0] != '\0') {
                 const std::string clean = TasEngine::SanitizeTapeName(forkNameBuf_);
                 if (!clean.empty()) {
                     TasPendingCmd cmd{};
@@ -699,6 +699,56 @@ void TasOverlayUi::DrawSubViewRng(const MhwOverlayTabCtx* ctx,
                     ref.kind = TasPendingCmdKind::RefreshTapeList;
                     dispatch(ref);
                 }
+            }
+            ui->SameLine(0.0f, gap);
+            if (ui->Button("Ren Cur##tas_tp_ren_cur", { actBtnW, 0.0f }) &&
+                forkNameBuf_[0] != '\0' && snap.tapeName[0] != '\0') {
+                TasPendingCmd cmd{};
+                cmd.kind    = TasPendingCmdKind::RenameTape;
+                cmd.argStr  = snap.tapeName;
+                cmd.argStr2 = forkNameBuf_;
+                dispatch(cmd);
+                TasPendingCmd ref{};
+                ref.kind = TasPendingCmdKind::RefreshTapeList;
+                dispatch(ref);
+            }
+        }
+    }
+
+    if (renamingTape_[0] != '\0') {
+        if (ui->TextColored) {
+            char renHdr[96]{};
+            std::snprintf(renHdr, sizeof(renHdr), "Rename: %s", renamingTape_);
+            ui->TextColored(MHW_OVL_COL32(118, 212, 255, 255), renHdr);
+        } else if (ui->Text) {
+            char renHdr[96]{};
+            std::snprintf(renHdr, sizeof(renHdr), "Rename: %s", renamingTape_);
+            ui->Text(renHdr);
+        }
+        const float okBtnW = ClampF(availW * 0.16f, 52.0f, 84.0f);
+        if (ui->InputText) {
+            const float renInW = std::max(80.0f, availW - (okBtnW * 2.0f) - (gap * 2.0f));
+            if (ui->SetNextItemWidth) ui->SetNextItemWidth(renInW);
+            (void)ui->InputText("##tas_ren_input", renameTapeBuf_, sizeof(renameTapeBuf_), "New tape name", kMhwOvlInputTextNone);
+        }
+        if (ui->SameLine && ui->Button) {
+            ui->SameLine(0.0f, gap);
+            if (ui->Button("OK##tas_tp_ren_ok", { okBtnW, 0.0f }) && renameTapeBuf_[0] != '\0') {
+                TasPendingCmd cmd{};
+                cmd.kind    = TasPendingCmdKind::RenameTape;
+                cmd.argStr  = renamingTape_;
+                cmd.argStr2 = renameTapeBuf_;
+                dispatch(cmd);
+                TasPendingCmd ref{};
+                ref.kind = TasPendingCmdKind::RefreshTapeList;
+                dispatch(ref);
+                renamingTape_[0]  = '\0';
+                renameTapeBuf_[0] = '\0';
+            }
+            ui->SameLine(0.0f, gap);
+            if (ui->Button("X##tas_tp_ren_cancel", { okBtnW, 0.0f })) {
+                renamingTape_[0]  = '\0';
+                renameTapeBuf_[0] = '\0';
             }
         }
     }
@@ -731,7 +781,7 @@ void TasOverlayUi::DrawSubViewRng(const MhwOverlayTabCtx* ctx,
                 ui->TableSetupColumn("Name",    kMhwOvlTableColWidthStretch, 1.5f);
                 ui->TableSetupColumn("F / RR",  kMhwOvlTableColWidthFixed,   82.0f);
                 ui->TableSetupColumn("HP / HB", kMhwOvlTableColWidthFixed,   88.0f);
-                ui->TableSetupColumn("Actions", kMhwOvlTableColWidthFixed,   116.0f);
+                ui->TableSetupColumn("Actions", kMhwOvlTableColWidthFixed,   148.0f);
             }
             if (ui->TableHeadersRow) ui->TableHeadersRow();
             for (std::size_t i = 0U; i < studio.tapes.size(); ++i) {
@@ -775,8 +825,19 @@ void TasOverlayUi::DrawSubViewRng(const MhwOverlayTabCtx* ctx,
                         dispatch(cmd);
                         confirmDelTape_[0] = '\0';
                     }
+                    if (ui->SameLine) ui->SameLine(0.0f, 5.0f);
+                    char rLbl[28]{};
+                    std::snprintf(rLbl, sizeof(rLbl), "Ren##tas_tp_ren_%zu", i);
+                    if (ui->SmallButton(rLbl)) {
+                        std::snprintf(renamingTape_, sizeof(renamingTape_), "%s", t.name);
+                        const char* stemSrc = (std::strncmp(t.name, "auto/", 5U) == 0 && t.name[5] != '\0')
+                            ? (t.name + 5)
+                            : t.name;
+                        std::snprintf(renameTapeBuf_, sizeof(renameTapeBuf_), "%s", stemSrc);
+                        confirmDelTape_[0] = '\0';
+                    }
                     if (!isActive) {
-                        if (ui->SameLine) ui->SameLine(0.0f, 6.0f);
+                        if (ui->SameLine) ui->SameLine(0.0f, 5.0f);
                         const bool confirming = (std::strcmp(confirmDelTape_, t.name) == 0);
                         char dLbl[32]{};
                         std::snprintf(dLbl, sizeof(dLbl), "%s##tas_tp_del_%zu", confirming ? "Sure?" : "Del", i);
@@ -1089,26 +1150,89 @@ void TasOverlayUi::DrawSubViewConfig(const MhwOverlayTabCtx* ctx,
     // ---- 1. Engine Settings ----
     if (ui->SeparatorText) ui->SeparatorText("Engine Settings");
 
-    // Target FPS (30/60/90/120/144/165/240)
-    if (ui->Text) ui->Text("Target FPS");
-    if (ui->Button) {
-        constexpr float       kFpsVals[7] = { 30.0f, 60.0f, 90.0f, 120.0f, 144.0f, 165.0f, 240.0f };
-        constexpr const char* kFpsLbls[7] = {
-            "30##tas_fps_30", "60##tas_fps_60", "90##tas_fps_90", "120##tas_fps_120",
-            "144##tas_fps_144", "165##tas_fps_165", "240##tas_fps_240"
-        };
-        for (int i = 0; i < 7; ++i) {
-            if (i != 0 && i != 4 && ui->SameLine) ui->SameLine(0.0f, gap);
-            const float w = (i < 4) ? btn4W : btn3W;
-            const bool act = std::fabs(snap.targetFps - kFpsVals[i]) < 0.5f;
-            if (ui->PushStyleColor && act) ui->PushStyleColor(kMhwOvlColButton, MHW_OVL_COL32(42, 132, 186, 235));
-            if (ui->Button(kFpsLbls[i], { w, 0.0f })) {
-                TasPendingCmd cmd{};
-                cmd.kind   = TasPendingCmdKind::SetTargetFps;
-                cmd.argF32 = kFpsVals[i];
-                dispatch(cmd);
+    // Target FPS (presets + custom 30..240 slider / step / direct input)
+    {
+        const float curFps = (snap.targetFps >= 30.0f && snap.targetFps <= 240.0f) ? snap.targetFps : 60.0f;
+        const bool fpsLocked =
+            (snap.mode != static_cast<std::uint8_t>(EngineMode::Idle) &&
+             snap.mode != static_cast<std::uint8_t>(EngineMode::Paused));
+        if (ui->Text) {
+            char fpsHdr[64]{};
+            if (std::fabs(curFps - std::round(curFps)) < 0.05f) {
+                std::snprintf(fpsHdr, sizeof(fpsHdr), "Target FPS: %.0f%s",
+                              static_cast<double>(curFps), fpsLocked ? " (Idle/Paused to edit)" : "");
+            } else {
+                std::snprintf(fpsHdr, sizeof(fpsHdr), "Target FPS: %.2f%s",
+                              static_cast<double>(curFps), fpsLocked ? " (Idle/Paused to edit)" : "");
             }
-            if (ui->PopStyleColor && act) ui->PopStyleColor(1);
+            ui->Text(fpsHdr);
+        }
+
+        auto sendTargetFps = [&](float rawFps) noexcept {
+            float clamped = rawFps;
+            if (clamped < 30.0f) clamped = 30.0f;
+            if (clamped > 240.0f) clamped = 240.0f;
+            TasPendingCmd cmd{};
+            cmd.kind   = TasPendingCmdKind::SetTargetFps;
+            cmd.argF32 = clamped;
+            dispatch(cmd);
+        };
+
+        if (ui->Button) {
+            const float btn5W = (availW - gap * 4.0f) * 0.2f;
+            constexpr float kFpsVals[9] = {
+                30.0f, 60.0f, 90.0f, 120.0f,
+                144.0f, 165.0f, 180.0f, 200.0f, 240.0f
+            };
+            constexpr const char* kFpsLbls[9] = {
+                "30##tas_fps_30", "60##tas_fps_60", "90##tas_fps_90", "120##tas_fps_120",
+                "144##tas_fps_144", "165##tas_fps_165", "180##tas_fps_180", "200##tas_fps_200", "240##tas_fps_240"
+            };
+            for (int i = 0; i < 9; ++i) {
+                if (i != 0 && i != 4 && ui->SameLine) ui->SameLine(0.0f, gap);
+                const float w = (i < 4) ? btn4W : btn5W;
+                const bool act = std::fabs(curFps - kFpsVals[i]) < 0.5f;
+                if (ui->PushStyleColor && act) ui->PushStyleColor(kMhwOvlColButton, MHW_OVL_COL32(42, 132, 186, 235));
+                if (ui->Button(kFpsLbls[i], { w, 0.0f })) {
+                    sendTargetFps(kFpsVals[i]);
+                }
+                if (ui->PopStyleColor && act) ui->PopStyleColor(1);
+            }
+        }
+
+        if (ui->SliderFloat) {
+            float sliderFps = curFps;
+            if (ui->SetNextItemWidth) ui->SetNextItemWidth(availW);
+            if (ui->SliderFloat("##tas_fps_slider", &sliderFps, 30.0f, 240.0f, "Custom: %.0f FPS")) {
+                sendTargetFps(std::round(sliderFps));
+            }
+        }
+
+        if (ui->Button) {
+            const bool hasDirectIn = (ui->InputInt != nullptr);
+            const float stepW = hasDirectIn ? ((availW - gap * 4.0f) * 0.16f) : btn4W;
+            const float inW   = availW - (stepW * 4.0f) - (gap * 4.0f);
+
+            if (ui->Button("-5##tas_fps_m5", { stepW, 0.0f })) sendTargetFps(std::round(curFps) - 5.0f);
+            if (ui->SameLine) ui->SameLine(0.0f, gap);
+            if (ui->Button("-1##tas_fps_m1", { stepW, 0.0f })) sendTargetFps(std::round(curFps) - 1.0f);
+
+            if (hasDirectIn) {
+                if (ui->SameLine) ui->SameLine(0.0f, gap);
+                std::int32_t fpsInt = static_cast<std::int32_t>(std::lround(curFps));
+                if (ui->SetNextItemWidth) ui->SetNextItemWidth(inW > 36.0f ? inW : 36.0f);
+                if (ui->InputInt("##tas_fps_input", &fpsInt, 0, 0)) {
+                    const bool commitNow = !ui->IsItemDeactivatedAfterEdit || ui->IsItemDeactivatedAfterEdit();
+                    if (commitNow) {
+                        sendTargetFps(static_cast<float>(fpsInt));
+                    }
+                }
+            }
+
+            if (ui->SameLine) ui->SameLine(0.0f, gap);
+            if (ui->Button("+1##tas_fps_p1", { stepW, 0.0f })) sendTargetFps(std::round(curFps) + 1.0f);
+            if (ui->SameLine) ui->SameLine(0.0f, gap);
+            if (ui->Button("+5##tas_fps_p5", { stepW, 0.0f })) sendTargetFps(std::round(curFps) + 5.0f);
         }
     }
 
@@ -1133,6 +1257,31 @@ void TasOverlayUi::DrawSubViewConfig(const MhwOverlayTabCtx* ctx,
             cmd.kind    = TasPendingCmdKind::SetJoinBlock;
             cmd.argBool = joinBlk;
             dispatch(cmd);
+        }
+    }
+
+    // On Play End action (Pause / End Quest / Unfreeze)
+    if (ui->Text) ui->Text("On Play End");
+    if (ui->Button) {
+        const std::uint8_t curPe = (snap.extra.playEndMode <= static_cast<std::uint8_t>(TasPlayEndMode::Continue))
+            ? snap.extra.playEndMode
+            : static_cast<std::uint8_t>(TasPlayEndMode::Pause);
+        constexpr const char* kPeLbl[3] = {
+            "Pause##tas_pe_pause",
+            "End Quest##tas_pe_end",
+            "Unfreeze##tas_pe_cont"
+        };
+        for (std::uint32_t i = 0U; i < 3U; ++i) {
+            if (i > 0U && ui->SameLine) ui->SameLine(0.0f, gap);
+            const bool act = (curPe == i);
+            if (ui->PushStyleColor && act) ui->PushStyleColor(kMhwOvlColButton, MHW_OVL_COL32(34, 140, 102, 235));
+            if (ui->Button(kPeLbl[i], { btn3W, 0.0f })) {
+                TasPendingCmd cmd{};
+                cmd.kind   = TasPendingCmdKind::SetPlayEndMode;
+                cmd.argU32 = i;
+                dispatch(cmd);
+            }
+            if (ui->PopStyleColor && act) ui->PopStyleColor(1);
         }
     }
 

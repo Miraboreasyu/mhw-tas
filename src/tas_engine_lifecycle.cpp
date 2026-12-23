@@ -217,6 +217,8 @@ bool TasEngine::Init(const MhwRngHostApi* host, MhwRngPluginId selfId) noexcept 
     restartResolvedBiqSetId_       = kBiqSetSkip;
     restartResolvedBiqSetName_.clear();
     restartLoadoutPrepared_        = false;
+    embeddedHubSettlePending_      = false;
+    embeddedHubSettleStartMs_      = 0ULL;
     restartHubPouchRefillOnly_     = false;
     restartHubRefillItemStore_     = 0;
     restartHubRefillFood_          = 0;
@@ -247,14 +249,14 @@ bool TasEngine::Init(const MhwRngHostApi* host, MhwRngPluginId selfId) noexcept 
     preF0CgManualSkipped_          = false;
     restartUseTapeCgPolicy_        = false;
     restartTapeCgAutoSkip_         = true;
+    ClearHubWarmupContext();
+    ResetPlayUlpDriftTrackers();
+    playEndMode_.store(static_cast<std::uint8_t>(TasPlayEndMode::Pause), std::memory_order_release);
 #if TAS_DEV_TOOLS
     autoVerifyReadySinceMs_        = 0ULL;
     autoVerifyExitOnComplete_      = false;
     autoVerifyAutoSkipCgOverride_  = false;
     autoVerifyJob_                 = AutoVerifyJobConfig{};
-    autoVerifyWarmupQuestId_       = 0U;
-    autoVerifyWarmupTrials_        = 2U;
-    autoVerifyWarmupFfMode_        = VerifyFfMode::Compare;
 #endif
     warnedNativeChatOpen_          = false;
 #if TAS_UNIT_TESTS_ENABLED && TAS_DEV_TOOLS
@@ -565,6 +567,20 @@ bool TasEngine::Init(const MhwRngHostApi* host, MhwRngPluginId selfId) noexcept 
                    static_cast<unsigned>(addr::kHookCount),
                    static_cast<unsigned>(chainedCount));
     }
+    {
+        bool scratchChained = false;
+        char scratchErr[128]{};
+        const bool scratchHkOk = InstallScratchStagePersistHook(
+            exeBase_, exeEnd_, &scratchChained, scratchErr, sizeof(scratchErr));
+        if (host_->Log) {
+            if (scratchHkOk) {
+                host_->Log(selfId_, "[tas] Scratch stage-init persist hook installed @ +0x134FEE0 (chained=%d)",
+                           scratchChained ? 1 : 0);
+            } else {
+                host_->Log(selfId_, "[tas] Scratch stage-init persist hook skipped (%s)", scratchErr);
+            }
+        }
+    }
     installedHookMask_.store(mask, std::memory_order_release);
     initialized_.store(true, std::memory_order_release);
     if (!tas::capture::InitAndRegisterHostService(host_, selfId_)) {
@@ -655,8 +671,9 @@ void TasEngine::Shutdown() noexcept {
     }
     (void)SyncFfMtTripwireObserverOnMainThread(false);
 
-    // 1. Quiescence-unpatch & drain ALL 27 hooks FIRST so no sim thread can race
+    // 1. Quiescence-unpatch & drain ALL hooks FIRST so no sim thread can race
     //    and re-write Pause/Turbo/ThreadNum registers or mutate frames_ while we save/restore.
+    UninstallScratchStagePersistHook(500U);
     std::uint32_t cleanCnt = 0U;
     std::uint32_t pinnedCnt = 0U;
     for (std::size_t i = addr::kHookCount; i > 0U; --i) {
@@ -761,7 +778,11 @@ void TasEngine::Shutdown() noexcept {
         }
     }
 
-    // 3. Now safely restore sMhMain pause / thread count / Turbo / VSync / RNG mode with zero hook contention.
+    // 3. Now safely restore scratch loadout (only invoking visual reload when on main sim thread)
+    //    and sMhMain pause / thread count / Turbo / VSync / RNG mode with zero hook contention.
+    if (exeBase_ != 0U && (tasScratchEquipActive_ || tasScratchRestorePending_ || HasAnyScratchBackup(tasScratchBackup_))) {
+        RestoreTapeEquipOnMainThread("shutdown", onMainThread);
+    }
     std::uintptr_t mhMain = cachedMhMain_.load(std::memory_order_acquire);
     if (!IsUserPtr(mhMain) && exeBase_) {
         (void)mhw_sdk::TryReadPtrSEH(exeBase_ + addr::kRvaSMhMainPtr, mhMain);
@@ -786,6 +807,8 @@ void TasEngine::Shutdown() noexcept {
     biqActiveSetPatchedToNone_ = false;
     biqSawPatchedNone_         = false;
     restartLoadoutPrepared_    = false;
+    embeddedHubSettlePending_  = false;
+    embeddedHubSettleStartMs_  = 0ULL;
     cachedShmBiqStatus_        = BetterINQ_Status{};
 
     {

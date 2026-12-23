@@ -557,6 +557,26 @@ bool StudioIpcClient::SetFfMt1x(std::uint8_t mode1x, std::string* outMsg) {
     return ok;
 }
 
+bool StudioIpcClient::SetPlayEndMode(std::uint8_t mode, std::string* outMsg) {
+    tas::TasIpcSetPlayEndModeReq req{};
+    req.playEndMode = static_cast<std::uint32_t>(mode);
+    req.reserved    = 0U;
+    tas::TasIpcRespHeader resp{};
+    const bool ok = CallRpc(tas::TasIpcOp::SetPlayEndMode, &req, sizeof(req), resp);
+    if (outMsg) *outMsg = resp.message;
+    return ok;
+}
+
+bool StudioIpcClient::RenameTape(const char* oldName, const char* newName, std::string* outMsg) {
+    tas::TasIpcRenameTapeReq req{};
+    if (oldName) std::snprintf(req.oldName, sizeof(req.oldName), "%s", oldName);
+    if (newName) std::snprintf(req.newName, sizeof(req.newName), "%s", newName);
+    tas::TasIpcRespHeader resp{};
+    const bool ok = CallRpc(tas::TasIpcOp::RenameTape, &req, sizeof(req), resp);
+    if (outMsg) *outMsg = resp.message;
+    return ok;
+}
+
 bool StudioIpcClient::SetSlowMo(std::uint32_t factor, std::string* outMsg) {
     tas::TasIpcSlowMoReq req{ factor };
     tas::TasIpcRespHeader resp{};
@@ -814,6 +834,41 @@ bool StudioIpcClient::ApplyTapeRng(const char* tapeNameOrNull, std::string* outM
     if (tapeNameOrNull) std::snprintf(req.text, sizeof(req.text), "%s", tapeNameOrNull);
     tas::TasIpcRespHeader resp{};
     const bool ok = CallRpc(tas::TasIpcOp::ApplyTapeRng, &req, sizeof(req), resp);
+    if (outMsg) *outMsg = resp.message;
+    return ok;
+}
+
+bool StudioIpcClient::StampTapeEquip(const char* tapeNameOrNull, std::string* outMsg) {
+    tas::TasIpcTextReq req{};
+    if (tapeNameOrNull) std::snprintf(req.text, sizeof(req.text), "%s", tapeNameOrNull);
+    tas::TasIpcRespHeader resp{};
+    const bool ok = CallRpc(tas::TasIpcOp::StampTapeEquip, &req, sizeof(req), resp);
+    if (outMsg) *outMsg = resp.message;
+    return ok;
+}
+
+bool StudioIpcClient::StampEquipFromBiq(std::int32_t setIdOrAuto,
+                                        const char* tapeNameOrNull,
+                                        std::string* outMsg) {
+    tas::TasIpcStampBiqEquipReq req{};
+    req.setId = setIdOrAuto;
+    if (tapeNameOrNull) std::snprintf(req.tapeName, sizeof(req.tapeName), "%s", tapeNameOrNull);
+    tas::TasIpcRespHeader resp{};
+    const bool ok = CallRpc(tas::TasIpcOp::StampEquipFromBiq, &req, sizeof(req), resp);
+    if (outMsg) *outMsg = resp.message;
+    return ok;
+}
+
+bool StudioIpcClient::SetEquipConfig(int applyEquip, int applyLayered, int applyItems, int embedOnRecord,
+                                     bool clearTapeEquip, std::string* outMsg) {
+    tas::TasIpcEquipConfigReq req{};
+    req.applyEquip     = (applyEquip < 0)    ? 0xFFU : (applyEquip ? 1U : 0U);
+    req.applyLayered   = (applyLayered < 0)  ? 0xFFU : (applyLayered ? 1U : 0U);
+    req.applyItems     = (applyItems < 0)    ? 0xFFU : (applyItems ? 1U : 0U);
+    req.embedOnRecord  = (embedOnRecord < 0) ? 0xFFU : (embedOnRecord ? 1U : 0U);
+    req.clearTapeEquip = clearTapeEquip ? 1U : 0U;
+    tas::TasIpcRespHeader resp{};
+    const bool ok = CallRpc(tas::TasIpcOp::SetEquipConfig, &req, sizeof(req), resp);
     if (outMsg) *outMsg = resp.message;
     return ok;
 }

@@ -81,12 +81,14 @@ int main() {
     runSuite(&Test_OverlayUiIntegrationAndCommandDispatch);
     runSuite(&Test_ManualCgSkipWhenAutoSkipOff);
     runSuite(&Test_TasCaptureService);
+    runSuite(&Test_HubWarmupQuickResetEnemyCleanupAndUlpTolerance);
+    runSuite(&Test_EmbeddedBase64EquipAndItemsRoundTrip);
 
     (void)RemoveDirectoryRecursiveA("build\\test_tas_engine_tmp");
     if (!ok || g_failed > 0) {
         std::printf("=== FAILED (%d failures) ===\n", g_failed);
         return 1;
     }
-    std::printf("=== ALL 68 OFFLINE TEST SUITES PASSED ===\n");
+    std::printf("=== ALL 70 OFFLINE TEST SUITES PASSED ===\n");
     return 0;
 }

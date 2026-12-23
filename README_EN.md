@@ -1,4 +1,4 @@
-# mhw-tas v1.1.1 (`mhw_tas_boot.dll` + `rng_tas.dll` & `mhw_tas_studio.exe`)
+# mhw-tas v1.2.0 (`mhw_tas_boot.dll` + `rng_tas.dll` & `mhw_tas_studio.exe`)
 
 > **[Getting Started Guide (Read First)](docs/GETTING_STARTED_EN.md)** | **[中文快速上手指南](docs/GETTING_STARTED.md)** | [中文 README](README.md) | [English User Manual](docs/USER_MANUAL_EN.md) | [中文使用手册](docs/USER_MANUAL.md) | [Determinism Notes](docs/DETERMINISM_NOTES.md)
 
@@ -8,9 +8,32 @@ Deterministic Tool-Assisted Speedrun (TAS) runtime engine and standalone Dear Im
 
 ---
 
-## What's New in v1.1.1
+## What's New in v1.2.0
 
-### v1.1.1 Refinements & Latest Additions
+### v1.2.0 Latest Features
+- **Experimental Embedded `.mtas` Loadout / Items / Radial / Food / Options (No Better-IN-Q Required for Applying)**:
+  - **Explicitly experimental**: tapes may embed self-contained Base64 + framed-CRC32 sections: `[equip]` (weapon type/ID, bowgun mods, kinsect, special upgrades, augments, armor & levels, charm, mantles & upgrades, decorations, plus optional weapon layered/pendant/custom parts/Safi awaken, layered IDs & pigments), `[items]` (24 pouch items, 16 ammo entries, 40 item-bar slots, 40 ammo-bar slots, 4 radial wheels x 8 slots, radial names, and active pad/PC wheel), `[item_hide]` (`0x190` bytes / 3200 visibility bits), `[food]` (8 meal stat ints), and `[options]` (`0x80`-byte `cUserData` options block with masked synchronization of determinism-critical fields).
+  - **No Better-IN-Q dependency for applying embedded playback data**: applying embedded gear/items/radial/food/options during playback **does not require Better-IN-Q** and works even on saves that do not own the gear, decorations, augments, pouch items, or collab gestures (e.g., Witcher Igni). Temporary scratch slots unlock collab gestures (Witcher Igni / FF14 Dragoon Jump / RE etc.) in memory before quest departure / early pre-HUD and restore them automatically. Note: `-r` / automated restarts still rely on Better-IN-Q, and `stamp biq` naturally requires Better-IN-Q to capture a BIQ set.
+  - **Zero permanent save mutation & safe defaults**: all embedded data is applied temporarily in memory through scratch slots and restored automatically on quest exit, world leave, native restore, or `stop`; no permanent save changes are made. Runtime toggles are not persisted in `mhw_tas.ini`: `Apply` is ON by default, `Items/Radial` is ON by default, `Embed on Rec` is ON by default, while **`Layered` / `apply_layered` defaults to OFF** so your own layered armor, weapon layered appearance, and pendant are preserved; enable it explicitly to apply tape cosmetics and pigments.
+  - **Coexistence with Better-IN-Q**: when embedded `[food]` is active, the plugin suppresses Better-IN-Q's global meal override for that session via an ephemeral `PatchSessionConfig` sending `food = -1`; **`BetterINQ.ini` is never modified**, so the tape's meal is not overwritten.
+  - **Exact entry points**: console `$rng tas equip [status]` (alias `loadout`), `$rng tas equip stamp [tape]` (aliases `attach` / `save`), `$rng tas equip biq [setId|auto] [tape]` (alias `frombiq`), `$rng tas equip clear [tape]` (alias `remove`), `$rng tas equip on|off`, `$rng tas equip layered on|off`, `$rng tas equip items on|off`, and `$rng tas equip record on|off`; Overlay `Embedded Tape Loadout` exposes `Stamp Live` / `Stamp BIQ Set` / `Clear Embedded` and `Apply` / `Layered` / `Items/Radial` / `Embed on Rec`; Studio `Embedded Tape Loadout:` exposes `Stamp Live -> Tape` / `Stamp from BIQ -> Tape` / `Clear Embedded` with the same checkboxes.
+  - **Critical cross-save determinism warning**: when replaying a tape across different save files, determinism-critical in-game gameplay options must match strictly, including **Camera Distance**, **Dash Controls**, **Auto-Sheathe**, **Directional Control Type**, **R1/R2 Swap**, **camera style/tracking**, etc. `[options]` attempts automatic temporary masked synchronization of determinism-critical options (without touching HUD, damage numbers, vibration, button prompt icons, etc.), but it is not a guaranteed fallback; if cross-save desync still occurs, manually verify and align these in-game options first.
+- **Hub Warmup QuickReset & Frame-0 `uEnemy` Inactive-Slot Cleanup**:
+  - Added persistent **`hub_warmup_quickreset`** (`0/1`, default `1`; parser alias `hub_warmup`) and `$rng tas hub_warmup [on|off|status]`: for Hub-origin `Play` / `RerunTo` (with `.fp.bin`), Hub-origin `Verify10`, and loadout-change `ResetToHub -> HubApplyLoadout`, the engine chains a one-time Hub warm-up entry into an immediate homogeneous in-quest `QuickReset` (`setId = -1`) targeting 0-ULP Hub-origin vs QuickReset parity.
+  - The Frame-0 sync barrier now runs `ResetActiveEnemiesF0StateSEH`, non-destructively cleaning inactive `uEnemy` animation slots (`motId == -1` only), lazy-collision inactive nodes, and dead/duplicate active entries while preserving active motion slots and timers.
+- **Playing Sub-mm ULP Tolerance & Signed-ULP Hex Diagnostics**:
+  - Added persistent **`play_ulp_tolerance`** (`0/1`, default `1`; parser alias `ulp_tolerance`) and `$rng tas ulp_tolerance [on|off|status]`. Only **`Playing`** tolerates finite float-rounding drift up to **`0.005 cm`** (`plPos` / `emPos`), with a near-zero ULP false-positive guard and sub-field integrity checks (discrete actions/flags/HP/RNG/quest timer/stamina/Frostcraft/head-break state); **`Verify` remains strictly 0-ULP**.
+  - Added signed-ULP hex diagnostics `field=0xEXP->0xACT(ulp=+N,d=...)` (for example `plPos.x=0x44E9C81F->0x44E9C822(ulp=+3,d=...)`) and canonicalizes `-0.0/+0.0`.
+- **Atomic Tape Rename**:
+  - Added `$rng tas rename <new_name>` (active tape) or `$rng tas rename <old_name> <new_name>` (aliases `ren` / `mv`), atomically moving `.mtas` plus optional `.fp.bin` (rolling back `.mtas` if `.fp.bin` move fails), supporting case-only renames, rejecting collisions, and promoting `auto/` tapes to manual names; allowed only while `Idle` / `Paused` and not AutoRec.
+  - Overlay `TAS -> RNG -> Branches & Tapes` offers `Ren Cur` and per-tape `Ren` (inline `OK` / `X`); Studio offers `Rename Cur` and per-tape `Ren` (inline `OK` / `Cancel`).
+- **Infrastructure & Release Engineering**:
+  - Added the Profile A exact-capture service API in `include/mhw_tas_capture_api.h` (service `mhw.tas.capture`, API v1) with fixed post-main-move / cmd-ctrl / move-line / contacts / pre-active-tick callbacks.
+  - Hook engineering migrated to the `mhw_hook` submodule (`third_party/mhw_hook`); `mhw_tas_boot.dll` now carries **82** byte-verified hooks plus an exit-time `MtScalableAllocator::operator delete` (`MtScalableAllocator_HeaderDelete`) guard preventing `MtDefaultAllocator::Free` from reading `[ptr - 0x10]` for boot header-page pointers.
+  - Added GitHub Actions rolling `nightly` builds that compile plugin + Studio, run offline tests, package nightly archives, and publish a prerelease; tagged Release archives remain **`mhw-tas-plugin-v1.2.0.zip`** and **`mhw-tas-studio-v1.2.0.zip`**.
+  - Added persisted `play_end_mode` (`pause` / `end_quest` / `continue`, default `pause`), configurable via `TAS -> Config -> On Play End`, Studio `End:Pause` / `End:Quest` / `End:Unfrz`, or `$rng tas play_end`.
+
+### Previous-Cycle Enhancements (CG Policy & Live TakeOver)
 - **Configurable Opening CG Skip Delay & Tape-Authoritative Pre-F0 Determinism**:
   - Added persistent **`auto_skip_cg_delay`** (`0..3600` ticks, default `0`) configurable via `TAS -> Config` (slider + `0T / 20T / 25T / 30T` presets), `$rng tas config auto_skip_cg_delay <N>`, or `mhw_tas.ini` to wait `N` skippable cutscene ticks before triggering auto-skip.
   - **Per-Tape Recording & Replay Enforcement**: Recordings and blank `Restart F0` latches stamp exact opening CG policy (`auto_skip_cg` — auto-skip, manual skip, or unskipped `auto_skip_cg = 0` — plus `cg_skip_delay_ticks`) into `.mtas` `[meta]`. During playback, `verify`, or tape restarts, the engine pre-locks `targetFps_` in `BeginRestartSequence`, enforces the tape's own CG skip policy regardless of live UI settings, and blocks live manual CG skip inputs to eliminate pre-F0 timing drift.
@@ -19,7 +42,7 @@ Deterministic Tool-Assisted Speedrun (TAS) runtime engine and standalone Dear Im
 
 ### Core v1.1.0 Milestones
 - **DX11 Path P1 0-ULP Real-Time Rewind & 5 Savestate Slots (`mhw_tas_boot.dll` + `src/state_runtime/`)**:
-  - Pre-`MtMain` boot segregation DLL **`mhw_tas_boot.dll`** (81 byte-verified hook prologues, 16-byte atomic CAS safe, zero collision with `rng_tas.dll`, imports `KERNEL32.dll` only) isolating heap slots (`Slot 0x21/0x22`) and epoch refcounts before engine allocator init.
+  - Pre-`MtMain` boot segregation DLL **`mhw_tas_boot.dll`** (82 byte-verified hook prologues, 16-byte atomic CAS safe, zero collision with `rng_tas.dll`, imports `KERNEL32.dll` only) isolating heap slots (`Slot 0x21/0x22`) and epoch refcounts before engine allocator init, with an exit-time guard for the boot header-page allocator `operator delete` path.
   - Full **0-ULP frame-accurate Rewind** (`-1F` / `-10F` / `-60F` / `-300F` / arbitrary frame / marker / first-desync jump) and **`S1..S5` Savestates** under DX11; gracefully falls back to `DX12:RERUN` mode under DX12 (recording, playback, Turbo FF, Studio, and Rerun-to-Frame remain fully functional).
   - Configurable checkpoint RAM budget (`256..4096 MB`, UI presets `512 / 1024 / 2048 MB`), keyframe interval (`15..600 F`, UI presets `30 / 60 / 120 F`), and opt-in dangling-pointer diagnostic scan (`rewind_diag_scan`).
 - **Studio-Parity In-Game 6-Sub-View Overlay Drawer + 4 HUD Widgets + 12 Global Hotkeys ([`mhw-overlay`](https://github.com/Miraboreasyu/mhw-overlay) ABI v1)**:
@@ -28,7 +51,7 @@ Deterministic Tool-Assisted Speedrun (TAS) runtime engine and standalone Dear Im
   - **12 Zero-Collision Global Hotkeys** (`F6` 1-tap Pause & Open directly into `TAS -> Play` / 2nd tap Resume & Close, `Pause`, `F7`, `F8`/`Shift+F8`, `PageDown`/`Shift+PageDown`/`PageUp`, `F5`/`Shift+F5`, `Alt+F6`, `Alt+F8`), toggleable in-game and customizable in `mhw_tas.ini` `[hotkeys]`.
 - **31 Byte-Verified Engine Hooks + 1 MIRA RNG Pre-Hook + Patch P1**:
   - Adds `sMhMain::move`, `WwiseQueue1::drain`, `sMhCamera::move`, and `sMhRender::updateDynamicResolution` freeze hooks for rock-solid rewind boundaries and 0-ULP coexistence with [`mhw-dynres`](https://github.com/Miraboreasyu/mhw-dynres).
-- **Expanded Offline Verification**: **67/67 offline unit, IPC, rewind & overlay UI regression suites PASS**, plus 81/81 boot hook + 31/31 TAS hook byte-level prologue verification.
+- **Expanded Offline Verification**: **70/70 offline unit, IPC, rewind, overlay UI & embedded-loadout regression suites PASS**, plus 82/82 boot hook + 31/31 TAS hook byte-level prologue verification.
 
 ### Core Foundation (from v1.0.0)
 - Deterministic `30..240` FPS (`60`, `90`, `120`, `144`, `165`, `240`) virtual clock and full multi-device input capture & replay (gamepad, 102-action KBM + UI bitmaps, hotbars, mouse wheel, zero-parallax `uMhCamera` pitch/yaw sync).
@@ -53,16 +76,16 @@ Deterministic Tool-Assisted Speedrun (TAS) runtime engine and standalone Dear Im
 
 ---
 
-## Installing v1.1.1 Release Archives
+## Installing v1.2.0 Release Archives
 
 Download the two clean archives from [Releases](https://github.com/Miraboreasyu/mhw-tas/releases):
 
-1. **`mhw-tas-plugin-v1.1.1.zip`**
+1. **`mhw-tas-plugin-v1.2.0.zip`**
    - Contains **only** the two game-loaded DLLs:
      - `nativePC/plugins/mhw_tas_boot.dll` (pre-`MtMain` boot segregation DLL)
      - `nativePC/plugins/mhw_rng/rng_tas.dll` (MIRA TAS runtime sub-plugin)
    - Extract directly into `<GameDir>\`.
-2. **`mhw-tas-studio-v1.1.1.zip`**
+2. **`mhw-tas-studio-v1.2.0.zip`**
    - Contains `mhw_tas_studio.exe` only.
    - Extract to any folder and launch directly (optionally pass `--tape path\to\tape.mtas` or `--pid <pid>`).
 
@@ -98,14 +121,15 @@ build.bat --dev --deploy
 :: 3. Build standalone build\mhw_tas_studio.exe
 studio\build_studio.bat
 
-:: 4. Verify all 81 boot hook prologues, zero collisions & KERNEL32.dll-only imports
+:: 4. Verify all 82 boot hook prologues, zero collisions & KERNEL32.dll-only imports
 python boot\verify_boot_prologues.py
 
-:: 5. Run all 67 offline unit, IPC, rewind & overlay regression suites
+:: 5. Run all 70 offline unit, IPC, rewind, overlay & embedded-loadout regression suites
 ::    (Set MHW_TEXT_BIN=path\to\text_1523.bin to verify all 31 hook prologues byte-for-byte)
 run_tests.bat
 
-:: 6. Build and verify clean v1.1.1 release archives under dist\
+:: 6. Build and verify clean v1.2.0 release archives under dist\
+::    (mhw-tas-plugin-v1.2.0.zip / mhw-tas-studio-v1.2.0.zip)
 python tools\package_release.py
 python tools\package_release.py --check
 ```
@@ -114,4 +138,4 @@ python tools\package_release.py --check
 
 ## License
 
-Licensed under the [MIT License](LICENSE). See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for third-party component attributions.
+This project uses the custom source-available **MIT + NO ANTHROPIC License (`MITNA-Strict-1.0`, SPDX: `LicenseRef-MITNA-Strict-1.0`)**; see [LICENSE](LICENSE). It reproduces the unmodified MIT text and adds NA-STRICT-1.0 restrictions. It is **not an OSI-approved open-source license and is not plain MIT**. Third-party component attributions are listed in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

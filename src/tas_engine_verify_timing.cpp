@@ -503,6 +503,9 @@ void TasEngine::OnMainUpdateTiming(std::uintptr_t mhMain) noexcept {
     // 2a0. Recording lifecycle: mid-recording multiplayer stop (#69), quest Clear/Fail latch & Quest-Leave auto-save (#65/#67)
     StepRecordingLifecycleOnMainThread(mhMain);
 
+    // 2a0b. Zero-hook scratch loadout fallback: restore overrides if native exit cleared save+0x2691A0
+    PollScratchEquipExitOnMainThread();
+
     // 2a1. Auto-Record watchdog: detect solo quest depart / BetterINQ reset while IDLE (#65/#69)
     StepAutoRecWatchdogOnMainThread(mhMain);
 
@@ -521,43 +524,127 @@ void TasEngine::OnMainUpdateTiming(std::uintptr_t mhMain) noexcept {
         AdvanceVerify10Trial(mhMain);
     }
 
-    // 3. Evaluate 0-overshoot Auto-Pause at Frame K / tape end BEFORE calling orig
+    // 3. Evaluate 0-overshoot Auto-Pause (or natural Play-End Continue / EndQuest) at Frame K / tape end BEFORE calling orig
     if (pendingAutoPause_) {
         pendingAutoPause_ = false;
-        const EngineMode prevMode = static_cast<EngineMode>(mode_.load(std::memory_order_acquire));
-        CancelCondStepInternal();
-        hasActiveInjectFrame_.store(false, std::memory_order_release);
-        ApplyTurboState(mhMain, false);
-        ApplyPauseRegisters(mhMain, true, 0);
-        const std::uint32_t curF = curFrame_.load(std::memory_order_acquire);
-        paused_.store(true, std::memory_order_release);
-        const bool wasRec = (prevMode == EngineMode::Recording);
-        const bool wasCatchup = rewindCatchupActive_;
-        const bool wantSplice = rewindSpliceAfter_;
+        const EngineMode    prevMode   = static_cast<EngineMode>(mode_.load(std::memory_order_acquire));
+        const bool          hadFfTgt   = hasFfTarget_.load(std::memory_order_acquire);
+        const std::uint32_t curF       = curFrame_.load(std::memory_order_acquire);
+        const bool          wasRec     = (prevMode == EngineMode::Recording);
+        const bool          wasCatchup = rewindCatchupActive_;
+        const bool          wantSplice = rewindSpliceAfter_;
         rewindCatchupActive_  = false;
         rewindSpliceAfter_    = false;
         rewind_.SetCatchupActive(false);
 
-        pausedFromRecording_.store(wasRec, std::memory_order_release);
-        pausedFromPlaying_.store(!wasRec && curF < frames_.size(), std::memory_order_release);
+        const TasPlayEndMode endMode = GetPlayEndMode();
+        const bool isNaturalFullPlayEnd =
+            (prevMode == EngineMode::Playing) &&
+            !wasCatchup &&
+            !wantSplice &&
+            !hadFfTgt &&
+            (curF >= frames_.size()) &&
+            (endMode != TasPlayEndMode::Pause);
+
+        CancelCondStepInternal();
+        hasActiveInjectFrame_.store(false, std::memory_order_release);
         hasFfTarget_.store(false, std::memory_order_release);
-        mode_.store(static_cast<std::uint8_t>(EngineMode::Paused), std::memory_order_release);
-        shmDirty_.store(true, std::memory_order_release);
-        if (wantSplice) {
-            (void)ExecuteTakeOverSpliceOnMainThread(mhMain, /*startPaused=*/true, 0U);
+
+        if (isNaturalFullPlayEnd) {
+            paused_.store(false, std::memory_order_release);
+            pausedFromRecording_.store(false, std::memory_order_release);
+            pausedFromPlaying_.store(false, std::memory_order_release);
+            latchReleasePending_.store(false, std::memory_order_release);
+            hasPrevPlaySnap_                 = false;
+            autoRecWatcherInit_              = false;
+            autoRecSuppressedUntilNextQuest_ = true;
+            LogWwiseHealthOnMainThread(
+                (endMode == TasPlayEndMode::EndQuest) ? "play-end-quest" : "play-end-continue");
+            CancelRewindTransientOnMainThread();
+            rewind_.ClearAll("play_end");
+            RestoreAllEngineOverrides(mhMain);
+            mode_.store(static_cast<std::uint8_t>(EngineMode::Idle), std::memory_order_release);
+            shmDirty_.store(true, std::memory_order_release);
+
+            const bool zeroDesyncs =
+                !refFingerprints_.empty() && !hasFirstDivergence_.load(std::memory_order_acquire);
+            if (endMode == TasPlayEndMode::EndQuest) {
+                bool           inQEnd = false;
+                std::uint32_t  qidEnd = 0U;
+                std::uintptr_t plEnd  = 0U;
+                PollRestartWorldState(inQEnd, qidEnd, plEnd);
+                const bool biqConn = betterInq_.EnsureConnected();
+                BetterINQ_Status endBiSt{};
+                const bool gotEndBiSt = biqConn && betterInq_.GetStatus(endBiSt);
+                const bool questEnded = ReadQuestEndedStateSEH(exeBase_, exeEnd_, gotEndBiSt, endBiSt);
+                if (inQEnd && !questEnded && plEnd != 0U && !CheckMultiplayerQuestNow(inQEnd)) {
+                    MantleCleanupDiag mDiag{};
+                    (void)ForceUnequipMantleBeforeRestartSEH(exeBase_, exeEnd_, plEnd,
+                                                             /*allowNativeCall=*/true, &mDiag);
+                }
+                std::uint64_t reqId  = 0ULL;
+                std::int32_t  apiErr = BETTERINQ_OK;
+                const bool resetSent = biqConn && betterInq_.RequestResetOnly(&reqId, &apiErr);
+                if (host_ && host_->Log) {
+                    host_->Log(selfId_,
+                               "[tas] Play-end (%s) @ F%u: released to IDLE, BetterINQ RequestResetOnly=%d (reqId=%llu, err=%s, questEnded=%d)",
+                               PlayEndModeName(endMode), curF, resetSent ? 1 : 0,
+                               static_cast<unsigned long long>(reqId),
+                               BetterInqClient::ResultName(apiErr), questEnded ? 1 : 0);
+                }
+                if (host_ && host_->ChatPrintfAsync) {
+                    if (resetSent) {
+                        if (zeroDesyncs) {
+                            host_->ChatPrintfAsync(
+                                "[tas] Playback finished at Frame %u (0 desyncs vs %zu refFPs) -> ending quest.",
+                                curF, refFingerprints_.size());
+                        } else {
+                            host_->ChatPrintfAsync("[tas] Playback finished at Frame %u -> ending quest.", curF);
+                        }
+                    } else {
+                        host_->ChatPrintfAsync(
+                            "[tas] Playback finished at Frame %u -> unfrozen (BetterINQ ResetOnly unavailable: %s).",
+                            curF, biqConn ? BetterInqClient::ResultName(apiErr) : "not connected");
+                    }
+                }
+            } else {
+                if (host_ && host_->Log) {
+                    host_->Log(selfId_, "[tas] Play-end (continue) @ F%u: released to live gameplay (IDLE).", curF);
+                }
+                if (host_ && host_->ChatPrintfAsync) {
+                    if (zeroDesyncs) {
+                        host_->ChatPrintfAsync(
+                            "[tas] Playback finished at Frame %u (0 desyncs vs %zu refFPs) -> continuing live.",
+                            curF, refFingerprints_.size());
+                    } else {
+                        host_->ChatPrintfAsync("[tas] Playback finished at Frame %u -> continuing live.", curF);
+                    }
+                }
+            }
         } else {
-            LogWwiseHealthOnMainThread(wasCatchup ? "rewind-catchup" : "auto-pause");
-            if (host_ && host_->ChatPrintfAsync) {
-                if (wasCatchup) {
-                    host_->ChatPrintfAsync("[tas] Rewound to Frame %u (paused).", curF);
-                } else if (!refFingerprints_.empty() && !hasFirstDivergence_.load(std::memory_order_acquire)) {
-                    host_->ChatPrintfAsync(
-                        "[tas] Auto-paused at Frame %u (0-frame overshoot, 0 desyncs vs %zu refFPs; type '$rng tas stop' or '$rng tas resume' to unfreeze).",
-                        curF, refFingerprints_.size());
-                } else {
-                    host_->ChatPrintfAsync(
-                        "[tas] Auto-paused at Frame %u (0-frame overshoot; type '$rng tas stop' or '$rng tas resume' to unfreeze).",
-                        curF);
+            ApplyTurboState(mhMain, false);
+            ApplyPauseRegisters(mhMain, true, 0);
+            paused_.store(true, std::memory_order_release);
+            pausedFromRecording_.store(wasRec, std::memory_order_release);
+            pausedFromPlaying_.store(!wasRec && curF < frames_.size(), std::memory_order_release);
+            mode_.store(static_cast<std::uint8_t>(EngineMode::Paused), std::memory_order_release);
+            shmDirty_.store(true, std::memory_order_release);
+            if (wantSplice) {
+                (void)ExecuteTakeOverSpliceOnMainThread(mhMain, /*startPaused=*/true, 0U);
+            } else {
+                LogWwiseHealthOnMainThread(wasCatchup ? "rewind-catchup" : "auto-pause");
+                if (host_ && host_->ChatPrintfAsync) {
+                    if (wasCatchup) {
+                        host_->ChatPrintfAsync("[tas] Rewound to Frame %u (paused).", curF);
+                    } else if (!refFingerprints_.empty() && !hasFirstDivergence_.load(std::memory_order_acquire)) {
+                        host_->ChatPrintfAsync(
+                            "[tas] Auto-paused at Frame %u (0-frame overshoot, 0 desyncs vs %zu refFPs; type '$rng tas stop' or '$rng tas resume' to unfreeze).",
+                            curF, refFingerprints_.size());
+                    } else {
+                        host_->ChatPrintfAsync(
+                            "[tas] Auto-paused at Frame %u (0-frame overshoot; type '$rng tas stop' or '$rng tas resume' to unfreeze).",
+                            curF);
+                    }
                 }
             }
         }
@@ -969,6 +1056,7 @@ void TasEngine::RestoreRewindPlaybackState(const TasRewindPlaybackState& st) noe
     prevPlayFp_        = st.prevPlayFp;
     prevPlaySnap_      = st.prevPlaySnap;
     firstDivergence_   = st.firstDivergence;
+    ResetPlayUlpDriftTrackers();
     shmDirty_.store(true, std::memory_order_release);
 }
 

@@ -45,6 +45,50 @@ enum class TasFfMode : std::uint8_t {
     RenderSkip = 1  // Turbo Tier-2: safe synchronous render-skip with periodic preview frames
 };
 
+enum class TasPlayEndMode : std::uint8_t {
+    Pause    = 0, // Default: 0-overshoot Auto-Pause at final frame
+    EndQuest = 1, // Stop TAS & end quest (BetterINQ ResetOnly: skips clear countdown or exits to Hub)
+    Continue = 2  // Stop TAS & unfreeze into live gameplay
+};
+
+inline constexpr const char* PlayEndModeName(TasPlayEndMode m) noexcept {
+    switch (m) {
+        case TasPlayEndMode::Pause:    return "pause";
+        case TasPlayEndMode::EndQuest: return "end_quest";
+        case TasPlayEndMode::Continue: return "continue";
+        default:                       return "pause";
+    }
+}
+
+inline bool ParsePlayEndModeStr(const char* raw, TasPlayEndMode& outMode) noexcept {
+    if (!raw || raw[0] == '\0') return false;
+    auto ieq = [](const char* a, const char* b) noexcept -> bool {
+        while (*a && *b) {
+            unsigned char ca = static_cast<unsigned char>(*a++);
+            unsigned char cb = static_cast<unsigned char>(*b++);
+            if (ca >= 'A' && ca <= 'Z') ca = static_cast<unsigned char>(ca - 'A' + 'a');
+            if (cb >= 'A' && cb <= 'Z') cb = static_cast<unsigned char>(cb - 'A' + 'a');
+            if (ca != cb) return false;
+        }
+        return *a == '\0' && *b == '\0';
+    };
+    if (ieq(raw, "pause") || ieq(raw, "0") || ieq(raw, "freeze")) {
+        outMode = TasPlayEndMode::Pause;
+        return true;
+    }
+    if (ieq(raw, "end_quest") || ieq(raw, "endquest") || ieq(raw, "end") ||
+        ieq(raw, "quest") || ieq(raw, "hub") || ieq(raw, "reset") || ieq(raw, "1")) {
+        outMode = TasPlayEndMode::EndQuest;
+        return true;
+    }
+    if (ieq(raw, "continue") || ieq(raw, "unfreeze") || ieq(raw, "resume") ||
+        ieq(raw, "stop") || ieq(raw, "live") || ieq(raw, "2")) {
+        outMode = TasPlayEndMode::Continue;
+        return true;
+    }
+    return false;
+}
+
 constexpr std::uint16_t kTasFfPreviewMinMs     = 16U;
 constexpr std::uint16_t kTasFfPreviewMaxMs     = 1000U;
 constexpr std::uint16_t kTasFfPreviewDefaultMs = 100U;
@@ -181,7 +225,7 @@ struct alignas(8) TasShmBody {
     float                liveSimFps;          // Rolling wall-clock simulation FPS (updated ~every 250ms)
     std::uint16_t        ffPreviewMs;         // Turbo Tier-2 preview frame interval in ms (16..1000, default 100)
     std::uint8_t         ffMtPacked;          // bits 0..1: tier, bits 2..3: 1x mode, bits 4..7: effThreads (1..15, 0=legacy)
-    std::uint8_t         ffMtPad;             // Explicit padding (0)
+    std::uint8_t         playEndMode;         // TasPlayEndMode: 0 = Pause (default), 1 = EndQuest, 2 = Continue
     char                 tapeBiqSetName[128]; // Loaded/recorded tape [betterinq] set_name
     char                 tapeBiqFoodName[64]; // Loaded/recorded tape [betterinq] food_name
 
@@ -189,7 +233,15 @@ struct alignas(8) TasShmBody {
     TasFingerprintDiff   firstDivergence;
     TasDesyncFingerprint fpRing[kTasShmFpRingSz]; // 16,384 bytes
     TasShmRewindInfo     rewind;                  // SHM v3 tail (120 bytes)
+    std::uint8_t         equipFlagsPacked;        // bits: 0=hasEquip, 1=hasItems, 2=applyEquip, 3=applyLayered, 4=applyItems, 5=embedOnRecord
 };
+
+constexpr std::uint8_t kShmEquipHasEquip     = (1U << 0);
+constexpr std::uint8_t kShmEquipHasItems     = (1U << 1);
+constexpr std::uint8_t kShmEquipApplyEquip   = (1U << 2);
+constexpr std::uint8_t kShmEquipApplyLayered = (1U << 3);
+constexpr std::uint8_t kShmEquipApplyItems   = (1U << 4);
+constexpr std::uint8_t kShmEquipEmbedOnRec   = (1U << 5);
 static_assert(std::is_trivially_copyable_v<TasShmBody>, "TasShmBody must be POD");
 static_assert(sizeof(TasShmBody) <= (kTasShmSize - 64U), "TasShmBody must fit in 64KB - 64B header");
 
@@ -263,6 +315,7 @@ enum class TasIpcOp : std::uint16_t {
     SetFfMode       = 26,
     SetAutoRec      = 27,
     SetFfMt1x       = 28,
+    SetPlayEndMode  = 29,
 
     // Input Latch
     SetLatch        = 30,
@@ -272,6 +325,7 @@ enum class TasIpcOp : std::uint16_t {
     SaveTape        = 40,
     LoadTape        = 41,
     GetTapeMeta     = 42,
+    RenameTape      = 43,
 
     // Hot-Edit Frame Buffer Operations (strictly main-thread executed)
     GetFramesRange  = 50,
@@ -291,6 +345,9 @@ enum class TasIpcOp : std::uint16_t {
     GetBetterInqSets = 72,
     SetTapeBiqMeta   = 73,
     ApplyTapeRng     = 74,
+    StampTapeEquip   = 75,
+    SetEquipConfig   = 76,
+    StampEquipFromBiq= 77,
 
     // Rewind & Savestate Slots
     RewindTo         = 80,
@@ -299,7 +356,7 @@ enum class TasIpcOp : std::uint16_t {
     RewindClear      = 83,
     RewindSetConfig  = 84,
 
-    // Response envelope opcode (reply to any request)
+        // Response envelope opcode (reply to any request)
     Response        = 0x8000U
 };
 
@@ -315,6 +372,20 @@ enum class TasIpcStatus : std::int32_t {
 };
 
 #pragma pack(push, 4)
+struct TasIpcEquipConfigReq {
+    std::uint8_t applyEquip;      // 0=off, 1=on, 0xFF=unchanged
+    std::uint8_t applyLayered;    // 0=off, 1=on, 0xFF=unchanged
+    std::uint8_t applyItems;      // 0=off, 1=on, 0xFF=unchanged
+    std::uint8_t embedOnRecord;   // 0=off, 1=on, 0xFF=unchanged
+    std::uint8_t clearTapeEquip;  // 1=clear [equip]/[items] from current loaded tape and save
+    std::uint8_t reserved[3];
+};
+
+struct TasIpcStampBiqEquipReq {
+    std::int32_t setId;           // <=0 means use active Better-IN-Q set
+    char         tapeName[128];   // empty = current loaded tape
+};
+
 struct TasIpcMsgHeader {
     std::uint32_t magic;       // kTasIpcMagic
     std::uint16_t version;     // kTasIpcVersion
@@ -449,10 +520,22 @@ struct TasIpcSetFfMt1xReq {
 };
 static_assert(sizeof(TasIpcSetFfMt1xReq) == 8, "TasIpcSetFfMt1xReq must be 8 bytes");
 
+struct TasIpcSetPlayEndModeReq {
+    std::uint32_t playEndMode; // TasPlayEndMode: 0 = Pause, 1 = EndQuest, 2 = Continue
+    std::uint32_t reserved;    // Must be 0
+};
+static_assert(sizeof(TasIpcSetPlayEndModeReq) == 8, "TasIpcSetPlayEndModeReq must be 8 bytes");
+
 struct TasIpcTapeNameReq {
     char tapeName[64];
 };
 static_assert(sizeof(TasIpcTapeNameReq) == 64, "TasIpcTapeNameReq must be 64 bytes");
+
+struct TasIpcRenameTapeReq {
+    char oldName[64];          // Empty = rename currently active tape
+    char newName[64];          // Target tape name (e.g. "fatalis_potbomb" or "auto/keep_auto")
+};
+static_assert(sizeof(TasIpcRenameTapeReq) == 128, "TasIpcRenameTapeReq must be 128 bytes");
 
 struct TasIpcFramesRangeReq {
     std::uint32_t startFrame;

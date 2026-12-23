@@ -24,7 +24,7 @@ bool ParseTapeMtasImpl(const std::string& text,
     TasTapeMeta tmpMeta{};
     std::vector<TasTapeMarker> tmpMarkers;
 
-    enum class Section { None, Meta, BetterInq, Rng, ThkPresetBody, Markers, Inputs };
+    enum class Section { None, Meta, BetterInq, Rng, Equip, Items, ItemHide, Food, Options, ThkPresetBody, Markers, Inputs };
     Section sec = Section::None;
     bool sawMeta   = false;
     bool sawInputs = false;
@@ -86,6 +86,11 @@ bool ParseTapeMtasImpl(const std::string& text,
             if (name == "meta")                 { sec = Section::Meta; sawMeta = true; }
             else if (name == "betterinq")       sec = Section::BetterInq;
             else if (name == "rng")             sec = Section::Rng;
+            else if (name == "equip")           sec = Section::Equip;
+            else if (name == "items")           sec = Section::Items;
+            else if (name == "item_hide")       sec = Section::ItemHide;
+            else if (name == "food")            sec = Section::Food;
+            else if (name == "options")         sec = Section::Options;
             else if (name == "thk_preset_body") sec = Section::ThkPresetBody;
             else if (name == "markers")         sec = Section::Markers;
             else if (name == "inputs") {
@@ -97,7 +102,9 @@ bool ParseTapeMtasImpl(const std::string& text,
             continue;
         }
 
-        if (sec == Section::Meta || sec == Section::BetterInq || sec == Section::Rng || sec == Section::Markers) {
+        if (sec == Section::Meta || sec == Section::BetterInq || sec == Section::Rng ||
+            sec == Section::Equip || sec == Section::Items || sec == Section::ItemHide ||
+            sec == Section::Food || sec == Section::Options || sec == Section::Markers) {
             const std::size_t eq = line.find('=');
             if (eq == std::string::npos) continue;
             const std::string key = Trim(line.substr(0U, eq));
@@ -206,6 +213,76 @@ bool ParseTapeMtasImpl(const std::string& text,
                 } else if (keyLow == "sweetspot_mode") {
                     const std::string sm = Unquote(val);
                     tmpMeta.rngSweetspotMode = sm.empty() ? "vanilla" : sm;
+                }
+            } else if (sec == Section::Equip) {
+                if (keyLow == "blob") {
+                    const std::string b64 = Unquote(val);
+                    std::string decErr;
+                    if (!DecodeCustomEquipBase64(b64, tmpMeta.embeddedEquip, &decErr)) {
+                        if (outErr) {
+                            char buf[192]{};
+                            std::snprintf(buf, sizeof(buf), "Line %u: invalid [equip] blob: %s", lineNum, decErr.c_str());
+                            *outErr = buf;
+                        }
+                        return false;
+                    }
+                    tmpMeta.hasEmbeddedEquip = true;
+                }
+            } else if (sec == Section::Items) {
+                if (keyLow == "blob") {
+                    const std::string b64 = Unquote(val);
+                    std::string decErr;
+                    if (!DecodeCustomItemsBase64(b64, tmpMeta.embeddedItems, &decErr)) {
+                        if (outErr) {
+                            char buf[192]{};
+                            std::snprintf(buf, sizeof(buf), "Line %u: invalid [items] blob: %s", lineNum, decErr.c_str());
+                            *outErr = buf;
+                        }
+                        return false;
+                    }
+                    tmpMeta.hasEmbeddedItems = true;
+                }
+            } else if (sec == Section::ItemHide) {
+                if (keyLow == "blob") {
+                    const std::string b64 = Unquote(val);
+                    std::string decErr;
+                    if (!DecodeHiddenItemBitsBase64(b64, tmpMeta.hiddenItemBits, &decErr)) {
+                        if (outErr) {
+                            char buf[192]{};
+                            std::snprintf(buf, sizeof(buf), "Line %u: invalid [item_hide] blob: %s", lineNum, decErr.c_str());
+                            *outErr = buf;
+                        }
+                        return false;
+                    }
+                    tmpMeta.hasHiddenItemBits = true;
+                }
+            } else if (sec == Section::Food) {
+                if (keyLow == "blob") {
+                    const std::string b64 = Unquote(val);
+                    std::string decErr;
+                    if (!DecodeFoodStatsBase64(b64, tmpMeta.embeddedFood, &decErr)) {
+                        if (outErr) {
+                            char buf[192]{};
+                            std::snprintf(buf, sizeof(buf), "Line %u: invalid [food] blob: %s", lineNum, decErr.c_str());
+                            *outErr = buf;
+                        }
+                        return false;
+                    }
+                    tmpMeta.hasEmbeddedFood = true;
+                }
+            } else if (sec == Section::Options) {
+                if (keyLow == "blob") {
+                    const std::string b64 = Unquote(val);
+                    std::string decErr;
+                    if (!DecodeGameOptionsBase64(b64, tmpMeta.embeddedOptions, &decErr)) {
+                        if (outErr) {
+                            char buf[192]{};
+                            std::snprintf(buf, sizeof(buf), "Line %u: invalid [options] blob: %s", lineNum, decErr.c_str());
+                            *outErr = buf;
+                        }
+                        return false;
+                    }
+                    tmpMeta.hasEmbeddedOptions = true;
                 }
             } else if (sec == Section::Markers) {
                 TasTapeMarker m{};

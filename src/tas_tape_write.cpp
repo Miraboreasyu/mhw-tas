@@ -105,6 +105,36 @@ bool SerializeTapeMtas(const PagedFrameBuffer& frames,
         AppendFmt(outText, "sweetspot_mode = %s\n", QuoteString(meta.rngSweetspotMode).c_str());
     }
 
+    if (meta.hasEmbeddedEquip) {
+        const std::string b64 = EncodeCustomEquipBase64(meta.embeddedEquip);
+        AppendFmt(outText, "\n[equip]\n");
+        AppendFmt(outText, "blob = %s\n", QuoteString(b64).c_str());
+    }
+
+    if (meta.hasEmbeddedItems) {
+        const std::string b64 = EncodeCustomItemsBase64(meta.embeddedItems);
+        AppendFmt(outText, "\n[items]\n");
+        AppendFmt(outText, "blob = %s\n", QuoteString(b64).c_str());
+    }
+
+    if (meta.hasHiddenItemBits) {
+        const std::string b64 = EncodeHiddenItemBitsBase64(meta.hiddenItemBits);
+        AppendFmt(outText, "\n[item_hide]\n");
+        AppendFmt(outText, "blob = %s\n", QuoteString(b64).c_str());
+    }
+
+    if (meta.hasEmbeddedFood) {
+        const std::string b64 = EncodeFoodStatsBase64(meta.embeddedFood);
+        AppendFmt(outText, "\n[food]\n");
+        AppendFmt(outText, "blob = %s\n", QuoteString(b64).c_str());
+    }
+
+    if (meta.hasEmbeddedOptions) {
+        const std::string b64 = EncodeGameOptionsBase64(meta.embeddedOptions);
+        AppendFmt(outText, "\n[options]\n");
+        AppendFmt(outText, "blob = %s\n", QuoteString(b64).c_str());
+    }
+
     if (!meta.rngThkPresetBody.empty()) {
         AppendFmt(outText, "\n[thk_preset_body]\n");
         const std::string& body = meta.rngThkPresetBody;

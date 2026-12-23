@@ -169,7 +169,17 @@ void TasEngine::StepRestartStateMachine(std::uintptr_t mhMain) noexcept {
             const bool gateNotLoading = restartUseEarlyCtrlAnchor_ ? (!isSolidLoading) : (!isLoading);
             prevCmdAllowed_ = (gateNotLoading && inQuest) &&
                               CheckPlayerControllableSEH(exeBase_, exeEnd_, curPl, cmdCtrl);
-            waitingControlPlTicks_ = 0U;
+            waitingControlPlTicks_     = 0U;
+            // If pre-depart already applied the embedded loadout and armed stage/reset persistence,
+            // keep earlyEquipAppliedThisLoad_ intact; only clear items flag on in-quest QuickReset
+            // if the tape wasn't already active before entering the previous quest.
+            if (!IsScratchEquipFlagActive(exeBase_)) {
+                earlyItemsAppliedThisLoad_ = false;
+                earlyEquipAppliedThisLoad_ = false;
+                earlyEquipReapplyCount_    = 0U;
+                SetScratchPersistStageInit(false);
+            }
+            ResetScratchStageInitSuppressCount();
             SetRestartStage(RestartStage::WaitingControl);
             if (host_ && host_->Log) {
                 host_->Log(selfId_,
@@ -473,6 +483,32 @@ void TasEngine::StepRestartStateMachine(std::uintptr_t mhMain) noexcept {
                 return;
             } else {
                 questMismatchSinceMs_ = 0ULL;
+            }
+        }
+
+        // Apply embedded equip, items, bar order, 0xAD7 links, radial wheels, hidden-item bits & meal
+        // DURING loading (before uPlayer/HUD construct, and re-applying immediately if stage-init
+        // FUN_14134FEE0(save, 0) clears save+0x2691A0 mid-load) so we NEVER trigger an async
+        // reloadPlayerVisuals() on Frame 0 (which blocks F0 item use and causes F4 root-motion desync).
+        const bool isPlayLikeWc = (wcPostAct == PostRestartAction::Play ||
+                                   wcPostAct == PostRestartAction::Verify10 ||
+                                   wcPostAct == PostRestartAction::AutoVerifyWarmup ||
+                                   (wcPostAct == PostRestartAction::Pause && !frames_.empty()));
+        if (isPlayLikeWc && (isLoading || (inQuest && questId == restartQuestId_))) {
+            EnsureTapeEquipEarlyOnMainThread(curPl, isLoading, inQuest, questId);
+            // Mirror Better-IN-Q: keep pFood+0x19A8 written while loading is active so nothing overwrites it.
+            if (isLoading && earlyItemsAppliedThisLoad_) {
+                std::int32_t fStats[8] = {};
+                bool hasFood = false;
+                {
+                    std::lock_guard<std::mutex> lk(stateMx_);
+                    hasFood = tapeMeta_.hasEmbeddedFood;
+                    if (hasFood) std::memcpy(fStats, tapeMeta_.embeddedFood, sizeof(fStats));
+                }
+                if (hasFood && applyTapeEquip_.load(std::memory_order_acquire) &&
+                    applyTapeItems_.load(std::memory_order_acquire)) {
+                    (void)ApplyFoodStatsToGame(exeBase_, fStats, tasScratchBackup_);
+                }
             }
         }
 

@@ -256,9 +256,13 @@ void TasEngine::StepAutoVerifyTriggerOnMainThread(std::uintptr_t mhMain) noexcep
     std::uintptr_t curPlNow   = 0U;
     PollRestartWorldState(inQuestNow, questIdNow, curPlNow);
     if (!inQuestNow) {
-        autoVerifyWarmupQuestId_ = qid;
-        autoVerifyWarmupTrials_  = autoVerifyJob_.trials;
-        autoVerifyWarmupFfMode_  = autoVerifyJob_.ffMode;
+        ClearHubWarmupContext();
+        hubWarmupCtx_.continuation      = HubWarmupContinuation::Verify10;
+        hubWarmupCtx_.questId           = qid;
+        hubWarmupCtx_.verifyTrials      = autoVerifyJob_.trials;
+        hubWarmupCtx_.verifyFfMode      = autoVerifyJob_.ffMode;
+        hubWarmupCtx_.verifyMaxFrames   = 0U;
+        hubWarmupCtx_.fromDevAutoVerify = true;
         verify10Active_.store(false, std::memory_order_release);
         verify10Trial_.store(0U, std::memory_order_release);
         verify10TotalTrials_.store(autoVerifyJob_.trials, std::memory_order_release);

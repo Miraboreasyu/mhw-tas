@@ -48,10 +48,12 @@ void TasEngine::ExecuteFrame0SyncBarrier(std::uintptr_t mhMain) noexcept {
     EnsureRngTakeoverEnabled(true);
     if (barrierPostAct == PostRestartAction::Play ||
         (barrierPostAct == PostRestartAction::Pause && !frames_.empty()) ||
-        (barrierPostAct == PostRestartAction::Verify10 && !frames_.empty())) {
+        (barrierPostAct == PostRestartAction::Verify10 && !frames_.empty()) ||
+        (barrierPostAct == PostRestartAction::AutoVerifyWarmup && !frames_.empty())) {
         const bool warnOnce = !verify10Active_.load(std::memory_order_acquire) ||
                               (verify10Trial_.load(std::memory_order_acquire) == 0U);
         ApplyTapeRngProfileOnMainThread(warnOnce);
+        ApplyTapeEquipOnMainThread(barrierPostAct == PostRestartAction::AutoVerifyWarmup);
     } else {
         ResetRngPluginsRuntimeOnMainThread();
     }
@@ -99,7 +101,10 @@ void TasEngine::ExecuteFrame0SyncBarrier(std::uintptr_t mhMain) noexcept {
         std::lock_guard<std::mutex> lk(stateMx_);
         if (postAct == PostRestartAction::Record) {
             tapeMeta_.fps = GetTargetFps();
-        } else if (postAct == PostRestartAction::Play || postAct == PostRestartAction::Verify10 || !frames_.empty()) {
+        } else if (postAct == PostRestartAction::Play ||
+                   postAct == PostRestartAction::Verify10 ||
+                   postAct == PostRestartAction::AutoVerifyWarmup ||
+                   !frames_.empty()) {
             const float tfps = SanitizeTargetFps(tapeMeta_.fps);
             tapeMeta_.fps = tfps;
             targetFps_.store(tfps, std::memory_order_release);
@@ -113,9 +118,16 @@ void TasEngine::ExecuteFrame0SyncBarrier(std::uintptr_t mhMain) noexcept {
                              &lookAtReset, &lookAtJoints, &plLookAtCtrlReset,
                              &ubaReset, &ubaJoints, &pendulumReset, &actBlendReset,
                              &animSlotsReset, &animNzOver, &animActNzOver, &animMaxOver);
+    std::uint32_t emF0Count         = 0U;
+    std::uint32_t emAnimSlotsReset  = 0U;
+    std::uint32_t emAnimNzOver      = 0U;
+    std::uint32_t emPurgedCollNodes = 0U;
+    (void)ResetActiveEnemiesF0StateSEH(exeBase_, exeEnd_,
+                                       &emF0Count, &emAnimSlotsReset,
+                                       &emAnimNzOver, &emPurgedCollNodes);
     if (host_ && host_->Log) {
         host_->Log(selfId_,
-                   "[tas] Frame-0 camera/wall-probe/skeleton/anim reset: wallProbe=%d camSpring=%d camDtRing=%d camShldr=%d camLerp=%d hmProx=%d emoteRst=%d purgedCollNodes=%u lookAt=%d(%u) plLookAt=%d uba=%d(%u) pend=%d actBlendRst=%u animSlotsRst=%u(nzOver=%u,actNzOver=%u,maxOver=%.3f,wT=%u)",
+                   "[tas] Frame-0 camera/wall-probe/skeleton/anim reset: wallProbe=%d camSpring=%d camDtRing=%d camShldr=%d camLerp=%d hmProx=%d emoteRst=%d purgedCollNodes=%u lookAt=%d(%u) plLookAt=%d uba=%d(%u) pend=%d actBlendRst=%u animSlotsRst=%u(nzOver=%u,actNzOver=%u,maxOver=%.3f,wT=%u) emUnits=%u emAnimRst=%u(nzOver=%u) emPurgedColl=%u",
                    wallProbeReset ? 1 : 0, camSpringReset ? 1 : 0,
                    camDtRingReset ? 1 : 0, camShoulderReset ? 1 : 0,
                    camLerpReset ? 1 : 0, hmProxReset ? 1 : 0, emoteReset ? 1 : 0,
@@ -125,7 +137,8 @@ void TasEngine::ExecuteFrame0SyncBarrier(std::uintptr_t mhMain) noexcept {
                    ubaReset ? 1 : 0, ubaJoints,
                    pendulumReset ? 1 : 0, actBlendReset,
                    animSlotsReset, animNzOver, animActNzOver,
-                   static_cast<double>(animMaxOver), f0WaitTicks_);
+                   static_cast<double>(animMaxOver), f0WaitTicks_,
+                   emF0Count, emAnimSlotsReset, emAnimNzOver, emPurgedCollNodes);
     }
     StopPadVibrationViaExeSEH(exeBase_, exeEnd_, true);
     ResetInputPlaybackTrackers();
@@ -158,6 +171,7 @@ void TasEngine::ExecuteFrame0SyncBarrier(std::uintptr_t mhMain) noexcept {
         firstDivergence_ = TasFingerprintDiff{};
         hasFirstDivergence_.store(false, std::memory_order_release);
     }
+    ResetPlayUlpDriftTrackers();
     recFingerprints_.clear();
     recFpCount_.store(0U, std::memory_order_release);
     recSnaps_.clear();
@@ -265,6 +279,7 @@ void TasEngine::ExecuteFrame0SyncBarrier(std::uintptr_t mhMain) noexcept {
             SaveUserShortcutPageIfNeeded();
             SnapshotInitialUiStateIntoMeta();
             SnapshotLiveRngProfileIntoMeta(/*isFrame0Latch=*/true);
+            SnapshotLiveEquipIntoMetaOnMainThread();
             // Issue 2A (#126/#127): AutoRec rides BetterINQ's own departure (restartRequestedBiqSetId_ == kBiqSetSkip),
             // so pass kBiqSetAuto to capture the live BetterINQ ActiveSet into `[betterinq]` metadata at Frame-0!
             SnapshotBetterInqIntoTapeMetaOnMainThread(
@@ -413,25 +428,51 @@ void TasEngine::ExecuteFrame0SyncBarrier(std::uintptr_t mhMain) noexcept {
             }
             break;
         }
-#if TAS_DEV_TOOLS
         case PostRestartAction::AutoVerifyWarmup: {
             // Hub warm-up quest entry complete (opening CG auto-skipped, hunter controllable inside Q<qid>):
-            // immediately launch full N-trial verify so ALL 1..N trials share the identical in-quest QuickReset path (#189)!
-            if (host_ && host_->Log) {
-                host_->Log(selfId_,
-                           "[tas] Auto-verify warmup quest entry complete (Q%u) -> launching %u-trial verify...",
-                           autoVerifyWarmupQuestId_, autoVerifyWarmupTrials_);
+            // consume one-shot HubWarmupContext and issue immediate homogeneous in-quest QuickReset (#189)!
+            const HubWarmupContext ctx = hubWarmupCtx_;
+            ClearHubWarmupContext();
+            const std::uint32_t qid = (restartQuestId_ > 0U)
+                                        ? restartQuestId_
+                                        : ((ctx.questId > 0U) ? ctx.questId : addr::kQuestIdFatalis);
+            if (ctx.continuation == HubWarmupContinuation::Play) {
+                if (host_ && host_->Log) {
+                    host_->Log(selfId_,
+                               "[tas] Hub warm-up quest entry complete (Q%u) -> issuing homogeneous in-quest QuickReset for PLAY...",
+                               qid);
+                }
+                if (host_ && host_->ChatPrintfAsync) {
+                    host_->ChatPrintfAsync(
+                        "[tas] Hub warm-up complete (Q%u) -> quick-resetting in-quest for 0-ULP playback...",
+                        qid);
+                }
+                BeginRestartSequence(qid, PostRestartAction::Play, kBiqSetSkip);
+                postRestartTurbo_         = ctx.postTurbo;
+                postRestartHasFfTarget_   = ctx.postHasFfTarget;
+                postRestartSpliceAfter_   = ctx.postSpliceAfter;
+                postRestartFfTargetFrame_ = ctx.postFfTargetFrame;
+                hasActiveInjectFrame_.store(false, std::memory_order_release);
+                ApplyTurboState(mhMain, false);
+                ApplyPauseRegisters(mhMain, false, 0);
+                mode_.store(static_cast<std::uint8_t>(EngineMode::Restarting), std::memory_order_release);
+                shmDirty_.store(true, std::memory_order_release);
+            } else {
+                const std::uint32_t trials = (ctx.verifyTrials >= 2U) ? ctx.verifyTrials : 10U;
+                if (host_ && host_->Log) {
+                    host_->Log(selfId_,
+                               "[tas] Auto-verify warmup quest entry complete (Q%u) -> launching %u-trial verify...",
+                               qid, trials);
+                }
+                if (host_ && host_->ChatPrintfAsync) {
+                    host_->ChatPrintfAsync(
+                        "[tas] Auto-verify warmup quest entry complete (Q%u) -> launching %u-trial verify...",
+                        qid, trials);
+                }
+                StartVerify10OnMainThread(mhMain, qid, trials, ctx.verifyFfMode, kBiqSetSkip, ctx.verifyMaxFrames);
             }
-            if (host_ && host_->ChatPrintfAsync) {
-                host_->ChatPrintfAsync(
-                    "[tas] Auto-verify warmup quest entry complete (Q%u) -> launching %u-trial verify...",
-                    autoVerifyWarmupQuestId_, autoVerifyWarmupTrials_);
-            }
-            StartVerify10OnMainThread(mhMain, autoVerifyWarmupQuestId_,
-                                      autoVerifyWarmupTrials_, autoVerifyWarmupFfMode_);
             break;
         }
-#endif
     }
 }
 
@@ -552,11 +593,11 @@ void TasEngine::AbortRestartOnMainThread(std::uintptr_t mhMain,
                                          const char* abortStatusTag,
                                          const char* reasonDetail) noexcept {
     const bool wasVerify = verify10Active_.load(std::memory_order_acquire);
-#if TAS_DEV_TOOLS
     const bool wasWarmup = (GetPostRestartAction() == PostRestartAction::AutoVerifyWarmup);
-#else
-    constexpr bool wasWarmup = false;
-#endif
+    const HubWarmupContext warmCtx = hubWarmupCtx_;
+    ClearHubWarmupContext();
+    const bool isVerifyWarmup =
+        wasWarmup && (warmCtx.continuation == HubWarmupContinuation::Verify10 || warmCtx.fromDevAutoVerify);
     autoRecActive_ = false;
     autoRecActiveAtomic_.store(false, std::memory_order_release);
     restartExternalBiq_     = false;
@@ -566,19 +607,16 @@ void TasEngine::AbortRestartOnMainThread(std::uintptr_t mhMain,
     restartUseTapeCgPolicy_ = false;
     SetRestartStage(RestartStage::None);
     verify10Active_.store(false, std::memory_order_release);
-    if (wasVerify || wasWarmup) {
+    if (wasVerify || isVerifyWarmup) {
         std::string statusTag;
         try {
             const char* rawTag = abortStatusTag ? abortStatusTag : "ABORTED_RESTART";
-#if TAS_DEV_TOOLS
-            if (wasWarmup && !wasVerify) {
+            if (isVerifyWarmup && !wasVerify) {
                 const char* suffix = (std::strncmp(rawTag, "ABORTED_", 8U) == 0) ? (rawTag + 8U) : rawTag;
                 statusTag = std::string("ABORTED_WARMUP_") + suffix;
                 verify10ReportLines_.push_back(
                     std::string("[abort] Warmup quest entry failed: ") + (reasonDetail ? reasonDetail : "restart aborted"));
-            } else
-#endif
-            {
+            } else {
                 statusTag = rawTag;
                 verify10ReportLines_.push_back(
                     std::string("[abort] ") + (reasonDetail ? reasonDetail : "restart aborted"));
@@ -590,7 +628,7 @@ void TasEngine::AbortRestartOnMainThread(std::uintptr_t mhMain,
     RestoreAllEngineOverrides(mhMain);
     mode_.store(static_cast<std::uint8_t>(EngineMode::Idle), std::memory_order_release);
 #if TAS_DEV_TOOLS
-    if (wasVerify || wasWarmup) {
+    if (wasVerify || (wasWarmup && warmCtx.fromDevAutoVerify)) {
         TriggerAutoVerifyExitIfArmed(mhMain, false,
                                      (wasWarmup && !wasVerify)
                                          ? "ABORTED_WARMUP"
@@ -603,10 +641,8 @@ bool TasEngine::ComputeRestartEarlyCtrlAnchor(PostRestartAction postAction) cons
     switch (postAction) {
         case PostRestartAction::Record:
             return true; // All new recordings latch on the true first controllable frame (`f0_anchor = "ctrl"`).
-#if TAS_DEV_TOOLS
         case PostRestartAction::AutoVerifyWarmup:
-            return false; // Warmup settles cleanly past fade-out before launching verify trials.
-#endif
+            return false; // Warmup settles cleanly past fade-out before launching second QuickReset hop.
         case PostRestartAction::Play: {
             std::lock_guard<std::mutex> lk(stateMx_);
             return IsEarlyCtrlF0Anchor(tapeMeta_.f0Anchor);
@@ -633,6 +669,8 @@ void TasEngine::BeginRestartSequence(std::uint32_t questId,
     restartResolvedBiqSetId_    = kBiqSetSkip;
     try { restartResolvedBiqSetName_.clear(); } catch (...) {}
     restartLoadoutPrepared_     = false;
+    embeddedHubSettlePending_   = false;
+    embeddedHubSettleStartMs_   = 0ULL;
     restartHubPouchRefillOnly_  = false;
     restartHubRefillItemStore_  = 0;
     restartHubRefillFood_       = 0;
@@ -649,11 +687,8 @@ void TasEngine::BeginRestartSequence(std::uint32_t questId,
         const bool replayTapePolicy =
             (postAction == PostRestartAction::Play) ||
             ((postAction == PostRestartAction::Verify10 || postAction == PostRestartAction::Pause) && hasTape);
-        const bool syncTapeFpsNow = replayTapePolicy
-#if TAS_DEV_TOOLS
-            || (postAction == PostRestartAction::AutoVerifyWarmup && hasTape)
-#endif
-            ;
+        const bool syncTapeFpsNow =
+            replayTapePolicy || (postAction == PostRestartAction::AutoVerifyWarmup && hasTape);
         if (syncTapeFpsNow) {
             std::lock_guard<std::mutex> lk(stateMx_);
             const float tfps = SanitizeTargetFps(tapeMeta_.fps);

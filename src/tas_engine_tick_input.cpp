@@ -161,7 +161,7 @@ void TasEngine::FinalizePreviousActiveSimTick() noexcept {
             if (condStepActive_.load(std::memory_order_acquire)) {
                 EvaluateCondStepAfterTick(snap, curMode);
             }
-            PublishShmOnMainThread(&snap, &fp, /*forcePublish=*/true);
+            PublishShmOnMainThread(&snap, &fp, /*forcePublish=*/false);
         }
         return;
     }
@@ -275,21 +275,47 @@ void TasEngine::FinalizePreviousActiveSimTick() noexcept {
             if (!hasFirstDivergence_.load(std::memory_order_acquire) && lastActiveFrame_ < refFingerprints_.size()) {
                 TasFingerprintDiff diff{};
                 if (!CompareFingerprints(refFingerprints_[lastActiveFrame_], fp, diff)) {
-                    {
-                        std::lock_guard<std::mutex> lk(stateMx_);
-                        firstDivergence_ = diff;
-                        hasFirstDivergence_.store(true, std::memory_order_release);
-                    }
-                    WriteDesyncLastFile(lastActiveFrame_, diff, fp, snap);
-                    if (host_ && host_->ChatPrintfAsync) {
-                        host_->ChatPrintfAsync("[tas] DESYNC @ F%u (%s): %s (saved desync_last.txt)",
-                                               diff.frame, DesyncCauseName(diff.cause), diff.message);
-                    }
-                    if (host_ && host_->Log) {
-                        char snapLine[512]{};
-                        FormatSnapshotSummaryLine(snap, snapLine, sizeof(snapLine));
-                        host_->Log(selfId_, "[tas] DESYNC @ F%u (%s): %s | %s",
-                                   diff.frame, DesyncCauseName(diff.cause), diff.message, snapLine);
+                    const TasTelemetrySnapshot* expSnapPtr =
+                        (lastActiveFrame_ < refSnaps_.size()) ? &refSnaps_[lastActiveFrame_] : nullptr;
+                    if (curMode == EngineMode::Playing &&
+                        playUlpTolerance_.load(std::memory_order_acquire) &&
+                        IsBenignSubMmUlpDrift(diff, expSnapPtr, &snap)) {
+                        if (ulpDriftCount_ == 0U) {
+                            firstUlpDriftFrame_ = diff.frame;
+                        }
+                        ++ulpDriftCount_;
+                        const float dpx = diff.actual.plPos[0] - diff.expected.plPos[0];
+                        const float dpy = diff.actual.plPos[1] - diff.expected.plPos[1];
+                        const float dpz = diff.actual.plPos[2] - diff.expected.plPos[2];
+                        const float plD = std::sqrt(dpx * dpx + dpy * dpy + dpz * dpz);
+                        if (std::isfinite(plD) && plD > maxUlpDriftPosCm_) {
+                            maxUlpDriftPosCm_ = plD;
+                        }
+                        if (!ulpDriftLogged_) {
+                            ulpDriftLogged_ = true;
+                            if (host_ && host_->Log) {
+                                host_->Log(selfId_,
+                                           "[tas] Sub-mm float ULP drift @ F%u (%s): %s (actions/HP/RNG exact; continuing strict desync watch)",
+                                           diff.frame, DesyncCauseName(diff.cause), diff.message);
+                            }
+                        }
+                    } else {
+                        {
+                            std::lock_guard<std::mutex> lk(stateMx_);
+                            firstDivergence_ = diff;
+                            hasFirstDivergence_.store(true, std::memory_order_release);
+                        }
+                        WriteDesyncLastFile(lastActiveFrame_, diff, fp, snap);
+                        if (host_ && host_->ChatPrintfAsync) {
+                            host_->ChatPrintfAsync("[tas] DESYNC @ F%u (%s): %s (saved desync_last.txt)",
+                                                   diff.frame, DesyncCauseName(diff.cause), diff.message);
+                        }
+                        if (host_ && host_->Log) {
+                            char snapLine[512]{};
+                            FormatSnapshotSummaryLine(snap, snapLine, sizeof(snapLine));
+                            host_->Log(selfId_, "[tas] DESYNC @ F%u (%s): %s | %s",
+                                       diff.frame, DesyncCauseName(diff.cause), diff.message, snapLine);
+                        }
                     }
                 }
             }
@@ -301,7 +327,7 @@ void TasEngine::FinalizePreviousActiveSimTick() noexcept {
             if (condStepActive_.load(std::memory_order_acquire)) {
                 EvaluateCondStepAfterTick(snap, curMode);
             }
-            PublishShmOnMainThread(&snap, &fp, /*forcePublish=*/!turboActive_.load(std::memory_order_acquire));
+            PublishShmOnMainThread(&snap, &fp, /*forcePublish=*/false);
         }
         return;
     }
@@ -635,15 +661,18 @@ TasEngine::PreFrame0CgPolicy TasEngine::ResolvePreFrame0CgPolicy(EngineMode curM
         pol.allowManualSkip = false;
         return pol;
     }
+    if (inRestart && GetPostRestartAction() == PostRestartAction::AutoVerifyWarmup) {
+        pol.autoSkip = true;
 #if TAS_DEV_TOOLS
-    if (inRestart && GetPostRestartAction() == PostRestartAction::AutoVerifyWarmup &&
-        autoVerifyAutoSkipCgOverride_) {
-        pol.autoSkip        = true;
-        pol.delayTicks      = 0U;
+        pol.delayTicks = autoVerifyAutoSkipCgOverride_
+                           ? 0U
+                           : autoSkipCgDelayTicks_.load(std::memory_order_acquire);
+#else
+        pol.delayTicks = autoSkipCgDelayTicks_.load(std::memory_order_acquire);
+#endif
         pol.allowManualSkip = false;
         return pol;
     }
-#endif
     pol.autoSkip        = IsAutoSkipCgEffective();
     pol.delayTicks      = autoSkipCgDelayTicks_.load(std::memory_order_acquire);
     pol.allowManualSkip = inRestart && !pol.autoSkip;

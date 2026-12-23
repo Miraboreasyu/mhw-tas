@@ -81,6 +81,7 @@ cl.exe /nologo /std:c++17 /O2 /MP /W4 /WX- /EHsc /MT /utf-8 ^
     "%ROOT%tests\test_v100_regressions.cpp" ^
     "%ROOT%tests\test_suite_*.cpp" ^
     "%SRCDIR%\tas_betterinq.cpp" ^
+    "%SRCDIR%\tas_equip_scratch.cpp" ^
     "%SRCDIR%\tas_hook.cpp" ^
     "%SRCDIR%\tas_ipc.cpp" ^
     "%SRCDIR%\tas_overlay_*.cpp" ^

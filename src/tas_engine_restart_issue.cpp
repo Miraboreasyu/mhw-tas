@@ -119,8 +119,22 @@ void TasEngine::StepRestartStageIssueOnMainThread(std::uintptr_t mhMain,
         if (!restartLoadoutPrepared_) {
             std::string resolvedName;
             std::string failReason;
+            bool tapeHasEmbeddedEquip = false;
+            {
+                std::lock_guard<std::mutex> lk(stateMx_);
+                tapeHasEmbeddedEquip = tapeMeta_.hasEmbeddedEquip;
+            }
+            const bool useEmbeddedEquip =
+                tapeHasEmbeddedEquip &&
+                applyTapeEquip_.load(std::memory_order_acquire) &&
+                (postAct == PostRestartAction::Play ||
+                 postAct == PostRestartAction::Verify10 ||
+                 postAct == PostRestartAction::AutoVerifyWarmup ||
+                 (postAct == PostRestartAction::Pause && !frames_.empty()));
+            const std::int32_t requestedBiqSet =
+                useEmbeddedEquip ? kBiqSetSkip : restartRequestedBiqSetId_;
             const std::int32_t targetSet = ResolveTargetBiqSetIdOnMainThread(
-                postAct, restartRequestedBiqSetId_, st, &resolvedName, &failReason);
+                postAct, requestedBiqSet, st, &resolvedName, &failReason);
             if (targetSet == kBiqResolveError) {
                 if (host_ && host_->Log) {
                     host_->Log(selfId_, "[tas] Restart FAILED: %s", failReason.c_str());
@@ -158,7 +172,25 @@ void TasEngine::StepRestartStageIssueOnMainThread(std::uintptr_t mhMain,
             const bool isInQuest = inQuestChk || (st.stage == 2U);
             const bool isInHub   = (!isInQuest) && (st.stage == 1U);
 
-            if (targetSet <= 0) {
+            if (useEmbeddedEquip) {
+                // Skip Better-IN-Q Hub item/food refill completely and apply the tape's embedded
+                // equip, items, bar order, hidden bits & meal ONCE right here before departing!
+                // When departing from Hub, reload the Hub player visuals/weapon and wait briefly
+                // for uWeaponMain to swap & settle before RequestRestart (since Hub->Quest carries
+                // the Hub's uPlayer/uWeaponMain straight into the quest).
+                if (!embeddedHubSettlePending_) {
+                    (void)ApplyTapeEquipBeforeDepartOnMainThread(isInHub);
+                    if (embeddedHubSettlePending_) {
+                        return;
+                    }
+                    restartLoadoutPrepared_ = true;
+                } else {
+                    if (!PollEmbeddedHubSettleOnMainThread(curPlChk, nowMs)) {
+                        return;
+                    }
+                    restartLoadoutPrepared_ = true;
+                }
+            } else if (targetSet <= 0) {
                 // Issue 2B (#126/#127): Hub departure with `set_id = -1` (AutoRec/legacy/cross-user tape or `-1 Keep Current`)
                 // still refills the player's item pouch (and meal if set) via `RequestApplyLoadout(equip=0, ...)` / `RequestPouchRefill`
                 // strictly BEFORE `RequestRestart(Q, setId=-1)` (which zeroes `g.departureItem` & `g.itemLoadout`).
@@ -251,6 +283,37 @@ void TasEngine::StepRestartStageIssueOnMainThread(std::uintptr_t mhMain,
                             host_->ChatPrintfAsync("[tas] Loadout changed (%d -> #%d '%s'): returning to Hub first...",
                                                    currentSetId, targetSet, restartResolvedBiqSetName_.c_str());
                         }
+                        if (hubWarmupQuickReset_.load(std::memory_order_acquire) &&
+                            betterInq_.IsConnected() &&
+                            hubWarmupCtx_.continuation == HubWarmupContinuation::None) {
+                            if (postAct == PostRestartAction::Play &&
+                                !frames_.empty() &&
+                                !refFingerprints_.empty()) {
+                                hubWarmupCtx_.continuation      = HubWarmupContinuation::Play;
+                                hubWarmupCtx_.questId           = restartQuestId_;
+                                hubWarmupCtx_.postTurbo         = postRestartTurbo_;
+                                hubWarmupCtx_.postHasFfTarget   = postRestartHasFfTarget_;
+                                hubWarmupCtx_.postSpliceAfter   = postRestartSpliceAfter_;
+                                hubWarmupCtx_.postFfTargetFrame = postRestartFfTargetFrame_;
+                                postRestartTurbo_         = false;
+                                postRestartHasFfTarget_   = false;
+                                postRestartSpliceAfter_   = false;
+                                postRestartFfTargetFrame_ = 0xFFFFFFFFU;
+                                SetPostRestartAction(PostRestartAction::AutoVerifyWarmup);
+                            } else if (postAct == PostRestartAction::Verify10) {
+                                hubWarmupCtx_.continuation      = HubWarmupContinuation::Verify10;
+                                hubWarmupCtx_.questId           = restartQuestId_;
+                                hubWarmupCtx_.verifyTrials      = verify10TotalTrials_.load(std::memory_order_acquire);
+                                hubWarmupCtx_.verifyFfMode      = verify10FfMode_;
+                                hubWarmupCtx_.verifyMaxFrames   = verify10TargetFrames_;
+                                hubWarmupCtx_.fromDevAutoVerify = false;
+                                verify10Active_.store(false, std::memory_order_release);
+                                verify10RefFpCheckActive_ = false;
+                                try { verify10RefFpDetail_ = "pending_warmup"; } catch (...) {}
+                                mode_.store(static_cast<std::uint8_t>(EngineMode::Restarting), std::memory_order_release);
+                                SetPostRestartAction(PostRestartAction::AutoVerifyWarmup);
+                            }
+                        }
                         restartRetryCount_      = 0U;
                         restartAbortRetryCount_ = 0U;
                         restartNextRetryMs_     = 0ULL;
@@ -293,6 +356,7 @@ void TasEngine::StepRestartStageIssueOnMainThread(std::uintptr_t mhMain,
         // and RNG (`MasterSeed` / `mhw.thk` / `mhw.crit` / sweetspot) BEFORE Better-IN-Q reloads the quest!
         if (postAct == PostRestartAction::Play ||
             postAct == PostRestartAction::Verify10 ||
+            (postAct == PostRestartAction::AutoVerifyWarmup && !frames_.empty()) ||
             (postAct == PostRestartAction::Pause && !frames_.empty())) {
             ApplyTapeInitialUiState();
             if (postAct == PostRestartAction::Play || !frames_.empty()) {
@@ -343,11 +407,26 @@ void TasEngine::StepRestartStageIssueOnMainThread(std::uintptr_t mhMain,
         //   Enqueueing ephemeral `PatchSessionConfig(activeSet=-1, questId=Q, reset=0, acceptOnly=0 [, food])`
         //   strictly before `RequestRestart` executes first in the same FIFO command queue (`0x180019670`),
         //   locking `g.questId == Q` without writing INI on disk.
+        const bool useEmbeddedFood = [&]() noexcept -> bool {
+            if (!applyTapeEquip_.load(std::memory_order_acquire) ||
+                !applyTapeItems_.load(std::memory_order_acquire)) {
+                return false;
+            }
+            const bool isPlayLike = (postAct == PostRestartAction::Play ||
+                                     postAct == PostRestartAction::Verify10 ||
+                                     postAct == PostRestartAction::AutoVerifyWarmup ||
+                                     (postAct == PostRestartAction::Pause && !frames_.empty()));
+            if (!isPlayLike) return false;
+            std::lock_guard<std::mutex> lk(stateMx_);
+            return tapeMeta_.hasEmbeddedFood;
+        }();
+
         const std::int32_t desiredQuest = static_cast<std::int32_t>(restartQuestId_);
         const bool needBiqSessionPatch =
             betterInq_.SupportsPatchSessionConfig() &&
             desiredQuest >= 101 && desiredQuest <= 999999 &&
-            (st.activeSet != -1 || st.questId != desiredQuest || st.reset != 0U || st.acceptOnly != 0U);
+            (st.activeSet != -1 || st.questId != desiredQuest || st.reset != 0U || st.acceptOnly != 0U ||
+             (useEmbeddedFood && st.food != -1));
         if (needBiqSessionPatch) {
             BetterINQ_ConfigPatch patch{};
             patch.structSize = sizeof(BetterINQ_ConfigPatch);
@@ -362,37 +441,45 @@ void TasEngine::StepRestartStageIssueOnMainThread(std::uintptr_t mhMain,
             patch.acceptOnly = 0U;
             patch.wyvern     = 0U;
 
-            // Preserve set-specific custom meal (`set.food`) so patching `activeSet=-1` does not
-            // revert `g.food` (0x18019a35c) back to global `BetterINQ.ini` Food during in-quest/quest-load.
             std::int32_t preservedFood = -1;
-            const std::int32_t lastApp = lastAppliedBiqSetId_.load(std::memory_order_acquire);
-            const std::int32_t mealSrcSet = (restartResolvedBiqSetId_ > 0)
-                ? restartResolvedBiqSetId_
-                : ((lastApp > 0) ? lastApp : EffectiveBiqActiveSet(st));
-            if (mealSrcSet > 0) {
-                std::vector<BetterINQ_SetInfo> patchSets;
-                if (betterInq_.ListSets(patchSets)) {
-                    for (const auto& s : patchSets) {
-                        if (s.id == mealSrcSet) {
-                            if (s.food > 0 && s.food != st.food) {
-                                bool foodValid = true;
-                                std::vector<BetterINQ_FoodInfo> patchFoods;
-                                if (betterInq_.ListFoods(patchFoods) && !patchFoods.empty()) {
-                                    foodValid = false;
-                                    for (const auto& f : patchFoods) {
-                                        if (f.id == s.food && f.deleted == 0U) {
-                                            foodValid = true;
-                                            break;
+            if (useEmbeddedFood) {
+                // Tape carries embedded [food]: explicitly silence Better-IN-Q's global/set meal writer
+                // (`food = -1`, session-only, never writes INI) so BetterINQ's tick loop does NOT
+                // overwrite `pFood+0x19A8` with `[General] Food` during quest loading!
+                patch.fieldMask |= BETTERINQ_PATCH_FOOD;
+                patch.food       = -1;
+            } else {
+                // Preserve set-specific custom meal (`set.food`) so patching `activeSet=-1` does not
+                // revert `g.food` (0x18019a35c) back to global `BetterINQ.ini` Food during in-quest/quest-load.
+                const std::int32_t lastApp = lastAppliedBiqSetId_.load(std::memory_order_acquire);
+                const std::int32_t mealSrcSet = (restartResolvedBiqSetId_ > 0)
+                    ? restartResolvedBiqSetId_
+                    : ((lastApp > 0) ? lastApp : EffectiveBiqActiveSet(st));
+                if (mealSrcSet > 0) {
+                    std::vector<BetterINQ_SetInfo> patchSets;
+                    if (betterInq_.ListSets(patchSets)) {
+                        for (const auto& s : patchSets) {
+                            if (s.id == mealSrcSet) {
+                                if (s.food > 0 && s.food != st.food) {
+                                    bool foodValid = true;
+                                    std::vector<BetterINQ_FoodInfo> patchFoods;
+                                    if (betterInq_.ListFoods(patchFoods) && !patchFoods.empty()) {
+                                        foodValid = false;
+                                        for (const auto& f : patchFoods) {
+                                            if (f.id == s.food && f.deleted == 0U) {
+                                                foodValid = true;
+                                                break;
+                                            }
                                         }
                                     }
+                                    if (foodValid) {
+                                        patch.fieldMask |= BETTERINQ_PATCH_FOOD;
+                                        patch.food       = s.food;
+                                        preservedFood    = s.food;
+                                    }
                                 }
-                                if (foodValid) {
-                                    patch.fieldMask |= BETTERINQ_PATCH_FOOD;
-                                    patch.food       = s.food;
-                                    preservedFood    = s.food;
-                                }
+                                break;
                             }
-                            break;
                         }
                     }
                 }
@@ -432,7 +519,12 @@ void TasEngine::StepRestartStageIssueOnMainThread(std::uintptr_t mhMain,
                 biqActiveSetPatchedToNone_ = true;
                 biqSawPatchedNone_         = false;
                 if (host_ && host_->Log) {
-                    if (preservedFood > 0) {
+                    if (useEmbeddedFood) {
+                        host_->Log(selfId_,
+                                   "[tas] BetterINQ PatchSessionConfig(activeSet=-1, quest=Q%u, food=-1[embedded], reset=0, acceptOnly=0) queued (reqId=%llu, prevActiveSet=%d, prevFood=%d, prevQ=%d)",
+                                   restartQuestId_, static_cast<unsigned long long>(patchReqId),
+                                   st.activeSet, st.food, st.questId);
+                    } else if (preservedFood > 0) {
                         host_->Log(selfId_,
                                    "[tas] BetterINQ PatchSessionConfig(activeSet=-1, quest=Q%u, food=%d, reset=0, acceptOnly=0) queued (reqId=%llu, prevActiveSet=%d, prevQ=%d)",
                                    restartQuestId_, preservedFood, static_cast<unsigned long long>(patchReqId),

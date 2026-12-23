@@ -881,6 +881,21 @@ void TasStudioApp::RenderMenuAndToolbar() {
         ImGui::SetNextItemWidth(82.0f * uiScale);
         if (ImGui::BeginCombo("##TargetFps", fpsPreview)) {
             if (isNon60) ImGui::PopStyleColor();
+            auto applySelectedFps = [&](float targetVal) {
+                if (targetVal < 30.0f) targetVal = 30.0f;
+                if (targetVal > 240.0f) targetVal = 240.0f;
+                if (conn) {
+                    std::string msg;
+                    const bool ok = ipc_.SetTargetFps(targetVal, &msg);
+                    SetStatusBanner(ok ? ("Target FPS -> " + msg) : ipc_.LastError(), !ok);
+                } else {
+                    offlineMeta_.fps = targetVal;
+                    offlineDirty_    = true;
+                    char m[64]{};
+                    std::snprintf(m, sizeof(m), "Offline tape FPS set to %.2f", static_cast<double>(targetVal));
+                    SetStatusBanner(m, false);
+                }
+            };
             static constexpr struct { float val; const char* lbl; } kFpsPresets[] = {
                 {  60.0f, "60 FPS (Standard)" },
                 {  90.0f, "90 FPS (GS Fatalis)" },
@@ -888,24 +903,30 @@ void TasStudioApp::RenderMenuAndToolbar() {
                 {  30.0f, "30 FPS" },
                 { 144.0f, "144 FPS" },
                 { 165.0f, "165 FPS" },
+                { 180.0f, "180 FPS" },
+                { 200.0f, "200 FPS" },
                 { 240.0f, "240 FPS" }
             };
             for (const auto& p : kFpsPresets) {
                 const bool sel = std::fabs(curFps - p.val) < 0.5f;
                 if (ImGui::Selectable(p.lbl, sel)) {
-                    if (conn) {
-                        std::string msg;
-                        const bool ok = ipc_.SetTargetFps(p.val, &msg);
-                        SetStatusBanner(ok ? ("Target FPS -> " + msg) : ipc_.LastError(), !ok);
-                    } else {
-                        offlineMeta_.fps = p.val;
-                        offlineDirty_    = true;
-                        char m[64]{};
-                        std::snprintf(m, sizeof(m), "Offline tape FPS set to %.0f", static_cast<double>(p.val));
-                        SetStatusBanner(m, false);
-                    }
+                    applySelectedFps(p.val);
                 }
                 if (sel) ImGui::SetItemDefaultFocus();
+            }
+            ImGui::Separator();
+            static float s_customFps = 180.0f;
+            if (ImGui::IsWindowAppearing()) {
+                s_customFps = curFps;
+            }
+            ImGui::TextDisabled("Custom (30..240):");
+            ImGui::SetNextItemWidth(92.0f * uiScale);
+            const bool enterPressed = ImGui::InputFloat("##CustomTargetFps", &s_customFps, 1.0f, 5.0f, "%.0f",
+                                                        ImGuiInputTextFlags_EnterReturnsTrue);
+            ImGui::SameLine();
+            if (enterPressed || ImGui::Button("Set##ApplyCustomTargetFps")) {
+                applySelectedFps(s_customFps);
+                ImGui::CloseCurrentPopup();
             }
             ImGui::EndCombo();
             if (isNon60) ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.45f, 0.90f, 1.0f, 1.0f));
@@ -1139,6 +1160,54 @@ void TasStudioApp::RenderMenuAndToolbar() {
                               !hasFfMtInfo && conn ? "\n(Reconnect to updated rng_tas.dll to enable)" : "");
         }
         ImGui::EndDisabled();
+    }
+
+    // Compact On-Play-End Mode Selector (`play_end_mode`: Pause / End Quest / Unfreeze)
+    {
+        const std::uint8_t activePlayEnd =
+            (hasShm_ && shm_.playEndMode <= static_cast<std::uint8_t>(tas::TasPlayEndMode::Continue))
+                ? shm_.playEndMode
+                : static_cast<std::uint8_t>(tas::TasPlayEndMode::Pause);
+        const char* playEndPreview =
+            (activePlayEnd == static_cast<std::uint8_t>(tas::TasPlayEndMode::EndQuest)) ? "End:Quest"
+            : (activePlayEnd == static_cast<std::uint8_t>(tas::TasPlayEndMode::Continue)) ? "End:Unfrz"
+                                                                                          : "End:Pause";
+        const float playEndW =
+            std::max(ImGui::CalcTextSize("End:Pause").x, ImGui::CalcTextSize(playEndPreview).x) + comboChromeW;
+        sameLineOrWrap(playEndW);
+        const bool nonDefaultEnd = (activePlayEnd != static_cast<std::uint8_t>(tas::TasPlayEndMode::Pause));
+        const ImVec4 playEndCol = (activePlayEnd == static_cast<std::uint8_t>(tas::TasPlayEndMode::EndQuest))
+            ? ImVec4(0.98f, 0.72f, 0.30f, 1.0f)
+            : ImVec4(0.45f, 0.92f, 0.72f, 1.0f);
+        if (nonDefaultEnd) ImGui::PushStyleColor(ImGuiCol_Text, playEndCol);
+        ImGui::SetNextItemWidth(playEndW);
+        if (ImGui::BeginCombo("##PlayEndMode", playEndPreview)) {
+            if (nonDefaultEnd) ImGui::PopStyleColor();
+            static constexpr struct { std::uint8_t val; const char* lbl; } kPlayEndOpts[] = {
+                { static_cast<std::uint8_t>(tas::TasPlayEndMode::Pause),    "Pause (Freeze @ End, default)" },
+                { static_cast<std::uint8_t>(tas::TasPlayEndMode::EndQuest), "End Quest (Skip Clear / Return Hub)" },
+                { static_cast<std::uint8_t>(tas::TasPlayEndMode::Continue), "Unfreeze (Continue Live)" }
+            };
+            for (const auto& opt : kPlayEndOpts) {
+                const bool sel = (activePlayEnd == opt.val);
+                if (ImGui::Selectable(opt.lbl, sel)) {
+                    std::string msg;
+                    const bool ok = ipc_.SetPlayEndMode(opt.val, &msg);
+                    SetStatusBanner(ok ? (msg.empty() ? "Play-end mode updated" : msg) : ipc_.LastError(), !ok);
+                }
+                if (sel) ImGui::SetItemDefaultFocus();
+            }
+            ImGui::EndCombo();
+            if (nonDefaultEnd) ImGui::PushStyleColor(ImGuiCol_Text, playEndCol);
+        }
+        if (nonDefaultEnd) ImGui::PopStyleColor();
+        if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+            ImGui::SetTooltip("On Play End (persisted in mhw_tas.ini as play_end_mode):\n"
+                              "- Pause (default): Auto-pauses at the final tape frame for inspection/splicing.\n"
+                              "- End Quest: Stops TAS & calls Better-IN-Q ResetOnly (instantly skips 60s clear wait to rewards if slain, or returns to Hub if mid-hunt).\n"
+                              "- Unfreeze: Stops TAS & returns live player control immediately.\n"
+                              "(RerunTo / FF-to-Frame / Rewind always pause at their target frame.)");
+        }
     }
 
     // Compact Auto-Record Mode Toggle (fresh random seed per hunt/reset, auto-save to tas\auto\)

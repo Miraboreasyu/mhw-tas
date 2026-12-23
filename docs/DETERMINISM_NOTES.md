@@ -1,6 +1,6 @@
-# MHW:I 15.23 Determinism Notes (`mhw_tas_boot.dll` + `rng_tas.dll` v1.1.1)
+# MHW:I 15.23 Determinism Notes (`mhw_tas_boot.dll` + `rng_tas.dll` v1.2.0)
 
-Technical architecture, DX11 Path P1 0-ULP rewind/savestate segregation, Frame-0 state-reset checklist, Render-Skip / Scope-MT design, pre-Frame-0 CG determinism, and diagnostic reference for **Monster Hunter: World — Iceborne** (Steam 15.23, Build `15539686`, `ImageBase = 0x140000000`).
+Technical architecture, DX11 Path P1 0-ULP rewind/savestate segregation, Frame-0 state-reset checklist, Render-Skip / Scope-MT design, pre-Frame-0 CG determinism, experimental embedded tape state, Playing ULP tolerance, and diagnostic reference for **Monster Hunter: World — Iceborne** (Steam 15.23, Build `15539686`, `ImageBase = 0x140000000`).
 
 ---
 
@@ -65,18 +65,50 @@ All 31 `.text` detours (indices `0..30` in `src/addr/tas_addr_hooks.h`, `install
   - Automatically toggles MIRA `TAKEOVER`, executes `ResetEpoch()` + `thk reset` + `crit reset` on restart & Frame-0, and bundles `[thk_preset_body]` / `crit` / `sweetspot` inside `.mtas` for cross-machine reproducibility.
 - **Zero Hook Pollution**: No DirectX/`Present`, `WndProc`, `WH_KEYBOARD`, `MtRandom`, `HitDispatch`, or `GuardDispatch` hooks in `rng_tas.dll` (and `mhw-overlay` callbacks run strictly on `RenderingThread` reading POD snapshots and dispatching via `TasEngine::EnqueueUiCmd` with zero `MtAllocator` allocations). Hook #0 includes a watchdog that auto-rechains over third-party non-CAS `E9` detours.
 
+### 1.3 Experimental Embedded `.mtas` State & Cross-Save Option Masking
+
+The v1.2.0 embedded-loadout mechanism is **experimental**. `.mtas` may carry self-contained Base64 + framed-CRC32 sections:
+
+- **`[equip]`**: weapon type/ID, bowgun mods, kinsect, special upgrades, augments, armor/levels, charm, mantles/upgrades, decorations, and optional weapon layered appearance, pendant, custom parts, Safi awaken, layered IDs, and pigments.
+- **`[items]`**: 24 pouch items, 16 ammo entries, 40 item-bar slots, 40 ammo-bar slots, 4 radial wheels x 8 slots, radial names, and active pad/PC wheel.
+- **`[item_hide]`**: `0x190` bytes / 3200 visibility bits.
+- **`[food]`**: 8 meal stat integers.
+- **`[options]`**: `0x80`-byte `cUserData` user-options block (`save + 0x1403D8..+0x140457`), applied through `ApplyGameOptionsMasked` so only determinism-critical offsets are synchronized.
+
+Applying these sections during playback **does not require Better-IN-Q** and works on saves that do not own the gear, decorations, augments, pouch items, or collab gestures (e.g., Witcher Igni). Temporary scratch slots unlock collab gestures (Witcher Igni, FF14 Dragoon Jump, RE etc.) in memory before quest departure / early pre-HUD and restore them automatically. All state changes are in-memory scratch applications with **zero permanent save mutation**, restored on quest exit, world leave, native restore, or `stop`. Runtime toggles are not persisted in `mhw_tas.ini`: `Apply`, `Items/Radial`, and `Embed on Rec` default ON, while **`Layered` / `apply_layered` defaults OFF** to preserve the player's own layered armor and weapon layered/pendant; enabling it opts into tape layered appearance/pigments.
+
+When embedded `[food]` is active and a BIQ session patch is needed, the plugin uses an ephemeral `PatchSessionConfig` sending `BETTERINQ_PATCH_FOOD` with `food = -1` to suppress Better-IN-Q's meal writer for that session only, **without modifying `BetterINQ.ini`**.
+
+**Cross-save determinism requirement**: when replaying across different save files, determinism-critical in-game gameplay options must match strictly: **Camera Distance**, **Dash Controls**, **Auto-Sheathe**, **Directional Control Type**, **R1/R2 Swap**, **camera style/tracking**, etc. `[options]` attempts automatic temporary masked synchronization of these determinism-critical options without touching HUD, damage numbers, vibration, button prompt icons, etc. If cross-save desync still occurs, users must manually verify and align these in-game settings rather than relying on automatic masking alone.
+
+### 1.4 Hub Warmup QuickReset, Frame-0 `uEnemy` Cleanup & Playing ULP Tolerance
+
+- **Hub Warmup QuickReset (`hub_warmup_quickreset`, default `1`)**: for Hub-origin `Play` / `RerunTo` (with `.fp.bin`), Hub-origin `Verify10`, and loadout-change `ResetToHub -> HubApplyLoadout`, the engine chains a one-time Hub warm-up entry into an immediate homogeneous in-quest `QuickReset` (`setId = -1`), targeting 0-ULP Hub-origin vs QuickReset parity and eliminating the observed 3-ULP Cold-Hub vs QuickReset ClutchAxis bone drift.
+- **Frame-0 non-destructive enemy cleanup (`ResetActiveEnemiesF0StateSEH`)**: cleans inactive `uEnemy` animation slots only when `motId == -1`, lazy-collision inactive nodes, and dead/duplicate active entries while preserving active motion slots and timers.
+- **Playing sub-mm ULP tolerance (`play_ulp_tolerance`, default `1`)**: active only in `Playing`, never in `Verify`. `IsBenignSubMmUlpDrift` tolerates finite float-rounding drift strictly `<= 0.005 cm` for `plPos` / `emPos`, guarded by a near-zero ULP false-positive check and sub-field integrity checks (discrete actions/flags/HP/RNG/quest timer/stamina/Frostcraft/head-break state must match). It rejects Frame 0, hash-only drift, missing/forged/ambiguous snapshots, and large motion drift. **`Verify` / `CompareFingerprints` remains strictly 0-ULP.**
+- **Signed-ULP hex diagnostics**: `FormatFingerprintUlpHexDiff` canonicalizes `-0.0/+0.0` and emits compact `field=0xEXP->0xACT(ulp=+N,d=...)` entries such as `plPos.x=0x44E9C81F->0x44E9C822(ulp=+3,d=...)`.
+
+### 1.5 Capture Service, `mhw_hook` & Release Infrastructure
+
+- **Profile A exact-capture service API**: `include/mhw_tas_capture_api.h`, service name `mhw.tas.capture` (API v1), with fixed callbacks for post-main-move, post-cmd-ctrl, post-move-line, post-contacts, and pre-active-tick hooks.
+- **`mhw_hook` submodule**: hook engineering migrated to `third_party/mhw_hook`; `mhw_tas_boot.dll` now has **82** byte-verified hooks, while the **31** `rng_tas.dll` TAS hooks remain unchanged.
+- **Boot exit-time allocator guard**: `MtScalableAllocator_HeaderDelete` / `MtScalableAllocator::operator delete` prevents `MtDefaultAllocator::Free` from reading `[ptr - 0x10]` for boot header-page pointers on process exit.
+- **Rolling `nightly` CI**: GitHub Actions builds plugin + Studio, runs the offline tests, packages nightly archives, and publishes a prerelease; tagged release archives remain `mhw-tas-plugin-v1.2.0.zip` and `mhw-tas-studio-v1.2.0.zip`.
+- **Atomic tape rename**: `.mtas` + optional `.fp.bin` move/rollback in `RenameTapeOnMainThread`, including case-only renames and `auto/` extraction, allowed only in `Idle`/`Paused` outside AutoRec.
+
 ---
 
 ## 2. DX11 Path P1 0-ULP Rewind & Savestate Architecture
 
 ### 2.1 `mhw_tas_boot.dll` (Pre-`MtMain` Structural Segregation & Epoch Quarantine)
 
-`mhw_tas_boot.dll` (`boot/`, `include/mhw_tas_boot_api.h`) imports **`KERNEL32.dll` only**, exports `MhwTasBoot_GetApi`, and installs **81 byte-verified 16-byte-CAS-safe hooks** (`boot/boot_addresses.h`) strictly before `MtMain` initializes `sAllocatorTable[1]` (requiring static `winmm.dll` preload of `dinput8.dll`; late loading sets `tooLate=1` and disables DX11 rewind cleanly):
+`mhw_tas_boot.dll` (`boot/`, `include/mhw_tas_boot_api.h`) imports **`KERNEL32.dll` only**, exports `MhwTasBoot_GetApi`, and installs **82 byte-verified 16-byte-CAS-safe hooks** (`boot/boot_addresses.h`, built through the `third_party/mhw_hook` submodule) strictly before `MtMain` initializes `sAllocatorTable[1]` (requiring static `winmm.dll` preload of `dinput8.dll`; late loading sets `tooLate=1` and disables DX11 rewind cleanly):
 
 1. **Mechanism 2 — Structural Allocator Segregation (`boot_segregation.cpp`)**:
    - **`Slot 0x21` (`TAS_SideArena`)**: isolates non-simulation singletons (`cD3DRender`, `sMhRender`, `sShader`, `sMhResource`, `sMhNetwork`), Steam/render/resource/font/SDF background threads, and transient render/network scopes (`EnterSideArena`/`LeaveSideArena`) out of simulation heaps.
    - **`Slot 0x22` (`AK_SDK`)**: splits Wwise `AK::AllocHook`/`AK::FreeHook` pools out of `Slot 0x14`.
    - **`MtScalableAllocator::Free` O(1) True-Owner Dispatch**: redirects frees across segregated slots via `sAllAllocators[regId]`.
+   - **Exit-time Boot Header Guard (`MtScalableAllocator_HeaderDelete`)**: `MtScalableAllocator::operator delete` avoids entering `MtDefaultAllocator::Free` for `g_bootHeaderPage` pointers, preventing invalid `[ptr - 0x10]` reads during process teardown.
    - **Write-Watched Simulation Heap Tracking**: injects `MEM_WRITE_WATCH` on watched simulation `MT_VirtualAlloc` chunks, tracked in a 65,536-entry static `.bss` hash table with zombie slab retention and monotonic 64-bit `captureSerial`.
 2. **Mechanism 3 — Exact Refcount-Conserving Epoch Quarantine (`boot_quarantine.cpp`)**:
    - Intercepts ctor/addRef/release lifecycles for `nDraw::Resource` (`+0x48`), `nDraw` base (`+0x08`), and `cResource` (`+0x5C`), plus `OutlineFontManager` / `DistanceFieldManager` glyph caches and `MT_VirtualFree_*` VM releases.
@@ -117,16 +149,18 @@ Executed symmetrically inside `ExecuteFrame0SyncBarrier` -> `FlushCmdCtrlAndCame
 4. **Input & Shortcut Page**: Zero residual buffered pad/cmd/mouse deltas, `prev=cur`, restore initial `activeDevice` & `shortcutPage`, stamp effective opening CG skip policy (`auto_skip_cg` / `cg_skip_delay_ticks`).
 5. **Camera Subsystems**: Zero pad coasting velocities (`+0xA78..+0xAA4`), reset wall-raycast `float[200]` rings & `cAverageBuffer` (preserving vtables `+0x2DC0/+0x2DE8`), reset auto-framing spring (`+0x16E8..+0x1740`, preserving vtable `+0x16E0`), refill 50-frame `dt` ring with `1.0f / targetFps`, reset shoulder-lead IIR (`+0xF74/+0xF90/+0xF94`), reset lerp anchors & proximity offsets (`cam+0x440..+0x7C0`, `hmCtrl+0x2630..+0x2650`, preserving easing vtables/fn ptrs).
 6. **Skeleton IIR & Persistent Blend-Walk Reset**: Resets `cpLookAt`, `cpPlLookAtController`, `cpUpperBodyAdjust`, and `cpPendulum` IIR histories plus persistent weapon blend-walk states across QuickRestarts.
-7. **Animation Inactive/OverFrame Slots (`cpAnimationLayer`)**: Triple-vft-verified reset of inactive animation slots and over-frame timers.
-8. **Player Emote ID & Lazy Collision Nodes**: Clears `uPlayer+0x13CC0 = -1` and flags inactive weapon `cNode`s (`mDestroyReq +0xB0 = 1`) for clean Frame-0 compaction without leaking `mSweptState == 2` across QuickRestarts.
+7. **Animation Inactive/OverFrame Slots (`cpAnimationLayer`)**: Triple-vft-verified reset of player inactive/overFrame animation slots plus non-destructive Frame-0 `uEnemy` cleanup (`ResetActiveEnemiesF0StateSEH`: inactive `motId == -1` animation slots, lazy-collision inactive nodes, and dead/duplicate active entries only, preserving active motion slots and timers).
+8. **Two-Hop Homogeneous Hub Warmup (`HubWarmupContext` / `hub_warmup_quickreset`)**: For Hub-origin `Play` / `RerunTo` (with `.fp.bin`), Hub-origin `Verify10`, and loadout-change `ResetToHub -> HubApplyLoadout`, chains a one-time Hub warm-up entry into an immediate homogeneous in-quest `QuickReset` (`setId = -1`) for 0-ULP parity and to eliminate Cold-Hub vs QuickReset 3-ULP ClutchAxis bone drift.
+9. **Player Emote ID & Lazy Collision Nodes**: Clears `uPlayer+0x13CC0 = -1` and flags inactive weapon `cNode`s (`mDestroyReq +0xB0 = 1`) for clean Frame-0 compaction without leaking `mSweptState == 2` across QuickRestarts.
+10. **Experimental Embedded Scratch State (not part of simulation capture)**: Before quest departure / early pre-HUD, optional Base64+CRC32 `[equip]` / `[items]` / `[item_hide]` / `[food]` / `[options]` sections may be applied temporarily in memory via scratch slots and masked determinism-critical options; all changes are restored on quest exit/stop and never mutate permanent saves. Cross-save replay still requires matching **Camera Distance**, **Dash Controls**, **Auto-Sheathe**, **Directional Control Type**, **R1/R2 Swap**, camera style/tracking, etc., even though `[options]` attempts temporary masked synchronization.
 
 ---
 
 ## 4. Verification Coverage & Diagnostic Workflow
 
 - **Offline Verification Suite (`run_tests.bat` & `boot/verify_boot_prologues.py`)**:
-  - **`boot/verify_boot_prologues.py`**: verifies all **81/81 boot hook prologues** against `text_1523.bin`, 16-byte CAS safety, zero collision with all **31 `rng_tas.dll` hooks**, `KERNEL32.dll`-only imports, and `MhwTasBoot_GetApi` export.
-  - **`test_tas_offline.exe` (`67/67` suites pass)**: covers byte-exact prologue checks against `text_1523.bin` for all 31 TAS hooks + Patch P1 + engine helper prologues, atomic CAS detour install/quiescence, 3-layer E9 chaining, `.mtas`/`.fp.bin` round-trips (including `auto_skip_cg` & `cg_skip_delay_ticks`), BetterINQ loadout & `PatchSessionConfig`, Seqlock SHM & Named Pipe IPC, Render-Skip DX11/DX12 neutralization, Scope-MT SEH unwind & tripwires, Wwise Queue1 backpressure, animation slot reset, 1x Scoped-MT `auto` overload detector & session lifecycle, Path P1 Rewind codec/ring/diag/IPC/hooks (Test 65), `mhw-overlay` 6-sub-view UI integration & command dispatch + `TakeOver`/`Alt+F6` auto-close (Test 66), and manual/delayed/unskipped CG skip & early pre-F0 `targetFps_` lock (Test 67 / `Test_ManualCgSkipWhenAutoSkipOff`).
+  - **`boot/verify_boot_prologues.py`**: verifies all **82/82 boot hook prologues** against `text_1523.bin`, 16-byte CAS safety, zero collision with all **31 `rng_tas.dll` hooks**, `KERNEL32.dll`-only imports, and `MhwTasBoot_GetApi` export.
+  - **`test_tas_offline.exe` (`70/70` suites pass)**: covers byte-exact prologue checks against `text_1523.bin` for all 31 TAS hooks + Patch P1 + engine helper prologues, atomic CAS detour install/quiescence, 3-layer E9 chaining, `.mtas`/`.fp.bin` round-trips (including `auto_skip_cg`, `cg_skip_delay_ticks`, and embedded Base64+CRC32 equip/items/food/options), BetterINQ loadout & `PatchSessionConfig`, atomic tape rename, Seqlock SHM & Named Pipe IPC, Render-Skip DX11/DX12 neutralization, Scope-MT SEH unwind & tripwires, Wwise Queue1 backpressure, player & `uEnemy` F0 animation slot reset, 1x Scoped-MT `auto` overload detector & session lifecycle, Path P1 Rewind codec/ring/diag/IPC/hooks (Test 65), `mhw-overlay` 6-sub-view UI integration & command dispatch + `TakeOver`/`Alt+F6` auto-close (Test 66), manual/delayed/unskipped CG skip & early pre-F0 `targetFps_` lock (Test 67), Profile A `mhw.tas.capture` API/Dekker stress (Test 68), 2-hop `HubWarmupContext` + F0 `uEnemy` inactive-slot cleanup + signed-ULP hex diagnostics & Playing sub-mm ULP tolerance (Test 69), and embedded Base64 equip/items round-trip plus scratch/options masks (Test 70).
 - **In-Game Diagnostic Workflow**:
   1. Run `$rng tas status`: confirm `Hooks=0x7FFFFFFF`, `H0=OK` or `H0=CHAINED` with incrementing `ticks`, `thr=1`, `RNG=TAKEOVER`, `Rewind=READY` (under DX11), and `BetterINQ` ready.
   2. Run `$rng tas verify 2 <tape> --ff --frames <N>` (or `--ff-all`).

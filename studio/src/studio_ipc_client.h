@@ -111,6 +111,8 @@ public:
     bool SetFfMode(std::uint8_t mode, std::uint16_t previewMs, std::string* outMsg = nullptr);
     bool SetAutoRec(bool enabled, std::string* outMsg = nullptr);
     bool SetFfMt1x(std::uint8_t mode1x, std::string* outMsg = nullptr);
+    bool SetPlayEndMode(std::uint8_t mode, std::string* outMsg = nullptr);
+    bool RenameTape(const char* oldName, const char* newName, std::string* outMsg = nullptr);
     bool SetSlowMo(std::uint32_t factor, std::string* outMsg = nullptr);
     bool RequestRestart(std::uint32_t questId, std::uint8_t postAction,
                         std::string* outMsg = nullptr, std::int32_t biqSetId = tas::kBiqSetAuto);
@@ -138,6 +140,12 @@ public:
     bool GetBetterInqSets(std::vector<tas::TasIpcBiqSetEntry>& outSets);
     bool SetTapeBiqMeta(const tas::TasIpcSetTapeBiqReq& req, std::string* outMsg = nullptr);
     bool ApplyTapeRng(const char* tapeNameOrNull = nullptr, std::string* outMsg = nullptr);
+    bool StampTapeEquip(const char* tapeNameOrNull = nullptr, std::string* outMsg = nullptr);
+    bool StampEquipFromBiq(std::int32_t setIdOrAuto,
+                           const char* tapeNameOrNull = nullptr,
+                           std::string* outMsg = nullptr);
+    bool SetEquipConfig(int applyEquip, int applyLayered, int applyItems, int embedOnRecord,
+                        bool clearTapeEquip = false, std::string* outMsg = nullptr);
     bool RewindTo(std::uint32_t targetFrame,
                   bool spliceAfter,
                   bool allowRerunFallback = true,

@@ -127,12 +127,12 @@ if "%DO_DEPLOY%"=="1" (
     echo [OK] Deployed to "%GAME_PLUG_DIR%\rng_tas.dll" ^(type `$rng reload tas` in game^)
     if exist "%OUTDIR%\mhw_tas_boot.dll" (
         if not exist "%MHW_GAME_DIR%\nativePC\plugins" mkdir "%MHW_GAME_DIR%\nativePC\plugins"
-        copy /y "%OUTDIR%\mhw_tas_boot.dll" "%MHW_GAME_DIR%\nativePC\plugins\mhw_tas_boot.dll" >nul
+        copy /y "%OUTDIR%\mhw_tas_boot.dll" "%MHW_GAME_DIR%\nativePC\plugins\mhw_tas_boot.dll" >nul 2>&1
         if errorlevel 1 (
-            echo ERROR: Failed copying to "%MHW_GAME_DIR%\nativePC\plugins\mhw_tas_boot.dll"
-            exit /b 1
+            echo [WARN] Skipped "%MHW_GAME_DIR%\nativePC\plugins\mhw_tas_boot.dll" ^(in use by running game; rng_tas.dll deployed OK for hot-reload^)
+        ) else (
+            echo [OK] Deployed to "%MHW_GAME_DIR%\nativePC\plugins\mhw_tas_boot.dll"
         )
-        echo [OK] Deployed to "%MHW_GAME_DIR%\nativePC\plugins\mhw_tas_boot.dll"
     )
 )
 

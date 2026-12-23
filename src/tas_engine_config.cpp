@@ -22,6 +22,23 @@ void TasEngine::SetCustomProcessExitForTest(ProcessExitCallback cb, void* userCt
 }
 #endif
 
+bool TasEngine::ResetEnemyInactiveAnimSlotsOnlyForTest(std::uintptr_t exeBase,
+                                                       std::uintptr_t em,
+                                                       std::uint32_t* outInactiveResetCount,
+                                                       std::uint32_t* outInactiveNzOverCount) noexcept {
+    return ResetEnemyInactiveAnimSlotsOnlySEH(exeBase, em, outInactiveResetCount, outInactiveNzOverCount);
+}
+
+bool TasEngine::ResetActiveEnemiesF0StateForTest(std::uintptr_t exeBase,
+                                                 std::uintptr_t exeEnd,
+                                                 std::uint32_t* outEnemyCount,
+                                                 std::uint32_t* outAnimSlotsReset,
+                                                 std::uint32_t* outAnimNzOver,
+                                                 std::uint32_t* outPurgedCollNodes) noexcept {
+    return ResetActiveEnemiesF0StateSEH(exeBase, exeEnd, outEnemyCount,
+                                        outAnimSlotsReset, outAnimNzOver, outPurgedCollNodes);
+}
+
 #endif
 
 bool TasEngine::SetAutoSkipCg(bool enable) {
@@ -45,6 +62,34 @@ bool TasEngine::SetJoinBlockEnabled(bool enable) {
     joinBlockEnabled_.store(enable, std::memory_order_release);
     if (host_ && host_->Log) {
         host_->Log(selfId_, "[tas] Config join_block set to %s", enable ? "ON" : "OFF");
+    }
+    return SaveConfigIni();
+}
+
+bool TasEngine::SetHubWarmupQuickReset(bool enable) {
+    hubWarmupQuickReset_.store(enable, std::memory_order_release);
+    if (host_ && host_->Log) {
+        host_->Log(selfId_, "[tas] Config hub_warmup_quickreset set to %s", enable ? "ON" : "OFF");
+    }
+    return SaveConfigIni();
+}
+
+bool TasEngine::SetPlayUlpTolerance(bool enable) {
+    playUlpTolerance_.store(enable, std::memory_order_release);
+    if (host_ && host_->Log) {
+        host_->Log(selfId_, "[tas] Config play_ulp_tolerance set to %s", enable ? "ON" : "OFF");
+    }
+    return SaveConfigIni();
+}
+
+bool TasEngine::SetPlayEndMode(TasPlayEndMode mode) {
+    const std::uint8_t raw = static_cast<std::uint8_t>(mode);
+    const TasPlayEndMode clean =
+        (raw <= static_cast<std::uint8_t>(TasPlayEndMode::Continue)) ? mode : TasPlayEndMode::Pause;
+    playEndMode_.store(static_cast<std::uint8_t>(clean), std::memory_order_release);
+    shmDirty_.store(true, std::memory_order_release);
+    if (host_ && host_->Log) {
+        host_->Log(selfId_, "[tas] Config play_end_mode set to %s", PlayEndModeName(clean));
     }
     return SaveConfigIni();
 }
@@ -136,10 +181,13 @@ bool TasEngine::IsMultiplayerQuestLive() const noexcept {
 }
 
 void TasEngine::LoadConfigIni() noexcept {
-    std::lock_guard<std::mutex> iniLk(configIniMx_);
+    std::unique_lock<std::mutex> iniLk(configIniMx_);
     autoSkipCg_.store(true, std::memory_order_release); // Default ON per #138
     autoSkipCgDelayTicks_.store(kDefaultAutoSkipCgDelayTicks, std::memory_order_release);
     joinBlockEnabled_.store(true, std::memory_order_release); // Default ON per #245
+    hubWarmupQuickReset_.store(true, std::memory_order_release);
+    playUlpTolerance_.store(true, std::memory_order_release);
+    playEndMode_.store(static_cast<std::uint8_t>(TasPlayEndMode::Pause), std::memory_order_release);
     autoRecEnabled_.store(false, std::memory_order_release);
     autoRecActiveAtomic_.store(false, std::memory_order_release);
     autoRecMaxResets_.store(kDefaultAutoRecMaxResets, std::memory_order_release);
@@ -211,6 +259,15 @@ void TasEngine::LoadConfigIni() noexcept {
                 }
             } else if (StrIEqAscii(key, "join_block")) {
                 joinBlockEnabled_.store(ParseIniBoolVal(val, true), std::memory_order_release);
+            } else if (StrIEqAscii(key, "hub_warmup_quickreset") || StrIEqAscii(key, "hub_warmup")) {
+                hubWarmupQuickReset_.store(ParseIniBoolVal(val, true), std::memory_order_release);
+            } else if (StrIEqAscii(key, "play_ulp_tolerance") || StrIEqAscii(key, "ulp_tolerance")) {
+                playUlpTolerance_.store(ParseIniBoolVal(val, true), std::memory_order_release);
+            } else if (StrIEqAscii(key, "play_end_mode") || StrIEqAscii(key, "play_end") || StrIEqAscii(key, "on_play_end")) {
+                TasPlayEndMode parsedPe = TasPlayEndMode::Pause;
+                if (ParsePlayEndModeStr(val.c_str(), parsedPe)) {
+                    playEndMode_.store(static_cast<std::uint8_t>(parsedPe), std::memory_order_release);
+                }
             } else if (StrIEqAscii(key, "auto_rec")) {
                 autoRecEnabled_.store(ParseIniBoolVal(val, false), std::memory_order_release);
             } else if (StrIEqAscii(key, "auto_rec_max_resets")) {
@@ -314,14 +371,18 @@ void TasEngine::LoadConfigIni() noexcept {
             std::lock_guard<std::mutex> hlk(hotkeyMx_);
             hotkeyCfg_ = hkCfg;
         }
+        iniLk.unlock();
         overlayUi_.SyncHotkeysToOverlay(hkCfg);
         if (host_ && host_->Log) {
             host_->Log(selfId_,
-                       "[tas] Loaded %s (auto_skip_cg=%d, auto_skip_cg_delay=%u, join_block=%d, auto_rec=%d, auto_rec_max_resets=%u, target_fps=%.1f, ff_mode=%s, ff_preview_ms=%u, ff_mt_mode=%s, ff_mt_1x=%s, ff_mt_threads=%u, ff_mt_vfx_lines=%d, rewind=%d/%uMB/%uF/diag=%d)",
+                       "[tas] Loaded %s (auto_skip_cg=%d, auto_skip_cg_delay=%u, join_block=%d, hub_warmup=%d, ulp_tol=%d, play_end=%s, auto_rec=%d, auto_rec_max_resets=%u, target_fps=%.1f, ff_mode=%s, ff_preview_ms=%u, ff_mt_mode=%s, ff_mt_1x=%s, ff_mt_threads=%u, ff_mt_vfx_lines=%d, rewind=%d/%uMB/%uF/diag=%d)",
                        cfgPath.c_str(),
                        autoSkipCg_.load(std::memory_order_acquire) ? 1 : 0,
                        autoSkipCgDelayTicks_.load(std::memory_order_acquire),
                        joinBlockEnabled_.load(std::memory_order_acquire) ? 1 : 0,
+                       hubWarmupQuickReset_.load(std::memory_order_acquire) ? 1 : 0,
+                       playUlpTolerance_.load(std::memory_order_acquire) ? 1 : 0,
+                       PlayEndModeName(GetPlayEndMode()),
                        autoRecEnabled_.load(std::memory_order_acquire) ? 1 : 0,
                        autoRecMaxResets_.load(std::memory_order_acquire),
                        static_cast<double>(GetTargetFps()),
@@ -359,6 +420,9 @@ bool TasEngine::SaveConfigIni() const noexcept {
                       "auto_skip_cg = %d\n"
                       "auto_skip_cg_delay = %u\n"
                       "join_block = %d\n"
+                      "hub_warmup_quickreset = %d\n"
+                      "play_ulp_tolerance = %d\n"
+                      "play_end_mode = %s\n"
                       "auto_rec = %d\n"
                       "auto_rec_max_resets = %u\n"
                       "target_fps = %.2f\n"
@@ -376,6 +440,9 @@ bool TasEngine::SaveConfigIni() const noexcept {
                       autoSkipCg_.load(std::memory_order_acquire) ? 1 : 0,
                       autoSkipCgDelayTicks_.load(std::memory_order_acquire),
                       joinBlockEnabled_.load(std::memory_order_acquire) ? 1 : 0,
+                      hubWarmupQuickReset_.load(std::memory_order_acquire) ? 1 : 0,
+                      playUlpTolerance_.load(std::memory_order_acquire) ? 1 : 0,
+                      PlayEndModeName(GetPlayEndMode()),
                       autoRecEnabled_.load(std::memory_order_acquire) ? 1 : 0,
                       autoRecMaxResets_.load(std::memory_order_acquire),
                       static_cast<double>(SanitizeTargetFps(configuredTargetFps_.load(std::memory_order_acquire))),

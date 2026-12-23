@@ -62,6 +62,25 @@ enum class VerifyFfMode : std::uint8_t {
     All     = 2  // --ff-all: All trials 1..N @ Turbo Tier-1
 };
 
+enum class HubWarmupContinuation : std::uint8_t {
+    None     = 0,
+    Play     = 1,
+    Verify10 = 2
+};
+
+struct HubWarmupContext {
+    HubWarmupContinuation continuation      = HubWarmupContinuation::None;
+    std::uint32_t         questId           = 0U;
+    bool                  postTurbo         = false;
+    bool                  postHasFfTarget   = false;
+    bool                  postSpliceAfter   = false;
+    std::uint32_t         postFfTargetFrame = 0xFFFFFFFFU;
+    std::uint32_t         verifyTrials      = 10U;
+    VerifyFfMode          verifyFfMode      = VerifyFfMode::Off;
+    std::uint32_t         verifyMaxFrames   = 0U;
+    bool                  fromDevAutoVerify = false;
+};
+
 enum class Hook0Health : std::uint8_t {
     NotInstalled = 0,
     Ok           = 1,
@@ -144,6 +163,7 @@ struct TasStatusSnapshot {
     std::string          tapeBiqFoodName;
     bool                 autoSkipCg           = true;
     std::uint32_t        autoSkipCgDelayTicks = 0U;
+    TasPlayEndMode       playEndMode          = TasPlayEndMode::Pause;
     bool                 joinBlockEnabled     = true;
     std::uint8_t         joinBlockLockedMask  = 0U; // bit 0 = Quest (Session 0), bit 1 = Hub Lobby (Session 1)
     bool                 autoVerifyArmed      = false;
@@ -290,7 +310,23 @@ enum class TasPendingCmdKind : std::uint8_t {
     RedoEdit          = 50,
     EditAimHead       = 51,
     UpdateHotkeys     = 52,
-    SetAutoSkipCgDelay= 53
+    SetAutoSkipCgDelay= 53,
+    RenameTape        = 54,
+    SetPlayEndMode    = 55,
+    StampTapeEquip    = 56,
+    ClearTapeEquip    = 57,
+    SetEquipConfig    = 58,
+    StampEquipFromBiq = 59
+};
+
+struct TasEquipConfigSnapshot {
+    bool hasEmbeddedEquip = false;
+    bool hasEmbeddedItems = false;
+    bool applyEquip       = true;
+    bool applyLayered     = false;
+    bool applyItems       = true;
+    bool embedOnRecord    = true;
+    bool scratchActive    = false;
 };
 
 struct TasPendingCmd {

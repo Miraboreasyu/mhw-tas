@@ -15,9 +15,9 @@ void __fastcall Complete_Tas(const char* /*subcmd*/,
             "status", "record", "autorec", "takeover", "stop", "abort", "play", "ff", "ffmode", "ffmt", "slow", "fps", "pause", "resume",
             "step", "stepuntil", "rerun", "rewind", "state", "marker", "restart", "verify", "verify10", "rebaseline",
 #if TAS_DEV_TOOLS
-            "sweetspot", "joinblock", "config", "probe", "latch", "save", "load", "prof", "help"
+            "sweetspot", "joinblock", "hub_warmup", "ulp_tolerance", "play_end", "config", "probe", "latch", "save", "load", "rename", "prof", "help"
 #else
-            "sweetspot", "joinblock", "config", "latch", "save", "load", "help"
+            "sweetspot", "joinblock", "hub_warmup", "ulp_tolerance", "play_end", "config", "latch", "save", "load", "rename", "help"
 #endif
         };
         for (const char* c : kTop) addCand(c, sinkCtx);
@@ -57,7 +57,7 @@ void __fastcall Complete_Tas(const char* /*subcmd*/,
             static constexpr const char* kSlow[] = { "1", "2", "4", "5", "10" };
             for (const char* c : kSlow) addCand(c, sinkCtx);
         } else if (StrIEq(argv[0], "fps")) {
-            static constexpr const char* kFps[] = { "status", "30", "60", "90", "120", "144", "165", "240" };
+            static constexpr const char* kFps[] = { "status", "30", "60", "90", "120", "144", "165", "180", "200", "240" };
             for (const char* c : kFps) addCand(c, sinkCtx);
         } else if (StrIEq(argv[0], "restart")) {
             static constexpr const char* kRst[] = { "pause", "rec", "play" };
@@ -79,10 +79,16 @@ void __fastcall Complete_Tas(const char* /*subcmd*/,
             static constexpr const char* kFfMt[] = { "status", "1x", "tier1a", "tier1b", "off", "vfx", "reset", "auto", "4", "8", "15" };
             for (const char* c : kFfMt) addCand(c, sinkCtx);
         } else if (StrIEq(argv[0], "autorec") || StrIEq(argv[0], "auto_rec") || StrIEq(argv[0], "ar") ||
-                   StrIEq(argv[0], "joinblock") || StrIEq(argv[0], "join_block") || StrIEq(argv[0], "blockjoin")) {
+                   StrIEq(argv[0], "joinblock") || StrIEq(argv[0], "join_block") || StrIEq(argv[0], "blockjoin") ||
+                   StrIEq(argv[0], "hub_warmup") || StrIEq(argv[0], "hubwarmup") || StrIEq(argv[0], "hub_warmup_quickreset") ||
+                   StrIEq(argv[0], "ulp_tolerance") || StrIEq(argv[0], "ulptol") || StrIEq(argv[0], "play_ulp_tolerance")) {
             addCand("on", sinkCtx);
             addCand("off", sinkCtx);
             addCand("status", sinkCtx);
+        } else if (StrIEq(argv[0], "play_end") || StrIEq(argv[0], "playend") ||
+                   StrIEq(argv[0], "on_play_end") || StrIEq(argv[0], "play_end_mode")) {
+            static constexpr const char* kPe[] = { "status", "pause", "end_quest", "continue" };
+            for (const char* c : kPe) addCand(c, sinkCtx);
         } else if (StrIEq(argv[0], "rewind") || StrIEq(argv[0], "rew")) {
             static constexpr const char* kRew[] = { "status", "-60", "-180", "clear", "budget", "interval", "on", "off", "diag" };
             for (const char* c : kRew) addCand(c, sinkCtx);
@@ -93,6 +99,9 @@ void __fastcall Complete_Tas(const char* /*subcmd*/,
             addCand("auto_skip_cg", sinkCtx);
             addCand("auto_skip_cg_delay", sinkCtx);
             addCand("join_block", sinkCtx);
+            addCand("hub_warmup_quickreset", sinkCtx);
+            addCand("play_ulp_tolerance", sinkCtx);
+            addCand("play_end_mode", sinkCtx);
             addCand("ff_mt_1x", sinkCtx);
             addCand("ff_mt_vfx_lines", sinkCtx);
             addCand("auto_rec_max_resets", sinkCtx);

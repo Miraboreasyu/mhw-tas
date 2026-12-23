@@ -353,3 +353,5 @@ bool Test_RewindEngineCodecRingDiagIpcAndHooks();
 bool Test_OverlayUiIntegrationAndCommandDispatch();
 bool Test_ManualCgSkipWhenAutoSkipOff();
 bool Test_TasCaptureService();
+bool Test_HubWarmupQuickResetEnemyCleanupAndUlpTolerance();
+bool Test_EmbeddedBase64EquipAndItemsRoundTrip();

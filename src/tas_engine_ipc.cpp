@@ -108,6 +108,7 @@ TasOverlayExtraStatePod TasEngine::BuildOverlayExtraStatePodOnMainThread() noexc
         (autoSkipCgDelayTicks_.load(std::memory_order_acquire) > 65535U)
             ? 65535U
             : autoSkipCgDelayTicks_.load(std::memory_order_acquire));
+    ex.playEndMode          = static_cast<std::uint8_t>(GetPlayEndMode());
     ex.hotkeys              = GetHotkeyConfig();
     return ex;
 }
@@ -551,7 +552,8 @@ void TasEngine::PublishShmOnMainThread(const TasTelemetrySnapshot* optFreshSnap,
             shmScratch_.ffMtPacked       = PackShmFfMt(static_cast<std::uint8_t>(ffMtSnap.configMode),
                                                        static_cast<std::uint8_t>(ffMtSnap.config1xMode),
                                                        ffMtSnap.effectiveThreads);
-            shmScratch_.ffMtPad          = 0U;
+            shmScratch_.playEndMode      = static_cast<std::uint8_t>(GetPlayEndMode());
+            shmScratch_.equipFlagsPacked = PackEquipFlagsLocked();
             copyStr(shmScratch_.tapeBiqSetName, sizeof(shmScratch_.tapeBiqSetName), tapeMeta_.biqSetName);
             copyStr(shmScratch_.tapeBiqFoodName, sizeof(shmScratch_.tapeBiqFoodName), tapeMeta_.biqFoodName);
             shmScratch_.firstDivergence = firstDivergence_;
@@ -948,6 +950,21 @@ void TasEngine::DispatchIpcRpcOnMainThread(TasIpcRpcInvocation& inv) noexcept {
                     ok ? okBuf : (err.empty() ? "failed to set ff_mt_1x" : err.c_str()));
             break;
         }
+        case TasIpcOp::SetPlayEndMode: {
+            TasIpcSetPlayEndModeReq req{};
+            if (!readPod(&req, sizeof(req))) { setResp(TasIpcStatus::BadRequest, "bad SetPlayEndMode payload"); break; }
+            if (req.playEndMode > static_cast<std::uint32_t>(TasPlayEndMode::Continue)) {
+                setResp(TasIpcStatus::OutOfRange, "invalid playEndMode (expected 0=Pause, 1=EndQuest, 2=Continue)");
+                break;
+            }
+            const bool saved = SetPlayEndMode(static_cast<TasPlayEndMode>(req.playEndMode));
+            (void)saved;
+            PublishShmOnMainThread(nullptr, nullptr, /*forcePublish=*/true);
+            char okBuf[64]{};
+            std::snprintf(okBuf, sizeof(okBuf), "play_end_mode=%s", PlayEndModeName(GetPlayEndMode()));
+            setResp(TasIpcStatus::Ok, okBuf);
+            break;
+        }
         case TasIpcOp::SetLatch: {
             TasShmLatchPod pod{};
             if (!readPod(&pod, sizeof(pod))) { setResp(TasIpcStatus::BadRequest, "bad SetLatch payload"); break; }
@@ -1018,6 +1035,17 @@ void TasEngine::DispatchIpcRpcOnMainThread(TasIpcRpcInvocation& inv) noexcept {
                 PublishShmOnMainThread(nullptr, nullptr, /*forcePublish=*/true);
             }
             setResp(ok ? TasIpcStatus::Ok : TasIpcStatus::InternalError, ok ? "loaded" : err.c_str());
+            break;
+        }
+        case TasIpcOp::RenameTape: {
+            TasIpcRenameTapeReq req{};
+            if (!readPod(&req, sizeof(req))) { setResp(TasIpcStatus::BadRequest, "bad RenameTape payload"); break; }
+            req.oldName[sizeof(req.oldName) - 1U] = '\0';
+            req.newName[sizeof(req.newName) - 1U] = '\0';
+            std::string cleanNew, err;
+            const bool ok = RenameTapeOnMainThread(req.oldName, req.newName, &cleanNew, &err);
+            setResp(ok ? TasIpcStatus::Ok : TasIpcStatus::BusyOrInvalid,
+                    ok ? cleanNew.c_str() : (err.empty() ? "rename failed" : err.c_str()));
             break;
         }
         case TasIpcOp::GetTapeMeta: {
@@ -1238,6 +1266,43 @@ void TasEngine::DispatchIpcRpcOnMainThread(TasIpcRpcInvocation& inv) noexcept {
             const bool ok = ApplyTapeRngDirectOnMainThread(req.text, &summary, &err);
             setResp(ok ? TasIpcStatus::Ok : TasIpcStatus::BusyOrInvalid,
                     ok ? summary.c_str() : err.c_str());
+            break;
+        }
+        case TasIpcOp::StampTapeEquip: {
+            TasIpcTextReq req{};
+            if (!readPod(&req, sizeof(req))) { setResp(TasIpcStatus::BadRequest, "bad StampTapeEquip payload"); break; }
+            req.text[sizeof(req.text) - 1U] = '\0';
+            std::string err;
+            const bool ok = StampCurrentEquipToTapeOnMainThread(req.text, &err);
+            setResp(ok ? TasIpcStatus::Ok : TasIpcStatus::BusyOrInvalid,
+                    ok ? "embedded equip/items/radial stamped" : err.c_str());
+            break;
+        }
+        case TasIpcOp::StampEquipFromBiq: {
+            TasIpcStampBiqEquipReq req{};
+            if (!readPod(&req, sizeof(req))) { setResp(TasIpcStatus::BadRequest, "bad StampEquipFromBiq payload"); break; }
+            req.tapeName[sizeof(req.tapeName) - 1U] = '\0';
+            std::string err;
+            const bool ok = StampEquipFromBiqSetOnMainThread(req.setId, req.tapeName, &err);
+            setResp(ok ? TasIpcStatus::Ok : TasIpcStatus::BusyOrInvalid,
+                    ok ? "embedded loadout stamped from Better-IN-Q" : err.c_str());
+            break;
+        }
+        case TasIpcOp::SetEquipConfig: {
+            TasIpcEquipConfigReq req{};
+            if (!readPod(&req, sizeof(req))) { setResp(TasIpcStatus::BadRequest, "bad SetEquipConfig payload"); break; }
+            const int ae = (req.applyEquip == 0xFFU)    ? -1 : static_cast<int>(req.applyEquip != 0U);
+            const int al = (req.applyLayered == 0xFFU)  ? -1 : static_cast<int>(req.applyLayered != 0U);
+            const int ai = (req.applyItems == 0xFFU)    ? -1 : static_cast<int>(req.applyItems != 0U);
+            const int er = (req.embedOnRecord == 0xFFU) ? -1 : static_cast<int>(req.embedOnRecord != 0U);
+            SetEquipConfig(ae, al, ai, er);
+            bool ok = true;
+            std::string err;
+            if (req.clearTapeEquip != 0U) {
+                ok = ClearEmbeddedEquipFromTapeOnMainThread(nullptr, &err);
+            }
+            setResp(ok ? TasIpcStatus::Ok : TasIpcStatus::BusyOrInvalid,
+                    ok ? "equip config updated" : err.c_str());
             break;
         }
         case TasIpcOp::RewindTo: {

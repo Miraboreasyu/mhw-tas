@@ -636,6 +636,82 @@ bool TasEngine::LoadTape(const char* tapeNameOrNull, std::string* outPath, std::
     return true;
 }
 
+bool TasEngine::RenameTape(const char* oldNameOrNull,
+                           const char* newName,
+                           std::string* outNewClean,
+                           std::string* outErr) {
+    if (outNewClean) outNewClean->clear();
+    if (!IsInitialized()) {
+        if (outErr) *outErr = "TAS engine not initialized";
+        return false;
+    }
+    const EngineMode curM = static_cast<EngineMode>(mode_.load(std::memory_order_acquire));
+    if ((curM != EngineMode::Idle && curM != EngineMode::Paused) ||
+        GetRestartStage() != RestartStage::None ||
+        IsAutoRecActive()) {
+        if (outErr) *outErr = "Cannot rename tape while active (stop or pause first)";
+        return false;
+    }
+    if (!newName || newName[0] == '\0') {
+        if (outErr) *outErr = "New tape name cannot be empty";
+        return false;
+    }
+    bool hasStemChar = false;
+    {
+        const char* p = newName;
+        if ((p[0] == 'a' || p[0] == 'A') && (p[1] == 'u' || p[1] == 'U') &&
+            (p[2] == 't' || p[2] == 'T') && (p[3] == 'o' || p[3] == 'O') &&
+            (p[4] == '/' || p[4] == '\\')) {
+            p += 5;
+        }
+        for (; *p != '\0'; ++p) {
+            const unsigned char c = static_cast<unsigned char>(*p);
+            if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                (c >= '0' && c <= '9') || c == '_' || c == '-') {
+                hasStemChar = true;
+                break;
+            }
+        }
+    }
+    if (!hasStemChar) {
+        if (outErr) *outErr = "New tape name must contain letters, digits, '_' or '-'";
+        return false;
+    }
+
+    std::string activeName;
+    {
+        std::lock_guard<std::mutex> lk(stateMx_);
+        activeName = tapeName_;
+    }
+    const std::string cleanOld = (oldNameOrNull && oldNameOrNull[0] != '\0')
+        ? SanitizeTapeNameImpl(oldNameOrNull)
+        : activeName;
+    const std::string cleanNew = SanitizeTapeNameImpl(newName);
+    if (cleanOld == cleanNew) {
+        if (outErr) *outErr = "Source and destination tape names are identical";
+        return false;
+    }
+    const std::string srcMtas = BuildTapeBasePathFromClean(tasDir_, cleanOld) + ".mtas";
+    if (!FileExistsNonEmptyA(srcMtas)) {
+        if (outErr) *outErr = "Source tape not found: " + srcMtas;
+        return false;
+    }
+    const bool caseOnly = StrIEqAscii(cleanOld, cleanNew.c_str());
+    const std::string dstBase = BuildTapeBasePathFromClean(tasDir_, cleanNew);
+    if (!caseOnly && (FileExistsUtf8(dstBase + ".mtas") || FileExistsUtf8(dstBase + ".fp.bin"))) {
+        if (outErr) *outErr = "Target tape '" + cleanNew + "' already exists";
+        return false;
+    }
+
+    PendingCmd cmd{};
+    cmd.kind    = PendingCmdKind::RenameTape;
+    cmd.argStr  = cleanOld;
+    cmd.argStr2 = cleanNew;
+    EnqueuePendingCmd(cmd);
+    if (outNewClean) *outNewClean = cleanNew;
+    return true;
+}
+
 
 // ============================================================================
 //  Pause-Time Input Latch API
@@ -759,6 +835,7 @@ TasStatusSnapshot TasEngine::GetStatusSnapshot() {
     s.verify10Passed      = verify10Passed_.load(std::memory_order_acquire);
     s.autoSkipCg          = autoSkipCg_.load(std::memory_order_acquire);
     s.autoSkipCgDelayTicks= autoSkipCgDelayTicks_.load(std::memory_order_acquire);
+    s.playEndMode         = GetPlayEndMode();
     s.joinBlockEnabled    = joinBlockEnabled_.load(std::memory_order_acquire);
     s.joinBlockLockedMask = joinBlockLockedMask_.load(std::memory_order_acquire);
 #if TAS_DEV_TOOLS

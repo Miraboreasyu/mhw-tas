@@ -94,6 +94,93 @@ void __fastcall Cmd_Tas(int argc, const char* const* argv, const char* /*rawArgS
         return;
     }
 
+    if (StrIEq(sub, "equip") || StrIEq(sub, "loadout")) {
+        const char* act = (argc >= 2) ? argv[1] : "status";
+        if (StrIEq(act, "stamp") || StrIEq(act, "attach") || StrIEq(act, "save")) {
+            tas::TasPendingCmd cmd{};
+            cmd.kind = tas::TasPendingCmdKind::StampTapeEquip;
+            if (argc >= 3 && argv[2][0] != '\0') cmd.argStr = argv[2];
+            eng.EnqueueUiCmd(cmd);
+            ChatPrintfSafe(host, "[tas] Equip/items/radial stamp queued for '%s'...",
+                           cmd.argStr.empty() ? "current tape" : cmd.argStr.c_str());
+            return;
+        }
+        if (StrIEq(act, "biq") || StrIEq(act, "frombiq")) {
+            tas::TasPendingCmd cmd{};
+            cmd.kind   = tas::TasPendingCmdKind::StampEquipFromBiq;
+            cmd.argI32 = -1; // auto = active Better-IN-Q set
+            for (int i = 2; i < argc; ++i) {
+                std::int32_t parsedSet = -1;
+                if (StrIEq(argv[i], "auto")) {
+                    cmd.argI32 = -1;
+                } else if (ParseBiqSetArg(argv[i], parsedSet) && parsedSet > 0) {
+                    cmd.argI32 = parsedSet;
+                } else if (cmd.argI32 <= 0 && argv[i][0] >= '0' && argv[i][0] <= '9') {
+                    cmd.argI32 = std::atoi(argv[i]);
+                } else if (cmd.argStr.empty()) {
+                    cmd.argStr = argv[i];
+                }
+            }
+            eng.EnqueueUiCmd(cmd);
+            ChatPrintfSafe(host, "[tas] BIQ set #%d loadout stamp queued for '%s'...",
+                           cmd.argI32, cmd.argStr.empty() ? "current tape" : cmd.argStr.c_str());
+            return;
+        }
+        if (StrIEq(act, "clear") || StrIEq(act, "remove")) {
+            tas::TasPendingCmd cmd{};
+            cmd.kind = tas::TasPendingCmdKind::ClearTapeEquip;
+            if (argc >= 3 && argv[2][0] != '\0') cmd.argStr = argv[2];
+            eng.EnqueueUiCmd(cmd);
+            ChatPrintfSafe(host, "[tas] Clearing embedded [equip]/[items] from '%s'...",
+                           cmd.argStr.empty() ? "current tape" : cmd.argStr.c_str());
+            return;
+        }
+        auto parseOnOff = [](const char* s) -> int {
+            if (!s) return -1;
+            if (StrIEq(s, "on") || StrIEq(s, "1") || StrIEq(s, "true")) return 1;
+            if (StrIEq(s, "off") || StrIEq(s, "0") || StrIEq(s, "false")) return 0;
+            return -1;
+        };
+        if (StrIEq(act, "on") || StrIEq(act, "off") || StrIEq(act, "1") || StrIEq(act, "0")) {
+            const int v = parseOnOff(act);
+            eng.SetEquipConfig(v, -1, -1, -1);
+            ChatPrintfSafe(host, "[tas] Apply tape embedded equip: %s", v ? "ON" : "OFF");
+            return;
+        }
+        if (StrIEq(act, "layered") && argc >= 3) {
+            const int v = parseOnOff(argv[2]);
+            if (v >= 0) {
+                eng.SetEquipConfig(-1, v, -1, -1);
+                ChatPrintfSafe(host, "[tas] Apply tape layered armor/pigments: %s", v ? "ON" : "OFF (keep yours)");
+                return;
+            }
+        }
+        if (StrIEq(act, "items") && argc >= 3) {
+            const int v = parseOnOff(argv[2]);
+            if (v >= 0) {
+                eng.SetEquipConfig(-1, -1, v, -1);
+                ChatPrintfSafe(host, "[tas] Apply tape items/bar/radial: %s", v ? "ON" : "OFF");
+                return;
+            }
+        }
+        if (StrIEq(act, "record") && argc >= 3) {
+            const int v = parseOnOff(argv[2]);
+            if (v >= 0) {
+                eng.SetEquipConfig(-1, -1, -1, v);
+                ChatPrintfSafe(host, "[tas] Embed equip/items on record: %s", v ? "ON" : "OFF");
+                return;
+            }
+        }
+        const tas::TasEquipConfigSnapshot s = eng.GetEquipConfigSnapshot();
+        ChatPrintfSafe(host,
+                       "[tas] Tape Equip: embedded[eq=%d,items=%d] scratch=%d | apply=%s layered=%s items=%s record=%s",
+                       s.hasEmbeddedEquip ? 1 : 0, s.hasEmbeddedItems ? 1 : 0, s.scratchActive ? 1 : 0,
+                       s.applyEquip ? "ON" : "OFF", s.applyLayered ? "ON" : "OFF",
+                       s.applyItems ? "ON" : "OFF", s.embedOnRecord ? "ON" : "OFF");
+        ChatPrintSafe(host, "[tas] Usage: $rng tas equip [stamp [tape] | biq [setId|auto] [tape] | clear [tape] | on|off | layered on|off | items on|off | record on|off]");
+        return;
+    }
+
     if (StrIEq(sub, "play")) {
         bool viaRestart = false;
         const char* name = nullptr;

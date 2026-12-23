@@ -101,6 +101,65 @@ void TasStudioApp::RenderRngMarkersDesyncPanel() {
                                           cachedTapeRngName_.c_str());
                     }
                 }
+
+                // Embedded Base64 Scratch Loadout (zero Better-IN-Q / save ownership dependency)
+                ImGui::Separator();
+                const std::uint8_t eqFlags = shm_.equipFlagsPacked;
+                const bool hasEq = (eqFlags & tas::kShmEquipHasEquip) != 0U;
+                const bool hasIt = (eqFlags & tas::kShmEquipHasItems) != 0U;
+                ImGui::Text("Embedded Tape Loadout:");
+                ImGui::SameLine();
+                if (hasEq && hasIt) {
+                    ImGui::TextColored(ImVec4(0.38f, 0.90f, 0.58f, 1.0f), "[Equip + Items + Radial]");
+                } else if (hasEq) {
+                    ImGui::TextColored(ImVec4(1.00f, 0.83f, 0.32f, 1.0f), "[Equip only]");
+                } else {
+                    ImGui::TextDisabled("[None]");
+                }
+                if (ImGui::SmallButton("Stamp Live -> Tape")) {
+                    std::string m;
+                    const bool ok = ipc_.StampTapeEquip(nullptr, &m);
+                    SetStatusBanner(ok ? ("Stamped loadout: " + m) : ipc_.LastError(), !ok);
+                }
+                ImGui::SameLine();
+                if (ImGui::SmallButton("Stamp from BIQ -> Tape")) {
+                    std::string m;
+                    const bool ok = ipc_.StampEquipFromBiq(shm_.tapeBiqSetId > 0 ? shm_.tapeBiqSetId : -1, nullptr, &m);
+                    SetStatusBanner(ok ? ("Stamped from BIQ: " + m) : ipc_.LastError(), !ok);
+                }
+                ImGui::SameLine();
+                if (ImGui::SmallButton("Clear Embedded")) {
+                    std::string m;
+                    const bool ok = ipc_.SetEquipConfig(-1, -1, -1, -1, /*clearTapeEquip=*/true, &m);
+                    SetStatusBanner(ok ? ("Cleared embedded loadout: " + m) : ipc_.LastError(), !ok);
+                }
+                bool vApply = (eqFlags & tas::kShmEquipApplyEquip) != 0U;
+                bool vLay   = (eqFlags & tas::kShmEquipApplyLayered) != 0U;
+                bool vItems = (eqFlags & tas::kShmEquipApplyItems) != 0U;
+                bool vRec   = (eqFlags & tas::kShmEquipEmbedOnRec) != 0U;
+                if (ImGui::Checkbox("Apply##st_eq_apply", &vApply)) {
+                    std::string m;
+                    const bool ok = ipc_.SetEquipConfig(vApply ? 1 : 0, -1, -1, -1, false, &m);
+                    if (!ok) SetStatusBanner(ipc_.LastError(), true);
+                }
+                ImGui::SameLine();
+                if (ImGui::Checkbox("Layered##st_eq_lay", &vLay)) {
+                    std::string m;
+                    const bool ok = ipc_.SetEquipConfig(-1, vLay ? 1 : 0, -1, -1, false, &m);
+                    if (!ok) SetStatusBanner(ipc_.LastError(), true);
+                }
+                ImGui::SameLine();
+                if (ImGui::Checkbox("Items/Radial##st_eq_items", &vItems)) {
+                    std::string m;
+                    const bool ok = ipc_.SetEquipConfig(-1, -1, vItems ? 1 : 0, -1, false, &m);
+                    if (!ok) SetStatusBanner(ipc_.LastError(), true);
+                }
+                ImGui::SameLine();
+                if (ImGui::Checkbox("Embed on Rec##st_eq_rec", &vRec)) {
+                    std::string m;
+                    const bool ok = ipc_.SetEquipConfig(-1, -1, -1, vRec ? 1 : 0, false, &m);
+                    if (!ok) SetStatusBanner(ipc_.LastError(), true);
+                }
             } else {
                 ImGui::Text("Offline Tape [rng] Metadata:");
                 ImGui::BulletText("Seed      : 0x%016llX", static_cast<unsigned long long>(offlineMeta_.rngMasterSeed));
@@ -405,8 +464,73 @@ void TasStudioApp::RenderRngMarkersDesyncPanel() {
                 RefreshBranches();
             }
 
+            auto execRenameTapeUi = [&](const std::string& oldRaw, const char* newRaw) -> bool {
+                const std::string oldClean = SanitizeTapeNameStudio(oldRaw.c_str());
+                const std::string newClean = SanitizeTapeNameStudio(newRaw);
+                if (oldClean.empty() || newClean.empty()) {
+                    SetStatusBanner("Invalid tape name (use letters/digits/_/- or auto/<name>)", true);
+                    return false;
+                }
+                if (oldClean == newClean) {
+                    SetStatusBanner("New tape name is identical to old name", true);
+                    return false;
+                }
+                bool ok = false;
+                std::string bannerMsg;
+                if (conn) {
+                    std::string m;
+                    ok = ipc_.RenameTape(oldClean.c_str(), newClean.c_str(), &m);
+                    bannerMsg = ok ? (m.empty() ? ("Renamed '" + oldClean + "' -> '" + newClean + "'") : m)
+                                   : ipc_.LastError();
+                } else {
+                    const std::string srcMtas = ResolveMtasPath(tasDir_, oldClean.c_str());
+                    const std::string dstMtas = ResolveMtasPath(tasDir_, newClean.c_str());
+                    const std::string srcFp   = ResolveFpPath(tasDir_, oldClean.c_str());
+                    const std::string dstFp   = ResolveFpPath(tasDir_, newClean.c_str());
+                    if (srcMtas.empty() || dstMtas.empty() || !FileExists(srcMtas)) {
+                        bannerMsg = "Source tape '" + oldClean + "' does not exist on disk";
+                    } else if (FileExists(dstMtas) || (FileExists(srcFp) && FileExists(dstFp))) {
+                        bannerMsg = "Target tape '" + newClean + "' already exists";
+                    } else {
+                        if (IsAutoTapeName(newClean)) {
+                            (void)CreateDirectoryUtf8(JoinPath(tasDir_, "auto"));
+                        }
+                        if (!MoveFileUtf8(srcMtas, dstMtas)) {
+                            bannerMsg = "Failed to rename '" + oldClean + ".mtas'";
+                        } else {
+                            bool fpOk = true;
+                            if (!srcFp.empty() && FileExists(srcFp)) {
+                                fpOk = !dstFp.empty() && MoveFileUtf8(srcFp, dstFp);
+                                if (!fpOk) {
+                                    (void)MoveFileUtf8(dstMtas, srcMtas);
+                                    bannerMsg = "Failed to rename companion .fp.bin (rolled back)";
+                                }
+                            }
+                            if (fpOk) {
+                                ok = true;
+                                if (offlineMeta_.branch == oldClean) {
+                                    offlineMeta_.branch = newClean;
+                                }
+                                bannerMsg = "Renamed '" + oldClean + "' -> '" + newClean + "'";
+                            }
+                        }
+                    }
+                }
+                if (ok) {
+                    if (oldClean == tapeNameBuf_) {
+                        std::snprintf(tapeNameBuf_, sizeof(tapeNameBuf_), "%s", newClean.c_str());
+                        OnTapeSelectionChangedInUi();
+                    }
+                    if (compareBranchName_ == oldClean) compareBranchName_ = newClean;
+                    if (confirmDeleteBranch_ == oldClean) confirmDeleteBranch_.clear();
+                    RefreshBranches();
+                }
+                SetStatusBanner(bannerMsg, !ok);
+                return ok;
+            };
+
             ImGui::SetNextItemWidth(140.0f);
-            ImGui::InputTextWithHint("##ForkName", "branch name", forkNameBuf_, sizeof(forkNameBuf_));
+            ImGui::InputTextWithHint("##ForkName", "branch / new name", forkNameBuf_, sizeof(forkNameBuf_));
             ImGui::SameLine();
             if (ImGui::SmallButton("Fork / Save")) {
                 const std::string clean = SanitizeBranchNameStudio(forkNameBuf_);
@@ -430,6 +554,16 @@ void TasStudioApp::RenderRngMarkersDesyncPanel() {
                 }
             }
             ImGui::SameLine();
+            if (ImGui::SmallButton("Rename Cur")) {
+                if (tapeNameBuf_[0] != '\0') {
+                    (void)execRenameTapeUi(tapeNameBuf_, forkNameBuf_);
+                }
+            }
+            if (ImGui::IsItemHovered()) {
+                ImGui::SetTooltip("Rename active tape '%s' (moves .mtas + .fp.bin without copying; promotes auto/ runs cleanly).",
+                                  tapeNameBuf_);
+            }
+            ImGui::SameLine();
             if (ImGui::SmallButton("Refresh")) {
                 confirmDeleteBranch_.clear();
                 RefreshBranches();
@@ -438,6 +572,27 @@ void TasStudioApp::RenderRngMarkersDesyncPanel() {
             if (ImGui::SmallButton("Backups...")) {
                 ScanBackups();
                 openBackupsModal_ = true;
+            }
+
+            if (!renamingBranch_.empty()) {
+                ImGui::TextColored(ImVec4(0.45f, 0.85f, 1.0f, 1.0f), "Rename '%s' ->", renamingBranch_.c_str());
+                ImGui::SameLine();
+                ImGui::SetNextItemWidth(180.0f);
+                const bool enterRen = ImGui::InputTextWithHint("##RenBranchIn", "new tape name",
+                                                               renameBranchBuf_, sizeof(renameBranchBuf_),
+                                                               ImGuiInputTextFlags_EnterReturnsTrue);
+                ImGui::SameLine();
+                if (enterRen || ImGui::SmallButton("OK##RenBranchOk")) {
+                    if (execRenameTapeUi(renamingBranch_, renameBranchBuf_)) {
+                        renamingBranch_.clear();
+                        renameBranchBuf_[0] = '\0';
+                    }
+                }
+                ImGui::SameLine();
+                if (ImGui::SmallButton("Cancel##RenBranchCancel")) {
+                    renamingBranch_.clear();
+                    renameBranchBuf_[0] = '\0';
+                }
             }
 
             // Compact All / Manual / Auto filter bar for Tape & Branch Browser
@@ -491,7 +646,7 @@ void TasStudioApp::RenderRngMarkersDesyncPanel() {
                 ImGui::TableSetupColumn("Rerec",         ImGuiTableColumnFlags_WidthFixed, 44.0f);
                 ImGui::TableSetupColumn("End EmHP",      ImGuiTableColumnFlags_WidthFixed, 94.0f);
                 ImGui::TableSetupColumn("HB",            ImGuiTableColumnFlags_WidthFixed, 30.0f);
-                ImGui::TableSetupColumn("Actions",       ImGuiTableColumnFlags_WidthFixed, 118.0f);
+                ImGui::TableSetupColumn("Actions",       ImGuiTableColumnFlags_WidthFixed, 154.0f);
                 ImGui::TableHeadersRow();
 
                 std::string pendingLoad;
@@ -583,10 +738,17 @@ void TasStudioApp::RenderRngMarkersDesyncPanel() {
                         ImGui::TextDisabled("-");
                     }
 
-                    // Col 5: Load / Cmp / Del
+                    // Col 5: Load / Ren / Cmp / Del
                     ImGui::TableSetColumnIndex(5);
                     if (ImGui::SmallButton("Load")) {
                         pendingLoad = b.name;
+                    }
+                    ImGui::SameLine();
+                    if (ImGui::SmallButton("Ren")) {
+                        renamingBranch_ = b.name;
+                        const std::string defStem = StripAutoPrefix(b.name);
+                        std::snprintf(renameBranchBuf_, sizeof(renameBranchBuf_), "%s", defStem.c_str());
+                        confirmDeleteBranch_.clear();
                     }
                     ImGui::SameLine();
                     if (isCmp) ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.20f, 0.52f, 0.82f, 1.0f));
