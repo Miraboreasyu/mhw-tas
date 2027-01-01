@@ -99,6 +99,8 @@ constexpr std::size_t kOffRenderParallel               = 0x00093U; // uint8_t mP
 constexpr std::size_t kOffRenderDrawBufParity          = 0x1F200U; // uint32_t mDrawBufParity (0/1)
 constexpr std::size_t kOffRenderDrawEntries            = 0x1F3B0U; // uintptr_t[2] DX11 DrawCmdEntry*
 constexpr std::size_t kOffRenderDrawEntryCount         = 0x1F3C0U; // uint32_t[2]  DX11 entry counts
+constexpr std::size_t kOffRenderScenePtr               = 0x1F450U; // cRenderScene*
+constexpr std::size_t kOffRenderSceneHistReset         = 0x006BCU; // uint8_t camera-cut flag on cRenderScene
 constexpr std::size_t kOffRenderSwapInterval           = 0x1F51CU; // uint32_t mSwapInterval (0=VSync OFF)
 constexpr std::size_t kOffRenderDx12FlatEntries        = 0x7AF18U; // uintptr_t DX12 flattened DrawCmdEntry*
 constexpr std::size_t kOffRenderDx12FlatCount          = 0x7AF28U; // uint32_t  DX12 flattened count
@@ -152,6 +154,7 @@ constexpr std::size_t   kOffUnitPerfCallCount          = 0x002CU;
 constexpr std::size_t   kOffUnitNext                   = 0x0030U;
 constexpr std::size_t   kOffUnitPrev                   = 0x0038U;
 constexpr std::size_t   kOffUnitGroupMask              = 0x0040U;
+constexpr std::size_t   kOffUnitPrevDrawnPassMask      = 0x0050U;
 constexpr std::size_t   kOffUnitDrawnPassMask          = 0x0054U;
 constexpr std::size_t   kOffUnitCompListHead           = 0x0088U;
 constexpr std::size_t   kOffCompMoveNext               = 0x0010U;

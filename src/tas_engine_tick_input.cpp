@@ -742,6 +742,12 @@ void TasEngine::OnSMhPadMove(std::uintptr_t sMhPad) noexcept {
     if (!orig) return;
 
     const EngineMode curMode = static_cast<EngineMode>(mode_.load(std::memory_order_acquire));
+    const bool preserveActiveDev =
+        (curMode != EngineMode::Idle) &&
+        !(curMode == EngineMode::Recording && !paused_.load(std::memory_order_acquire));
+    std::uint8_t prePadActiveDev = 0U;
+    const bool hadPrePadActiveDev =
+        preserveActiveDev && ReadKbActiveDeviceSEH(exeBase_, exeEnd_, prePadActiveDev);
     if (curMode != EngineMode::Idle) {
         const bool silenceRumble =
             (curMode != EngineMode::Recording) ||
@@ -760,6 +766,11 @@ void TasEngine::OnSMhPadMove(std::uintptr_t sMhPad) noexcept {
 
     orig(sMhPad);
 
+    const bool padOverlayLocked = IsPadOverlayLockedSEH(sMhPad);
+    if (hadPrePadActiveDev) {
+        (void)WriteKbActiveDeviceSEH(exeBase_, exeEnd_, prePadActiveDev);
+    }
+
     // Strip MIRA `~` console / Steam Overlay / Alt-Tab `0xFFFFFFFF` pad lockout IMMEDIATELY post-orig
     // and BEFORE `!inActiveSimTick_` so it NEVER poisons next tick's `+0xE78/+0xE88` during WaitingControl,
     // Playing, Verify10, Paused, or Slow-Mo idle ticks (while preserving single-bit game/cutscene locks and
@@ -773,12 +784,27 @@ void TasEngine::OnSMhPadMove(std::uintptr_t sMhPad) noexcept {
         ClearUnfocusedPadLockoutSEH(sMhPad);
     }
 
+    SyncFreeCamMouseDiscardGateOnMainThread(curMode, padOverlayLocked);
+    const bool fcEligible = IsFreeCamCaptureEligible(curMode);
+    const bool fcUiOwned  = !fcEligible || DoesUiOwnFreeCamInput(padOverlayLocked);
+    freeCamLastPadUiOwned_ = fcUiOwned;
+    if (curMode != EngineMode::Idle) {
+        float physRx = 0.0f;
+        float physRy = 0.0f;
+        bool  physR3 = false;
+        if (ReadMergedPadRightStickAndR3SEH(sMhPad, physRx, physRy, physR3)) {
+            freeCam_.OnPhysicalPadSample(physRx, physRy, physR3, fcUiOwned);
+        }
+    }
+
     if (!inActiveSimTick_.load(std::memory_order_acquire)) {
         if (curMode == EngineMode::Idle) {
             TasPadChannel liveCh[2]{};
             if (CapturePadChannelsSEH(sMhPad, liveCh)) {
                 lastLivePad0_ = liveCh[0];
             }
+        } else if (fcEligible && !fcUiOwned) {
+            StripPadRightStickAndR3SEH(sMhPad);
         }
         return;
     }
@@ -788,7 +814,7 @@ void TasEngine::OnSMhPadMove(std::uintptr_t sMhPad) noexcept {
 
     if (hasActiveInjectFrame_.load(std::memory_order_acquire)) {
         InjectPadChannelsSEH(exeBase_, exeEnd_, sMhPad, activeInjectFrame_, padHoldSec_,
-                             ComputeFixedDtSec(GetTargetFps()));
+                             ComputeFixedDtSec(GetTargetFps()), !freeCamAllowLiveMouseDelta_);
         lastLivePad0_ = activeInjectFrame_.pad[0];
         return;
     }
@@ -799,6 +825,10 @@ void TasEngine::OnSMhPadMove(std::uintptr_t sMhPad) noexcept {
             lastLivePad0_ = recTickFrame_.pad[0];
         }
         return;
+    }
+
+    if (fcEligible && !fcUiOwned) {
+        StripPadRightStickAndR3SEH(sMhPad);
     }
 
     if (curMode == EngineMode::Idle) {
@@ -933,7 +963,7 @@ void TasEngine::OnSMhKeyboardMove(std::uintptr_t sMhKb) noexcept {
     // (survives unfocused window AND never clobbered by +0x2C24!)
     if (injecting) {
         InjectKeyboardFullSEH(exeBase_, exeEnd_, sMhKb, activeInjectFrame_, kbmHoldSec_,
-                              ComputeFixedDtSec(GetTargetFps()));
+                              ComputeFixedDtSec(GetTargetFps()), !freeCamAllowLiveMouseDelta_);
         return;
     }
 
@@ -1000,17 +1030,40 @@ void TasEngine::OnCameraMove(std::uintptr_t camUnit) noexcept {
 }
 
 void TasEngine::OnSMhMouseMove(std::uintptr_t sMhMouse) noexcept {
-    if (!inActiveSimTick_.load(std::memory_order_acquire)) return;
+    const EngineMode curMode = static_cast<EngineMode>(mode_.load(std::memory_order_acquire));
+    const bool fcEligible = IsFreeCamCaptureEligible(curMode);
+    const bool fcUiOwned  = !fcEligible || freeCamLastPadUiOwned_ || DoesUiOwnFreeCamInput(false);
+    if (fcEligible) {
+        std::int32_t rawDx    = 0;
+        std::int32_t rawDy    = 0;
+        std::int32_t rawWheel = 0;
+        if (ReadRawMouseDeltasSEH(sMhMouse, rawDx, rawDy, rawWheel)) {
+            freeCam_.OnPhysicalMouseSample(rawDx, rawDy, rawWheel, fcUiOwned);
+        }
+    }
+
+    if (!inActiveSimTick_.load(std::memory_order_acquire)) {
+        if (curMode != EngineMode::Idle && fcEligible) {
+            NeutralizeIdleMouseDeltasSEH(sMhMouse);
+        }
+        return;
+    }
     const std::uint64_t tick = simTickCounter_.load(std::memory_order_relaxed);
-    if (tick == lastMouseTick_) return;
+    if (tick == lastMouseTick_) {
+        if (hasActiveInjectFrame_.load(std::memory_order_acquire)) {
+            InjectMouseStateSEH(exeBase_, exeEnd_, sMhMouse, activeInjectFrame_, !freeCamAllowLiveMouseDelta_);
+        } else if (fcEligible) {
+            NeutralizeIdleMouseDeltasSEH(sMhMouse);
+        }
+        return;
+    }
     lastMouseTick_ = tick;
 
     if (hasActiveInjectFrame_.load(std::memory_order_acquire)) {
-        InjectMouseStateSEH(exeBase_, exeEnd_, sMhMouse, activeInjectFrame_);
+        InjectMouseStateSEH(exeBase_, exeEnd_, sMhMouse, activeInjectFrame_, !freeCamAllowLiveMouseDelta_);
         return;
     }
 
-    const EngineMode curMode = static_cast<EngineMode>(mode_.load(std::memory_order_acquire));
     if (ShouldBlockLiveInputDuringRestart(curMode)) {
         ZeroMouseForRestartBlockSEH(exeBase_, sMhMouse);
         return;
@@ -1018,6 +1071,11 @@ void TasEngine::OnSMhMouseMove(std::uintptr_t sMhMouse) noexcept {
 
     if (lastTickWasRecording_) {
         CaptureMouseStateSEH(sMhMouse, recTickFrame_);
+        return;
+    }
+
+    if (fcEligible) {
+        NeutralizeIdleMouseDeltasSEH(sMhMouse);
     }
 }
 

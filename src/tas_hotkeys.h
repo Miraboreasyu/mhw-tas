@@ -29,9 +29,10 @@ enum class TasHotkeyAction : std::uint8_t {
     StepBack1F  = 7,  // PageUp         : Step -1F (1-frame rollback)
     LoadS1      = 8,  // F5             : Quick Load Savestate S1 (slot 0)
     SaveS1      = 9,  // Shift+F5       : Quick Save Savestate S1 (slot 0)
-    TakeOver    = 10, // Alt+F6         : TakeOver Live Splice Record
-    RestartF0   = 11, // Alt+F8         : Restart Quest F0
-    Count       = 12
+    TakeOver     = 10, // Alt+F6         : TakeOver Live Splice Record
+    RestartF0    = 11, // Alt+F8         : Restart Quest F0
+    FreeCamReset = 12, // None (opt-in)  : Reset Replay FreeCam (physical R3 always works)
+    Count        = 13
 };
 
 constexpr std::size_t   kTasHotkeyCount            = static_cast<std::size_t>(TasHotkeyAction::Count);
@@ -104,8 +105,9 @@ inline const TasHotkeySpec& GetTasHotkeySpec(std::size_t idx) noexcept {
         { TasHotkeyAction::StepBack1F,  "key_step_back_1f", "tas.hk.step_back_1f", "Step -1F",            "Step -1F",    hk_vk::kPageUp,  kMhwOverlayModNone  },
         { TasHotkeyAction::LoadS1,      "key_load_s1",      "tas.hk.load_s1",      "Quick Load S1",       "Load S1",     hk_vk::kF5,      kMhwOverlayModNone  },
         { TasHotkeyAction::SaveS1,      "key_save_s1",      "tas.hk.save_s1",      "Quick Save S1",       "Save S1",     hk_vk::kF5,      kMhwOverlayModShift },
-        { TasHotkeyAction::TakeOver,    "key_takeover",     "tas.hk.takeover",     "TakeOver Splice",     "TakeOver",    hk_vk::kF6,      kMhwOverlayModAlt   },
-        { TasHotkeyAction::RestartF0,   "key_restart",      "tas.hk.restart",      "Restart Quest F0",    "Restart F0",  hk_vk::kF8,      kMhwOverlayModAlt   },
+        { TasHotkeyAction::TakeOver,     "key_takeover",      "tas.hk.takeover",      "TakeOver Splice",     "TakeOver",    hk_vk::kF6,      kMhwOverlayModAlt   },
+        { TasHotkeyAction::RestartF0,    "key_restart",       "tas.hk.restart",       "Restart Quest F0",    "Restart F0",  hk_vk::kF8,      kMhwOverlayModAlt   },
+        { TasHotkeyAction::FreeCamReset, "key_freecam_reset", "tas.hk.freecam_reset", "Reset FreeCam",       "Cam Reset",   0U,              kMhwOverlayModNone  },
     };
     return kSpecs[(idx < kTasHotkeyCount) ? idx : 0U];
 }
@@ -123,6 +125,7 @@ struct alignas(8) TasHotkeyConfig {
     TasHotkeyBinding bindings[kTasHotkeyCount];
     std::uint32_t    rewindStepF;
     std::uint32_t    rewindSmallF;
+    std::uint32_t    reserved0;
 };
 static_assert(std::is_trivially_copyable_v<TasHotkeyConfig>, "TasHotkeyConfig must be POD");
 static_assert((sizeof(TasHotkeyConfig) % 8U) == 0U, "TasHotkeyConfig must be 8-byte aligned");
@@ -149,6 +152,7 @@ inline TasHotkeyConfig MakeDefaultHotkeyConfig() noexcept {
     }
     cfg.rewindStepF  = kDefaultHotkeyRewindStepF;
     cfg.rewindSmallF = kDefaultHotkeyRewindSmallF;
+    cfg.reserved0    = 0U;
     return cfg;
 }
 

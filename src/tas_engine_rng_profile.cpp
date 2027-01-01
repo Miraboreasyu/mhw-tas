@@ -762,6 +762,8 @@ void TasEngine::SaveUserTurboSettingsIfNeeded(std::uintptr_t mhMain) noexcept {
 void TasEngine::ApplyTurboState(std::uintptr_t mhMain, bool enable) noexcept {
     if (!IsUserPtr(mhMain)) return;
     if (enable) {
+        // Snap FreeCam back to recorded camera for fast-forward while preserving sim-taint truth.
+        ResetFreeCamTransientOnMainThread(/*clearSimTaint=*/false, /*emitCameraCut=*/true);
         SaveUserTurboSettingsIfNeeded(mhMain);
         // Disable VSync immediately for uncapped Present; +0x60=0 / +0x5C=1e6f are scoped
         // strictly around orig(mhMain) in OnMainUpdateTiming (#236/#237) so sMain::move/render
@@ -861,6 +863,9 @@ void TasEngine::RestoreAllEngineOverrides(std::uintptr_t mhMain) noexcept {
     // Bug A1 (#114): ALWAYS force AutoRec watchdog re-seed on the first IDLE tick after ANY
     // abort / stop / cancel / quest leave so a stale Hub `autoRecPrevInQuest_ = false` can NEVER
     // fire a phantom `QuestEnter -> WaitingControl` input lockout mid-quest or on Reward screens!
+    if (!shuttingDown_.load(std::memory_order_acquire)) {
+        ResetFreeCamTransientOnMainThread(/*clearSimTaint=*/true, /*emitCameraCut=*/true);
+    }
     autoRecWatcherInit_      = false;
 }
 

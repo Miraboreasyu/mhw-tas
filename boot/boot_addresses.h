@@ -30,6 +30,7 @@ constexpr std::uint32_t kRvaAllocatorMemFlags    = 0x03502228U; // uint16_t defa
 constexpr std::uint32_t kRvaSMhRenderInstance    = 0x051C4480U; // sMhRender**
 constexpr std::uint32_t kRvaSMhResourceInstance  = 0x05123A00U; // sMhResource**
 constexpr std::uint32_t kRvaSMhNetworkInstance   = 0x051C46B8U; // sMhNetwork**
+constexpr std::uint32_t kRvaSShareRecordInstance = 0x05013530U; // sShareRecord**
 constexpr std::uint32_t kRvaCD3DRenderInstance   = 0x051C7050U; // cD3DRender**
 constexpr std::uint32_t kRvaSShaderInstance      = 0x051C73D0U; // sShader**
 constexpr std::uint32_t kRvaIsD3D12Byte          = 0x051CC080U; // uint8_t (returned by sRender::IsD3D12 @ 0x1424E9630)
@@ -40,6 +41,7 @@ constexpr std::size_t   kSizeSShader             = 0x00002B30U; // sShader::oper
 constexpr std::size_t   kSizeSMhResource         = 0x00219F60U; // sMhResource::MyDTI::NewInstance
 constexpr std::size_t   kFallbackSizeSMhRender   = 0x0007C000U; // fallback if captured size == 0
 constexpr std::size_t   kFallbackSizeSMhNetwork  = 0x00010000U; // fallback if captured size == 0
+constexpr std::size_t   kSizeSShareRecord        = 0x00005960U; // sShareRecord::operator new(0x5960, 0x10)
 
 // Dedicated segregation allocator slots (unused by vanilla 15.23, which uses 0x00..0x20)
 constexpr std::uint32_t kSlotSideArena           = 0x21U; // TAS_SideArena (non-sim singletons/threads/scopes)
@@ -53,7 +55,7 @@ constexpr std::uint16_t kMtChunkMagic            = 0xCEEDU;
 // Callable engine helpers (called, not hooked)
 constexpr std::uint32_t kRvaCreateScalableAlloc  = 0x013A6A20U; // MtScalableAllocator* (name, flags, maxSize, memFlags, shardFlags, unk6)
 
-// ---- Boot Hook Enum & Spec Table (82 Hooks, ALL verified against text_1523.bin) ----
+// ---- Boot Hook Enum & Spec Table (99 Hooks, ALL verified against text_1523.bin) ----
 enum BootHookId : std::size_t {
     // Core allocator & VM hooks (Mechanism 2)
     kBhSetDefaultAppAllocator = 0,
@@ -83,6 +85,9 @@ enum BootHookId : std::size_t {
     kBhSMhResourceCtor,
     kBhSMhNetworkNew,
     kBhSMhNetworkCtor,
+    kBhSShareRecordNew,
+    kBhSShareRecordCtor,
+    kBhSShareRecordRegisterNode,
     kBhSSteamClanCtor,
     kBhSSteamInventoryCtor,
     kBhCWwiseWorkerNew,
@@ -95,6 +100,12 @@ enum BootHookId : std::size_t {
     kBhCWwiseStreamFileNew,
     kBhSWwiseLibNew,
     kBhSWwiseDriverNew,
+    kBhSWwiseDriverInit,
+    kBhSWwiseDriverLoadBank,
+    kBhSWwiseDriverUnloadBank,
+    kBhSWwiseDriverPushBankReqAdd,
+    kBhSWwiseDriverPushBankReqRemove,
+    kBhSWwiseDriverProcessBankReqs,
     kBhCWwiseUpdateThreadInit,
     kBhRenderingThread,
     kBhRenderDestroyThread,
@@ -123,6 +134,14 @@ enum BootHookId : std::size_t {
     kBhFontMgrVecReserve,
     kBhSRenderUpdate,
     kBhSSceneRebuildRenderTargets,
+    kBhSMhRenderGetOrCreateRT,
+    kBhSMhRenderRemoveRT,
+    kBhMatSubPush,
+    kBhMatSubRebuildBuffer,
+    kBhTimelinePlayerSet,
+    kBhTimelinePlayerSetClone,
+    kBhMatAnimWorkSetObject,
+    kBhMatAnimWorkPlay,
 
     // Refcount-conserving epoch quarantine & undo journal (Mechanism 3)
     kBhNDrawResCtor,
@@ -280,6 +299,21 @@ inline constexpr BootHookSpec kBootHookSpecs[kBootHookCount] = {
         "sMhNetwork_ctor", 0x01AF5390U, 5U,
         { 0x48, 0x89, 0x5C, 0x24, 0x10, 0x48, 0x89, 0x6C, 0x24, 0x18, 0x48, 0x89, 0x74, 0x24, 0x20, 0x57 }
     },
+    // sShareRecord (0x5960 B, Slot 0x0B -> Slot 0x21): multiplayer shared-memory companion of sMhNetwork;
+    // embeds a live CRITICAL_SECTION (+0x08) and 2x16 pointers (+0x5858) to excluded Slot 0x18 CNode* objects.
+    // Leaving sShareRecord in watched Slot 0x0B resurrects freed Slot 0x18 CNode* on LoadSlot -> 0x14031B384 AV!
+    {
+        "sShareRecord_new", 0x01B7EE90U, 5U,
+        { 0x48, 0x89, 0x5C, 0x24, 0x08, 0x57, 0x48, 0x83, 0xEC, 0x40, 0x48, 0x8B, 0xF9, 0x8B, 0xDA, 0x48 }
+    },
+    {
+        "sShareRecord_ctor", 0x01B7ED10U, 5U,
+        { 0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x6C, 0x24, 0x10, 0x48, 0x89, 0x74, 0x24, 0x18, 0x57 }
+    },
+    {
+        "sShareRecord_registerNode", 0x01B7F710U, 5U,
+        { 0x40, 0x55, 0x53, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x48, 0x8D, 0xAC, 0x24, 0x70, 0xFF, 0xFF }
+    },
     // 16: sSteamClan::ctor (0x140497490, 5B: mov [rsp+8], rbx)
     {
         "sSteamClan_ctor", 0x00497490U, 5U,
@@ -338,6 +372,33 @@ inline constexpr BootHookSpec kBootHookSpecs[kBootHookCount] = {
     {
         "sWwiseDriver_new", 0x0248C910U, 5U,
         { 0x48, 0x89, 0x5C, 0x24, 0x08, 0x57, 0x48, 0x83, 0xEC, 0x40, 0x48, 0x8B, 0xF9, 0x8B, 0xDA, 0x48 }
+    },
+    // Keep sWwiseDriver's internal bank/request MtArrays (+0x1B0/+0x1F8/+0x218/+0x318), 0x18B bank entries,
+    // and loaded rSoundBank cResources strictly in excluded Slot 0x22 (with ShouldTrack()==false) so rollback
+    // never tears down rSoundBank* / BankEntry* still referenced by excluded Slot 0x22 sWwiseDriver (0x14248E614)!
+    {
+        "sWwiseDriver_init", 0x0248D300U, 5U,
+        { 0x48, 0x89, 0x5C, 0x24, 0x10, 0x48, 0x89, 0x74, 0x24, 0x18, 0x55, 0x57, 0x41, 0x56, 0x48, 0x8D }
+    },
+    {
+        "sWwiseDriver_loadBank", 0x0248D5A0U, 5U,
+        { 0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x6C, 0x24, 0x10, 0x48, 0x89, 0x74, 0x24, 0x18, 0x57 }
+    },
+    {
+        "sWwiseDriver_unloadBank", 0x0248E4F0U, 5U,
+        { 0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x74, 0x24, 0x10, 0x57, 0x48, 0x81, 0xEC, 0x60, 0x02 }
+    },
+    {
+        "sWwiseDriver_pushBankReqAdd", 0x0248DE20U, 5U,
+        { 0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x6C, 0x24, 0x10, 0x48, 0x89, 0x74, 0x24, 0x18, 0x57 }
+    },
+    {
+        "sWwiseDriver_pushBankReqRemove", 0x0248DF10U, 5U,
+        { 0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x6C, 0x24, 0x10, 0x48, 0x89, 0x74, 0x24, 0x18, 0x57 }
+    },
+    {
+        "sWwiseDriver_processBankReqs", 0x0248E6A0U, 5U,
+        { 0x48, 0x8B, 0xC4, 0x41, 0x54, 0x48, 0x83, 0xEC, 0x70, 0x48, 0x89, 0x58, 0x18, 0x48, 0x89, 0x68 }
     },
     {
         "cWwiseUpdateThread_init", 0x026523D0U, 5U,
@@ -483,6 +544,46 @@ inline constexpr BootHookSpec kBootHookSpecs[kBootHookCount] = {
     {
         "sScene_rebuildRenderTargets", 0x02288790U, 10U,
         { 0x48, 0x83, 0xEC, 0x28, 0x38, 0x91, 0xA3, 0xE9, 0x00, 0x00, 0x74, 0x67, 0x88, 0x91, 0xA3, 0xE9 }
+    },
+    // sMhRender::getOrCreateRT (0x142297150, 5B: mov [rsp+0x20], r9 — keeps +0x3F5F8/+0x3F628 vectors in Slot 0x21 & RT textures out of g_births)
+    {
+        "sMhRender_getOrCreateRT", 0x02297150U, 5U,
+        { 0x4C, 0x89, 0x4C, 0x24, 0x20, 0x4C, 0x89, 0x44, 0x24, 0x18, 0x48, 0x89, 0x54, 0x24, 0x10, 0x48 }
+    },
+    // sMhRender::removeRT (0x14229A9E0, 5B: mov [rsp+8], rbx — keeps +0x3F5F8/+0x3F628 teardown in Slot 0x21 & skips quarantine tracking)
+    {
+        "sMhRender_removeRT", 0x0229A9E0U, 5U,
+        { 0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x74, 0x24, 0x10, 0x48, 0x89, 0x7C, 0x24, 0x18, 0x41 }
+    },
+    // nTimeline::ObjectList::push (0x14231ED80, 5B: mov [rsp+0x18], rbp — redirects Slot 0x0C array growth to Slot 0x21 when embedded in excluded Slot 0x12 nDraw::Material)
+    {
+        "MatSub_push", 0x0231ED80U, 5U,
+        { 0x48, 0x89, 0x6C, 0x24, 0x18, 0x56, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x8B, 0xF1, 0x33, 0xC0, 0x8B }
+    },
+    // nTimeline::ObjectList::rebuild (0x14231F8B0, 8B: push rbx; push rsi; push rdi; sub rsp, 0x20 — redirects Slot 0x0C staging buffer to Slot 0x21 for excluded owners)
+    {
+        "MatSub_rebuildBuffer", 0x0231F8B0U, 8U,
+        { 0x40, 0x53, 0x56, 0x57, 0x48, 0x83, 0xEC, 0x20, 0x8B, 0x41, 0x20, 0x33, 0xDB, 0x48, 0x8B, 0xF9 }
+    },
+    // nTimeline::Player::set (0x1424A7F50, 5B: mov [rsp+0x10], rdx — redirects Slot 0x0C [Player+0x28] buffer to Slot 0x21 when embedded in excluded Slot 0x12 nDraw::Material)
+    {
+        "nTimeline_Player_set", 0x024A7F50U, 5U,
+        { 0x48, 0x89, 0x54, 0x24, 0x10, 0x48, 0x89, 0x4C, 0x24, 0x08, 0x53, 0x55, 0x41, 0x56, 0x48, 0x83 }
+    },
+    // nTimeline::Player::setClone (0x1424A82A0, 6B: push rbx; push rsi; push rdi; push r12 — redirects Slot 0x0C [Player+0x28] buffer to Slot 0x21 for excluded owners)
+    {
+        "nTimeline_Player_setClone", 0x024A82A0U, 6U,
+        { 0x40, 0x53, 0x56, 0x57, 0x41, 0x54, 0x48, 0x83, 0xEC, 0x28, 0x4C, 0x8B, 0xE2, 0x49, 0x8B, 0xF9 }
+    },
+    // nDraw::MaterialAnimation::Work::setObject (0x1423DD1D0, 5B: mov [rsp+8], rbx — redirects Slot 0x0C MaterialAnimation::*_Mt [Work+0xC0] to Slot 0x21 for excluded owners)
+    {
+        "MatAnimWork_setObject", 0x023DD1D0U, 5U,
+        { 0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x6C, 0x24, 0x10, 0x48, 0x89, 0x74, 0x24, 0x18, 0x57 }
+    },
+    // nDraw::MaterialAnimation::Work::play (0x1423DD650, 6B: push rbp; push r14; push r15 — redirects lazy Slot 0x0C MaterialAnimation::*_Mt recreation to Slot 0x21 for excluded owners)
+    {
+        "MatAnimWork_play", 0x023DD650U, 6U,
+        { 0x40, 0x55, 0x41, 0x56, 0x41, 0x57, 0x48, 0x83, 0xEC, 0x40, 0x80, 0xBC, 0x24, 0x88, 0x00, 0x00 }
     },
 
     // 27: nDraw::Resource::ctor (0x1424717B0, 7B: lea rax, [rip+0x10bcb49])

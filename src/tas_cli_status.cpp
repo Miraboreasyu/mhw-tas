@@ -195,6 +195,7 @@ void PrintHelp(const MhwRngHostApi* host) {
         host->ChatPrint("  latch hotbar <F1..F4|1..8|K1..K8> [pulse|hold]");
         host->ChatPrint("  latch stick <lx> <ly> [rx ry] [lt rt] | latch cam <p> <y>|off");
         host->ChatPrint("  sweetspot [status|vanilla|always|never|seq <pat> [loop|hold|vanilla]|rate <0..100>|reset]");
+        host->ChatPrint("  freecam [status|on|off|toggle|reset|pause_only [on|off]|invert_y [on|off]|sens <mouse> [stick] [zoom]]");
         host->ChatPrint("  save [name] | load [name] | rename [old_name] <new_name> | play_end [pause|end_quest|continue]");
 #if TAS_DEV_TOOLS
         host->ChatPrint("  prof [on [period_us]|off|dump|reset|status|classes <line>]  (phase profiler -> tas\\prof_last.txt)");
@@ -215,6 +216,7 @@ void PrintHelp(const MhwRngHostApi* host) {
         host->ChatPrint(u8"  latch hotbar <F1..F4|1..8|K1..K8> [pulse|hold]");
         host->ChatPrint(u8"  latch stick <lx> <ly> [rx ry] [lt rt] | latch cam <p> <y>|off");
         host->ChatPrint(u8"  sweetspot (刃中运) [status|vanilla|always|never|seq <序列> [loop|hold|vanilla]|rate <0..100>|reset]");
+        host->ChatPrint(u8"  freecam (自由视角) [status|on|off|toggle|reset|pause_only [on|off]|invert_y [on|off]|sens <鼠标> [摇杆] [缩放]]");
         host->ChatPrint(u8"  save [名] | load [名] | rename [旧名] <新名> (改名/提取auto录像) | play_end [pause|end_quest|continue] (播完动作)");
 #if TAS_DEV_TOOLS
         host->ChatPrint(u8"  prof [on [采样周期us]|off|dump|reset|status|classes <线>] (性能分段分析 -> tas\\prof_last.txt)");
@@ -322,8 +324,8 @@ void PrintStatus(const MhwRngHostApi* host) {
         static_cast<unsigned long long>(st.sweetspotStats.normalWins));
 
     host->ChatPrintf(
-        en ? "[tas] Rewind=%s (KFs=%u [F%u..F%u], RAM=%u/%uMB, int=%uF, diag=%s, fail=%u)"
-           : u8"[tas] 回退=%s (关键帧=%u [F%u..F%u], 内存=%u/%uMB, 间隔=%uF, 诊断=%s, 失败=%u)",
+        en ? "[tas] Rewind=%s (KFs=%u [F%u..F%u], RAM=%u/%uMB, int=%uF, diag=%s, fail=%u) | FreeCam=%s%s%s"
+           : u8"[tas] 回退=%s (关键帧=%u [F%u..F%u], 内存=%u/%uMB, 间隔=%uF, 诊断=%s, 失败=%u) | 自由视角=%s%s%s",
         tas::RewindStatusName(static_cast<tas::TasRewindStatus>(st.rewind.status)),
         static_cast<unsigned>(st.rewind.keyframeCount),
         (st.rewind.ringOldestFrame == tas::kTasRewindSlotEmpty) ? 0U : st.rewind.ringOldestFrame,
@@ -332,7 +334,10 @@ void PrintStatus(const MhwRngHostApi* host) {
         static_cast<unsigned>(st.rewind.budgetMb),
         static_cast<unsigned>(st.rewind.keyframeIntervalF),
         st.rewind.diagScan ? "ON" : "OFF",
-        static_cast<unsigned>(st.rewind.failCount));
+        static_cast<unsigned>(st.rewind.failCount),
+        st.freeCamCfg.enabled ? "ON" : "OFF",
+        st.freeCamDetached ? (en ? "(DETACHED)" : u8"(脱离)") : "",
+        st.freeCamSimTainted ? (en ? "[VIEW]" : u8"[仅观看]") : (st.freeCamCfg.pauseOnly ? "[PO]" : ""));
 
     if (st.hasTelemetry && st.telemetry.hasQuestTimer) {
         const auto& t = st.telemetry;

@@ -298,19 +298,23 @@ bool Utf8ToWide(const char* utf8, std::wstring& outWide) noexcept {
     try {
         const int need = ::MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, utf8, -1, nullptr, 0);
         if (need > 1) {
-            outWide.resize(static_cast<std::size_t>(need - 1));
-            if (::MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, utf8, -1, &outWide[0], need) > 0) {
+            // The sizing query includes the terminating NUL because the input length is -1.
+            // Keep room for it during the Win32 call, then remove it from the C++ string.
+            outWide.resize(static_cast<std::size_t>(need));
+            if (::MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, utf8, -1, outWide.data(), need) == need) {
+                outWide.resize(static_cast<std::size_t>(need - 1));
                 return true;
             }
             outWide.clear();
         }
         const int acpNeed = ::MultiByteToWideChar(CP_ACP, 0, utf8, -1, nullptr, 0);
         if (acpNeed <= 1) return false;
-        outWide.resize(static_cast<std::size_t>(acpNeed - 1));
-        if (::MultiByteToWideChar(CP_ACP, 0, utf8, -1, &outWide[0], acpNeed) <= 0) {
+        outWide.resize(static_cast<std::size_t>(acpNeed));
+        if (::MultiByteToWideChar(CP_ACP, 0, utf8, -1, outWide.data(), acpNeed) != acpNeed) {
             outWide.clear();
             return false;
         }
+        outWide.resize(static_cast<std::size_t>(acpNeed - 1));
         return true;
     } catch (...) {
         outWide.clear();
@@ -324,11 +328,13 @@ bool WideToUtf8(const wchar_t* wide, std::string& outUtf8) noexcept {
     try {
         const int need = ::WideCharToMultiByte(CP_UTF8, 0, wide, -1, nullptr, 0, nullptr, nullptr);
         if (need <= 1) return false;
-        outUtf8.resize(static_cast<std::size_t>(need - 1));
-        if (::WideCharToMultiByte(CP_UTF8, 0, wide, -1, &outUtf8[0], need, nullptr, nullptr) <= 0) {
+        // As above, the sizing query includes the terminating NUL for an input length of -1.
+        outUtf8.resize(static_cast<std::size_t>(need));
+        if (::WideCharToMultiByte(CP_UTF8, 0, wide, -1, outUtf8.data(), need, nullptr, nullptr) != need) {
             outUtf8.clear();
             return false;
         }
+        outUtf8.resize(static_cast<std::size_t>(need - 1));
         return true;
     } catch (...) {
         outUtf8.clear();

@@ -329,6 +329,7 @@ void TasOverlayUi::Init(TasEngine* engine, const MhwRngHostApi* host, MhwRngPlug
     confirmDelTape_[0]  = '\0';
     lastTabDrawMs_.store(0ULL, std::memory_order_release);
     requestedFrameCenter_.store(0xFFFFFFFFU, std::memory_order_release);
+    overlayOwnsInput_.store(false, std::memory_order_release);
     for (std::size_t i = 0U; i < kTasHotkeyCount; ++i) {
         hotkeyHandles_[i].store(MHW_OVERLAY_INVALID_HANDLE, std::memory_order_release);
         hotkeyCtxs_[i].self = this;
@@ -341,6 +342,7 @@ void TasOverlayUi::Init(TasEngine* engine, const MhwRngHostApi* host, MhwRngPlug
 void TasOverlayUi::Shutdown(bool waitForCallbacks) noexcept {
     active_.store(false, std::memory_order_release);
     attached_.store(false, std::memory_order_release);
+    overlayOwnsInput_.store(false, std::memory_order_release);
 
     const MhwOverlayApi*  apiCopy    = nullptr;
     MhwOverlayTabHandle   tabCopy    = MHW_OVERLAY_INVALID_HANDLE;
@@ -394,7 +396,23 @@ void TasOverlayUi::Shutdown(bool waitForCallbacks) noexcept {
 }
 
 void TasOverlayUi::OnMainThreadTick() noexcept {
-    if (!active_.load(std::memory_order_acquire) || attached_.load(std::memory_order_acquire)) {
+    if (!active_.load(std::memory_order_acquire)) {
+        return;
+    }
+    if (attached_.load(std::memory_order_acquire)) {
+        const MhwOverlayApi* apiCopy = nullptr;
+        {
+            std::lock_guard<std::mutex> lk(apiMx_);
+            apiCopy = api_;
+        }
+        if (apiCopy) {
+            MhwOverlayDisplayInfo disp{};
+            disp.structSize = static_cast<std::uint32_t>(sizeof(disp));
+            if (apiCopy->GetDisplayInfo) {
+                apiCopy->GetDisplayInfo(&disp);
+            }
+            UpdateInputOwnershipFromCallback(apiCopy, disp);
+        }
         return;
     }
     ++retryTickCounter_;
@@ -403,6 +421,22 @@ void TasOverlayUi::OnMainThreadTick() noexcept {
     }
     retryTickCounter_ = 0U;
     (void)TryAcquireAndRegister(nullptr);
+}
+
+void TasOverlayUi::UpdateInputOwnershipFromCallback(const MhwOverlayApi* api,
+                                                    const MhwOverlayDisplayInfo& disp) noexcept {
+    bool owns = (disp.panelOpen != 0U) || (disp.gameTextInputActive != 0U);
+    if (!owns && api) {
+        if (api->layers && api->layers->IsPanelOpen && api->layers->IsPanelOpen()) {
+            owns = true;
+        } else if (api->input) {
+            if ((api->input->IsCapturingKeyboard && api->input->IsCapturingKeyboard()) ||
+                (api->input->IsCapturingGamepad && api->input->IsCapturingGamepad())) {
+                owns = true;
+            }
+        }
+    }
+    overlayOwnsInput_.store(owns, std::memory_order_release);
 }
 
 bool TasOverlayUi::IsTabRecentlyOpen() const noexcept {
@@ -652,7 +686,10 @@ void TasOverlayUi::PublishSnapshot(const TasShmBody& shm,
     if (optExtra) {
         next.extra = *optExtra;
     } else {
-        next.extra.hotkeys = MakeDefaultHotkeyConfig();
+        next.extra.hotkeys          = MakeDefaultHotkeyConfig();
+        next.extra.freeCamMouseSens = kFreeCamDefaultMouseSens;
+        next.extra.freeCamStickSens = kFreeCamDefaultStickSens;
+        next.extra.freeCamZoomStep  = kFreeCamDefaultZoomStep;
     }
 
     const TasTelemetrySnapshot& t = shm.telemetry;
@@ -967,6 +1004,14 @@ void TasOverlayUi::HandleHotkeyTrigger(std::size_t idx) noexcept {
             eng->EnqueueUiCmd(cmd);
             break;
         }
+        case TasHotkeyAction::FreeCamReset: {
+            TasPendingCmd cmd{};
+            cmd.kind    = TasPendingCmdKind::SetFreeCam;
+            cmd.argU32  = PackFreeCamPendingU32(-1, -1, -1, /*resetNow=*/true);
+            cmd.argBool = false;
+            eng->EnqueueUiCmd(cmd);
+            break;
+        }
         default:
             break;
     }
@@ -1007,6 +1052,7 @@ void TasOverlayUi::InvokeHotkeyForTest(TasHotkeyAction action) noexcept {
 
 void TasOverlayUi::DrawTab(const MhwOverlayTabCtx* ctx) noexcept {
     if (!ctx || !ctx->api || !ctx->api->ui) return;
+    UpdateInputOwnershipFromCallback(ctx->api, ctx->display);
     const MhwOverlayUiApi* ui = ctx->api->ui;
     TasEngine* eng = engine_;
     lastTabDrawMs_.store(::GetTickCount64(), std::memory_order_release);
@@ -1074,6 +1120,13 @@ void TasOverlayUi::DrawTab(const MhwOverlayTabCtx* ctx) noexcept {
                           static_cast<unsigned>(UnpackShmFfMtEffThreads(snap.ffMtPacked)));
             ui->SameLine(0.0f, 6.0f);
             ui->StatusPill(mtBuf, MHW_OVL_COL32(32, 112, 92, 220), MHW_OVL_COL32(88, 220, 178, 245), MHW_OVL_COL32(238, 255, 248, 255));
+        }
+        if ((snap.flags & kShmFlagFreeCamSimTainted) != 0U) {
+            ui->SameLine(0.0f, 6.0f);
+            ui->StatusPill("FREECAM:VIEW", MHW_OVL_COL32(158, 102, 24, 225), MHW_OVL_COL32(255, 198, 76, 255), MHW_OVL_COL32(255, 250, 236, 255));
+        } else if ((snap.flags & kShmFlagFreeCamDetached) != 0U) {
+            ui->SameLine(0.0f, 6.0f);
+            ui->StatusPill("FREECAM", MHW_OVL_COL32(24, 118, 138, 225), MHW_OVL_COL32(92, 228, 248, 255), MHW_OVL_COL32(238, 254, 255, 255));
         }
     }
 
@@ -1188,6 +1241,7 @@ void TasOverlayUi::DrawTab(const MhwOverlayTabCtx* ctx) noexcept {
 // ============================================================================
 
 void TasOverlayUi::RenderFrameHud(const MhwOverlayFrameCtx* ctx) noexcept {
+    if (ctx && ctx->api) UpdateInputOwnershipFromCallback(ctx->api, ctx->display);
     float screenW = 0.0f, screenH = 0.0f, scale = 1.0f;
     if (!ValidateHudFrameCtx(ctx, screenW, screenH, scale)) return;
 
@@ -1254,6 +1308,15 @@ void TasOverlayUi::RenderFrameHud(const MhwOverlayFrameCtx* ctx) noexcept {
     // Line 1: Mode Pill + Frame Counter + Rewind/Slow-Mo indicators
     const ModeVisual mv = ClassifyModeVisual(snap, /*verbosePaused=*/false);
     if (ui->StatusPill) ui->StatusPill(mv.label, mv.fill, mv.border, mv.text);
+    if (ui->StatusPill && ui->SameLine) {
+        if ((snap.flags & kShmFlagFreeCamSimTainted) != 0U) {
+            ui->SameLine(0.0f, 6.0f);
+            ui->StatusPill("FC:VIEW", MHW_OVL_COL32(158, 102, 24, 225), MHW_OVL_COL32(255, 198, 76, 255), MHW_OVL_COL32(255, 250, 236, 255));
+        } else if ((snap.flags & kShmFlagFreeCamDetached) != 0U) {
+            ui->SameLine(0.0f, 6.0f);
+            ui->StatusPill("FREECAM", MHW_OVL_COL32(24, 118, 138, 225), MHW_OVL_COL32(92, 228, 248, 255), MHW_OVL_COL32(238, 254, 255, 255));
+        }
+    }
     if (ui->SameLine && ui->Text) {
         ui->SameLine(0.0f, 8.0f);
         char topLine[128]{};
@@ -1363,6 +1426,7 @@ void TasOverlayUi::RenderFrameHud(const MhwOverlayFrameCtx* ctx) noexcept {
 // ============================================================================
 
 void TasOverlayUi::RenderCombatHpHud(const MhwOverlayFrameCtx* ctx) noexcept {
+    if (ctx && ctx->api) UpdateInputOwnershipFromCallback(ctx->api, ctx->display);
     float screenW = 0.0f, screenH = 0.0f, scale = 1.0f;
     if (!ValidateHudFrameCtx(ctx, screenW, screenH, scale)) return;
 
@@ -1506,6 +1570,7 @@ void TasOverlayUi::RenderCombatHpHud(const MhwOverlayFrameCtx* ctx) noexcept {
 // ============================================================================
 
 void TasOverlayUi::RenderMonsterActHud(const MhwOverlayFrameCtx* ctx) noexcept {
+    if (ctx && ctx->api) UpdateInputOwnershipFromCallback(ctx->api, ctx->display);
     float screenW = 0.0f, screenH = 0.0f, scale = 1.0f;
     if (!ValidateHudFrameCtx(ctx, screenW, screenH, scale)) return;
 
@@ -1595,6 +1660,7 @@ void TasOverlayUi::RenderMonsterActHud(const MhwOverlayFrameCtx* ctx) noexcept {
 // ============================================================================
 
 void TasOverlayUi::RenderInputViewerHud(const MhwOverlayFrameCtx* ctx) noexcept {
+    if (ctx && ctx->api) UpdateInputOwnershipFromCallback(ctx->api, ctx->display);
     float screenW = 0.0f, screenH = 0.0f, scale = 1.0f;
     if (!ValidateHudFrameCtx(ctx, screenW, screenH, scale)) return;
 

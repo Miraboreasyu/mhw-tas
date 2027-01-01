@@ -179,8 +179,25 @@ void __fastcall TasEngine::Hook_SMhMouseMove(std::uintptr_t sMhMouse) {
     AtomicDetour::ScopedCall callGuard(d);
     const auto orig = d.Original<SMhMouseMoveFn>();
     if (!orig) return;
+    const bool active = !d.IsShuttingDown() &&
+                        !self.shuttingDown_.load(std::memory_order_acquire) &&
+                        self.initialized_.load(std::memory_order_acquire);
+    std::uint8_t savedActiveDev = 0U;
+    bool hasSavedDev = false;
+    if (active) {
+        const EngineMode curMode = static_cast<EngineMode>(self.mode_.load(std::memory_order_acquire));
+        const bool preserveDev =
+            (curMode != EngineMode::Idle) &&
+            !(curMode == EngineMode::Recording && !self.paused_.load(std::memory_order_acquire));
+        if (preserveDev) {
+            hasSavedDev = ReadKbActiveDeviceSEH(self.exeBase_, self.exeEnd_, savedActiveDev);
+        }
+    }
     orig(sMhMouse);
-    if (d.IsShuttingDown() || self.shuttingDown_.load(std::memory_order_acquire)) return;
+    if (!active) return;
+    if (hasSavedDev) {
+        (void)WriteKbActiveDeviceSEH(self.exeBase_, self.exeEnd_, savedActiveDev);
+    }
     self.OnSMhMouseMove(sMhMouse);
 #if TAS_DEV_TOOLS
     if (self.prof_.enabled.load(std::memory_order_relaxed) && self.ProfOnMainThread()) {

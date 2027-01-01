@@ -142,6 +142,7 @@ void TasEngine::ExecuteFrame0SyncBarrier(std::uintptr_t mhMain) noexcept {
     }
     StopPadVibrationViaExeSEH(exeBase_, exeEnd_, true);
     ResetInputPlaybackTrackers();
+    ResetFreeCamTransientOnMainThread(/*clearSimTaint=*/true, /*emitCameraCut=*/true);
 
     // 3. Lock deterministic 60Hz single-thread baseline at Frame 0
     EnsureSingleThreadEnabled(mhMain);
@@ -482,6 +483,7 @@ void TasEngine::StartVerify10OnMainThread(std::uintptr_t mhMain,
                                           VerifyFfMode ffMode,
                                           std::int32_t biqSetId,
                                           std::uint32_t maxFramesOverride) noexcept {
+    ResetFreeCamTransientOnMainThread(/*clearSimTaint=*/true, /*emitCameraCut=*/true);
     const std::uint32_t clampedTrials = (trialCount >= 2U && trialCount <= 100U) ? trialCount : 10U;
     verify10Active_.store(true, std::memory_order_release);
     verify10Trial_.store(0U, std::memory_order_release);
@@ -662,6 +664,7 @@ bool TasEngine::ComputeRestartEarlyCtrlAnchor(PostRestartAction postAction) cons
 void TasEngine::BeginRestartSequence(std::uint32_t questId,
                                      PostRestartAction postAction,
                                      std::int32_t biqSetId) noexcept {
+    ResetFreeCamTransientOnMainThread(/*clearSimTaint=*/true, /*emitCameraCut=*/true);
     SetKernelAutoReseedSuppressed(true);
     restartRecAutoReseedRolled_ = false;
     restartQuestId_            = questId;

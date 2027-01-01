@@ -2518,6 +2518,15 @@ bool PartK_RenderArtifactAndDynResRewindTests() {
         EXPECT(tas::TasRewindEngine::IsDataBssRvaExcludedForTest(0x051C54A0U, true) &&
                tas::TasRewindEngine::IsDataBssRvaExcludedForTest(0x051C54CFU, true),
                "PartK(4): R3 rTexture::streamMip CS must stay excluded when Slot 0x22 active");
+        // Verify Havok hkLargeBlockAllocator [0x051FC390, 0x051FC540) is INCLUDED (snapshotted & restored
+        // alongside hkFreeListAllocator @ 0x051FC540, hkThreadMemory @ 0x051FE038 & Slot 0x17 Physics_P4),
+        // while Seg9a_NVSDK_TLS_AK (< 0x051FC390) and Seg9_Havok_CS1 [0x051FC550, 0x051FC578) remain excluded.
+        EXPECT(tas::TasRewindEngine::IsDataBssRvaExcludedForTest(0x051FC38FU, false) &&
+               !tas::TasRewindEngine::IsDataBssRvaExcludedForTest(0x051FC390U, false) &&
+               !tas::TasRewindEngine::IsDataBssRvaExcludedForTest(0x051FC53FU, false) &&
+               !tas::TasRewindEngine::IsDataBssRvaExcludedForTest(0x051FC540U, false) &&
+               tas::TasRewindEngine::IsDataBssRvaExcludedForTest(0x051FC550U, false),
+               "PartK(4): Havok hkLargeBlockAllocator [0x051FC390, 0x051FC540) must be included in .bss snapshot!");
     }
 
     // ------------------------------------------------------------------------

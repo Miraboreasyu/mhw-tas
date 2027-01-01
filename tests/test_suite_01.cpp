@@ -2,6 +2,8 @@
 //  MHW:I 15.23 `rng_tas.dll` — Offline Test Module 01
 // ============================================================================
 #include "test_common.h"
+#include "tas_engine_internal.h"
+#include "tas_tape_internal.h"
 
 bool Test_HookProloguesAgainstTextBin() {
     static_assert(tas::addr::kHookCount == 31U, "Expected 31 verified hooks (incl. FF-MT, P2-A, Rewind, sMhCamera::move & updateDynamicResolution)");
@@ -217,6 +219,50 @@ bool Test_PagedFrameBuffer() {
 // ---- Test 3: `.mtas` v1 Round-Trip (`F1-F4`, `K1-K8`, `CAM->` Interp, RLE) ----
 
 bool Test_MtasV1RoundTrip() {
+    // Regression for the Windows conversion helpers used by every tape path operation.
+    // Both Win32 sizing queries below include the terminating NUL, while the returned
+    // C++ strings intentionally do not.
+    {
+        const char* asciiPath = "C:\\MHW\\tas\\fatalis_gs_ta.mtas";
+        std::wstring asciiWide;
+        std::string asciiRoundTrip;
+        EXPECT(tas::tape_detail::Utf8ToWide(asciiPath, asciiWide),
+               "Utf8ToWide rejected an ASCII absolute path");
+        EXPECT(tas::tape_detail::WideToUtf8(asciiWide.c_str(), asciiRoundTrip) &&
+               asciiRoundTrip == asciiPath,
+               "ASCII path conversion round-trip mismatch");
+
+        const wchar_t unicodePath[] = L"C:\\MHW\\tas\\致命龙大剑.mtas";
+        std::string unicodeUtf8;
+        std::wstring unicodeRoundTrip;
+        EXPECT(tas::tape_detail::WideToUtf8(unicodePath, unicodeUtf8),
+               "WideToUtf8 rejected a Unicode absolute path");
+        EXPECT(tas::tape_detail::Utf8ToWide(unicodeUtf8.c_str(), unicodeRoundTrip) &&
+               unicodeRoundTrip == unicodePath,
+               "Unicode path conversion round-trip mismatch");
+
+        std::wstring emptyWide;
+        std::string emptyUtf8;
+        EXPECT(!tas::tape_detail::Utf8ToWide("", emptyWide) &&
+               !tas::tape_detail::WideToUtf8(L"", emptyUtf8),
+               "Empty path conversion should fail without writing output");
+
+        wchar_t absPathW[MAX_PATH]{};
+        EXPECT(::GetFullPathNameW(L"build\\test_utf8_exists.mtas", MAX_PATH, absPathW, nullptr) > 0U,
+               "GetFullPathNameW failed for the absolute path regression");
+        HANDLE h = ::CreateFileW(absPathW, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                                 FILE_ATTRIBUTE_NORMAL, nullptr);
+        EXPECT(h != INVALID_HANDLE_VALUE, "CreateFileW failed for the absolute path regression");
+        ::CloseHandle(h);
+        std::string absPathUtf8;
+        const bool convertedAbs = tas::tape_detail::WideToUtf8(absPathW, absPathUtf8);
+        const bool existsAbs = convertedAbs && tas::engine_detail::FileExistsUtf8(absPathUtf8);
+        EXPECT(::DeleteFileW(absPathW) != 0, "DeleteFileW failed for the absolute path regression");
+        EXPECT(convertedAbs, "WideToUtf8 failed for the absolute path regression");
+        EXPECT(existsAbs,
+               "FileExistsUtf8 rejected an existing absolute path: %s", absPathUtf8.c_str());
+    }
+
     const std::string authored =
         "# MHW:I 15.23 Fatalis P1 Test Tape\n"
         "[meta]\n"

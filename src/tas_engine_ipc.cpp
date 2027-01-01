@@ -109,6 +109,10 @@ TasOverlayExtraStatePod TasEngine::BuildOverlayExtraStatePodOnMainThread() noexc
             ? 65535U
             : autoSkipCgDelayTicks_.load(std::memory_order_acquire));
     ex.playEndMode          = static_cast<std::uint8_t>(GetPlayEndMode());
+    const TasFreeCamConfig fcCfg = GetFreeCamConfig();
+    ex.freeCamMouseSens     = fcCfg.mouseSens;
+    ex.freeCamStickSens     = fcCfg.stickSens;
+    ex.freeCamZoomStep      = fcCfg.zoomStep;
     ex.hotkeys              = GetHotkeyConfig();
     return ex;
 }
@@ -425,6 +429,11 @@ void TasEngine::PublishShmOnMainThread(const TasTelemetrySnapshot* optFreshSnap,
         if (skipActNow)                                             flags |= kShmFlagRenderSkipActive;
         if (autoRecEnabled_.load(std::memory_order_acquire))        flags |= kShmFlagAutoRecEnabled;
         if (autoRecActiveAtomic_.load(std::memory_order_acquire))   flags |= kShmFlagAutoRecActive;
+        if (freeCamEnabled_.load(std::memory_order_acquire))        flags |= kShmFlagFreeCamEnabled;
+        if (freeCamDetachedAtomic_.load(std::memory_order_acquire)) flags |= kShmFlagFreeCamDetached;
+        if (freeCamPauseOnly_.load(std::memory_order_acquire))      flags |= kShmFlagFreeCamPauseOnly;
+        if (freeCamSimTainted_.load(std::memory_order_acquire))     flags |= kShmFlagFreeCamSimTainted;
+        if (freeCamInvertY_.load(std::memory_order_acquire))        flags |= kShmFlagFreeCamInvertY;
 
         rewind_.FillShmInfo(shmScratch_.rewind, flags);
         if (rewindCatchupActive_) {
@@ -877,6 +886,11 @@ void TasEngine::DispatchIpcRpcOnMainThread(TasIpcRpcInvocation& inv) noexcept {
                 setResp(TasIpcStatus::BusyOrInvalid, "Cannot record in multiplayer quest (solo only)");
                 break;
             }
+            if (freeCamSimTainted_.load(std::memory_order_acquire)) {
+                setResp(TasIpcStatus::BusyOrInvalid,
+                        "TakeOver blocked after active-play FreeCam (Rewind, LoadSlot, or Play -r first)");
+                break;
+            }
             const bool ok = TakeOverRecord(req.startPaused != 0U, req.slowFactor);
             setResp(ok ? TasIpcStatus::Ok : TasIpcStatus::BusyOrInvalid,
                     ok ? (req.startPaused ? "takeover (paused rec) queued" : "takeover (live rec) queued")
@@ -962,6 +976,38 @@ void TasEngine::DispatchIpcRpcOnMainThread(TasIpcRpcInvocation& inv) noexcept {
             PublishShmOnMainThread(nullptr, nullptr, /*forcePublish=*/true);
             char okBuf[64]{};
             std::snprintf(okBuf, sizeof(okBuf), "play_end_mode=%s", PlayEndModeName(GetPlayEndMode()));
+            setResp(TasIpcStatus::Ok, okBuf);
+            break;
+        }
+        case TasIpcOp::SetFreeCam: {
+            TasIpcSetFreeCamReq req{};
+            if (!readPod(&req, sizeof(req))) { setResp(TasIpcStatus::BadRequest, "bad SetFreeCam payload"); break; }
+            const auto decOpt = [](std::uint8_t b) noexcept -> int {
+                return (b == 0xFFU) ? -1 : ((b != 0U) ? 1 : 0);
+            };
+            const int  enOpt   = decOpt(req.enableOpt);
+            const int  poOpt   = decOpt(req.pauseOnlyOpt);
+            const int  invOpt  = decOpt(req.invertYOpt);
+            const bool rstNow  = (req.resetNow != 0U);
+            const float mSens  = finiteOrZero(req.mouseSens);
+            const float sSens  = finiteOrZero(req.stickSens);
+            const float zStep  = finiteOrZero(req.zoomStep);
+            const bool persist = (enOpt >= 0 || poOpt >= 0 || invOpt >= 0 ||
+                                  mSens > 0.0f || sSens > 0.0f || zStep > 0.0f);
+            const TasFreeCamConfig merged = MergeFreeCamConfigOptions(
+                GetFreeCamConfig(), enOpt, poOpt, invOpt, mSens, sSens, zStep);
+            ApplyFreeCamConfigOnMainThread(merged, rstNow);
+            if (persist && !tasDir_.empty()) {
+                (void)SaveConfigIni();
+            }
+            PublishShmOnMainThread(nullptr, nullptr, /*forcePublish=*/true);
+            char okBuf[112]{};
+            std::snprintf(okBuf, sizeof(okBuf),
+                          "freecam=%s pause_only=%s invert_y=%s%s",
+                          merged.enabled ? "on" : "off",
+                          merged.pauseOnly ? "on" : "off",
+                          merged.invertY ? "on" : "off",
+                          rstNow ? " (reset)" : "");
             setResp(TasIpcStatus::Ok, okBuf);
             break;
         }

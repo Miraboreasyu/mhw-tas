@@ -931,4 +931,26 @@ bool StudioIpcClient::RewindSetConfig(std::uint32_t budgetMb,
     return ok;
 }
 
+bool StudioIpcClient::SetFreeCam(int enableOpt,
+                                 int pauseOnlyOpt,
+                                 int invertYOpt,
+                                 bool resetNow,
+                                 float mouseSens,
+                                 float stickSens,
+                                 float zoomStep,
+                                 std::string* outMsg) {
+    tas::TasIpcSetFreeCamReq req{};
+    req.enableOpt    = (enableOpt < 0)    ? 0xFFU : (enableOpt ? 1U : 0U);
+    req.pauseOnlyOpt = (pauseOnlyOpt < 0) ? 0xFFU : (pauseOnlyOpt ? 1U : 0U);
+    req.invertYOpt   = (invertYOpt < 0)   ? 0xFFU : (invertYOpt ? 1U : 0U);
+    req.resetNow     = resetNow ? 1U : 0U;
+    req.mouseSens    = mouseSens;
+    req.stickSens    = stickSens;
+    req.zoomStep     = zoomStep;
+    tas::TasIpcRespHeader resp{};
+    const bool ok = CallRpc(tas::TasIpcOp::SetFreeCam, &req, sizeof(req), resp);
+    if (outMsg) *outMsg = resp.message;
+    return ok;
+}
+
 } // namespace studio

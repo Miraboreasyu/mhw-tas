@@ -19,6 +19,7 @@
 #include "tas_betterinq.h"
 #include "tas_condstep.h"
 #include "tas_ff_mt.h"
+#include "tas_freecam.h"
 #include "tas_hook.h"
 #include "tas_hotkeys.h"
 #include "tas_ipc.h"
@@ -182,6 +183,9 @@ struct TasStatusSnapshot {
     bool                 hasTelemetry         = false;
     TasShmRewindInfo     rewind{};
     std::uint32_t        rewindFlags          = 0U;
+    TasFreeCamConfig     freeCamCfg{};
+    bool                 freeCamDetached      = false;
+    bool                 freeCamSimTainted    = false;
 };
 #ifdef _MSC_VER
 #pragma warning(pop)
@@ -316,7 +320,8 @@ enum class TasPendingCmdKind : std::uint8_t {
     StampTapeEquip    = 56,
     ClearTapeEquip    = 57,
     SetEquipConfig    = 58,
-    StampEquipFromBiq = 59
+    StampEquipFromBiq = 59,
+    SetFreeCam        = 60
 };
 
 struct TasEquipConfigSnapshot {
@@ -336,6 +341,8 @@ struct TasPendingCmd {
     std::uint32_t     argU32_3   = 0U;
     std::int32_t      argI32     = kBiqSetAuto;
     float             argF32     = 0.0f;
+    float             argF32_2   = 0.0f;
+    float             argF32_3   = 0.0f;
     bool              argBool    = false;
     bool              argBool2   = false;
     PostRestartAction postAction = PostRestartAction::Pause;

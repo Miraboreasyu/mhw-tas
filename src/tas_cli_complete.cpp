@@ -15,9 +15,9 @@ void __fastcall Complete_Tas(const char* /*subcmd*/,
             "status", "record", "autorec", "takeover", "stop", "abort", "play", "ff", "ffmode", "ffmt", "slow", "fps", "pause", "resume",
             "step", "stepuntil", "rerun", "rewind", "state", "marker", "restart", "verify", "verify10", "rebaseline",
 #if TAS_DEV_TOOLS
-            "sweetspot", "joinblock", "hub_warmup", "ulp_tolerance", "play_end", "config", "probe", "latch", "save", "load", "rename", "prof", "help"
+            "sweetspot", "freecam", "joinblock", "hub_warmup", "ulp_tolerance", "play_end", "config", "probe", "latch", "save", "load", "rename", "prof", "help"
 #else
-            "sweetspot", "joinblock", "hub_warmup", "ulp_tolerance", "play_end", "config", "latch", "save", "load", "rename", "help"
+            "sweetspot", "freecam", "joinblock", "hub_warmup", "ulp_tolerance", "play_end", "config", "latch", "save", "load", "rename", "help"
 #endif
         };
         for (const char* c : kTop) addCand(c, sinkCtx);
@@ -95,6 +95,11 @@ void __fastcall Complete_Tas(const char* /*subcmd*/,
         } else if (StrIEq(argv[0], "state") || StrIEq(argv[0], "slot")) {
             static constexpr const char* kSt[] = { "list", "save", "load" };
             for (const char* c : kSt) addCand(c, sinkCtx);
+        } else if (StrIEq(argv[0], "freecam") || StrIEq(argv[0], "fc") || StrIEq(argv[0], "free_cam")) {
+            static constexpr const char* kFc[] = {
+                "status", "on", "off", "toggle", "reset", "pause_only", "invert_y", "sens", "mouse", "stick", "zoom"
+            };
+            for (const char* c : kFc) addCand(c, sinkCtx);
         } else if (StrIEq(argv[0], "config") || StrIEq(argv[0], "cfg")) {
             addCand("auto_skip_cg", sinkCtx);
             addCand("auto_skip_cg_delay", sinkCtx);
@@ -109,6 +114,12 @@ void __fastcall Complete_Tas(const char* /*subcmd*/,
             addCand("rewind_interval_f", sinkCtx);
             addCand("rewind_budget_mb", sinkCtx);
             addCand("rewind_diag_scan", sinkCtx);
+            addCand("freecam_enable", sinkCtx);
+            addCand("freecam_pause_only", sinkCtx);
+            addCand("freecam_invert_y", sinkCtx);
+            addCand("freecam_mouse_sens", sinkCtx);
+            addCand("freecam_stick_sens", sinkCtx);
+            addCand("freecam_zoom_step", sinkCtx);
         } else if (StrIEq(argv[0], "record") || StrIEq(argv[0], "play")) {
             addCand("-r", sinkCtx);
         }
@@ -178,7 +189,8 @@ void __fastcall Complete_Tas(const char* /*subcmd*/,
         if (StrIEq(argv[1], "auto_skip_cg") || StrIEq(argv[1], "autoskipcg") || StrIEq(argv[1], "skipcg") ||
             StrIEq(argv[1], "join_block") || StrIEq(argv[1], "joinblock") || StrIEq(argv[1], "blockjoin") ||
             StrIEq(argv[1], "ff_mt_vfx_lines") || StrIEq(argv[1], "mt_vfx_lines") || StrIEq(argv[1], "ffmt_vfx") ||
-            StrIEq(argv[1], "rewind_enabled") || StrIEq(argv[1], "rewind_diag_scan")) {
+            StrIEq(argv[1], "rewind_enabled") || StrIEq(argv[1], "rewind_diag_scan") ||
+            StrIEq(argv[1], "freecam_enable") || StrIEq(argv[1], "freecam_pause_only") || StrIEq(argv[1], "freecam_invert_y")) {
             addCand("on", sinkCtx);
             addCand("off", sinkCtx);
             return;
@@ -190,6 +202,17 @@ void __fastcall Complete_Tas(const char* /*subcmd*/,
             for (const char* c : kCgDelayEx) addCand(c, sinkCtx);
             return;
         }
+    }
+
+    if (argc == 2 && argv && argv[0] && argv[1] &&
+        (StrIEq(argv[0], "freecam") || StrIEq(argv[0], "fc") || StrIEq(argv[0], "free_cam")) &&
+        (StrIEq(argv[1], "pause_only") || StrIEq(argv[1], "pauseonly") ||
+         StrIEq(argv[1], "invert_y") || StrIEq(argv[1], "inverty"))) {
+        addCand("on", sinkCtx);
+        addCand("off", sinkCtx);
+        addCand("toggle", sinkCtx);
+        addCand("status", sinkCtx);
+        return;
     }
 
     if (argc >= 2 && argv && argv[0] && (StrIEq(argv[0], "verify") || StrIEq(argv[0], "verify10"))) {

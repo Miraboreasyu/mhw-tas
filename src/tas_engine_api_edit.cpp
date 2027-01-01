@@ -129,6 +129,17 @@ bool TasEngine::TakeOverRecord(bool startPaused, std::uint32_t slowFactor) {
         if (host_ && host_->ChatPrint) host_->ChatPrint("[tas] Cannot record in multiplayer quest (solo only).");
         return false;
     }
+    if (freeCamSimTainted_.load(std::memory_order_acquire)) {
+        if (host_ && host_->Log) {
+            host_->Log(selfId_, "[tas] TakeOverRecord rejected: active-play FreeCam view-only taint latched.");
+        }
+        if (host_ && host_->ChatPrint) {
+            host_->ChatPrint(MhwRng_HostIsEnglish(host_)
+                ? "[tas] TakeOver blocked: active-play FreeCam was used (view-only; Rewind, LoadSlot, or Play -r first)."
+                : u8"[tas] 接管录制已拦截：播放中曾使用自由视角（仅观看，请先回溯、读档或 Play -r 重开）。");
+        }
+        return false;
+    }
     const EngineMode curM = static_cast<EngineMode>(mode_.load(std::memory_order_acquire));
     if ((curM != EngineMode::Paused && curM != EngineMode::Playing) ||
         GetRestartStage() != RestartStage::None ||
@@ -222,6 +233,14 @@ bool TasEngine::SaveStateSlot(std::uint32_t slotIdx,
     }
     if (static_cast<EngineMode>(mode_.load(std::memory_order_acquire)) == EngineMode::Idle) {
         if (outMsg) *outMsg = "Cannot save savestate while IDLE (start recording or playback first)";
+        return false;
+    }
+    if (freeCamSimTainted_.load(std::memory_order_acquire)) {
+        if (outMsg) {
+            *outMsg = MhwRng_HostIsEnglish(host_)
+                ? "Savestate blocked after active-play FreeCam (Rewind, LoadSlot, or Play -r first)"
+                : u8"播放中使用自由视角后禁止保存状态槽（请先回溯、读档或重开回放）";
+        }
         return false;
     }
     if (!rewind_.IsReady()) {

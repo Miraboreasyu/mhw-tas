@@ -563,6 +563,14 @@ void TasEngine::ProcessPendingTailCmdOnMainThread(std::uintptr_t mhMain,
                 curM == EngineMode::Idle) {
                 break;
             }
+            if (freeCamSimTainted_.load(std::memory_order_acquire)) {
+                if (host_ && host_->ChatPrintAsync) {
+                    host_->ChatPrintAsync(MhwRng_HostIsEnglish(host_)
+                        ? "[tas] Savestate blocked: active-play FreeCam was used (Rewind, LoadSlot, or Play -r first)."
+                        : u8"[tas] 存档槽已拦截：播放中曾使用自由视角（请先回溯、读档或重开回放）。");
+                }
+                break;
+            }
             pendingRewindOp_      = PendingRewindOp::SaveSlot;
             pendingRewindSlotIdx_ = cmd.argU32;
             std::snprintf(pendingRewindLabel_, sizeof(pendingRewindLabel_), "%s", cmd.argStr.c_str());
@@ -1116,6 +1124,21 @@ void TasEngine::ProcessPendingTailCmdOnMainThread(std::uintptr_t mhMain,
             (void)SetHotkeyConfig(cmd.hotkeyCfg, /*persistIni=*/cmd.argBool);
             break;
         }
+        case PendingCmdKind::SetFreeCam: {
+            int  enableOpt    = -1;
+            int  pauseOnlyOpt = -1;
+            int  invertYOpt   = -1;
+            bool resetNow     = false;
+            UnpackFreeCamPendingU32(cmd.argU32, enableOpt, pauseOnlyOpt, invertYOpt, resetNow);
+            const TasFreeCamConfig merged = MergeFreeCamConfigOptions(
+                GetFreeCamConfig(), enableOpt, pauseOnlyOpt, invertYOpt,
+                cmd.argF32, cmd.argF32_2, cmd.argF32_3);
+            ApplyFreeCamConfigOnMainThread(merged, resetNow);
+            if (cmd.argBool && !tasDir_.empty()) {
+                (void)SaveConfigIni();
+            }
+            break;
+        }
         default:
             break;
     }
@@ -1258,6 +1281,18 @@ bool TasEngine::ExecuteTakeOverSpliceOnMainThread(std::uintptr_t mhMain,
         }
         return false;
     }
+    if (freeCamSimTainted_.load(std::memory_order_acquire)) {
+        if (host_ && host_->Log) {
+            host_->Log(selfId_, "[tas] ExecuteTakeOverSplice rejected: active-play FreeCam view-only taint latched.");
+        }
+        if (host_ && host_->ChatPrintAsync) {
+            host_->ChatPrintAsync(MhwRng_HostIsEnglish(host_)
+                ? "[tas] TakeOver blocked: active-play FreeCam was used (view-only; Rewind, LoadSlot, or Play -r first)."
+                : u8"[tas] 接管录制已拦截：播放中曾使用自由视角（仅观看，请先回溯、读档或 Play -r 重开）。");
+        }
+        return false;
+    }
+    ResetFreeCamTransientOnMainThread(/*clearSimTaint=*/false, /*emitCameraCut=*/true);
     CancelCondStepInternal();
     CancelRewindTransientOnMainThread();
 #if TAS_DEV_TOOLS

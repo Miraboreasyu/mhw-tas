@@ -323,11 +323,154 @@ bool HandleMiscConfigCmd(const MhwRngHostApi* host,
         return true;
     }
 
+    if (StrIEq(sub, "freecam") || StrIEq(sub, "fc") || StrIEq(sub, "free_cam")) {
+        const bool en = MhwRng_HostIsEnglish(host);
+        auto parseOnOffOpt = [](const char* s) -> int {
+            if (!s) return -1;
+            if (StrIEq(s, "on") || StrIEq(s, "1") || StrIEq(s, "true") || StrIEq(s, "enable")) return 1;
+            if (StrIEq(s, "off") || StrIEq(s, "0") || StrIEq(s, "false") || StrIEq(s, "disable")) return 0;
+            return -1;
+        };
+        if (argc < 2 || StrIEq(argv[1], "status")) {
+            const tas::TasFreeCamConfig fc = eng.GetFreeCamConfig();
+            ChatPrintfSafe(
+                host,
+                en ? "[tas] FreeCam=%s (detached=%s, pause_only=%s, invert_y=%s, view_taint=%s) | sens: mouse=%.3f stick=%.1f zoom=%.3f (R3=snap back)"
+                   : u8"[tas] 自由视角=%s (已脱离=%s, 仅暂停=%s, 反转Y=%s, 观看标记=%s) | 灵敏度: 鼠标=%.3f 摇杆=%.1f 缩放=%.3f (按R3归位)",
+                fc.enabled ? "ON" : "OFF",
+                eng.IsFreeCamDetached() ? "YES" : "NO",
+                fc.pauseOnly ? "ON" : "OFF",
+                fc.invertY ? "ON" : "OFF",
+                eng.IsFreeCamSimTainted() ? "YES" : "NO",
+                static_cast<double>(fc.mouseSens),
+                static_cast<double>(fc.stickSens),
+                static_cast<double>(fc.zoomStep));
+            return true;
+        }
+        if (StrIEq(argv[1], "reset") || StrIEq(argv[1], "snap") || StrIEq(argv[1], "r3")) {
+            (void)eng.ResetFreeCamView();
+            ChatPrintSafe(host,
+                          en ? "[tas] FreeCam snapped back to recorded camera."
+                             : u8"[tas] 自由视角已归位至录像原相机。");
+            return true;
+        }
+        if (StrIEq(argv[1], "toggle")) {
+            const bool next = !eng.IsFreeCamEnabled();
+            const bool saved = eng.SetFreeCamConfig(next ? 1 : 0, -1, -1, 0.0f, 0.0f, 0.0f, /*resetNow=*/!next, true);
+            ChatPrintfSafe(host,
+                           en ? "[tas] FreeCam -> %s (%s)."
+                              : u8"[tas] 自由视角 -> %s (%s)。",
+                           next ? "ON" : "OFF",
+                           saved ? (en ? "saved to mhw_tas.ini" : u8"已写入 mhw_tas.ini")
+                                 : (en ? "in-memory" : u8"仅内存"));
+            return true;
+        }
+        const int directEn = parseOnOffOpt(argv[1]);
+        if (directEn >= 0) {
+            const bool saved = eng.SetFreeCamConfig(directEn, -1, -1, 0.0f, 0.0f, 0.0f, /*resetNow=*/(directEn == 0), true);
+            ChatPrintfSafe(host,
+                           en ? "[tas] FreeCam -> %s (%s)."
+                              : u8"[tas] 自由视角 -> %s (%s)。",
+                           directEn ? "ON" : "OFF",
+                           saved ? (en ? "saved to mhw_tas.ini" : u8"已写入 mhw_tas.ini")
+                                 : (en ? "in-memory" : u8"仅内存"));
+            return true;
+        }
+        if (StrIEq(argv[1], "pause_only") || StrIEq(argv[1], "pauseonly") || StrIEq(argv[1], "strict")) {
+            if (argc < 3 || StrIEq(argv[2], "status")) {
+                ChatPrintfSafe(host,
+                               en ? "[tas] FreeCam pause_only = %s (when ON, active Playing stays 0-ULP strict and FreeCam only detaches while Paused)."
+                                  : u8"[tas] 自由视角 pause_only = %s (开启后仅暂停时可自由转动，播放中保持严格 0-ULP)。",
+                               eng.IsFreeCamPauseOnly() ? "ON" : "OFF");
+                return true;
+            }
+            int po = StrIEq(argv[2], "toggle") ? (eng.IsFreeCamPauseOnly() ? 0 : 1) : parseOnOffOpt(argv[2]);
+            if (po < 0) {
+                ChatPrintSafe(host,
+                              en ? "[tas] Usage: $rng tas freecam pause_only <on|off|toggle|status>"
+                                 : u8"[tas] 用法: $rng tas freecam pause_only <on|off|toggle|status>");
+                return true;
+            }
+            const bool saved = eng.SetFreeCamConfig(-1, po, -1, 0.0f, 0.0f, 0.0f, false, true);
+            ChatPrintfSafe(host,
+                           en ? "[tas] FreeCam pause_only -> %s (%s)."
+                              : u8"[tas] 自由视角 pause_only -> %s (%s)。",
+                           po ? "ON" : "OFF",
+                           saved ? (en ? "saved to mhw_tas.ini" : u8"已写入 mhw_tas.ini")
+                                 : (en ? "in-memory" : u8"仅内存"));
+            return true;
+        }
+        if (StrIEq(argv[1], "invert_y") || StrIEq(argv[1], "inverty") || StrIEq(argv[1], "invert")) {
+            if (argc < 3 || StrIEq(argv[2], "status")) {
+                ChatPrintfSafe(host,
+                               en ? "[tas] FreeCam invert_y = %s"
+                                  : u8"[tas] 自由视角 invert_y = %s",
+                               eng.IsFreeCamInvertY() ? "ON" : "OFF");
+                return true;
+            }
+            int inv = StrIEq(argv[2], "toggle") ? (eng.IsFreeCamInvertY() ? 0 : 1) : parseOnOffOpt(argv[2]);
+            if (inv < 0) {
+                ChatPrintSafe(host,
+                              en ? "[tas] Usage: $rng tas freecam invert_y <on|off|toggle|status>"
+                                 : u8"[tas] 用法: $rng tas freecam invert_y <on|off|toggle|status>");
+                return true;
+            }
+            const bool saved = eng.SetFreeCamConfig(-1, -1, inv, 0.0f, 0.0f, 0.0f, false, true);
+            ChatPrintfSafe(host,
+                           en ? "[tas] FreeCam invert_y -> %s (%s)."
+                              : u8"[tas] 自由视角 invert_y -> %s (%s)。",
+                           inv ? "ON" : "OFF",
+                           saved ? (en ? "saved to mhw_tas.ini" : u8"已写入 mhw_tas.ini")
+                                 : (en ? "in-memory" : u8"仅内存"));
+            return true;
+        }
+        if (StrIEq(argv[1], "sens") || StrIEq(argv[1], "mouse") || StrIEq(argv[1], "stick") || StrIEq(argv[1], "zoom")) {
+            float mSens = 0.0f, sSens = 0.0f, zStep = 0.0f;
+            bool okArgs = false;
+            if (StrIEq(argv[1], "sens")) {
+                if (argc >= 3 && ParseFloat(argv[2], mSens) && mSens > 0.0f) {
+                    okArgs = true;
+                    if (argc >= 4 && (!ParseFloat(argv[3], sSens) || sSens <= 0.0f)) okArgs = false;
+                    if (argc >= 5 && (!ParseFloat(argv[4], zStep) || zStep <= 0.0f)) okArgs = false;
+                }
+            } else if (argc >= 3) {
+                float val = 0.0f;
+                if (ParseFloat(argv[2], val) && val > 0.0f) {
+                    okArgs = true;
+                    if (StrIEq(argv[1], "mouse")) mSens = val;
+                    else if (StrIEq(argv[1], "stick")) sSens = val;
+                    else zStep = val;
+                }
+            }
+            if (!okArgs) {
+                ChatPrintSafe(host,
+                              en ? "[tas] Usage: $rng tas freecam sens <mouse 0.01..2.0> [stick 20..720] [zoom 1.02..1.50]"
+                                 : u8"[tas] 用法: $rng tas freecam sens <鼠标 0.01..2.0> [摇杆 20..720] [缩放 1.02..1.50]");
+                return true;
+            }
+            (void)eng.SetFreeCamConfig(-1, -1, -1, mSens, sSens, zStep, false, true);
+            const tas::TasFreeCamConfig fc = eng.GetFreeCamConfig();
+            ChatPrintfSafe(host,
+                           en ? "[tas] FreeCam sensitivity -> mouse=%.3f stick=%.1f zoom=%.3f"
+                              : u8"[tas] 自由视角灵敏度 -> 鼠标=%.3f 摇杆=%.1f 缩放=%.3f",
+                           static_cast<double>(fc.mouseSens),
+                           static_cast<double>(fc.stickSens),
+                           static_cast<double>(fc.zoomStep));
+            return true;
+        }
+        ChatPrintSafe(
+            host,
+            en ? "[tas] Usage: $rng tas freecam [status|on|off|toggle|reset|pause_only [on|off]|invert_y [on|off]|sens <mouse> [stick] [zoom]]"
+               : u8"[tas] 用法: $rng tas freecam [status|on|off|toggle|reset|pause_only [on|off]|invert_y [on|off]|sens <鼠标> [摇杆] [缩放]]");
+        return true;
+    }
+
     if (StrIEq(sub, "config") || StrIEq(sub, "cfg")) {
         if (argc < 2) {
             const tas::TasRewindConfig rwCfg = eng.GetRewindConfig();
+            const tas::TasFreeCamConfig fcCfg = eng.GetFreeCamConfig();
             ChatPrintfSafe(host,
-                           "[tas] Config: auto_skip_cg=%s(delay=%uT) | join_block=%s | hub_warmup=%s | ulp_tol=%s | auto_rec=%s(max=%u) | target_fps=%.2f | ff=%s/%ums | mt=%s/%uT | vfx=%s | rewind=%s(%uMB/%uF/diag=%s)",
+                           "[tas] Config: auto_skip_cg=%s(delay=%uT) | join_block=%s | hub_warmup=%s | ulp_tol=%s | auto_rec=%s(max=%u) | target_fps=%.2f | ff=%s/%ums | mt=%s/%uT | vfx=%s | rewind=%s(%uMB/%uF/diag=%s) | freecam=%s(po=%s,invY=%s)",
                            eng.GetAutoSkipCg() ? "ON" : "OFF",
                            eng.GetAutoSkipCgDelayTicks(),
                            eng.GetJoinBlockEnabled() ? "ON" : "OFF",
@@ -344,7 +487,10 @@ bool HandleMiscConfigCmd(const MhwRngHostApi* host,
                            rwCfg.enabled ? "ON" : "OFF",
                            static_cast<unsigned>(rwCfg.ramBudgetMb),
                            static_cast<unsigned>(rwCfg.keyframeIntervalF),
-                           rwCfg.diagScan ? "ON" : "OFF");
+                           rwCfg.diagScan ? "ON" : "OFF",
+                           fcCfg.enabled ? "ON" : "OFF",
+                           fcCfg.pauseOnly ? "ON" : "OFF",
+                           fcCfg.invertY ? "ON" : "OFF");
             ChatPrintfSafe(host, "[tas] Config INI: %s\\mhw_tas.ini", eng.GetTasDirectory().c_str());
             return true;
         }
@@ -572,7 +718,85 @@ bool HandleMiscConfigCmd(const MhwRngHostApi* host,
                            saved ? "saved to mhw_tas.ini" : "in-memory only");
             return true;
         }
-        ChatPrintfSafe(host, "[tas] Unknown config key '%s'. Supported: auto_skip_cg, auto_skip_cg_delay, join_block, hub_warmup_quickreset, play_ulp_tolerance, play_end_mode, ff_mt_1x, ff_mt_vfx_lines, auto_rec_max_resets, rewind_enabled, rewind_interval_f, rewind_budget_mb, rewind_diag_scan", argv[1]);
+        if (StrIEq(argv[1], "freecam_enable") || StrIEq(argv[1], "freecam_enabled")) {
+            if (argc < 3) {
+                ChatPrintfSafe(host, "[tas] Config freecam_enable = %s", eng.IsFreeCamEnabled() ? "ON" : "OFF");
+                return true;
+            }
+            bool val = true;
+            if (StrIEq(argv[2], "on") || StrIEq(argv[2], "1") || StrIEq(argv[2], "true")) val = true;
+            else if (StrIEq(argv[2], "off") || StrIEq(argv[2], "0") || StrIEq(argv[2], "false")) val = false;
+            else {
+                ChatPrintfSafe(host, "[tas] Invalid value '%s' for freecam_enable (expected on|off).", argv[2]);
+                return true;
+            }
+            const bool saved = eng.SetFreeCamConfig(val ? 1 : 0, -1, -1, 0.0f, 0.0f, 0.0f, !val, true);
+            ChatPrintfSafe(host, "[tas] Config freecam_enable = %s (%s).",
+                           val ? "ON" : "OFF", saved ? "saved to mhw_tas.ini" : "in-memory only");
+            return true;
+        }
+        if (StrIEq(argv[1], "freecam_pause_only")) {
+            if (argc < 3) {
+                ChatPrintfSafe(host, "[tas] Config freecam_pause_only = %s", eng.IsFreeCamPauseOnly() ? "ON" : "OFF");
+                return true;
+            }
+            bool val = false;
+            if (StrIEq(argv[2], "on") || StrIEq(argv[2], "1") || StrIEq(argv[2], "true")) val = true;
+            else if (StrIEq(argv[2], "off") || StrIEq(argv[2], "0") || StrIEq(argv[2], "false")) val = false;
+            else {
+                ChatPrintfSafe(host, "[tas] Invalid value '%s' for freecam_pause_only (expected on|off).", argv[2]);
+                return true;
+            }
+            const bool saved = eng.SetFreeCamConfig(-1, val ? 1 : 0, -1, 0.0f, 0.0f, 0.0f, false, true);
+            ChatPrintfSafe(host, "[tas] Config freecam_pause_only = %s (%s).",
+                           val ? "ON" : "OFF", saved ? "saved to mhw_tas.ini" : "in-memory only");
+            return true;
+        }
+        if (StrIEq(argv[1], "freecam_invert_y")) {
+            if (argc < 3) {
+                ChatPrintfSafe(host, "[tas] Config freecam_invert_y = %s", eng.IsFreeCamInvertY() ? "ON" : "OFF");
+                return true;
+            }
+            bool val = false;
+            if (StrIEq(argv[2], "on") || StrIEq(argv[2], "1") || StrIEq(argv[2], "true")) val = true;
+            else if (StrIEq(argv[2], "off") || StrIEq(argv[2], "0") || StrIEq(argv[2], "false")) val = false;
+            else {
+                ChatPrintfSafe(host, "[tas] Invalid value '%s' for freecam_invert_y (expected on|off).", argv[2]);
+                return true;
+            }
+            const bool saved = eng.SetFreeCamConfig(-1, -1, val ? 1 : 0, 0.0f, 0.0f, 0.0f, false, true);
+            ChatPrintfSafe(host, "[tas] Config freecam_invert_y = %s (%s).",
+                           val ? "ON" : "OFF", saved ? "saved to mhw_tas.ini" : "in-memory only");
+            return true;
+        }
+        if (StrIEq(argv[1], "freecam_mouse_sens") || StrIEq(argv[1], "freecam_stick_sens") || StrIEq(argv[1], "freecam_zoom_step")) {
+            const tas::TasFreeCamConfig curFc = eng.GetFreeCamConfig();
+            const bool isMouse = StrIEq(argv[1], "freecam_mouse_sens");
+            const bool isStick = StrIEq(argv[1], "freecam_stick_sens");
+            if (argc < 3) {
+                const float curVal = isMouse ? curFc.mouseSens : (isStick ? curFc.stickSens : curFc.zoomStep);
+                ChatPrintfSafe(host, "[tas] Config %s = %.3f", argv[1], static_cast<double>(curVal));
+                return true;
+            }
+            float parsed = 0.0f;
+            if (!ParseFloat(argv[2], parsed) || parsed <= 0.0f) {
+                ChatPrintfSafe(host, "[tas] Invalid positive float '%s' for %s.", argv[2], argv[1]);
+                return true;
+            }
+            const bool saved = eng.SetFreeCamConfig(
+                -1, -1, -1,
+                isMouse ? parsed : 0.0f,
+                isStick ? parsed : 0.0f,
+                (!isMouse && !isStick) ? parsed : 0.0f,
+                false, true);
+            const tas::TasFreeCamConfig newFc = eng.GetFreeCamConfig();
+            const float applied = isMouse ? newFc.mouseSens : (isStick ? newFc.stickSens : newFc.zoomStep);
+            ChatPrintfSafe(host, "[tas] Config %s = %.3f (%s).",
+                           argv[1], static_cast<double>(applied),
+                           saved ? "saved to mhw_tas.ini" : "in-memory only");
+            return true;
+        }
+        ChatPrintfSafe(host, "[tas] Unknown config key '%s'. Supported: auto_skip_cg, auto_skip_cg_delay, join_block, hub_warmup_quickreset, play_ulp_tolerance, play_end_mode, ff_mt_1x, ff_mt_vfx_lines, auto_rec_max_resets, rewind_enabled, rewind_interval_f, rewind_budget_mb, rewind_diag_scan, freecam_enable, freecam_pause_only, freecam_invert_y, freecam_mouse_sens, freecam_stick_sens, freecam_zoom_step", argv[1]);
         return true;
     }
 

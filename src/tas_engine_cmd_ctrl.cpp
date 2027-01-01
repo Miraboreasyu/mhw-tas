@@ -351,6 +351,7 @@ void TasEngine::ProcessPendingActionOnMainThread(std::uintptr_t mhMain) noexcept
             ffMtAutoTiming_.Clear();
             CancelRewindTransientOnMainThread();
             rewind_.ClearAll("start_rec");
+            ResetFreeCamTransientOnMainThread(/*clearSimTaint=*/true, /*emitCameraCut=*/true);
             mode_.store(static_cast<std::uint8_t>(EngineMode::Recording), std::memory_order_release);
             if (host_ && host_->Log) {
                 host_->Log(selfId_, "[tas] Main-thread StartRec active (tape='%s', rng=%s)",
@@ -433,6 +434,7 @@ void TasEngine::ProcessPendingActionOnMainThread(std::uintptr_t mhMain) noexcept
             ffMtAutoTiming_.Clear();
             CancelRewindTransientOnMainThread();
             rewind_.ClearAll("start_play");
+            ResetFreeCamTransientOnMainThread(/*clearSimTaint=*/true, /*emitCameraCut=*/true);
             mode_.store(static_cast<std::uint8_t>(EngineMode::Playing), std::memory_order_release);
             if (host_ && host_->Log) {
                 const std::string activeTape = copyTapeNameLocked();

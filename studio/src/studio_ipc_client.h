@@ -81,6 +81,21 @@ public:
                frame >= shm.rewind.ringOldestFrame &&
                frame <= shm.rewind.ringNewestFrame;
     }
+    static bool IsFreeCamEnabled(const tas::TasShmBody& shm) noexcept {
+        return (shm.flags & tas::kShmFlagFreeCamEnabled) != 0U;
+    }
+    static bool IsFreeCamDetached(const tas::TasShmBody& shm) noexcept {
+        return (shm.flags & tas::kShmFlagFreeCamDetached) != 0U;
+    }
+    static bool IsFreeCamPauseOnly(const tas::TasShmBody& shm) noexcept {
+        return (shm.flags & tas::kShmFlagFreeCamPauseOnly) != 0U;
+    }
+    static bool IsFreeCamSimTainted(const tas::TasShmBody& shm) noexcept {
+        return (shm.flags & tas::kShmFlagFreeCamSimTainted) != 0U;
+    }
+    static bool IsFreeCamInvertY(const tas::TasShmBody& shm) noexcept {
+        return (shm.flags & tas::kShmFlagFreeCamInvertY) != 0U;
+    }
 
     // Non-blocking lock-free Seqlock SHM read (call every UI frame).
     // Returns true on a fresh consistent snapshot; returns false on transient contention
@@ -160,6 +175,14 @@ public:
                          std::uint8_t enabled,
                          std::uint8_t diagScan,
                          std::string* outMsg = nullptr);
+    bool SetFreeCam(int enableOpt,
+                    int pauseOnlyOpt = -1,
+                    int invertYOpt = -1,
+                    bool resetNow = false,
+                    float mouseSens = 0.0f,
+                    float stickSens = 0.0f,
+                    float zoomStep = 0.0f,
+                    std::string* outMsg = nullptr);
 
 private:
     bool EnsurePipeOpen();

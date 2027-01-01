@@ -235,6 +235,23 @@ public:
     }
     bool SetPlayEndMode(TasPlayEndMode mode);
 
+    // Hunter-Following Replay Free-Orbit Camera (`$rng tas freecam ...`)
+    TasFreeCamConfig GetFreeCamConfig() const noexcept;
+    bool SetFreeCamConfig(int enableOpt,
+                          int pauseOnlyOpt,
+                          int invertYOpt,
+                          float mouseSensOpt = 0.0f,
+                          float stickSensOpt = 0.0f,
+                          float zoomStepOpt = 0.0f,
+                          bool resetNow = false,
+                          bool persistIni = true);
+    bool ResetFreeCamView();
+    bool IsFreeCamEnabled() const noexcept { return freeCamEnabled_.load(std::memory_order_acquire); }
+    bool IsFreeCamPauseOnly() const noexcept { return freeCamPauseOnly_.load(std::memory_order_acquire); }
+    bool IsFreeCamInvertY() const noexcept { return freeCamInvertY_.load(std::memory_order_acquire); }
+    bool IsFreeCamDetached() const noexcept { return freeCamDetachedAtomic_.load(std::memory_order_acquire); }
+    bool IsFreeCamSimTainted() const noexcept { return freeCamSimTainted_.load(std::memory_order_acquire); }
+
     // Auto-Record Mode (`tas/auto/`, solo-only, fresh random seed per quest/reset)
     static constexpr std::uint32_t kDefaultAutoRecMaxResets = 20U;
     static constexpr std::uint32_t kMinAutoRecMaxResets = 1U;
@@ -348,6 +365,19 @@ public:
     void RestoreRewindPlaybackStateForTest(const TasRewindPlaybackState& st) noexcept { RestoreRewindPlaybackState(st); }
     void InvokeOnMainUpdateTimingForTest(std::uintptr_t mhMain) noexcept { OnMainUpdateTiming(mhMain); }
     static void InvokeHookSMhMainMoveForTest(std::uintptr_t mhMain) noexcept { Hook_SMhMainMove(mhMain); }
+    static void InvokeHookSMhPadMoveForTest(std::uintptr_t sMhPad) noexcept { Hook_SMhPadMove(sMhPad); }
+    static void InvokeHookSMhMouseMoveForTest(std::uintptr_t sMhMouse) noexcept { Hook_SMhMouseMove(sMhMouse); }
+    static void InvokeHookSMhRenderMoveForTest(std::uintptr_t sMhRender) noexcept { Hook_SMhRenderMove(sMhRender); }
+    void SetFreeCamMainTidForTest(std::uint32_t tid) noexcept { ffMtMainTid_.store(tid, std::memory_order_release); }
+    void SetEngineModeForTest(EngineMode m,
+                              bool paused = false,
+                              bool pausedFromRec = false,
+                              bool pausedFromPlay = false) noexcept {
+        mode_.store(static_cast<std::uint8_t>(m), std::memory_order_release);
+        paused_.store(paused, std::memory_order_release);
+        pausedFromRecording_.store(pausedFromRec, std::memory_order_release);
+        pausedFromPlaying_.store(pausedFromPlay, std::memory_order_release);
+    }
     void* SwapHookOrigForTest(std::size_t hookIdx, void* newOrig) noexcept {
         return hooks_[hookIdx].SwapOrigForTest(newOrig);
     }
@@ -505,6 +535,11 @@ private:
     bool SyncFfMtTripwireObserverOnMainThread(bool wantRegistered) noexcept;
     bool IsRngTakeoverActiveForFfMt() const noexcept;
     void UpdateLiveSimFpsOnMainThread(bool activeSim) noexcept;
+    bool IsFreeCamCaptureEligible(EngineMode curMode) const noexcept;
+    bool DoesUiOwnFreeCamInput(bool padOverlayLocked) const noexcept;
+    void SyncFreeCamMouseDiscardGateOnMainThread(EngineMode curMode, bool padOverlayLocked) noexcept;
+    void ApplyFreeCamConfigOnMainThread(const TasFreeCamConfig& cfg, bool resetNow) noexcept;
+    void ResetFreeCamTransientOnMainThread(bool clearSimTaint, bool emitCameraCut) noexcept;
     bool IsActiveTasSimTickForHooks() const noexcept;
     bool ShouldApplyWwiseBackpressure() const noexcept;
     void TryWakeWwiseUpdateThread() noexcept;
@@ -857,6 +892,25 @@ private:
     std::atomic<bool> hubWarmupQuickReset_{ true };
     std::atomic<bool> playUlpTolerance_{ true };
     std::atomic<std::uint8_t> playEndMode_{ static_cast<std::uint8_t>(TasPlayEndMode::Pause) };
+    struct FreeCamUnitMaskEntry {
+        std::uintptr_t unit   = 0U;
+        std::uint32_t  mask54 = 0U;
+        std::uint32_t  pad0   = 0U;
+    };
+    std::atomic<bool>  freeCamEnabled_{ false };
+    std::atomic<bool>  freeCamPauseOnly_{ false };
+    std::atomic<bool>  freeCamInvertY_{ false };
+    std::atomic<float> freeCamMouseSens_{ kFreeCamDefaultMouseSens };
+    std::atomic<float> freeCamStickSens_{ kFreeCamDefaultStickSens };
+    std::atomic<float> freeCamZoomStep_{ kFreeCamDefaultZoomStep };
+    std::atomic<bool>  freeCamDetachedAtomic_{ false };
+    std::atomic<bool>  freeCamSimTainted_{ false };
+    // Main-thread owned FreeCam runtime state (NEVER touch off main thread!)
+    TasFreeCamController              freeCam_{};
+    std::vector<FreeCamUnitMaskEntry> freeCamUnitMaskSnap_;
+    std::uint64_t                     lastFreeCamRenderQpc_        = 0ULL;
+    bool                              freeCamAllowLiveMouseDelta_  = false;
+    bool                              freeCamLastPadUiOwned_       = false;
     bool RenameTapeOnMainThread(const std::string& rawOldName,
                                 const std::string& rawNewName,
                                 std::string* outCleanNew = nullptr,

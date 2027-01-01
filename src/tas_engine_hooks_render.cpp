@@ -101,7 +101,320 @@ bool IsEffEmitterDrawPassZeroSEH(std::uintptr_t cDraw, std::uintptr_t emitter) n
         return true;
     }
 }
+
+bool ReadFreeCamViewportSeedSEH(std::uintptr_t exeBase,
+                                std::uintptr_t exeEnd,
+                                std::uintptr_t cachedMhMain,
+                                std::uintptr_t& outSCamPtr,
+                                TasFreeCamSeedPose& outSeed,
+                                float outOrigPrevView[16],
+                                float& outOrigInterpRate) noexcept {
+    outSCamPtr        = 0U;
+    outSeed           = TasFreeCamSeedPose{};
+    outOrigInterpRate = 0.0f;
+    if (outOrigPrevView) std::memset(outOrigPrevView, 0, sizeof(float) * 16U);
+    if (!exeBase || exeEnd <= exeBase) return false;
+
+    const std::uintptr_t pl = FindMainPlayerSEH(exeBase, exeEnd);
+    if (!IsUserPtr(pl)) return false;
+    const std::uintptr_t activeCam = FindActiveCameraSEH(exeBase, exeEnd);
+
+    __try {
+        std::uintptr_t sCam = 0U;
+        if ((exeBase + addr::kRvaSCameraPtr + sizeof(std::uintptr_t)) <= exeEnd) {
+            sCam = *reinterpret_cast<const std::uintptr_t*>(exeBase + addr::kRvaSCameraPtr);
+        }
+        if (!IsUserPtr(sCam)) {
+            std::uintptr_t mhMain = cachedMhMain;
+            if (!IsUserPtr(mhMain) && (exeBase + addr::kRvaSMhMainPtr + sizeof(std::uintptr_t)) <= exeEnd) {
+                mhMain = *reinterpret_cast<const std::uintptr_t*>(exeBase + addr::kRvaSMhMainPtr);
+            }
+            if (IsUserPtr(mhMain)) {
+                sCam = *reinterpret_cast<const std::uintptr_t*>(mhMain + addr::kOffMhMainCamera);
+            }
+        }
+        if (!IsUserPtr(sCam)) return false;
+
+        // Validate Viewport[0] is the primary visible main-world viewport (not sub-scene / title / off)
+        if (*reinterpret_cast<const std::uint8_t*>(sCam + addr::kOffVpVisible) == 0U) return false;
+        if (*reinterpret_cast<const std::uintptr_t*>(sCam + addr::kOffVpSubScenePtr) != 0U) return false;
+        if (*reinterpret_cast<const std::uint8_t*>(sCam + addr::kOffVpDisplay) != 0U) return false;
+
+        const std::uintptr_t vpCam = *reinterpret_cast<const std::uintptr_t*>(sCam + addr::kOffVpCameraPtr);
+        if (!IsUserPtr(vpCam)) return false;
+        if (activeCam != 0U && vpCam != activeCam) return false;
+
+        const auto* pEye    = reinterpret_cast<const float*>(vpCam + addr::kOffCamEyePos);
+        const auto* pLookAt = reinterpret_cast<const float*>(vpCam + addr::kOffCamLookAtPos);
+        const auto* pPlPos  = reinterpret_cast<const float*>(pl + addr::kOffModelPosition);
+        const auto* pView   = reinterpret_cast<const float*>(sCam + addr::kOffVpViewMat);
+        const auto* pPrev   = reinterpret_cast<const float*>(sCam + addr::kOffVpPrevViewMat);
+        const float interp  = *reinterpret_cast<const float*>(sCam + addr::kOffSCameraInterpRate);
+        if (!std::isfinite(interp)) return false;
+
+        for (int i = 0; i < 3; ++i) {
+            if (!std::isfinite(pEye[i]) || !std::isfinite(pLookAt[i]) || !std::isfinite(pPlPos[i])) {
+                return false;
+            }
+            outSeed.camEye[i]    = pEye[i];
+            outSeed.camLookAt[i] = pLookAt[i];
+            outSeed.plPos[i]     = pPlPos[i];
+        }
+        for (int i = 0; i < 16; ++i) {
+            if (!std::isfinite(pView[i]) || !std::isfinite(pPrev[i])) {
+                return false;
+            }
+            outSeed.origViewMat[i] = pView[i];
+            if (outOrigPrevView) outOrigPrevView[i] = pPrev[i];
+        }
+        outSeed.camPtr    = vpCam;
+        outSeed.plPtr     = pl;
+        outSCamPtr        = sCam;
+        outOrigInterpRate = interp;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        outSCamPtr = 0U;
+        return false;
+    }
+}
+
+bool WriteViewport0OverrideSEH(std::uintptr_t sCam,
+                               const float viewMat[16],
+                               const float prevViewMat[16],
+                               float interpRate) noexcept {
+    if (!IsUserPtr(sCam) || !viewMat || !prevViewMat) return false;
+    __try {
+        *reinterpret_cast<volatile float*>(sCam + addr::kOffSCameraInterpRate) = interpRate;
+        auto* dstView = reinterpret_cast<float*>(sCam + addr::kOffVpViewMat);
+        auto* dstPrev = reinterpret_cast<float*>(sCam + addr::kOffVpPrevViewMat);
+        std::memcpy(dstView, viewMat, sizeof(float) * 16U);
+        std::memcpy(dstPrev, prevViewMat, sizeof(float) * 16U);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+std::uintptr_t ResolveSMhUnitPtrUnsafe(std::uintptr_t exeBase,
+                                       std::uintptr_t exeEnd,
+                                       std::uintptr_t cachedMhMain) noexcept {
+    std::uintptr_t sUnit = 0U;
+    if (exeBase && (exeBase + addr::kRvaSMhUnitPtr + sizeof(std::uintptr_t)) <= exeEnd) {
+        sUnit = *reinterpret_cast<const std::uintptr_t*>(exeBase + addr::kRvaSMhUnitPtr);
+    }
+    if (!IsUserPtr(sUnit) && IsUserPtr(cachedMhMain)) {
+        sUnit = *reinterpret_cast<const std::uintptr_t*>(cachedMhMain + addr::kOffMhMainUnit);
+    }
+    return IsUserPtr(sUnit) ? sUnit : 0U;
+}
+
+template <typename EntryT>
+bool SnapshotAllMoveLineDrawnMasksSEH(std::uintptr_t exeBase,
+                                      std::uintptr_t exeEnd,
+                                      std::uintptr_t cachedMhMain,
+                                      EntryT* outEntries,
+                                      std::size_t maxEntries,
+                                      std::size_t& outCount,
+                                      bool& outOverflow) noexcept {
+    outCount    = 0U;
+    outOverflow = false;
+    if (!outEntries || maxEntries == 0U) return false;
+    __try {
+        const std::uintptr_t sUnit = ResolveSMhUnitPtrUnsafe(exeBase, exeEnd, cachedMhMain);
+        if (!sUnit) return true; // No unit system active yet -> 0 entries, non-fatal
+
+        std::uint32_t lineCount = *reinterpret_cast<const std::uint32_t*>(sUnit + addr::kOffUnitMoveLineCount);
+        if (lineCount == 0U || lineCount > 64U) lineCount = 64U;
+
+        std::size_t cnt = 0U;
+        for (std::uint32_t line = 0U; line < lineCount; ++line) {
+            const std::uintptr_t head = *reinterpret_cast<const std::uintptr_t*>(
+                sUnit + addr::kOffUnitMoveLineHead + static_cast<std::size_t>(line) * addr::kUnitMoveLineStride);
+            std::uintptr_t cur = head;
+            for (std::uint32_t step = 0U; step < 8192U && cur != 0U && IsUserPtr(cur); ++step) {
+                if (cnt >= maxEntries) {
+                    outCount    = cnt;
+                    outOverflow = true;
+                    return false;
+                }
+                outEntries[cnt].unit   = cur;
+                outEntries[cnt].mask54 = *reinterpret_cast<const std::uint32_t*>(cur + addr::kOffUnitDrawnPassMask);
+                outEntries[cnt].pad0   = 0U;
+                ++cnt;
+                const std::uintptr_t next = *reinterpret_cast<const std::uintptr_t*>(cur + addr::kOffUnitNext);
+                if (next == head) break;
+                cur = next;
+            }
+        }
+        outCount = cnt;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        outCount = 0U;
+        return false;
+    }
+}
+
+template <typename EntryT>
+void RestoreMoveLineDrawnMasksValidatedSEH(std::uintptr_t exeBase,
+                                           std::uintptr_t exeEnd,
+                                           std::uintptr_t cachedMhMain,
+                                           const EntryT* entries,
+                                           std::size_t entryCount) noexcept {
+    if (!entries || entryCount == 0U) return;
+    __try {
+        const std::uintptr_t sUnit = ResolveSMhUnitPtrUnsafe(exeBase, exeEnd, cachedMhMain);
+        if (!sUnit) return;
+
+        std::uint32_t lineCount = *reinterpret_cast<const std::uint32_t*>(sUnit + addr::kOffUnitMoveLineCount);
+        if (lineCount == 0U || lineCount > 64U) lineCount = 64U;
+
+        std::size_t cursor = 0U;
+        for (std::uint32_t line = 0U; line < lineCount; ++line) {
+            const std::uintptr_t head = *reinterpret_cast<const std::uintptr_t*>(
+                sUnit + addr::kOffUnitMoveLineHead + static_cast<std::size_t>(line) * addr::kUnitMoveLineStride);
+            std::uintptr_t cur = head;
+            for (std::uint32_t step = 0U; step < 8192U && cur != 0U && IsUserPtr(cur); ++step) {
+                if (cursor < entryCount && entries[cursor].unit == cur) {
+                    *reinterpret_cast<volatile std::uint32_t*>(cur + addr::kOffUnitDrawnPassMask) =
+                        entries[cursor].mask54;
+                    ++cursor;
+                } else {
+                    for (std::size_t probe = 0U; probe < entryCount; ++probe) {
+                        const std::size_t idx = (cursor + probe) % entryCount;
+                        if (entries[idx].unit == cur) {
+                            *reinterpret_cast<volatile std::uint32_t*>(cur + addr::kOffUnitDrawnPassMask) =
+                                entries[idx].mask54;
+                            cursor = (idx + 1U) % entryCount;
+                            break;
+                        }
+                    }
+                }
+                const std::uintptr_t next = *reinterpret_cast<const std::uintptr_t*>(cur + addr::kOffUnitNext);
+                if (next == head) break;
+                cur = next;
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+}
 } // namespace
+
+namespace engine_detail {
+
+void ArmRenderSceneCameraCutSEH(std::uintptr_t sMhRender) noexcept {
+    if (!IsUserPtr(sMhRender)) return;
+    __try {
+        const std::uintptr_t cRenderScene =
+            *reinterpret_cast<const std::uintptr_t*>(sMhRender + addr::kOffRenderScenePtr);
+        if (IsUserPtr(cRenderScene)) {
+            *reinterpret_cast<volatile std::uint8_t*>(cRenderScene + addr::kOffRenderSceneHistReset) = 1U;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+}
+
+void ArmRenderSceneCameraCutViaExeSEH(std::uintptr_t exeBase, std::uintptr_t exeEnd) noexcept {
+    if (!exeBase || (exeBase + addr::kRvaSMhRenderPtr + sizeof(std::uintptr_t)) > exeEnd) return;
+    __try {
+        const std::uintptr_t sMhRender =
+            *reinterpret_cast<const std::uintptr_t*>(exeBase + addr::kRvaSMhRenderPtr);
+        if (IsUserPtr(sMhRender)) {
+            ArmRenderSceneCameraCutSEH(sMhRender);
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+}
+
+} // namespace engine_detail
+
+bool TasEngine::IsFreeCamCaptureEligible(EngineMode curMode) const noexcept {
+    if (!initialized_.load(std::memory_order_acquire) ||
+        shuttingDown_.load(std::memory_order_acquire) ||
+        !freeCamEnabled_.load(std::memory_order_relaxed)) {
+        return false;
+    }
+    if (turboActive_.load(std::memory_order_acquire) ||
+        renderSkipActive_.load(std::memory_order_acquire) ||
+        rewindCatchupActive_ ||
+        GetRestartStage() != RestartStage::None ||
+        restartInProgress_.load(std::memory_order_acquire) ||
+        verify10Active_.load(std::memory_order_acquire) ||
+        isMultiplayerQuestLive_.load(std::memory_order_acquire)) {
+        return false;
+    }
+    if (curMode == EngineMode::Playing) {
+        return !freeCamPauseOnly_.load(std::memory_order_acquire);
+    }
+    if (curMode == EngineMode::Paused) {
+        return !pausedFromRecording_.load(std::memory_order_acquire);
+    }
+    return false;
+}
+
+bool TasEngine::DoesUiOwnFreeCamInput(bool padOverlayLocked) const noexcept {
+    if (padOverlayLocked) return true;
+    if (overlayUi_.IsCapturingOrPanelOpen()) return true;
+    std::uint8_t guiBlk = 0U;
+    if (ReadGuiOverlayBlockSEH(exeBase_, exeEnd_, guiBlk) && guiBlk != 0U) {
+        return true;
+    }
+    return false;
+}
+
+void TasEngine::SyncFreeCamMouseDiscardGateOnMainThread(EngineMode curMode,
+                                                        bool padOverlayLocked) noexcept {
+    const bool allowNow =
+        IsFreeCamCaptureEligible(curMode) && !DoesUiOwnFreeCamInput(padOverlayLocked);
+    if (freeCamAllowLiveMouseDelta_ && !allowNow) {
+        ArmMouseDiscardDeltaOnceSEH(exeBase_);
+    }
+    freeCamAllowLiveMouseDelta_ = allowNow;
+}
+
+void TasEngine::ApplyFreeCamConfigOnMainThread(const TasFreeCamConfig& cfg,
+                                               bool resetNow) noexcept {
+    const TasFreeCamConfig clean = SanitizeFreeCamConfig(cfg);
+    freeCamEnabled_.store(clean.enabled, std::memory_order_release);
+    freeCamPauseOnly_.store(clean.pauseOnly, std::memory_order_release);
+    freeCamInvertY_.store(clean.invertY, std::memory_order_release);
+    freeCamMouseSens_.store(clean.mouseSens, std::memory_order_release);
+    freeCamStickSens_.store(clean.stickSens, std::memory_order_release);
+    freeCamZoomStep_.store(clean.zoomStep, std::memory_order_release);
+
+    const bool wasDetached = freeCam_.IsDetached();
+    freeCam_.SetConfig(clean);
+    if (resetNow) {
+        freeCam_.Invalidate(/*emitCutIfDetached=*/true);
+    }
+    const bool nowDetached = freeCam_.IsDetached();
+    freeCamDetachedAtomic_.store(nowDetached, std::memory_order_release);
+    if (wasDetached && !nowDetached) {
+        ArmRenderSceneCameraCutViaExeSEH(exeBase_, exeEnd_);
+    }
+    const EngineMode curMode = static_cast<EngineMode>(mode_.load(std::memory_order_acquire));
+    SyncFreeCamMouseDiscardGateOnMainThread(curMode, false);
+    shmDirty_.store(true, std::memory_order_release);
+}
+
+void TasEngine::ResetFreeCamTransientOnMainThread(bool clearSimTaint,
+                                                  bool emitCameraCut) noexcept {
+    const bool wasDetached = freeCam_.IsDetached();
+    freeCam_.Invalidate(/*emitCutIfDetached=*/false);
+    freeCamDetachedAtomic_.store(false, std::memory_order_release);
+    lastFreeCamRenderQpc_   = 0ULL;
+    freeCamLastPadUiOwned_  = false;
+    if (freeCamAllowLiveMouseDelta_) {
+        ArmMouseDiscardDeltaOnceSEH(exeBase_);
+        freeCamAllowLiveMouseDelta_ = false;
+    }
+    if (emitCameraCut && wasDetached) {
+        ArmRenderSceneCameraCutViaExeSEH(exeBase_, exeEnd_);
+    }
+    if (clearSimTaint) {
+        freeCamSimTainted_.store(false, std::memory_order_release);
+    }
+    shmDirty_.store(true, std::memory_order_release);
+}
 
 void __fastcall TasEngine::Hook_SMhRenderMove(std::uintptr_t sMhRender) {
     TasEngine& self = Instance();
@@ -136,8 +449,109 @@ void __fastcall TasEngine::Hook_SMhRenderMove(std::uintptr_t sMhRender) {
         ConsumePostSceneTemporalHistoryResetsSEH(self.exeBase_);
     }
 
+    const std::uint32_t mainTid = self.ffMtMainTid_.load(std::memory_order_relaxed);
     const bool onMain =
-        (static_cast<std::uint32_t>(::GetCurrentThreadId()) == self.ffMtMainTid_.load(std::memory_order_relaxed));
+        (mainTid != 0U) && (static_cast<std::uint32_t>(::GetCurrentThreadId()) == mainTid);
+
+    struct FreeCamViewportRestoreGuard {
+        TasEngine*     eng             = nullptr;
+        std::uintptr_t sCam            = 0U;
+        std::uintptr_t mhMain          = 0U;
+        const float*   origView        = nullptr;
+        const float*   origPrevView    = nullptr;
+        float          origInterpRate  = 0.0f;
+        std::size_t    unitSnapCount   = 0U;
+        bool           restoreViewport = false;
+        bool           restoreUnits    = false;
+
+        ~FreeCamViewportRestoreGuard() noexcept {
+            if (restoreViewport && sCam != 0U && origView && origPrevView) {
+                (void)WriteViewport0OverrideSEH(sCam, origView, origPrevView, origInterpRate);
+            }
+            if (restoreUnits && eng && unitSnapCount > 0U) {
+                RestoreMoveLineDrawnMasksValidatedSEH(
+                    eng->exeBase_, eng->exeEnd_, mhMain,
+                    eng->freeCamUnitMaskSnap_.data(), unitSnapCount);
+            }
+        }
+    };
+
+    TasFreeCamSeedPose fcSeed{};
+    float              fcOrigPrevView[16]{};
+    float              fcOrigInterpRate = 0.0f;
+    std::uintptr_t     fcSCamPtr        = 0U;
+    FreeCamViewportRestoreGuard fcRestoreGuard{};
+
+    if (onMain &&
+        !d.IsShuttingDown() &&
+        !self.shuttingDown_.load(std::memory_order_acquire) &&
+        self.initialized_.load(std::memory_order_acquire) &&
+        !self.renderSkipCtrl_.ShouldSkipQueuedThisTick()) {
+        const std::uint64_t nowQpc  = GetQpcTicksNow();
+        const std::uint64_t qpcFreq = GetQpcFreqCached();
+        float renderDtSec = 1.0f / 60.0f;
+        if (self.lastFreeCamRenderQpc_ != 0ULL && nowQpc > self.lastFreeCamRenderQpc_ && qpcFreq > 0ULL) {
+            renderDtSec = static_cast<float>(
+                static_cast<double>(nowQpc - self.lastFreeCamRenderQpc_) / static_cast<double>(qpcFreq));
+        }
+        self.lastFreeCamRenderQpc_ = nowQpc;
+
+        const EngineMode curMode     = static_cast<EngineMode>(self.mode_.load(std::memory_order_acquire));
+        const bool       activeSim   = self.inActiveSimTick_.load(std::memory_order_acquire);
+        const bool       eligible    = self.IsFreeCamCaptureEligible(curMode);
+        const std::uintptr_t mhMain  = self.cachedMhMain_.load(std::memory_order_acquire);
+        const bool       needSeed    = eligible || self.freeCam_.IsDetached();
+        const bool       seedOk      = needSeed &&
+            ReadFreeCamViewportSeedSEH(self.exeBase_, self.exeEnd_, mhMain,
+                                       fcSCamPtr, fcSeed, fcOrigPrevView, fcOrigInterpRate);
+
+        const TasFreeCamRenderStep step =
+            self.freeCam_.EvaluateRenderFrame(eligible, activeSim, renderDtSec, seedOk, fcSeed);
+        const bool nowDetached = self.freeCam_.IsDetached();
+        if (self.freeCamDetachedAtomic_.exchange(nowDetached, std::memory_order_acq_rel) != nowDetached) {
+            self.shmDirty_.store(true, std::memory_order_release);
+        }
+        if (step.requestCameraCut) {
+            ArmRenderSceneCameraCutSEH(sMhRender);
+        }
+        if (step.overrideViewport && seedOk) {
+            bool canApplyOverride = true;
+            std::size_t snapCount = 0U;
+            if (!activeSim) {
+                bool overflow = false;
+                const bool snapOk = !self.freeCamUnitMaskSnap_.empty() &&
+                    SnapshotAllMoveLineDrawnMasksSEH(
+                        self.exeBase_, self.exeEnd_, mhMain,
+                        self.freeCamUnitMaskSnap_.data(),
+                        self.freeCamUnitMaskSnap_.size(),
+                        snapCount, overflow);
+                if (!snapOk || overflow) {
+                    canApplyOverride = false;
+                }
+            }
+            if (canApplyOverride &&
+                WriteViewport0OverrideSEH(fcSCamPtr, step.viewMat, step.prevViewMat, 0.0f)) {
+                fcRestoreGuard.eng             = &self;
+                fcRestoreGuard.sCam            = fcSCamPtr;
+                fcRestoreGuard.mhMain          = mhMain;
+                fcRestoreGuard.origView        = fcSeed.origViewMat;
+                fcRestoreGuard.origPrevView    = fcOrigPrevView;
+                fcRestoreGuard.origInterpRate  = fcOrigInterpRate;
+                fcRestoreGuard.unitSnapCount   = snapCount;
+                fcRestoreGuard.restoreViewport = true;
+                fcRestoreGuard.restoreUnits    = !activeSim && (snapCount > 0U);
+
+                if (activeSim && !self.freeCamSimTainted_.exchange(true, std::memory_order_acq_rel)) {
+                    self.shmDirty_.store(true, std::memory_order_release);
+                    if (self.host_ && self.host_->Log) {
+                        self.host_->Log(
+                            self.selfId_,
+                            "[tas] FreeCam detached during active playback -> session marked view-only (rewind ring frozen; Rewind/LoadSlot/Play -r to resume authoring).");
+                    }
+                }
+            }
+        }
+    }
 
     if (!d.IsShuttingDown() &&
         !self.shuttingDown_.load(std::memory_order_acquire) &&
@@ -149,16 +563,16 @@ void __fastcall TasEngine::Hook_SMhRenderMove(std::uintptr_t sMhRender) {
         InvokeMainThreadScope1ArgSEH(orig, sMhRender, mhMain, effThr,
                                      &self.ffMtScopeState_, kFfMtScopeRenderMove, raised, profSlot);
         if (raised) self.ffMtCtrl_.NoteScopeEntry(kFfMtScopeRenderMove);
-        return;
-    }
+    } else
 #if TAS_DEV_TOOLS
     if (profSlot) {
         Invoke1ArgWithProfSlotSEH(orig, sMhRender, profSlot);
     } else
-#else
-    (void)profSlot;
 #endif
     {
+#if !TAS_DEV_TOOLS
+        (void)profSlot;
+#endif
         orig(sMhRender);
     }
     if (onMain && self.ffMtAutoTiming_.armRenderMark) {

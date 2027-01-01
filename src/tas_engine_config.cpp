@@ -94,6 +94,80 @@ bool TasEngine::SetPlayEndMode(TasPlayEndMode mode) {
     return SaveConfigIni();
 }
 
+TasFreeCamConfig TasEngine::GetFreeCamConfig() const noexcept {
+    TasFreeCamConfig cfg{};
+    cfg.enabled   = freeCamEnabled_.load(std::memory_order_acquire);
+    cfg.pauseOnly = freeCamPauseOnly_.load(std::memory_order_acquire);
+    cfg.invertY   = freeCamInvertY_.load(std::memory_order_acquire);
+    cfg.mouseSens = freeCamMouseSens_.load(std::memory_order_acquire);
+    cfg.stickSens = freeCamStickSens_.load(std::memory_order_acquire);
+    cfg.zoomStep  = freeCamZoomStep_.load(std::memory_order_acquire);
+    return SanitizeFreeCamConfig(cfg);
+}
+
+bool TasEngine::SetFreeCamConfig(int enableOpt,
+                                 int pauseOnlyOpt,
+                                 int invertYOpt,
+                                 float mouseSensOpt,
+                                 float stickSensOpt,
+                                 float zoomStepOpt,
+                                 bool resetNow,
+                                 bool persistIni) {
+    const TasFreeCamConfig merged = MergeFreeCamConfigOptions(
+        GetFreeCamConfig(), enableOpt, pauseOnlyOpt, invertYOpt,
+        mouseSensOpt, stickSensOpt, zoomStepOpt);
+
+    freeCamEnabled_.store(merged.enabled, std::memory_order_release);
+    freeCamPauseOnly_.store(merged.pauseOnly, std::memory_order_release);
+    freeCamInvertY_.store(merged.invertY, std::memory_order_release);
+    freeCamMouseSens_.store(merged.mouseSens, std::memory_order_release);
+    freeCamStickSens_.store(merged.stickSens, std::memory_order_release);
+    freeCamZoomStep_.store(merged.zoomStep, std::memory_order_release);
+    shmDirty_.store(true, std::memory_order_release);
+
+    const std::uint32_t mainTid = ffMtMainTid_.load(std::memory_order_acquire);
+    const bool onMain =
+        (mainTid != 0U) && (static_cast<std::uint32_t>(::GetCurrentThreadId()) == mainTid);
+    if (onMain) {
+        ApplyFreeCamConfigOnMainThread(merged, resetNow);
+    } else if (!IsInitialized()) {
+        freeCam_.SetConfig(merged);
+        if (resetNow) {
+            freeCam_.Invalidate(false);
+        }
+        freeCamDetachedAtomic_.store(freeCam_.IsDetached(), std::memory_order_release);
+    } else {
+        PendingCmd cmd{};
+        cmd.kind     = PendingCmdKind::SetFreeCam;
+        cmd.argU32   = PackFreeCamPendingU32(enableOpt, pauseOnlyOpt, invertYOpt, resetNow);
+        cmd.argF32   = mouseSensOpt;
+        cmd.argF32_2 = stickSensOpt;
+        cmd.argF32_3 = zoomStepOpt;
+        cmd.argBool  = false;
+        EnqueuePendingCmd(cmd);
+    }
+
+    if (host_ && host_->Log) {
+        host_->Log(selfId_,
+                   "[tas] FreeCam config: enable=%d pause_only=%d invert_y=%d mouse=%.3f stick=%.1f zoom=%.3f reset=%d",
+                   merged.enabled ? 1 : 0,
+                   merged.pauseOnly ? 1 : 0,
+                   merged.invertY ? 1 : 0,
+                   static_cast<double>(merged.mouseSens),
+                   static_cast<double>(merged.stickSens),
+                   static_cast<double>(merged.zoomStep),
+                   resetNow ? 1 : 0);
+    }
+    if (persistIni && !tasDir_.empty()) {
+        return SaveConfigIni();
+    }
+    return true;
+}
+
+bool TasEngine::ResetFreeCamView() {
+    return SetFreeCamConfig(-1, -1, -1, 0.0f, 0.0f, 0.0f, /*resetNow=*/true, /*persistIni=*/false);
+}
+
 TasHotkeyConfig TasEngine::GetHotkeyConfig() const noexcept {
     std::lock_guard<std::mutex> lk(hotkeyMx_);
     return hotkeyCfg_;
@@ -216,6 +290,20 @@ void TasEngine::LoadConfigIni() noexcept {
     ffMtCtrl_.SetVfxLinesEnabled(true); // Default ON: deterministic Line 19/34 VFX split-pass MT (toggle via ff_mt_vfx_lines=0)
     TasRewindConfig rwCfg{};
     rewind_.SetConfig(rwCfg);
+    TasFreeCamConfig fcCfg{};
+    freeCamEnabled_.store(fcCfg.enabled, std::memory_order_release);
+    freeCamPauseOnly_.store(fcCfg.pauseOnly, std::memory_order_release);
+    freeCamInvertY_.store(fcCfg.invertY, std::memory_order_release);
+    freeCamMouseSens_.store(fcCfg.mouseSens, std::memory_order_release);
+    freeCamStickSens_.store(fcCfg.stickSens, std::memory_order_release);
+    freeCamZoomStep_.store(fcCfg.zoomStep, std::memory_order_release);
+    {
+        const std::uint32_t mainTid = ffMtMainTid_.load(std::memory_order_acquire);
+        if (!IsInitialized() ||
+            (mainTid != 0U && static_cast<std::uint32_t>(::GetCurrentThreadId()) == mainTid)) {
+            freeCam_.SetConfig(fcCfg);
+        }
+    }
     TasHotkeyConfig hkCfg = MakeDefaultHotkeyConfig();
     {
         std::lock_guard<std::mutex> hlk(hotkeyMx_);
@@ -333,6 +421,33 @@ void TasEngine::LoadConfigIni() noexcept {
                 }
             } else if (StrIEqAscii(key, "rewind_diag_scan")) {
                 rwCfg.diagScan = ParseIniBoolVal(val, false);
+            } else if (StrIEqAscii(key, "freecam_enable") || StrIEqAscii(key, "freecam_enabled")) {
+                fcCfg.enabled = ParseIniBoolVal(val, false);
+            } else if (StrIEqAscii(key, "freecam_pause_only")) {
+                fcCfg.pauseOnly = ParseIniBoolVal(val, false);
+            } else if (StrIEqAscii(key, "freecam_invert_y")) {
+                fcCfg.invertY = ParseIniBoolVal(val, false);
+            } else if (StrIEqAscii(key, "freecam_mouse_sens")) {
+                char* endp = nullptr;
+                const float parsed = std::strtof(val.c_str(), &endp);
+                while (endp && (*endp == ' ' || *endp == '\t')) ++endp;
+                if (endp && endp != val.c_str() && *endp == '\0' && std::isfinite(parsed) && parsed > 0.0f) {
+                    fcCfg.mouseSens = parsed;
+                }
+            } else if (StrIEqAscii(key, "freecam_stick_sens")) {
+                char* endp = nullptr;
+                const float parsed = std::strtof(val.c_str(), &endp);
+                while (endp && (*endp == ' ' || *endp == '\t')) ++endp;
+                if (endp && endp != val.c_str() && *endp == '\0' && std::isfinite(parsed) && parsed > 0.0f) {
+                    fcCfg.stickSens = parsed;
+                }
+            } else if (StrIEqAscii(key, "freecam_zoom_step")) {
+                char* endp = nullptr;
+                const float parsed = std::strtof(val.c_str(), &endp);
+                while (endp && (*endp == ' ' || *endp == '\t')) ++endp;
+                if (endp && endp != val.c_str() && *endp == '\0' && std::isfinite(parsed) && parsed > 0.0f) {
+                    fcCfg.zoomStep = parsed;
+                }
             } else if (StrIEqAscii(key, "hotkey_rewind_step_f")) {
                 std::uint32_t parsed = 0U;
                 if (ParseIniDecU32(val, parsed) && parsed >= 1U) {
@@ -367,6 +482,33 @@ void TasEngine::LoadConfigIni() noexcept {
             }
         }
         rewind_.SetConfig(rwCfg);
+        fcCfg = SanitizeFreeCamConfig(fcCfg);
+        freeCamEnabled_.store(fcCfg.enabled, std::memory_order_release);
+        freeCamPauseOnly_.store(fcCfg.pauseOnly, std::memory_order_release);
+        freeCamInvertY_.store(fcCfg.invertY, std::memory_order_release);
+        freeCamMouseSens_.store(fcCfg.mouseSens, std::memory_order_release);
+        freeCamStickSens_.store(fcCfg.stickSens, std::memory_order_release);
+        freeCamZoomStep_.store(fcCfg.zoomStep, std::memory_order_release);
+        {
+            const std::uint32_t mainTid = ffMtMainTid_.load(std::memory_order_acquire);
+            if (!IsInitialized() ||
+                (mainTid != 0U && static_cast<std::uint32_t>(::GetCurrentThreadId()) == mainTid)) {
+                freeCam_.SetConfig(fcCfg);
+                freeCamDetachedAtomic_.store(freeCam_.IsDetached(), std::memory_order_release);
+            } else {
+                PendingCmd cmd{};
+                cmd.kind     = PendingCmdKind::SetFreeCam;
+                cmd.argU32   = PackFreeCamPendingU32(fcCfg.enabled ? 1 : 0,
+                                                     fcCfg.pauseOnly ? 1 : 0,
+                                                     fcCfg.invertY ? 1 : 0,
+                                                     false);
+                cmd.argF32   = fcCfg.mouseSens;
+                cmd.argF32_2 = fcCfg.stickSens;
+                cmd.argF32_3 = fcCfg.zoomStep;
+                cmd.argBool  = false;
+                EnqueuePendingCmd(cmd);
+            }
+        }
         {
             std::lock_guard<std::mutex> hlk(hotkeyMx_);
             hotkeyCfg_ = hkCfg;
@@ -408,12 +550,13 @@ bool TasEngine::SaveConfigIni() const noexcept {
         MakeDirectoryRecursiveA(tasDir_);
         const std::string cfgPath = tasDir_ + "\\mhw_tas.ini";
         const TasRewindConfig rwCfg = rewind_.GetConfig();
+        const TasFreeCamConfig fcCfg = GetFreeCamConfig();
         TasHotkeyConfig hkCfg{};
         {
             std::lock_guard<std::mutex> hlk(hotkeyMx_);
             hkCfg = hotkeyCfg_;
         }
-        char buf[2560]{};
+        char buf[3072]{};
         int off = std::snprintf(buf, sizeof(buf),
                       "# MHW:I 15.23 rng_tas persistent config\n"
                       "[tas]\n"
@@ -436,6 +579,12 @@ bool TasEngine::SaveConfigIni() const noexcept {
                       "rewind_interval_f = %u\n"
                       "rewind_budget_mb = %u\n"
                       "rewind_diag_scan = %d\n"
+                      "freecam_enable = %d\n"
+                      "freecam_pause_only = %d\n"
+                      "freecam_invert_y = %d\n"
+                      "freecam_mouse_sens = %.3f\n"
+                      "freecam_stick_sens = %.2f\n"
+                      "freecam_zoom_step = %.3f\n"
                       "\n[hotkeys]\n",
                       autoSkipCg_.load(std::memory_order_acquire) ? 1 : 0,
                       autoSkipCgDelayTicks_.load(std::memory_order_acquire),
@@ -455,7 +604,13 @@ bool TasEngine::SaveConfigIni() const noexcept {
                       rwCfg.enabled ? 1 : 0,
                       static_cast<unsigned>(rwCfg.keyframeIntervalF),
                       static_cast<unsigned>(rwCfg.ramBudgetMb),
-                      rwCfg.diagScan ? 1 : 0);
+                      rwCfg.diagScan ? 1 : 0,
+                      fcCfg.enabled ? 1 : 0,
+                      fcCfg.pauseOnly ? 1 : 0,
+                      fcCfg.invertY ? 1 : 0,
+                      static_cast<double>(fcCfg.mouseSens),
+                      static_cast<double>(fcCfg.stickSens),
+                      static_cast<double>(fcCfg.zoomStep));
         if (off < 0) off = 0;
         for (std::size_t i = 0U; i < kTasHotkeyCount && static_cast<std::size_t>(off) < sizeof(buf); ++i) {
             const TasHotkeySpec& sp = GetTasHotkeySpec(i);

@@ -232,6 +232,7 @@ void TasEngine::FlushActiveAutoRecOnMainThread(const char* tag, bool saveFrames)
     hasUnsavedRecording_.store(false, std::memory_order_release);
     hasUnsavedEdits_.store(false, std::memory_order_release);
     splicedRecording_ = false;
+    ResetFreeCamTransientOnMainThread(/*clearSimTaint=*/true, /*emitCameraCut=*/true);
     tapeEditGen_.fetch_add(1ULL, std::memory_order_acq_rel);
     shmDirty_.store(true, std::memory_order_release);
 }
@@ -308,8 +309,9 @@ bool TasEngine::SaveTapeOnMainThread(const std::string& cleanNameOrEmpty) noexce
         hasUnsavedEdits_.store(false, std::memory_order_release);
         splicedRecording_ = false;
         shmDirty_.store(true, std::memory_order_release);
-        // Only overwrite `.fp.bin` when recorded fingerprints cover the full tape (never truncate on partial RerunTo!)
-        if (!recFingerprints_.empty() && recFingerprints_.size() == frames_.size()) {
+        // Only overwrite `.fp.bin` when recorded fingerprints cover the full tape AND sim is untainted
+        const bool simTainted = freeCamSimTainted_.load(std::memory_order_acquire);
+        if (!simTainted && !recFingerprints_.empty() && recFingerprints_.size() == frames_.size()) {
             std::string fpErr;
             (void)SaveFingerprintsBin(fpPath.c_str(), recFingerprints_.data(), recFingerprints_.size(), &fpErr);
             refFingerprints_ = recFingerprints_;
@@ -320,7 +322,7 @@ bool TasEngine::SaveTapeOnMainThread(const std::string& cleanNameOrEmpty) noexce
                 hasFirstDivergence_.store(false, std::memory_order_release);
             }
         }
-        if (!recSnaps_.empty() && recSnaps_.size() == frames_.size()) {
+        if (!simTainted && !recSnaps_.empty() && recSnaps_.size() == frames_.size()) {
             refSnaps_ = recSnaps_;
         }
 
@@ -351,6 +353,14 @@ bool TasEngine::SaveTapeOnMainThread(const std::string& cleanNameOrEmpty) noexce
 bool TasEngine::RebaselineFpOnMainThread(std::string* outMsg, std::string* outErr) noexcept {
     if (outMsg) outMsg->clear();
     if (outErr) outErr->clear();
+    if (freeCamSimTainted_.load(std::memory_order_acquire)) {
+        if (outErr) {
+            *outErr = MhwRng_HostIsEnglish(host_)
+                ? "Re-baseline blocked after active-play FreeCam (run Play -r or FF -r without FreeCam first)"
+                : u8"播放中使用自由视角后禁止重建指纹基线（请先未脱离视角运行 Play -r 或 FF -r）";
+        }
+        return false;
+    }
     try {
         if (frames_.empty()) {
             if (outErr) *outErr = "No frames loaded in memory.";
@@ -472,6 +482,7 @@ bool TasEngine::LoadTapeOnMainThread(const std::string& cleanName, std::string* 
 
         curFrame_.store(0U, std::memory_order_release);
         ClearEditUndoStacksOnMainThread();
+        ResetFreeCamTransientOnMainThread(/*clearSimTaint=*/true, /*emitCameraCut=*/true);
         rewind_.EnqueueClearAll("load_tape");
         tapeEditGen_.fetch_add(1ULL, std::memory_order_release);
         shmDirty_.store(true, std::memory_order_release);

@@ -164,8 +164,17 @@ constexpr std::size_t   kOffHmCtrlMouseDeltaY          = 0x031A0U;
 constexpr std::size_t   kOffHmCtrlMouseDeltaX          = 0x031A4U;
 
 // sCamera / uMhCamera
+constexpr std::uint32_t kRvaSCameraPtr                 = 0x051C4400U; // sCamera* (fallback sMhMain + 0xAF8D8)
+constexpr std::size_t   kOffSCameraInterpRate          = 0x0044U;     // float sub-frame view matrix lerp weight
 constexpr std::size_t   kCameraViewportStride          = 0x01A0U;
 constexpr std::size_t   kOffVpCameraPtr                = 0x0058U; // uMhCamera*
+constexpr std::size_t   kOffVpSubScenePtr              = 0x0068U; // void* (0 = main world backbuffer)
+constexpr std::size_t   kOffVpVisible                  = 0x0070U; // uint8_t
+constexpr std::size_t   kOffVpDisplay                  = 0x0075U; // uint8_t (0 = primary display)
+constexpr std::size_t   kOffVpViewMat                  = 0x00F0U; // float[16] mViewMat
+constexpr std::size_t   kOffVpProjMat                  = 0x0130U; // float[16] mProjMat
+constexpr std::size_t   kOffVpPrevViewMat              = 0x0170U; // float[16] mPrevViewMat
+constexpr std::size_t   kOffVpPrevProjMat              = 0x01B0U; // float[16] mPrevProjMat
 constexpr std::size_t   kOffCamEyePos                  = 0x0150U; // float[4]
 constexpr std::size_t   kOffCamLookAtPos               = 0x0170U; // float[4]
 constexpr std::size_t   kOffCamLookAt                  = kOffCamLookAtPos;

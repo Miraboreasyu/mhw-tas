@@ -120,7 +120,12 @@ enum TasShmFlags : std::uint32_t {
     kShmFlagFfMtTripped        = 1U << 22,
     kShmFlagRewindReady        = 1U << 23,
     kShmFlagRewindCatchup      = 1U << 24,
-    kShmFlagRewindWarnLegacy   = 1U << 25
+    kShmFlagRewindWarnLegacy   = 1U << 25,
+    kShmFlagFreeCamEnabled     = 1U << 26,
+    kShmFlagFreeCamDetached    = 1U << 27,
+    kShmFlagFreeCamPauseOnly   = 1U << 28,
+    kShmFlagFreeCamSimTainted  = 1U << 29,
+    kShmFlagFreeCamInvertY     = 1U << 30
 };
 
 struct alignas(8) TasShmRewindInfo {
@@ -317,9 +322,10 @@ enum class TasIpcOp : std::uint16_t {
     SetFfMt1x       = 28,
     SetPlayEndMode  = 29,
 
-    // Input Latch
+    // Input Latch & Replay FreeCam
     SetLatch        = 30,
     ClearLatch      = 31,
+    SetFreeCam      = 32,
 
     // Tape File I/O
     SaveTape        = 40,
@@ -583,6 +589,17 @@ struct TasIpcRewindCfgReq {
     std::uint8_t  diagScan;           // 0 = disable, 1 = enable, 0xFF = keep current
 };
 static_assert(sizeof(TasIpcRewindCfgReq) == 8, "TasIpcRewindCfgReq must be 8 bytes");
+
+struct TasIpcSetFreeCamReq {
+    std::uint8_t enableOpt;           // 0 = off, 1 = on, 0xFF = keep current
+    std::uint8_t resetNow;            // 1 = snap back to recorded camera
+    std::uint8_t invertYOpt;          // 0 = off, 1 = on, 0xFF = keep current
+    std::uint8_t pauseOnlyOpt;        // 0 = off, 1 = on, 0xFF = keep current
+    float        mouseSens;           // <= 0.0f = keep current
+    float        stickSens;           // <= 0.0f = keep current
+    float        zoomStep;            // <= 0.0f = keep current
+};
+static_assert(sizeof(TasIpcSetFreeCamReq) == 16, "TasIpcSetFreeCamReq must be 16 bytes");
 #pragma pack(pop)
 
 } // namespace tas

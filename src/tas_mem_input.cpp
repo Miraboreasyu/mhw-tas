@@ -86,12 +86,16 @@ void EnforceGamepadUiModeSEH(std::uintptr_t exeBase, std::uintptr_t exeEnd) noex
     }
 }
 
-void SuppressLiveMouseAndKbCamSEH(std::uintptr_t exeBase, bool suppressMouseButtons) noexcept {
+void SuppressLiveMouseAndKbCamSEH(std::uintptr_t exeBase,
+                                  bool suppressMouseButtons,
+                                  bool setDiscardDelta) noexcept {
     if (!exeBase) return;
     __try {
-        const std::uintptr_t sMouse = *reinterpret_cast<const std::uintptr_t*>(exeBase + addr::kRvaSMousePtr);
-        if (IsUserPtr(sMouse)) {
-            *reinterpret_cast<volatile std::uint8_t*>(sMouse + addr::kOffSMouseDiscardDelta) = 1U;
+        if (setDiscardDelta) {
+            const std::uintptr_t sMouse = *reinterpret_cast<const std::uintptr_t*>(exeBase + addr::kRvaSMousePtr);
+            if (IsUserPtr(sMouse)) {
+                *reinterpret_cast<volatile std::uint8_t*>(sMouse + addr::kOffSMouseDiscardDelta) = 1U;
+            }
         }
         const std::uintptr_t mhMouse = *reinterpret_cast<const std::uintptr_t*>(exeBase + addr::kRvaSMhMousePtr);
         if (IsUserPtr(mhMouse)) {
@@ -125,6 +129,123 @@ void SuppressLiveMouseAndKbCamSEH(std::uintptr_t exeBase, bool suppressMouseButt
         if (IsUserPtr(sKb)) {
             *reinterpret_cast<volatile float*>(sKb + addr::kOffKbCamYaw)   = 0.0f;
             *reinterpret_cast<volatile float*>(sKb + addr::kOffKbCamPitch) = 0.0f;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+}
+
+void ArmMouseDiscardDeltaOnceSEH(std::uintptr_t exeBase) noexcept {
+    if (!exeBase) return;
+    __try {
+        const std::uintptr_t sMouse = *reinterpret_cast<const std::uintptr_t*>(exeBase + addr::kRvaSMousePtr);
+        if (IsUserPtr(sMouse)) {
+            *reinterpret_cast<volatile std::uint8_t*>(sMouse + addr::kOffSMouseDiscardDelta) = 1U;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+}
+
+bool ReadRawMouseDeltasSEH(std::uintptr_t sMhMouse,
+                           std::int32_t& outDx,
+                           std::int32_t& outDy,
+                           std::int32_t& outWheel) noexcept {
+    outDx    = 0;
+    outDy    = 0;
+    outWheel = 0;
+    if (!IsUserPtr(sMhMouse)) return false;
+    __try {
+        outDx    = *reinterpret_cast<const std::int32_t*>(sMhMouse + addr::kOffSMhMouseRawBtn0);
+        outDy    = *reinterpret_cast<const std::int32_t*>(sMhMouse + addr::kOffSMhMouseRawBtn1);
+        outWheel = *reinterpret_cast<const std::int32_t*>(sMhMouse + addr::kOffSMhMouseRawBtn2);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        outDx    = 0;
+        outDy    = 0;
+        outWheel = 0;
+        return false;
+    }
+}
+
+void NeutralizeIdleMouseDeltasSEH(std::uintptr_t sMhMouse) noexcept {
+    if (!IsUserPtr(sMhMouse)) return;
+    __try {
+        const std::uint64_t uiPos = *reinterpret_cast<const std::uint64_t*>(sMhMouse + addr::kOffSMhMouseUiPos);
+        const std::uint64_t plPos = *reinterpret_cast<const std::uint64_t*>(sMhMouse + addr::kOffSMhMousePlPos);
+        *reinterpret_cast<volatile std::uint64_t*>(sMhMouse + addr::kOffSMhMouseUiPrevPos) = uiPos;
+        *reinterpret_cast<volatile std::uint64_t*>(sMhMouse + addr::kOffSMhMousePlPrevPos) = plPos;
+
+        *reinterpret_cast<volatile std::uint32_t*>(sMhMouse + addr::kOffSMhMouseRawBtn0)  = 0U;
+        *reinterpret_cast<volatile std::uint32_t*>(sMhMouse + addr::kOffSMhMouseRawBtn1)  = 0U;
+        *reinterpret_cast<volatile std::uint32_t*>(sMhMouse + addr::kOffSMhMouseRawBtn2)  = 0U;
+        *reinterpret_cast<volatile std::int32_t*>(sMhMouse + addr::kOffSMhMouseDeltaX)    = 0;
+        *reinterpret_cast<volatile std::int32_t*>(sMhMouse + addr::kOffSMhMouseDeltaY)    = 0;
+        *reinterpret_cast<volatile std::int32_t*>(sMhMouse + addr::kOffSMhMouseUiWheel)   = 0;
+        *reinterpret_cast<volatile std::int32_t*>(sMhMouse + addr::kOffSMhMouseDelta2X)   = 0;
+        *reinterpret_cast<volatile std::int32_t*>(sMhMouse + addr::kOffSMhMouseDelta2Y)   = 0;
+        *reinterpret_cast<volatile std::int32_t*>(sMhMouse + addr::kOffSMhMouseWheel)     = 0;
+        *reinterpret_cast<volatile std::int32_t*>(sMhMouse + addr::kOffSMhMouseAccumX)    = 0;
+        *reinterpret_cast<volatile std::int32_t*>(sMhMouse + addr::kOffSMhMouseAccumY)    = 0;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+}
+
+bool IsPadOverlayLockedSEH(std::uintptr_t sMhPad) noexcept {
+    if (!IsUserPtr(sMhPad)) return false;
+    __try {
+        const std::uint32_t lockA = *reinterpret_cast<const std::uint32_t*>(sMhPad + addr::kOffSMhPadLockMaskA);
+        const std::uint32_t lockB = *reinterpret_cast<const std::uint32_t*>(sMhPad + addr::kOffSMhPadLockMaskB);
+        return (lockA == 0xFFFFFFFFU) || (lockB == 0xFFFFFFFFU);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+bool ReadMergedPadRightStickAndR3SEH(std::uintptr_t sMhPad,
+                                     float& outRx,
+                                     float& outRy,
+                                     bool& outR3Down) noexcept {
+    outRx     = 0.0f;
+    outRy     = 0.0f;
+    outR3Down = false;
+    if (!IsUserPtr(sMhPad)) return false;
+    __try {
+        const std::uintptr_t pMerged = sMhPad + addr::kOffSMhPadMerged;
+        outRx     = *reinterpret_cast<const float*>(pMerged + addr::kOffCPadRx);
+        outRy     = *reinterpret_cast<const float*>(pMerged + addr::kOffCPadRy);
+        outR3Down = ((*reinterpret_cast<const std::uint32_t*>(pMerged + addr::kOffCPadOn)) & kPadBitR3) != 0U;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        outRx     = 0.0f;
+        outRy     = 0.0f;
+        outR3Down = false;
+        return false;
+    }
+}
+
+void StripPadRightStickAndR3SEH(std::uintptr_t sMhPad) noexcept {
+    if (!IsUserPtr(sMhPad)) return;
+    constexpr std::uint32_t kStripMask = 0x00F00000U | kPadBitR3;
+    __try {
+        const std::uintptr_t bases[3] = {
+            sMhPad + addr::kOffSMhPadMerged,
+            sMhPad + addr::kOffSMhPadGame,
+            sMhPad + addr::kOffSMhPadUi
+        };
+        for (int i = 0; i < 3; ++i) {
+            const std::uintptr_t p = bases[i];
+            *reinterpret_cast<volatile std::uint32_t*>(p + addr::kOffCPadOn)   &= ~kStripMask;
+            *reinterpret_cast<volatile std::uint32_t*>(p + addr::kOffCPadTrig) &= ~kStripMask;
+            *reinterpret_cast<volatile std::uint32_t*>(p + addr::kOffCPadRel)  &= ~kStripMask;
+            *reinterpret_cast<volatile std::uint32_t*>(p + addr::kOffCPadRep)  &= ~kStripMask;
+            *reinterpret_cast<volatile float*>(p + addr::kOffCPadRx)            = 0.0f;
+            *reinterpret_cast<volatile float*>(p + addr::kOffCPadRy)            = 0.0f;
+            *reinterpret_cast<volatile float*>(p + addr::kOffCPadRMag)          = 0.0f;
+            auto* pHold = reinterpret_cast<volatile float*>(p + addr::kOffCPadHoldSec);
+            pHold[2]  = 0.0f;
+            pHold[20] = 0.0f;
+            pHold[21] = 0.0f;
+            pHold[22] = 0.0f;
+            pHold[23] = 0.0f;
         }
     } __except (EXCEPTION_EXECUTE_HANDLER) {
     }
@@ -171,7 +292,8 @@ bool InjectPadChannelsSEH(std::uintptr_t exeBase,
                           std::uintptr_t sMhPad,
                           const TasFrame& frame,
                           float holdSec[2][32],
-                          float dtSec) noexcept {
+                          float dtSec,
+                          bool setDiscardDelta) noexcept {
     if (!IsUserPtr(sMhPad)) return false;
     __try {
         // Note: unfocused/overlay 0xFFFFFFFF lockout on +0xE58/+0xE68 is cleared post-orig in
@@ -228,7 +350,7 @@ bool InjectPadChannelsSEH(std::uintptr_t exeBase,
 
         // Ordering guard (#60 §2.3): zero live mouse/kb camera deltas & equalize mouse prev=cur ONLY
         // (do NOT clobber Hook #6's injected PL/UI mouse buttons or wheel!).
-        SuppressLiveMouseAndKbCamSEH(exeBase, false);
+        SuppressLiveMouseAndKbCamSEH(exeBase, false, setDiscardDelta);
 
         // Keep sMhGUI+0x15D74/+0x15D78 and sMhKeyboard+0x2C20 locked to Gamepad (0) on gamepad frames
         // so uGUIHudItemRingShortcut uses R-stick+R3 instead of Mouse Middle Click (#85/#91).
@@ -432,7 +554,8 @@ bool InjectKeyboardFullSEH(std::uintptr_t exeBase,
                            std::uintptr_t sMhKb,
                            const TasFrame& frame,
                            float kbmHoldSec[addr::kKbActionHoldCount],
-                           float dtSec) noexcept {
+                           float dtSec,
+                           bool setDiscardDelta) noexcept {
     if (!IsUserPtr(sMhKb)) return false;
     __try {
         // Also ensure unfocused lockout on sMhPad doesn't reject sMhKeyboard getters or close shortcut bar
@@ -516,7 +639,7 @@ bool InjectKeyboardFullSEH(std::uintptr_t exeBase,
         *reinterpret_cast<volatile float*>(sMhKb + addr::kOffKbCamYaw)   = 0.0f;
         *reinterpret_cast<volatile float*>(sMhKb + addr::kOffKbCamPitch) = 0.0f;
         // Deltas & prev=cur ONLY (do NOT clobber Hook #6 mouse buttons/wheel!)
-        SuppressLiveMouseAndKbCamSEH(exeBase, false);
+        SuppressLiveMouseAndKbCamSEH(exeBase, false, setDiscardDelta);
         if (ShouldEnforceGamepadUiMode(frame)) {
             EnforceGamepadUiModeSEH(exeBase, exeEnd);
         }
@@ -549,10 +672,11 @@ bool CaptureMouseStateSEH(std::uintptr_t sMhMouse, TasFrame& ioFrame) noexcept {
 bool InjectMouseStateSEH(std::uintptr_t exeBase,
                          std::uintptr_t exeEnd,
                          std::uintptr_t sMhMouse,
-                         const TasFrame& frame) noexcept {
+                         const TasFrame& frame,
+                         bool setDiscardDelta) noexcept {
     if (!IsUserPtr(sMhMouse)) return false;
     __try {
-        if (exeBase) {
+        if (exeBase && setDiscardDelta) {
             const std::uintptr_t sMouse = *reinterpret_cast<const std::uintptr_t*>(exeBase + addr::kRvaSMousePtr);
             if (IsUserPtr(sMouse)) {
                 *reinterpret_cast<volatile std::uint8_t*>(sMouse + addr::kOffSMouseDiscardDelta) = 1U;

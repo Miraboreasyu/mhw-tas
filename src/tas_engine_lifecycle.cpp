@@ -252,6 +252,17 @@ bool TasEngine::Init(const MhwRngHostApi* host, MhwRngPluginId selfId) noexcept 
     ClearHubWarmupContext();
     ResetPlayUlpDriftTrackers();
     playEndMode_.store(static_cast<std::uint8_t>(TasPlayEndMode::Pause), std::memory_order_release);
+    freeCamDetachedAtomic_.store(false, std::memory_order_release);
+    freeCamSimTainted_.store(false, std::memory_order_release);
+    lastFreeCamRenderQpc_        = 0ULL;
+    freeCamAllowLiveMouseDelta_  = false;
+    freeCamLastPadUiOwned_       = false;
+    freeCam_.Invalidate(false);
+    try {
+        freeCamUnitMaskSnap_.resize(8192U);
+    } catch (...) {
+        return false;
+    }
 #if TAS_DEV_TOOLS
     autoVerifyReadySinceMs_        = 0ULL;
     autoVerifyExitOnComplete_      = false;
@@ -800,6 +811,10 @@ void TasEngine::Shutdown() noexcept {
         return;
     }
 
+    ResetFreeCamTransientOnMainThread(/*clearSimTaint=*/true, /*emitCameraCut=*/onMainThread);
+    freeCamUnitMaskSnap_.clear();
+    freeCamUnitMaskSnap_.shrink_to_fit();
+
     // Release Better-IN-Q ApiV1 session cleanly before DLL unload.
     betterInq_.Shutdown();
     lastAppliedBiqSetId_.store(-1, std::memory_order_release);
@@ -852,6 +867,7 @@ void TasEngine::OnWorldEvent(const MhwRngCustomEvent* ev) noexcept {
     if (std::strcmp(ev->topic, kMhwWorldEvQuestLeave) == 0 ||
         std::strcmp(ev->topic, kMhwWorldEvTitleReturn) == 0) {
         worldLeaveEvents_.fetch_add(1U, std::memory_order_release);
+        freeCamDetachedAtomic_.store(false, std::memory_order_release);
         rewind_.OnWorldTransition();
     } else if (std::strcmp(ev->topic, kMhwWorldEvQuestEnter) == 0) {
         // Ignore rewind-induced `questElapsedTicks` backwards jumps within the exact same
@@ -871,6 +887,7 @@ void TasEngine::OnWorldEvent(const MhwRngCustomEvent* ev) noexcept {
             }
         }
         worldEnterEvents_.fetch_add(1U, std::memory_order_release);
+        freeCamDetachedAtomic_.store(false, std::memory_order_release);
         rewind_.OnWorldTransition();
     }
 }

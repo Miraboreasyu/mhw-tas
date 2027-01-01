@@ -59,6 +59,11 @@ void TasStudioApp::RenderMenuAndToolbar() {
     const bool rewindCatchup    = conn && hasShm_ && StudioIpcClient::IsRewindCatchup(shm_);
     const bool rewindLegacyWarn = conn && hasShm_ && StudioIpcClient::HasRewindLegacyWarn(shm_);
     const bool hasGreenzone     = conn && hasShm_ && StudioIpcClient::HasRewindGreenzone(shm_);
+    const bool freeCamEnabled   = conn && hasShm_ && StudioIpcClient::IsFreeCamEnabled(shm_);
+    const bool freeCamDetached  = conn && hasShm_ && StudioIpcClient::IsFreeCamDetached(shm_);
+    const bool freeCamPauseOnly = conn && hasShm_ && StudioIpcClient::IsFreeCamPauseOnly(shm_);
+    const bool freeCamTainted   = conn && hasShm_ && StudioIpcClient::IsFreeCamSimTainted(shm_);
+    const bool freeCamInvertY   = conn && hasShm_ && StudioIpcClient::IsFreeCamInvertY(shm_);
     const auto rewindStatus     = (conn && hasShm_)
         ? static_cast<tas::TasRewindStatus>(shm_.rewind.status)
         : tas::TasRewindStatus::NoBootDll;
@@ -349,6 +354,30 @@ void TasStudioApp::RenderMenuAndToolbar() {
                 if (ImGui::IsItemHovered()) {
                     ImGui::SetTooltip("Non-vanilla legacy v1 rng_thk.dll / rng_crit.dll detected.\n"
                                       "Update MIRA plugins to v2 (CaptureRuntimeBlob) for 0-ULP rewind with THK/Crit presets.");
+                }
+            }
+            if (freeCamTainted) {
+                ImGui::SameLine(0.0f, 4.0f * uiScale);
+                DrawStatusPill("FREECAM:VIEW",
+                               IM_COL32(142, 88, 16, 242),
+                               IM_COL32(255, 198, 68, 255),
+                               IM_COL32(255, 244, 212, 255),
+                               uiScale);
+                if (ImGui::IsItemHovered()) {
+                    ImGui::SetTooltip("Active-play Free-Orbit Camera was used during this playback session.\n"
+                                      "TakeOver / Savestate / Rebaseline are guarded against frustum-cull drift:\n"
+                                      "Rewind to a pre-FreeCam keyframe, Load a Savestate, or run Play -r before splicing.");
+                }
+            } else if (freeCamDetached) {
+                ImGui::SameLine(0.0f, 4.0f * uiScale);
+                DrawStatusPill("FREECAM",
+                               IM_COL32(18, 102, 118, 242),
+                               IM_COL32(72, 232, 248, 255),
+                               IM_COL32(216, 254, 255, 255),
+                               uiScale);
+                if (ImGui::IsItemHovered()) {
+                    ImGui::SetTooltip("Hunter-following Free-Orbit Camera ACTIVE (Right Stick / Mouse to orbit, Wheel to zoom).\n"
+                                      "Press R3 or click FreeCam -> Reset View to snap back to the recorded camera.");
                 }
             }
         }
@@ -803,7 +832,7 @@ void TasStudioApp::RenderMenuAndToolbar() {
     ImGui::EndDisabled();
 
     // Take Over & Splice Recording (Read+Write classic TAS continuation from current frame)
-    const bool canTakeOver = conn && hasShm_ && (shm_.mode == 2U || shm_.mode == 3U);
+    const bool canTakeOver = conn && hasShm_ && (shm_.mode == 2U || shm_.mode == 3U) && !freeCamTainted;
     ImGui::SameLine();
     ImGui::BeginDisabled(!canTakeOver);
     ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.76f, 0.24f, 0.20f, 1.0f));
@@ -822,7 +851,10 @@ void TasStudioApp::RenderMenuAndToolbar() {
     }
     ImGui::PopStyleColor();
     if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
-        if (autoRecEnabled) {
+        if (freeCamTainted) {
+            ImGui::SetTooltip("Take Over blocked: active-play FreeCam was used (view-only session).\n"
+                              "Rewind to a pre-FreeCam keyframe, Load a Savestate, or run Play -r first.");
+        } else if (autoRecEnabled) {
             ImGui::SetTooltip("Truncate tail after F%u, enter live Recording at Slow 1/%d, increment rerecords & focus MHW (never auto-overwrites disk .mtas on Stop)\n\n"
                               "Note: Manual Record overrides AutoRec. For AutoRec (fresh random seed + tas/auto/), stay IDLE and depart via Quest Board or BetterINQ hotkey.",
                               hasShm_ ? shm_.curFrame : 0U, slowFactorInput_);
@@ -1252,6 +1284,64 @@ void TasStudioApp::RenderMenuAndToolbar() {
                               autoRecActive ? "ACTIVE (recording hunt)"
                                             : (autoRecSuspended ? "PAUSED (manual mode active — Stop to IDLE to resume)"
                                                                 : (autoRecEnabled ? "ARMED (waiting for quest/reset)" : "OFF")));
+        }
+    }
+
+    // Compact Replay Free-Orbit Camera Menu (`FreeCam`)
+    {
+        const char* fcBtnLbl = freeCamDetached ? "FreeCam*##FreeCamBtn"
+                             : (freeCamEnabled ? "FreeCam:ON##FreeCamBtn" : "FreeCam##FreeCamBtn");
+        const float padX   = ImGui::GetStyle().FramePadding.x;
+        const float fcBtnW = std::ceil(ImGui::CalcTextSize("FreeCam:ON").x + padX * 2.0f);
+        sameLineOrWrap(fcBtnW + 8.0f * uiScale);
+        bool pushedFcCol = false;
+        if (freeCamDetached) {
+            ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.10f, 0.50f, 0.58f, 1.0f));
+            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.14f, 0.62f, 0.72f, 1.0f));
+            pushedFcCol = true;
+        } else if (freeCamEnabled) {
+            ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.16f, 0.38f, 0.48f, 1.0f));
+            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.22f, 0.48f, 0.60f, 1.0f));
+            pushedFcCol = true;
+        }
+        ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(padX, 0.0f));
+        if (ImGui::Button(fcBtnLbl, ImVec2(fcBtnW, 0.0f))) {
+            ImGui::OpenPopup("##FreeCamPopup");
+        }
+        ImGui::PopStyleVar();
+        if (pushedFcCol) ImGui::PopStyleColor(2);
+        if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+            ImGui::SetTooltip("Hunter-following Replay Free-Orbit Camera (Right Stick / Mouse orbit, Wheel zoom, R3 snap-back)");
+        }
+        if (ImGui::BeginPopup("##FreeCamPopup")) {
+            ImGui::TextDisabled("Replay Free-Orbit Camera (R3 = Snap Back)");
+            ImGui::Separator();
+            bool en = freeCamEnabled;
+            if (ImGui::Checkbox("Enable FreeCam", &en)) {
+                std::string msg;
+                const bool ok = ipc_.SetFreeCam(en ? 1 : 0, -1, -1, !en, 0.0f, 0.0f, 0.0f, &msg);
+                SetStatusBanner(ok ? msg : ipc_.LastError(), !ok);
+            }
+            bool po = freeCamPauseOnly;
+            if (ImGui::Checkbox("Pause-Only (0-ULP Strict Play)", &po)) {
+                std::string msg;
+                const bool ok = ipc_.SetFreeCam(-1, po ? 1 : 0, -1, false, 0.0f, 0.0f, 0.0f, &msg);
+                SetStatusBanner(ok ? msg : ipc_.LastError(), !ok);
+            }
+            bool invY = freeCamInvertY;
+            if (ImGui::Checkbox("Invert Y Axis", &invY)) {
+                std::string msg;
+                const bool ok = ipc_.SetFreeCam(-1, -1, invY ? 1 : 0, false, 0.0f, 0.0f, 0.0f, &msg);
+                SetStatusBanner(ok ? msg : ipc_.LastError(), !ok);
+            }
+            ImGui::Separator();
+            if (ImGui::SmallButton("Reset View (Snap Back / R3)##FcRst")) {
+                std::string msg;
+                const bool ok = ipc_.SetFreeCam(-1, -1, -1, true, 0.0f, 0.0f, 0.0f, &msg);
+                SetStatusBanner(ok ? "FreeCam snapped back to recorded camera" : ipc_.LastError(), !ok);
+                ImGui::CloseCurrentPopup();
+            }
+            ImGui::EndPopup();
         }
     }
     ImGui::EndDisabled();

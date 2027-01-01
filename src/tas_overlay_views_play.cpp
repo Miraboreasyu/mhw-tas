@@ -267,6 +267,41 @@ void TasOverlayUi::DrawSubViewPlay(const MhwOverlayTabCtx* ctx,
             cmd.verifyFf = VerifyFfMode::Off;
             dispatch(cmd);
         }
+
+        // Row H: FreeCam Toggle | Reset Cam (R3)
+        const bool fcEnabled  = (snap.flags & kShmFlagFreeCamEnabled) != 0U;
+        const bool fcDetached = (snap.flags & kShmFlagFreeCamDetached) != 0U;
+        const bool fcTainted  = (snap.flags & kShmFlagFreeCamSimTainted) != 0U;
+        const char* fcLabel   = fcEnabled
+            ? (fcDetached ? "FreeCam: LIVE##tas_fc_toggle" : "FreeCam: ON##tas_fc_toggle")
+            : "FreeCam: OFF##tas_fc_toggle";
+        if (ui->PushStyleColor && fcEnabled) {
+            ui->PushStyleColor(kMhwOvlColButton,
+                               fcDetached ? MHW_OVL_COL32(24, 126, 148, 230)
+                                          : MHW_OVL_COL32(32, 96, 124, 215));
+        }
+        if (ui->Button(fcLabel, { btn2W, 0.0f })) {
+            TasPendingCmd cmd{};
+            cmd.kind    = TasPendingCmdKind::SetFreeCam;
+            cmd.argU32  = PackFreeCamPendingU32(fcEnabled ? 0 : 1, -1, -1, /*resetNow=*/fcEnabled);
+            cmd.argBool = true;
+            dispatch(cmd);
+        }
+        if (ui->PopStyleColor && fcEnabled) {
+            ui->PopStyleColor(1);
+        }
+        if (ui->SameLine) ui->SameLine(0.0f, gap);
+        if (ui->Button("Reset Cam (R3)##tas_fc_reset", { btn2W, 0.0f })) {
+            TasPendingCmd cmd{};
+            cmd.kind    = TasPendingCmdKind::SetFreeCam;
+            cmd.argU32  = PackFreeCamPendingU32(-1, -1, -1, /*resetNow=*/true);
+            cmd.argBool = false;
+            dispatch(cmd);
+        }
+        if (fcTainted && ui->TextColored) {
+            ui->TextColored(MHW_OVL_COL32(255, 206, 86, 255),
+                            "[VIEW-ONLY] FreeCam used in Play (Rewind / Play -r to splice)");
+        }
     }
 
     // ---- 2. Savestates S1..S5 ----

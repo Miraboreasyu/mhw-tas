@@ -126,6 +126,10 @@ struct alignas(8) TasOverlayExtraStatePod {
     std::uint8_t    tapeCgAutoSkip;
     std::uint8_t    playEndMode;
     std::uint8_t    extraPad1[2];
+    float           freeCamMouseSens;
+    float           freeCamStickSens;
+    float           freeCamZoomStep;
+    std::uint32_t   freeCamExtraPad;
 };
 static_assert(std::is_trivially_copyable_v<TasOverlayExtraStatePod>,
               "TasOverlayExtraStatePod must be POD");
@@ -275,6 +279,8 @@ public:
     void SyncHotkeysToOverlay(const TasHotkeyConfig& cfg) noexcept;
 
     bool IsAttached() const noexcept { return attached_.load(std::memory_order_acquire); }
+    bool IsCapturingOrPanelOpen() const noexcept { return overlayOwnsInput_.load(std::memory_order_acquire); }
+    void SetCapturingOrPanelOpenForTest(bool v) noexcept { overlayOwnsInput_.store(v, std::memory_order_release); }
     bool IsTabRecentlyOpen() const noexcept;
     std::uint32_t GetRequestedFrameWindowCenter() const noexcept {
         return requestedFrameCenter_.load(std::memory_order_acquire);
@@ -324,6 +330,8 @@ private:
     };
 
     bool TryAcquireAndRegister(const MhwOverlayApi* explicitApi) noexcept;
+    void UpdateInputOwnershipFromCallback(const MhwOverlayApi* api,
+                                          const MhwOverlayDisplayInfo& disp) noexcept;
     void RegisterHotkeysLocked(const MhwOverlayApi* api, const TasHotkeyConfig& cfg) noexcept;
     void UnregisterHotkeys(const MhwOverlayApi* api,
                            const std::array<MhwOverlayHotkeyHandle, kTasHotkeyCount>& handles) noexcept;
@@ -368,6 +376,7 @@ private:
 
     std::atomic<bool>            active_{ false };
     std::atomic<bool>            attached_{ false };
+    std::atomic<bool>            overlayOwnsInput_{ false };
     std::atomic<std::uint32_t>   callbackInFlight_{ 0U };
     std::atomic<std::uint64_t>   lastTabDrawMs_{ 0ULL };
     std::atomic<std::uint32_t>   requestedFrameCenter_{ 0xFFFFFFFFU };

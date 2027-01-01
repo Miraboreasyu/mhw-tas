@@ -140,7 +140,7 @@ inline constexpr RvaRange kDataBssExclusions[] = {
     { 0x051D2ED8U, 0x051D2EF8U, false }, // Seg8_cWwiseUpdateThreadState
     { 0x051D71F8U, 0x051D7208U, false }, // Seg8_OutlineFontManager
     { 0x051D7A20U, 0x051D8000U, false }, // Seg8_ImgDelayDescr
-    { 0x051D8000U, 0x051FC540U, false }, // Seg9a_NVSDK_TLS_AK
+    { 0x051D8000U, 0x051FC390U, false }, // Seg9a_NVSDK_TLS_AK (stops before hkLargeBlockAllocator @ 0x051FC390..0x051FC540; zero CS!)
     { 0x051FC550U, 0x051FC578U, false }, // Seg9_Havok_CS1
     { 0x051FDAF0U, 0x051FDB18U, false }, // Seg9_Havok_CS2
     { 0x051FE010U, 0x051FE038U, false }, // Seg9_Havok_CS3

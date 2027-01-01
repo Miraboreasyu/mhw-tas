@@ -355,3 +355,4 @@ bool Test_ManualCgSkipWhenAutoSkipOff();
 bool Test_TasCaptureService();
 bool Test_HubWarmupQuickResetEnemyCleanupAndUlpTolerance();
 bool Test_EmbeddedBase64EquipAndItemsRoundTrip();
+bool Test_FreeCamOrbitIsolationAndUi();

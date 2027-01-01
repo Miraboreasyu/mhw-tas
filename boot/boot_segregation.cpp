@@ -339,8 +339,8 @@ MhwTasBootDiagFn           g_diagFn   = nullptr;
 void*                      g_diagCtx  = nullptr;
 
 constexpr std::uint32_t kInternalKindZombie  = 0xFEU; // Retained post-T unit slab kept mapped for external SPL/C# hooks
-constexpr std::size_t   kMaxZombieSlabBytes  = 256ULL * 1024ULL * 1024ULL; // 256 MB FIFO cap (kept mapped across ClearAll for SPL/C# hook safety)
-constexpr std::uint32_t kMaxZombieSlabCount  = 1024U;                      // 1024-entry count cap (prevents 64KB table exhaustion)
+constexpr std::size_t   kMaxZombieSlabBytes  = 512ULL * 1024ULL * 1024ULL; // 512 MB FIFO cap (kept mapped across ClearAll for SPL/C# hook safety)
+constexpr std::uint32_t kMaxZombieSlabCount  = 8192U;                      // 8192-entry count cap (12.5% of 65536 table; avoids premature Slot 0x0C eviction on long runs)
 
 // Unit/Entity arenas (`cUnit` / `uMonster` / `uPlayer` / `uOM`) whose native pointers are commonly
 // cached across frames by external SharpPluginLoader (.NET 8) plugins; ONLY these unit slots are
@@ -644,10 +644,13 @@ void TrimZombieVmChunksLocked(std::size_t    maxBytes,
                               std::uint32_t  toFreeCap) noexcept {
     while ((g_zombieVmBytes > maxBytes || g_zombieCount.load(std::memory_order_relaxed) > maxCount) &&
            ioToFreeCnt < toFreeCap) {
-        std::uint32_t oldestNonUnitIdx = kMaxTrackedChunks;
-        std::uint64_t oldestNonUnitSeq = UINT64_MAX;
-        std::uint32_t oldestAnyIdx     = kMaxTrackedChunks;
-        std::uint64_t oldestAnySeq     = UINT64_MAX;
+        std::uint32_t oldestNonUnitIdx   = kMaxTrackedChunks;
+        std::uint64_t oldestNonUnitSeq   = UINT64_MAX;
+        std::uint32_t oldestNonSlot0CIdx = kMaxTrackedChunks;
+        std::uint64_t oldestNonSlot0CSeq = UINT64_MAX;
+        std::uint32_t oldestAnyIdx       = kMaxTrackedChunks;
+        std::uint64_t oldestAnySeq       = UINT64_MAX;
+        const bool    preferPreserve     = (maxBytes > 0U || maxCount > 0U);
         for (std::uint32_t i = 0U; i < g_chunkHighWater; ++i) {
             const TrackedChunk& c = g_chunks[i];
             if (!c.inUse || c.kind != kInternalKindZombie) continue;
@@ -655,14 +658,23 @@ void TrimZombieVmChunksLocked(std::size_t    maxBytes,
                 oldestAnySeq = c.zombieSeq;
                 oldestAnyIdx = i;
             }
-            if ((maxBytes > 0U || maxCount > 0U) && !IsSplCachedUnitSlot(c.slotId) && c.zombieSeq < oldestNonUnitSeq) {
+            if (preferPreserve && !IsSplCachedUnitSlot(c.slotId) && c.zombieSeq < oldestNonUnitSeq) {
                 oldestNonUnitSeq = c.zombieSeq;
                 oldestNonUnitIdx = i;
             }
+            if (preferPreserve && c.slotId != 0x0CU && c.zombieSeq < oldestNonSlot0CSeq) {
+                oldestNonSlot0CSeq = c.zombieSeq;
+                oldestNonSlot0CIdx = i;
+            }
         }
-        const std::uint32_t victimIdx = ((maxBytes > 0U || maxCount > 0U) && oldestNonUnitIdx < kMaxTrackedChunks)
-                                            ? oldestNonUnitIdx
-                                            : oldestAnyIdx;
+        std::uint32_t victimIdx = oldestAnyIdx;
+        if (preferPreserve) {
+            if (oldestNonUnitIdx < kMaxTrackedChunks) {
+                victimIdx = oldestNonUnitIdx;
+            } else if (oldestNonSlot0CIdx < kMaxTrackedChunks) {
+                victimIdx = oldestNonSlot0CIdx;
+            }
+        }
         if (victimIdx >= kMaxTrackedChunks) {
             g_zombieVmBytes = 0U;
             g_zombieCount.store(0U, std::memory_order_relaxed);
@@ -702,6 +714,9 @@ BootDetour g_hkSMhResourceNewInst;
 BootDetour g_hkSMhResourceCtor;
 BootDetour g_hkSMhNetworkNew;
 BootDetour g_hkSMhNetworkCtor;
+BootDetour g_hkSShareRecordNew;
+BootDetour g_hkSShareRecordCtor;
+BootDetour g_hkSShareRecordRegisterNode;
 BootDetour g_hkSSteamClanCtor;
 BootDetour g_hkSSteamInventoryCtor;
 BootDetour g_hkCWwiseWorkerNew;
@@ -714,6 +729,12 @@ BootDetour g_hkWwiseFileListOpen;
 BootDetour g_hkCWwiseStreamFileNew;
 BootDetour g_hkSWwiseLibNew;
 BootDetour g_hkSWwiseDriverNew;
+BootDetour g_hkSWwiseDriverInit;
+BootDetour g_hkSWwiseDriverLoadBank;
+BootDetour g_hkSWwiseDriverUnloadBank;
+BootDetour g_hkSWwiseDriverPushBankReqAdd;
+BootDetour g_hkSWwiseDriverPushBankReqRemove;
+BootDetour g_hkSWwiseDriverProcessBankReqs;
 BootDetour g_hkCWwiseUpdateThreadInit;
 BootDetour g_hkRenderingThread;
 BootDetour g_hkRenderDestroyThread;
@@ -742,6 +763,14 @@ BootDetour g_hkFontMgrVecGrow;
 BootDetour g_hkFontMgrVecReserve;
 BootDetour g_hkSRenderUpdate;
 BootDetour g_hkSSceneRebuildRenderTargets;
+BootDetour g_hkSMhRenderGetOrCreateRT;
+BootDetour g_hkSMhRenderRemoveRT;
+BootDetour g_hkMatSubPush;
+BootDetour g_hkMatSubRebuildBuffer;
+BootDetour g_hkTimelinePlayerSet;
+BootDetour g_hkTimelinePlayerSetClone;
+BootDetour g_hkMatAnimWorkSetObject;
+BootDetour g_hkMatAnimWorkPlay;
 
 void FormatSlotTag(char outTag[32], std::uint32_t slotId, std::uint32_t regId) noexcept {
     static constexpr char kHex[] = "0123456789ABCDEF";
@@ -1034,7 +1063,7 @@ bool PrepareChunkRelease(std::uintptr_t base, std::size_t alignedSize, bool& out
             quarantined = true;
         } else if (c.kind == kBootRegionSimChunk && IsSplCachedUnitSlot(c.slotId) && c.size <= kMaxZombieSlabBytes) {
             // Crash C defensive shield (21004.dmp / 19512.dmp):
-            // Route SPL-cached unit slabs (`Slot 0x0C, 0x1C..0x20`) through the bounded 256MB / 1024-slab
+            // Route SPL-cached unit slabs (`Slot 0x0C, 0x1C..0x20`) through the bounded 512MB / 8192-slab
             // FIFO Zombie pool on DirectRelease (`rsn=2`) and EphemeralDirectRelease (`rsn=6`) too!
             // Committed memory stays readable (never PAGE_NOACCESS) so external SPL/.NET plugins
             // caching raw unit pointers (e.g. WorldTuningTool uLight* in Slot 0x0C across BetterINQ
@@ -1604,7 +1633,24 @@ void* __fastcall Detour_SMhNetworkCtor(void* self, void* cfg) noexcept {
     return g_hkSMhNetworkCtor.Original<Ctor2Fn>()(self, cfg);
 }
 
+void* __fastcall Detour_SShareRecordNew(std::size_t size, std::uint32_t align) noexcept {
+    ScopedSideArena scope;
+    return g_hkSShareRecordNew.Original<OperatorNew2Fn>()(size, align);
+}
+
 using Ctor1Fn = void* (__fastcall *)(void* self);
+void* __fastcall Detour_SShareRecordCtor(void* self) noexcept {
+    ScopedSideArena scope;
+    return g_hkSShareRecordCtor.Original<Ctor1Fn>()(self);
+}
+
+using SShareRecordRegNodeFn = void (__fastcall *)(void* self, std::uint32_t a2, std::uint32_t a3);
+void __fastcall Detour_SShareRecordRegisterNode(void* self, std::uint32_t a2, std::uint32_t a3) noexcept {
+    // Routes Slot 0x03 MtString stored at [Slot 0x18 CNode + 0x10] into excluded Slot 0x21!
+    ScopedSideArena scope;
+    g_hkSShareRecordRegisterNode.Original<SShareRecordRegNodeFn>()(self, a2, a3);
+}
+
 void* __fastcall Detour_SSteamClanCtor(void* self) noexcept {
     ScopedSideArena scope;
     return g_hkSSteamClanCtor.Original<Ctor1Fn>()(self);
@@ -1679,6 +1725,43 @@ void* __fastcall Detour_SWwiseDriverNew(std::size_t size, std::uint32_t align) n
     // Slot 0x14 Chunk 0 Page 0 and rollbacks can never clobber its live CS or mWorkerRunning flag.
     ScopedAkSdkArena scope;
     return g_hkSWwiseDriverNew.Original<OperatorNew2Fn>()(size, align);
+}
+
+using Void2PtrFn = void (__fastcall *)(void* self, void* arg);
+void __fastcall Detour_SWwiseDriverInit(void* self, void* cfg) noexcept {
+    ScopedAkSdkArena scope;
+    g_hkSWwiseDriverInit.Original<Void2PtrFn>()(self, cfg);
+}
+
+using SWwiseDriverLoadBankFn = void (__fastcall *)(void* self, const char* name, std::uint8_t isLang);
+void __fastcall Detour_SWwiseDriverLoadBank(void* self, const char* name, std::uint8_t isLang) noexcept {
+    // Keeps sWwiseDriver+0x1B0 bank entries, MtArray buffer, and loaded rSoundBank cResource in excluded
+    // Slot 0x22 (with ShouldTrack()==false) so rollback never frees rSoundBank* underneath sWwiseDriver!
+    ScopedAkSdkArena scope;
+    g_hkSWwiseDriverLoadBank.Original<SWwiseDriverLoadBankFn>()(self, name, isLang);
+}
+
+using SWwiseDriverUnloadBankFn = void (__fastcall *)(void* self, const char* name);
+void __fastcall Detour_SWwiseDriverUnloadBank(void* self, const char* name) noexcept {
+    // Balances untracked loadBank rSoundBank acquire 1:1 without journaling into g_releases[].
+    ScopedAkSdkArena scope;
+    g_hkSWwiseDriverUnloadBank.Original<SWwiseDriverUnloadBankFn>()(self, name);
+}
+
+void __fastcall Detour_SWwiseDriverPushBankReqAdd(void* self, void* rSoundBank) noexcept {
+    ScopedAkSdkArena scope;
+    g_hkSWwiseDriverPushBankReqAdd.Original<Void2PtrFn>()(self, rSoundBank);
+}
+
+void __fastcall Detour_SWwiseDriverPushBankReqRemove(void* self, void* rSoundBank) noexcept {
+    ScopedAkSdkArena scope;
+    g_hkSWwiseDriverPushBankReqRemove.Original<Void2PtrFn>()(self, rSoundBank);
+}
+
+using SWwiseDriverVoid1Fn = void (__fastcall *)(void* self);
+void __fastcall Detour_SWwiseDriverProcessBankReqs(void* self) noexcept {
+    ScopedAkSdkArena scope;
+    g_hkSWwiseDriverProcessBankReqs.Original<SWwiseDriverVoid1Fn>()(self);
 }
 
 using CWwiseUpdateThreadInitFn = std::uint64_t (__fastcall *)(
@@ -1866,6 +1949,170 @@ void __fastcall Detour_SSceneRebuildRenderTargets(void* self, std::uint8_t value
     g_hkSSceneRebuildRenderTargets.Original<SSceneRebuildRTsFn>()(self, value);
 }
 
+// Keep sMhRender's RT cache vectors (+0x3F5F8 stride 0x50 & +0x3F628 stride 0x08) strictly in
+// excluded Slot 0x21 even after crossing the initial 128-entry reserve made in sRender::init;
+// otherwise vector growth inside genericAlloc lands in watched Slot 0x01 and rolls back to
+// zeroed/stale entries while sMhRender's header stays live (0x142298CA4 null-deref +0xA0).
+// ScopedResourceLoad also prevents newly created rRenderTargetTexture/nDraw::Texture from
+// entering g_births and being torn down on rollback while still cached in +0x3F5F8.
+using SMhRenderGetOrCreateRTFn = void* (__fastcall *)(
+    void* self, std::uint64_t a2, std::uint64_t a3, std::uint64_t a4,
+    std::uint64_t a5, std::uint64_t a6, std::uint64_t a7, std::uint64_t a8,
+    std::uint64_t a9, std::uint64_t a10, std::uint64_t a11, std::uint64_t a12);
+void* __fastcall Detour_SMhRenderGetOrCreateRT(void* self,
+                                               std::uint64_t a2, std::uint64_t a3, std::uint64_t a4,
+                                               std::uint64_t a5, std::uint64_t a6, std::uint64_t a7,
+                                               std::uint64_t a8, std::uint64_t a9, std::uint64_t a10,
+                                               std::uint64_t a11, std::uint64_t a12) noexcept {
+    ScopedSideArena    sideScope;
+    ScopedResourceLoad resScope;
+    return g_hkSMhRenderGetOrCreateRT.Original<SMhRenderGetOrCreateRTFn>()(
+        self, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12);
+}
+
+using SMhRenderRemoveRTFn = void (__fastcall *)(void* self, void* rtTex);
+void __fastcall Detour_SMhRenderRemoveRT(void* self, void* rtTex) noexcept {
+    ScopedSideArena scope;
+    g_hkSMhRenderRemoveRT.Original<SMhRenderRemoveRTFn>()(self, rtTex);
+}
+
+// Check whether an arbitrary interior pointer (e.g. embedded cParamBag at nDraw::Material + 0x550)
+// lies inside a tracked non-watched/excluded VM chunk (Slot 0x12 / 0x21 / 0x22 / etc.).
+bool IsInteriorAddrExcluded(const void* ptr) noexcept {
+    if (!ptr) return false;
+    const auto addr = reinterpret_cast<std::uintptr_t>(ptr);
+    if (addr < 0x10000ULL) return false;
+    bool excluded = false;
+    ::AcquireSRWLockShared(&g_chunkLock);
+    for (std::uint32_t i = 0U; i < g_chunkHighWater; ++i) {
+        const TrackedChunk& c = g_chunks[i];
+        if (!c.inUse) continue;
+        if (addr >= c.base && addr < c.base + c.size) {
+            excluded = (c.kind != kBootRegionSimChunk);
+            break;
+        }
+    }
+    ::ReleaseSRWLockShared(&g_chunkLock);
+    return excluded;
+}
+
+// Embedded nTimeline::ObjectList sub-objects inside excluded Slot 0x12 nDraw::Material
+// (+0x4D0 + i*0xE0 + 0x80) share DTI 0x1451C5C68 (Slot 0x0C Unit_P4, protected by
+// IsProtectedSimSlotId). Without forcing Slot 0x21 for excluded owners, [self+0x08]
+// (ObjectList::push) and [self+0x28] (ObjectList::rebuild) allocate from watched Slot 0x0C;
+// after LoadSlot rolls Slot 0x0C back, RenderDestroyThread later frees stale/zeroed Slot 0x0C
+// memory in nDraw::Material::~Material -> 0x14231EE90 -> 0x1421F31D5/F5!
+using MatSubPushFn = void (__fastcall *)(void* self, void* item);
+void __fastcall Detour_MatSubPush(void* self, void* item) noexcept {
+    bool forceSide = false;
+    if (self != nullptr) {
+        const auto* bytes = reinterpret_cast<const std::uint8_t*>(self);
+        const std::uint32_t count = *reinterpret_cast<const std::uint32_t*>(bytes + 0x20U);
+        const std::uint32_t cap   = *reinterpret_cast<const std::uint32_t*>(bytes + 0x10U);
+        if (count >= cap) {
+            forceSide = IsInteriorAddrExcluded(self);
+        }
+    }
+    if (forceSide) {
+        ScopedForceSideArena scope;
+        g_hkMatSubPush.Original<MatSubPushFn>()(self, item);
+        return;
+    }
+    g_hkMatSubPush.Original<MatSubPushFn>()(self, item);
+}
+
+void __fastcall Detour_MatSubRebuildBuffer(void* self) noexcept {
+    bool forceSide = false;
+    if (self != nullptr) {
+        const auto* bytes = reinterpret_cast<const std::uint8_t*>(self);
+        if (bytes[0x24U] != 0U) {
+            forceSide = IsInteriorAddrExcluded(self);
+        }
+    }
+    if (forceSide) {
+        ScopedForceSideArena scope;
+        g_hkMatSubRebuildBuffer.Original<Void1Fn>()(self);
+        return;
+    }
+    g_hkMatSubRebuildBuffer.Original<Void1Fn>()(self);
+}
+
+// Embedded nTimeline::Player sub-objects inside excluded Slot 0x12 nDraw::Material
+// (+0x4D0 + i*0xE0 + 0x08 + 0x18) share DTI 0x1451CAC90 (Slot 0x0C Unit_P4). Without forcing
+// Slot 0x21 for excluded owners, [Player+0x28] (allocated in 0x1424A7F50 / 0x1424A82A0) lands
+// in watched Slot 0x0C; after LoadSlot rolls that page back to zero, RenderDestroyThread later
+// frees it in ~Material -> ~Work -> ~ListPlayer (0x1424A67F3) -> MtScalableAllocator::free
+// with zeroed shard bits (0xA806Cxxxx AV in EnterCriticalSection, PID 26024.dmp)!
+using TimelinePlayerSetFn = void (__fastcall *)(
+    void* self, void* timelineData, void* objList, float startTime, std::uint8_t flag);
+void __fastcall Detour_TimelinePlayerSet(void*        self,
+                                         void*        timelineData,
+                                         void*        objList,
+                                         float        startTime,
+                                         std::uint8_t flag) noexcept {
+    const bool forceSide = (self != nullptr && timelineData != nullptr && objList != nullptr &&
+                            IsInteriorAddrExcluded(self));
+    if (forceSide) {
+        ScopedForceSideArena scope;
+        g_hkTimelinePlayerSet.Original<TimelinePlayerSetFn>()(self, timelineData, objList, startTime, flag);
+        return;
+    }
+    g_hkTimelinePlayerSet.Original<TimelinePlayerSetFn>()(self, timelineData, objList, startTime, flag);
+}
+
+using TimelinePlayerSetCloneFn = void (__fastcall *)(
+    void* self, void* srcPlayer, void* timelineData, void* objList, float startTime, std::uint8_t flag);
+void __fastcall Detour_TimelinePlayerSetClone(void*        self,
+                                              void*        srcPlayer,
+                                              void*        timelineData,
+                                              void*        objList,
+                                              float        startTime,
+                                              std::uint8_t flag) noexcept {
+    const bool forceSide = (self != nullptr && timelineData != nullptr && objList != nullptr &&
+                            IsInteriorAddrExcluded(self));
+    if (forceSide) {
+        ScopedForceSideArena scope;
+        g_hkTimelinePlayerSetClone.Original<TimelinePlayerSetCloneFn>()(
+            self, srcPlayer, timelineData, objList, startTime, flag);
+        return;
+    }
+    g_hkTimelinePlayerSetClone.Original<TimelinePlayerSetCloneFn>()(
+        self, srcPlayer, timelineData, objList, startTime, flag);
+}
+
+// nDraw::MaterialAnimation::Work (+0x4D0 + i*0xE0 inside excluded Slot 0x12 nDraw::Material)
+// owns [Work+0xC0] = nDraw::MaterialAnimation::*_Mt* (Standard_Mt, PL_Mt, etc.), whose DTIs
+// resolve to watched Slot 0x0C (Unit_P4). Redirect both creation sites (Work::setObject @
+// 0x1423DD1D0 and Work::play @ 0x1423DD650) into excluded Slot 0x21 when Work lies inside an
+// excluded chunk so ~Material -> 0x1423DD34D / 0x1423DCF9B never frees rolled-back Slot 0x0C!
+using MatAnimWorkSetObjectFn = void (__fastcall *)(void* self, void* dti, std::uint32_t param);
+void __fastcall Detour_MatAnimWorkSetObject(void* self, void* dti, std::uint32_t param) noexcept {
+    const bool forceSide = (self != nullptr && dti != nullptr && IsInteriorAddrExcluded(self));
+    if (forceSide) {
+        ScopedForceSideArena scope;
+        g_hkMatAnimWorkSetObject.Original<MatAnimWorkSetObjectFn>()(self, dti, param);
+        return;
+    }
+    g_hkMatAnimWorkSetObject.Original<MatAnimWorkSetObjectFn>()(self, dti, param);
+}
+
+using MatAnimWorkPlayFn = void (__fastcall *)(
+    void* self, void* mat, std::int32_t animIdx, float startTime, float speed, std::uint8_t flag);
+void __fastcall Detour_MatAnimWorkPlay(void*        self,
+                                       void*        mat,
+                                       std::int32_t animIdx,
+                                       float        startTime,
+                                       float        speed,
+                                       std::uint8_t flag) noexcept {
+    const bool forceSide = (self != nullptr && flag != 0U && animIdx >= 0 && IsInteriorAddrExcluded(self));
+    if (forceSide) {
+        ScopedForceSideArena scope;
+        g_hkMatAnimWorkPlay.Original<MatAnimWorkPlayFn>()(self, mat, animIdx, startTime, speed, flag);
+        return;
+    }
+    g_hkMatAnimWorkPlay.Original<MatAnimWorkPlayFn>()(self, mat, animIdx, startTime, speed, flag);
+}
+
 void AppendLiveSingleton(MhwTasBootRegion* outRegions,
                          std::uint32_t     cap,
                          std::uint32_t&    ioCount,
@@ -1952,6 +2199,9 @@ bool InstallSegregationHooks(std::uintptr_t exeBase,
         { addr::kBhSMhResourceCtor,         &g_hkSMhResourceCtor,     &Detour_SMhResourceCtor,         false },
         { addr::kBhSMhNetworkNew,           &g_hkSMhNetworkNew,       &Detour_SMhNetworkNew,           false },
         { addr::kBhSMhNetworkCtor,          &g_hkSMhNetworkCtor,      &Detour_SMhNetworkCtor,          false },
+        { addr::kBhSShareRecordNew,         &g_hkSShareRecordNew,     &Detour_SShareRecordNew,         true  },
+        { addr::kBhSShareRecordCtor,        &g_hkSShareRecordCtor,    &Detour_SShareRecordCtor,        true  },
+        { addr::kBhSShareRecordRegisterNode,&g_hkSShareRecordRegisterNode,&Detour_SShareRecordRegisterNode,true },
         { addr::kBhSSteamClanCtor,          &g_hkSSteamClanCtor,      &Detour_SSteamClanCtor,          false },
         { addr::kBhSSteamInventoryCtor,     &g_hkSSteamInventoryCtor, &Detour_SSteamInventoryCtor,     false },
         { addr::kBhCWwiseWorkerNew,         &g_hkCWwiseWorkerNew,     &Detour_CWwiseWorkerNew,         false },
@@ -1964,6 +2214,12 @@ bool InstallSegregationHooks(std::uintptr_t exeBase,
         { addr::kBhCWwiseStreamFileNew,     &g_hkCWwiseStreamFileNew, &Detour_CWwiseStreamFileNew,     false },
         { addr::kBhSWwiseLibNew,            &g_hkSWwiseLibNew,        &Detour_SWwiseLibNew,            true  },
         { addr::kBhSWwiseDriverNew,         &g_hkSWwiseDriverNew,     &Detour_SWwiseDriverNew,         true  },
+        { addr::kBhSWwiseDriverInit,        &g_hkSWwiseDriverInit,    &Detour_SWwiseDriverInit,        true  },
+        { addr::kBhSWwiseDriverLoadBank,    &g_hkSWwiseDriverLoadBank,&Detour_SWwiseDriverLoadBank,    true  },
+        { addr::kBhSWwiseDriverUnloadBank,  &g_hkSWwiseDriverUnloadBank,&Detour_SWwiseDriverUnloadBank,true  },
+        { addr::kBhSWwiseDriverPushBankReqAdd,&g_hkSWwiseDriverPushBankReqAdd,&Detour_SWwiseDriverPushBankReqAdd,true },
+        { addr::kBhSWwiseDriverPushBankReqRemove,&g_hkSWwiseDriverPushBankReqRemove,&Detour_SWwiseDriverPushBankReqRemove,true },
+        { addr::kBhSWwiseDriverProcessBankReqs,&g_hkSWwiseDriverProcessBankReqs,&Detour_SWwiseDriverProcessBankReqs,true },
         { addr::kBhCWwiseUpdateThreadInit,  &g_hkCWwiseUpdateThreadInit, &Detour_CWwiseUpdateThreadInit, true },
         { addr::kBhRenderingThread,         &g_hkRenderingThread,     &Detour_RenderingThread,         false },
         { addr::kBhRenderDestroyThread,     &g_hkRenderDestroyThread, &Detour_RenderDestroyThread,     false },
@@ -1991,7 +2247,15 @@ bool InstallSegregationHooks(std::uintptr_t exeBase,
         { addr::kBhFontMgrVecGrow,           &g_hkFontMgrVecGrow,        &Detour_FontMgrVecGrow,        true  },
         { addr::kBhFontMgrVecReserve,        &g_hkFontMgrVecReserve,     &Detour_FontMgrVecReserve,     true  },
         { addr::kBhSRenderUpdate,            &g_hkSRenderUpdate,         &Detour_SRenderUpdate,         true  },
-        { addr::kBhSSceneRebuildRenderTargets,&g_hkSSceneRebuildRenderTargets,&Detour_SSceneRebuildRenderTargets, true }
+        { addr::kBhSSceneRebuildRenderTargets,&g_hkSSceneRebuildRenderTargets,&Detour_SSceneRebuildRenderTargets, true },
+        { addr::kBhSMhRenderGetOrCreateRT,   &g_hkSMhRenderGetOrCreateRT,&Detour_SMhRenderGetOrCreateRT,true  },
+        { addr::kBhSMhRenderRemoveRT,        &g_hkSMhRenderRemoveRT,     &Detour_SMhRenderRemoveRT,     true  },
+        { addr::kBhMatSubPush,               &g_hkMatSubPush,            &Detour_MatSubPush,            true  },
+        { addr::kBhMatSubRebuildBuffer,      &g_hkMatSubRebuildBuffer,   &Detour_MatSubRebuildBuffer,   true  },
+        { addr::kBhTimelinePlayerSet,        &g_hkTimelinePlayerSet,     &Detour_TimelinePlayerSet,     true  },
+        { addr::kBhTimelinePlayerSetClone,   &g_hkTimelinePlayerSetClone,&Detour_TimelinePlayerSetClone,true  },
+        { addr::kBhMatAnimWorkSetObject,     &g_hkMatAnimWorkSetObject,  &Detour_MatAnimWorkSetObject,  true  },
+        { addr::kBhMatAnimWorkPlay,          &g_hkMatAnimWorkPlay,       &Detour_MatAnimWorkPlay,       true  }
     };
 
     for (const auto& b : binds) {
@@ -2199,6 +2463,8 @@ std::uint32_t __fastcall Api_EnumExcludedRegions(MhwTasBootRegion* outRegions, s
     const std::size_t mhNetSz = g_sMhNetworkSize.load(std::memory_order_acquire);
     AppendLiveSingleton(outRegions, cap, count, addr::kRvaSMhNetworkInstance,
                         mhNetSz ? mhNetSz : addr::kFallbackSizeSMhNetwork, "sMhNetwork");
+    AppendLiveSingleton(outRegions, cap, count, addr::kRvaSShareRecordInstance,
+                        addr::kSizeSShareRecord, "sShareRecord");
 
     return count;
 }

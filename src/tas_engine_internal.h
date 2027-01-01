@@ -320,10 +320,16 @@ bool ReadPauseNextFrameSEH(std::uintptr_t mhMain, std::uint8_t& outPauseNext) no
 bool ReadGuiInputModeSEH(std::uintptr_t exeBase, std::uintptr_t exeEnd, std::uint32_t& outMode) noexcept;
 bool WriteGuiInputModeSEH(std::uintptr_t exeBase, std::uintptr_t exeEnd, std::uint32_t mode) noexcept;
 void EnforceGamepadUiModeSEH(std::uintptr_t exeBase, std::uintptr_t exeEnd) noexcept;
-void SuppressLiveMouseAndKbCamSEH(std::uintptr_t exeBase, bool suppressMouseButtons) noexcept;
+void SuppressLiveMouseAndKbCamSEH(std::uintptr_t exeBase, bool suppressMouseButtons, bool setDiscardDelta = true) noexcept;
+void ArmMouseDiscardDeltaOnceSEH(std::uintptr_t exeBase) noexcept;
+bool ReadRawMouseDeltasSEH(std::uintptr_t sMhMouse, std::int32_t& outDx, std::int32_t& outDy, std::int32_t& outWheel) noexcept;
+void NeutralizeIdleMouseDeltasSEH(std::uintptr_t sMhMouse) noexcept;
+bool IsPadOverlayLockedSEH(std::uintptr_t sMhPad) noexcept;
+bool ReadMergedPadRightStickAndR3SEH(std::uintptr_t sMhPad, float& outRx, float& outRy, bool& outR3Down) noexcept;
+void StripPadRightStickAndR3SEH(std::uintptr_t sMhPad) noexcept;
 void ClearUnfocusedPadLockoutSEH(std::uintptr_t sMhPad) noexcept;
 bool CapturePadChannelsSEH(std::uintptr_t sMhPad, TasPadChannel outCh[2]) noexcept;
-bool InjectPadChannelsSEH(std::uintptr_t exeBase, std::uintptr_t exeEnd, std::uintptr_t sMhPad, const TasFrame& frame, float holdSec[2][32], float dtSec) noexcept;
+bool InjectPadChannelsSEH(std::uintptr_t exeBase, std::uintptr_t exeEnd, std::uintptr_t sMhPad, const TasFrame& frame, float holdSec[2][32], float dtSec, bool setDiscardDelta = true) noexcept;
 void ZeroAllPadChannelsSEH(std::uintptr_t sMhPad) noexcept;
 void ZeroAllPadChannelsPreservingCgSkipSEH(std::uintptr_t sMhPad, bool* outSkipTriggered = nullptr) noexcept;
 void SetKeyboardSuppressPreOrigSEH(std::uintptr_t sMhKb) noexcept;
@@ -331,9 +337,9 @@ void ClearKeyboardSuppressPreOrigSEH(std::uintptr_t sMhKb) noexcept;
 bool ReadKbActiveDevicePtrSEH(std::uintptr_t sMhKb, std::uint8_t& outDev) noexcept;
 void FilterKeyboardForManualCgSkipPostOrigSEH(std::uintptr_t sMhKb, char cgPath, bool restoreActiveDevice, std::uint8_t savedActiveDevice, bool* outSkipTriggered = nullptr) noexcept;
 bool CaptureKeyboardFullSEH(std::uintptr_t sMhKb, TasFrame& ioFrame) noexcept;
-bool InjectKeyboardFullSEH(std::uintptr_t exeBase, std::uintptr_t exeEnd, std::uintptr_t sMhKb, const TasFrame& frame, float kbmHoldSec[addr::kKbActionHoldCount], float dtSec) noexcept;
+bool InjectKeyboardFullSEH(std::uintptr_t exeBase, std::uintptr_t exeEnd, std::uintptr_t sMhKb, const TasFrame& frame, float kbmHoldSec[addr::kKbActionHoldCount], float dtSec, bool setDiscardDelta = true) noexcept;
 bool CaptureMouseStateSEH(std::uintptr_t sMhMouse, TasFrame& ioFrame) noexcept;
-bool InjectMouseStateSEH(std::uintptr_t exeBase, std::uintptr_t exeEnd, std::uintptr_t sMhMouse, const TasFrame& frame) noexcept;
+bool InjectMouseStateSEH(std::uintptr_t exeBase, std::uintptr_t exeEnd, std::uintptr_t sMhMouse, const TasFrame& frame, bool setDiscardDelta = true) noexcept;
 void ZeroMouseForRestartBlockSEH(std::uintptr_t exeBase, std::uintptr_t sMhMouse) noexcept;
 void ClearPreRestartInputBlockSEH(std::uintptr_t exeBase, std::uintptr_t exeEnd) noexcept;
 void ReadControllabilityDiagSEH(std::uintptr_t exeBase, std::uintptr_t uPlayer, std::uint32_t& outGameLock, std::uint8_t& outRestrictFlag) noexcept;
@@ -438,6 +444,10 @@ bool ReadPreserveComputeKeysSEH(std::uintptr_t exeBase, std::uintptr_t exeEnd, P
 bool ReadRenderParityAndBusySEH(std::uintptr_t exeBase, std::uintptr_t exeEnd, std::uint32_t& outParity, bool& outBusy) noexcept;
 bool ReadRenderDispatchMetaSEH(std::uintptr_t exeBase, std::uintptr_t exeEnd, std::uintptr_t sMhRender, std::uint32_t& outCurParity, bool& outParallel, bool& outIsD3D12) noexcept;
 bool NeutralizeRenderDrawListsSEH(std::uintptr_t sMhRender, std::uint32_t readParity, bool isD3D12, const PreserveComputeKeySet* preserveComputeKeys, DrawNeutralizeStats& outStats) noexcept;
+
+// ---- tas_engine_hooks_render.cpp ----
+void ArmRenderSceneCameraCutSEH(std::uintptr_t sMhRender) noexcept;
+void ArmRenderSceneCameraCutViaExeSEH(std::uintptr_t exeBase, std::uintptr_t exeEnd) noexcept;
 
 // ---- tas_engine_hooks_ffmt.cpp ----
 void __fastcall VfxUnitMoveTrampoline(std::uintptr_t unit);

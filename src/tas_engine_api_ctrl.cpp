@@ -147,6 +147,17 @@ bool TasEngine::RebaselineFp() {
         if (host_ && host_->ChatPrint) host_->ChatPrint("[tas] Re-baseline failed: TAS engine not initialized.");
         return false;
     }
+    if (freeCamSimTainted_.load(std::memory_order_acquire)) {
+        if (host_ && host_->Log) {
+            host_->Log(selfId_, "[tas] RebaselineFp rejected: active-play FreeCam view-only taint latched.");
+        }
+        if (host_ && host_->ChatPrint) {
+            host_->ChatPrint(MhwRng_HostIsEnglish(host_)
+                ? "[tas] Re-baseline blocked: active-play FreeCam was used (run Play -r or FF -r without FreeCam first)."
+                : u8"[tas] 重建指纹基线已拦截：播放中曾使用自由视角（请先未脱离视角运行 Play -r 或 FF -r）。");
+        }
+        return false;
+    }
     PendingCmd cmd{};
     cmd.kind = PendingCmdKind::RebaselineFp;
     EnqueuePendingCmd(cmd);
@@ -878,6 +889,9 @@ TasStatusSnapshot TasEngine::GetStatusSnapshot() {
     }
     s.rewindFlags = 0U;
     rewind_.FillShmInfo(s.rewind, s.rewindFlags);
+    s.freeCamCfg        = GetFreeCamConfig();
+    s.freeCamDetached   = IsFreeCamDetached();
+    s.freeCamSimTainted = IsFreeCamSimTainted();
 
     if (exeBase_ && exeEnd_ > exeBase_) {
         std::uint16_t liveThkSeq  = 0U;

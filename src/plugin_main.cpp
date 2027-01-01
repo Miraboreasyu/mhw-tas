@@ -72,9 +72,9 @@ MHW_RNG_PLUGIN_EXPORT bool __cdecl MhwRngPlugin_Init(const MhwRngHostApi* host, 
         host, selfId,
         "tas",
 #if TAS_DEV_TOOLS
-        "tas <status|record|autorec|play|takeover|stop|abort|pause|resume|step|stepuntil|rerun|ff|ffmode|ffmt|slow|fps|restart|marker|verify|verify10|rebaseline|sweetspot|joinblock|config|probe|latch|save|load|prof|help>",
+        "tas <status|record|autorec|play|takeover|stop|abort|pause|resume|step|stepuntil|rerun|ff|ffmode|ffmt|slow|fps|freecam|restart|marker|verify|verify10|rebaseline|sweetspot|joinblock|config|probe|latch|save|load|prof|help>",
 #else
-        "tas <status|record|autorec|play|takeover|stop|abort|pause|resume|step|stepuntil|rerun|ff|ffmode|ffmt|slow|fps|restart|marker|verify|verify10|rebaseline|sweetspot|joinblock|config|latch|save|load|help>",
+        "tas <status|record|autorec|play|takeover|stop|abort|pause|resume|step|stepuntil|rerun|ff|ffmode|ffmt|slow|fps|freecam|restart|marker|verify|verify10|rebaseline|sweetspot|joinblock|config|latch|save|load|help>",
 #endif
         u8"确定性 TAS 控制（录制/回放/帧进/跳渲染与多线程快进/刃中运/快捷栏锁存/BetterINQ Frame-0 重开/自动跳CG/verify）",
         "Deterministic TAS control (record/play/step/render-skip & scope-MT FF/sweetspot/latch/BetterINQ Frame-0 restart/auto-skip CG/verify)",

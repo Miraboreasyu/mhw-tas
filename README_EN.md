@@ -11,6 +11,15 @@ Deterministic Tool-Assisted Speedrun (TAS) runtime engine and standalone Dear Im
 ## What's New in v1.2.0
 
 ### v1.2.0 Latest Features
+- **Hunter-Following Replay Free-Orbit Camera (`FreeCam`)**:
+  - Disabled by default (`freecam_enable = 0`); opt in via `$rng tas freecam on`, Overlay `Play` / `Config`, Studio toolbar `FreeCam -> Enable`, or `freecam_enable = 1` in `mhw_tas.ini`. During TAS replay — `Playing` at 1x / slow-mo and `Paused` from Play (`PAUSED [PLAY]` / blank `Paused`) — moving the physical **Right Stick**, dragging the **Mouse** (after an anti-desk-bump threshold of 8 counts within 150 ms), or scrolling the **Mouse Wheel** detaches the render view into a hunter-following orbit camera. It is automatically bypassed in `Idle`, `Recording`, `PAUSED [REC]`, `Verify10`, `Turbo`, `Restarting`, and live multiplayer. It never mutates `.mtas` tape frames or recorded gameplay inputs, and the `uMhCamera` simulation camera stays 100% deterministic; only the `sCamera::Viewport[0]` render matrices are overridden and restored each frame.
+  - **Controls**: Physical **Right Stick** / **Mouse** drag rotates orbit yaw and pitch around the hunter; **Mouse Wheel** zooms the orbit distance (`80..3500 cm`, with no terrain collision); pressing physical **`R3`** (or the configurable hotkey `[hotkeys] key_freecam_reset`, UI `Reset View`, or `$rng tas freecam reset`) immediately snaps back to the recorded camera with a clean TAA/motion-blur camera cut.
+  - **Determinism & View-Only Session Guard**: Rotating or zooming while **`Paused`** snapshots and restores `cUnit` MoveLine cull masks (`0 ULP` simulation impact), so unpausing continues bit-exact replay. Detaching while actively **`Playing`** marks the current replay run as a view-only camera session (`FREECAM:VIEW`) because live-tick camera-frustum visibility/LOD side effects can occur; `Take Over Record`, `SaveStateSlot`, `RebaselineFp`, Rewind Ring capture, and `.fp.bin` overwrite on `SaveTape` are guarded until a clean `Play` restart, `Rewind`, or `LoadSlot`. Setting `freecam_pause_only = 1` restricts detach strictly to `Paused` frames so active `Playing` can never be tainted.
+  - **CLI & INI**: `$rng tas freecam [status|on|off|toggle|reset|pause_only <0|1>|invert_y <0|1>|sens <mouse> [stick] [zoom]|mouse <0.01..2.0>|stick <20..720>|zoom <1.02..1.50>]` (aliases `fc` / `free_cam`; `pause_only` / `invert_y` also accept `on|off|toggle|status`), plus `$rng tas config freecam_*`. `mhw_tas.ini` keys: `freecam_enable` (default `0`), `freecam_pause_only`, `freecam_invert_y`, `freecam_mouse_sens` (default `0.12`), `freecam_stick_sens` (default `160` d/s), `freecam_zoom_step` (default `1.12`), and `[hotkeys] key_freecam_reset`.
+  - **Overlay & Studio UI**: The in-game overlay `Play` and `Config` views expose FreeCam toggles/controls, `Reset Cam (R3)` / `Reset View (R3)`, and `FREECAM` / `FREECAM:VIEW` status pills (`FC:VIEW` compact in `Config`); `mhw_tas_studio.exe` adds a toolbar `FreeCam` popup (Enable, Pause-Only, Invert Y, Reset View).
+- **Rewind / LoadSlot Stability & Tape-Path Fixes**:
+  - Expanded `mhw_tas_boot.dll` segregation to **99** hooks: `sShareRecord` -> `Slot 0x21`; `sWwiseDriver` soundbank lifecycle -> `Slot 0x22`; `sMhRender` dynamic RT cache -> `Slot 0x21` with untracked resource loading; and `nDraw::Material` embedded `nTimeline` / `MaterialAnimation::Work` sub-allocations -> `Slot 0x21`; plus a `512 MB` / `8192`-slab zombie FIFO with `Slot 0x0C` preservation.
+  - Included Havok `hkLargeBlockAllocator` (`0x051FC390..0x051FC540`) in Rewind `.bss` snapshots alongside `Slot 0x17`, and hardened Win32 UTF-8 <-> Wide tape path conversion buffers.
 - **Experimental Embedded `.mtas` Loadout / Items / Radial / Food / Options (No Better-IN-Q Required for Applying)**:
   - **Explicitly experimental**: tapes may embed self-contained Base64 + framed-CRC32 sections: `[equip]` (weapon type/ID, bowgun mods, kinsect, special upgrades, augments, armor & levels, charm, mantles & upgrades, decorations, plus optional weapon layered/pendant/custom parts/Safi awaken, layered IDs & pigments), `[items]` (24 pouch items, 16 ammo entries, 40 item-bar slots, 40 ammo-bar slots, 4 radial wheels x 8 slots, radial names, and active pad/PC wheel), `[item_hide]` (`0x190` bytes / 3200 visibility bits), `[food]` (8 meal stat ints), and `[options]` (`0x80`-byte `cUserData` options block with masked synchronization of determinism-critical fields).
   - **No Better-IN-Q dependency for applying embedded playback data**: applying embedded gear/items/radial/food/options during playback **does not require Better-IN-Q** and works even on saves that do not own the gear, decorations, augments, pouch items, or collab gestures (e.g., Witcher Igni). Temporary scratch slots unlock collab gestures (Witcher Igni / FF14 Dragoon Jump / RE etc.) in memory before quest departure / early pre-HUD and restore them automatically. Note: `-r` / automated restarts still rely on Better-IN-Q, and `stamp biq` naturally requires Better-IN-Q to capture a BIQ set.
@@ -29,7 +38,7 @@ Deterministic Tool-Assisted Speedrun (TAS) runtime engine and standalone Dear Im
   - Overlay `TAS -> RNG -> Branches & Tapes` offers `Ren Cur` and per-tape `Ren` (inline `OK` / `X`); Studio offers `Rename Cur` and per-tape `Ren` (inline `OK` / `Cancel`).
 - **Infrastructure & Release Engineering**:
   - Added the Profile A exact-capture service API in `include/mhw_tas_capture_api.h` (service `mhw.tas.capture`, API v1) with fixed post-main-move / cmd-ctrl / move-line / contacts / pre-active-tick callbacks.
-  - Hook engineering migrated to the `mhw_hook` submodule (`third_party/mhw_hook`); `mhw_tas_boot.dll` now carries **82** byte-verified hooks plus an exit-time `MtScalableAllocator::operator delete` (`MtScalableAllocator_HeaderDelete`) guard preventing `MtDefaultAllocator::Free` from reading `[ptr - 0x10]` for boot header-page pointers.
+  - Hook engineering migrated to the `mhw_hook` submodule (`third_party/mhw_hook`); `mhw_tas_boot.dll` now carries **99** byte-verified hooks plus an exit-time `MtScalableAllocator::operator delete` (`MtScalableAllocator_HeaderDelete`) guard preventing `MtDefaultAllocator::Free` from reading `[ptr - 0x10]` for boot header-page pointers.
   - Added GitHub Actions rolling `nightly` builds that compile plugin + Studio, run offline tests, package nightly archives, and publish a prerelease; tagged Release archives remain **`mhw-tas-plugin-v1.2.0.zip`** and **`mhw-tas-studio-v1.2.0.zip`**.
   - Added persisted `play_end_mode` (`pause` / `end_quest` / `continue`, default `pause`), configurable via `TAS -> Config -> On Play End`, Studio `End:Pause` / `End:Quest` / `End:Unfrz`, or `$rng tas play_end`.
 
@@ -42,7 +51,7 @@ Deterministic Tool-Assisted Speedrun (TAS) runtime engine and standalone Dear Im
 
 ### Core v1.1.0 Milestones
 - **DX11 Path P1 0-ULP Real-Time Rewind & 5 Savestate Slots (`mhw_tas_boot.dll` + `src/state_runtime/`)**:
-  - Pre-`MtMain` boot segregation DLL **`mhw_tas_boot.dll`** (82 byte-verified hook prologues, 16-byte atomic CAS safe, zero collision with `rng_tas.dll`, imports `KERNEL32.dll` only) isolating heap slots (`Slot 0x21/0x22`) and epoch refcounts before engine allocator init, with an exit-time guard for the boot header-page allocator `operator delete` path.
+  - Pre-`MtMain` boot segregation DLL **`mhw_tas_boot.dll`** (99 byte-verified hook prologues, 16-byte atomic CAS safe, zero collision with `rng_tas.dll`, imports `KERNEL32.dll` only) isolating heap slots (`Slot 0x21/0x22`) and epoch refcounts before engine allocator init, with an exit-time guard for the boot header-page allocator `operator delete` path.
   - Full **0-ULP frame-accurate Rewind** (`-1F` / `-10F` / `-60F` / `-300F` / arbitrary frame / marker / first-desync jump) and **`S1..S5` Savestates** under DX11; gracefully falls back to `DX12:RERUN` mode under DX12 (recording, playback, Turbo FF, Studio, and Rerun-to-Frame remain fully functional).
   - Configurable checkpoint RAM budget (`256..4096 MB`, UI presets `512 / 1024 / 2048 MB`), keyframe interval (`15..600 F`, UI presets `30 / 60 / 120 F`), and opt-in dangling-pointer diagnostic scan (`rewind_diag_scan`).
 - **Studio-Parity In-Game 6-Sub-View Overlay Drawer + 4 HUD Widgets + 12 Global Hotkeys ([`mhw-overlay`](https://github.com/Miraboreasyu/mhw-overlay) ABI v1)**:
@@ -51,7 +60,7 @@ Deterministic Tool-Assisted Speedrun (TAS) runtime engine and standalone Dear Im
   - **12 Zero-Collision Global Hotkeys** (`F6` 1-tap Pause & Open directly into `TAS -> Play` / 2nd tap Resume & Close, `Pause`, `F7`, `F8`/`Shift+F8`, `PageDown`/`Shift+PageDown`/`PageUp`, `F5`/`Shift+F5`, `Alt+F6`, `Alt+F8`), toggleable in-game and customizable in `mhw_tas.ini` `[hotkeys]`.
 - **31 Byte-Verified Engine Hooks + 1 MIRA RNG Pre-Hook + Patch P1**:
   - Adds `sMhMain::move`, `WwiseQueue1::drain`, `sMhCamera::move`, and `sMhRender::updateDynamicResolution` freeze hooks for rock-solid rewind boundaries and 0-ULP coexistence with [`mhw-dynres`](https://github.com/Miraboreasyu/mhw-dynres).
-- **Expanded Offline Verification**: **70/70 offline unit, IPC, rewind, overlay UI & embedded-loadout regression suites PASS**, plus 82/82 boot hook + 31/31 TAS hook byte-level prologue verification.
+- **Expanded Offline Verification**: **71/71 offline unit, IPC, rewind, overlay UI, embedded-loadout & FreeCam regression suites PASS**, plus 99/99 boot hook + 31/31 TAS hook byte-level prologue verification.
 
 ### Core Foundation (from v1.0.0)
 - Deterministic `30..240` FPS (`60`, `90`, `120`, `144`, `165`, `240`) virtual clock and full multi-device input capture & replay (gamepad, 102-action KBM + UI bitmaps, hotbars, mouse wheel, zero-parallax `uMhCamera` pitch/yaw sync).
@@ -121,10 +130,10 @@ build.bat --dev --deploy
 :: 3. Build standalone build\mhw_tas_studio.exe
 studio\build_studio.bat
 
-:: 4. Verify all 82 boot hook prologues, zero collisions & KERNEL32.dll-only imports
+:: 4. Verify all 99 boot hook prologues, zero collisions & KERNEL32.dll-only imports
 python boot\verify_boot_prologues.py
 
-:: 5. Run all 70 offline unit, IPC, rewind, overlay & embedded-loadout regression suites
+:: 5. Run all 71 offline unit, IPC, rewind, overlay, embedded-loadout & FreeCam regression suites
 ::    (Set MHW_TEXT_BIN=path\to\text_1523.bin to verify all 31 hook prologues byte-for-byte)
 run_tests.bat
 

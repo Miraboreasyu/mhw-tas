@@ -770,8 +770,9 @@ void TasEngine::OnMainUpdateTiming(std::uintptr_t mhMain) noexcept {
     if (!activeSim) {
         hasActiveInjectFrame_.store(false, std::memory_order_release);
         if (isPausedNow) {
-            // Prevent live mouse drift while paused
-            SuppressLiveMouseAndKbCamSEH(exeBase_, false);
+            SyncFreeCamMouseDiscardGateOnMainThread(curMode, false);
+            // Prevent live mouse drift while paused (leave raw delta un-discarded when FreeCam owns live mouse)
+            SuppressLiveMouseAndKbCamSEH(exeBase_, false, !freeCamAllowLiveMouseDelta_);
         }
         PublishShmOnMainThread(nullptr, nullptr, false);
     } else {
@@ -1122,6 +1123,24 @@ void TasEngine::OnSMhMainMovePre(std::uintptr_t mhMain) noexcept {
         }
 
         if (op == PendingRewindOp::SaveSlot) {
+            if (freeCamSimTainted_.load(std::memory_order_acquire)) {
+                if (wasUnfrozen) {
+                    ApplyPauseRegisters(mhMain, true, 0);
+                }
+                if (host_ && host_->ChatPrintfAsync) {
+                    if (MhwRng_HostIsEnglish(host_)) {
+                        host_->ChatPrintfAsync(
+                            "[tas] Save State Slot %u blocked: active-play FreeCam view-only session (Rewind, LoadSlot, or Play -r first).",
+                            slot + 1U);
+                    } else {
+                        host_->ChatPrintfAsync(
+                            u8"[tas] 存档槽 %u 已拦截：播放中曾使用自由视角（仅观看，请先回溯、读档或重开回放）。",
+                            slot + 1U);
+                    }
+                }
+                PublishShmOnMainThread(nullptr, nullptr, /*forcePublish=*/true);
+                return;
+            }
             TasRewindPlaybackState pb{};
             CaptureRewindPlaybackState(pb);
             std::string err;
@@ -1160,6 +1179,7 @@ void TasEngine::OnSMhMainMovePre(std::uintptr_t mhMain) noexcept {
                 // Pause safely, sync playback cursor & request 1 clean render frame so live RAM
                 // and TasEngine never split-brain!
                 RestoreRewindPlaybackState(restoredPb);
+                ResetFreeCamTransientOnMainThread(/*clearSimTaint=*/true, /*emitCameraCut=*/true);
                 lastTickWasActiveSim_ = false;
                 lastTickWasRecording_ = false;
                 lastTickWasPlaying_   = false;
@@ -1202,6 +1222,7 @@ void TasEngine::OnSMhMainMovePre(std::uintptr_t mhMain) noexcept {
         // Unconditionally clear prior-tick finalize flags so no stale recording/playing
         // finalize can ever fire against post-restore RAM or a truncated tape!
         RestoreRewindPlaybackState(restoredPb);
+        ResetFreeCamTransientOnMainThread(/*clearSimTaint=*/true, /*emitCameraCut=*/true);
         lastTickWasActiveSim_ = false;
         lastTickWasRecording_ = false;
         lastTickWasPlaying_   = false;
@@ -1274,7 +1295,7 @@ void TasEngine::OnSMhMainMovePre(std::uintptr_t mhMain) noexcept {
         GetRestartStage() == RestartStage::None) {
         if (rewindCatchupActive_) {
             rewind_.NotifyCatchupFrame(curF);
-        } else {
+        } else if (!freeCamSimTainted_.load(std::memory_order_acquire)) {
             TasRewindPlaybackState pb{};
             CaptureRewindPlaybackState(pb);
             std::string curTape;

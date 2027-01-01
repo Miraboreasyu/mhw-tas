@@ -1454,6 +1454,90 @@ void TasOverlayUi::DrawSubViewConfig(const MhwOverlayTabCtx* ctx,
         }
     }
 
+    // ---- 2b. Replay Free-Orbit Camera (FreeCam) ----
+    if (ui->SeparatorText) ui->SeparatorText("FreeCam (Replay Orbit)");
+    {
+        bool fcEn  = (snap.flags & kShmFlagFreeCamEnabled) != 0U;
+        bool fcPo  = (snap.flags & kShmFlagFreeCamPauseOnly) != 0U;
+        bool fcInv = (snap.flags & kShmFlagFreeCamInvertY) != 0U;
+        if (ui->Checkbox) {
+            if (ui->Checkbox("Enable FreeCam (R-Stick / Mouse)##tas_fc_en", &fcEn)) {
+                TasPendingCmd cmd{};
+                cmd.kind    = TasPendingCmdKind::SetFreeCam;
+                cmd.argU32  = PackFreeCamPendingU32(fcEn ? 1 : 0, -1, -1, !fcEn);
+                cmd.argBool = true;
+                dispatch(cmd);
+            }
+            if (ui->Checkbox("Pause-Only (0-ULP Strict Play)##tas_fc_po", &fcPo)) {
+                TasPendingCmd cmd{};
+                cmd.kind    = TasPendingCmdKind::SetFreeCam;
+                cmd.argU32  = PackFreeCamPendingU32(-1, fcPo ? 1 : 0, -1, false);
+                cmd.argBool = true;
+                dispatch(cmd);
+            }
+            if (ui->Checkbox("Invert Y Axis##tas_fc_inv", &fcInv)) {
+                TasPendingCmd cmd{};
+                cmd.kind    = TasPendingCmdKind::SetFreeCam;
+                cmd.argU32  = PackFreeCamPendingU32(-1, -1, fcInv ? 1 : 0, false);
+                cmd.argBool = true;
+                dispatch(cmd);
+            }
+        }
+        if (ui->SliderFloat) {
+            float mSens = (snap.extra.freeCamMouseSens > 0.0f) ? snap.extra.freeCamMouseSens : kFreeCamDefaultMouseSens;
+            float sSens = (snap.extra.freeCamStickSens > 0.0f) ? snap.extra.freeCamStickSens : kFreeCamDefaultStickSens;
+            float zStep = (snap.extra.freeCamZoomStep > 0.0f)  ? snap.extra.freeCamZoomStep  : kFreeCamDefaultZoomStep;
+            const float fcSliderW = availW * 0.58f;
+            if (ui->SetNextItemWidth) ui->SetNextItemWidth(fcSliderW);
+            if (ui->SliderFloat("Mouse Sens##tas_fc_ms", &mSens, kFreeCamMinMouseSens, 1.00f, "%.2f")) {
+                TasPendingCmd cmd{};
+                cmd.kind    = TasPendingCmdKind::SetFreeCam;
+                cmd.argU32  = PackFreeCamPendingU32(-1, -1, -1, false);
+                cmd.argF32  = mSens;
+                cmd.argBool = true;
+                dispatch(cmd);
+            }
+            if (ui->SetNextItemWidth) ui->SetNextItemWidth(fcSliderW);
+            if (ui->SliderFloat("Stick Sens##tas_fc_ss", &sSens, kFreeCamMinStickSens, 540.0f, "%.0f d/s")) {
+                TasPendingCmd cmd{};
+                cmd.kind     = TasPendingCmdKind::SetFreeCam;
+                cmd.argU32   = PackFreeCamPendingU32(-1, -1, -1, false);
+                cmd.argF32_2 = sSens;
+                cmd.argBool  = true;
+                dispatch(cmd);
+            }
+            if (ui->SetNextItemWidth) ui->SetNextItemWidth(fcSliderW);
+            if (ui->SliderFloat("Zoom Step##tas_fc_zs", &zStep, kFreeCamMinZoomStep, kFreeCamMaxZoomStep, "%.2fx")) {
+                TasPendingCmd cmd{};
+                cmd.kind     = TasPendingCmdKind::SetFreeCam;
+                cmd.argU32   = PackFreeCamPendingU32(-1, -1, -1, false);
+                cmd.argF32_3 = zStep;
+                cmd.argBool  = true;
+                dispatch(cmd);
+            }
+        }
+        if (ui->Button) {
+            if (ui->Button("Reset View (R3)##tas_fc_cfg_rst", { btn2W, 0.0f })) {
+                TasPendingCmd cmd{};
+                cmd.kind    = TasPendingCmdKind::SetFreeCam;
+                cmd.argU32  = PackFreeCamPendingU32(-1, -1, -1, true);
+                cmd.argBool = false;
+                dispatch(cmd);
+            }
+            if (ui->SameLine) ui->SameLine(0.0f, gap);
+            if (ui->Button("Defaults##tas_fc_cfg_def", { btn2W, 0.0f })) {
+                TasPendingCmd cmd{};
+                cmd.kind     = TasPendingCmdKind::SetFreeCam;
+                cmd.argU32   = PackFreeCamPendingU32(1, 0, 0, false);
+                cmd.argF32   = kFreeCamDefaultMouseSens;
+                cmd.argF32_2 = kFreeCamDefaultStickSens;
+                cmd.argF32_3 = kFreeCamDefaultZoomStep;
+                cmd.argBool  = true;
+                dispatch(cmd);
+            }
+        }
+    }
+
     // ---- 3. HUD Widgets (Single-Source-of-Truth Sync with mhw_overlay) ----
     if (ui->SeparatorText) ui->SeparatorText("HUD Widgets");
     if (ui->Checkbox && ctx->api->layers &&
